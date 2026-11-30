@@ -1,9 +1,7 @@
-"""The DynamoDB usage ledger and cost queries against Floci (DYNAMODB-ACCESS-PATTERNS.md 6, U1-U5).
+"""The DynamoDB usage ledger and cost queries against Floci (LLD.md section 6.6).
 
-Ported from the former PostgreSQL test `test_usage_ledger_db.py` (git history):
-idempotent, append-only inserts that survive a restart. The reports a worker prints are compared
-with `golden/usage_reports.txt`, which the PostgreSQL store produced once from the same fixture
-(`tests/support/cost_ledger.py`); the SQL path is not run here. Each test runs on its own
+Idempotent, append-only inserts that survive a restart. The reports a worker prints are compared
+with `golden/usage_reports.txt`, built from the same fixture (`tests/support/cost_ledger.py`). Each test runs on its own
 `s2116-<uuid>` table."""
 
 import asyncio
@@ -109,7 +107,7 @@ def call(msg: str | None, *, attempt: uuid.UUID | None = None) -> LlmCallRecord:
 
 
 async def test_reports_match_the_sql_golden_text(app_table: Table) -> None:
-    """task_report/session_summary (and the rows behind them) equal what PostgreSQL produced."""
+    """task_report/session_summary (and the rows behind them) equal the golden text."""
     store = await ledger(app_table)
     assert await fx.render(store) == GOLDEN.read_text()
     # A fresh process (no pointer cache) reads the same ledger: nothing lived only in memory.

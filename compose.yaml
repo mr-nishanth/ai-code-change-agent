@@ -1,7 +1,7 @@
 # Local development stack for ai-code-change-agent (independent of any other project).
 # The application stores everything in DynamoDB, SQS and S3: locally the Floci emulator
 # (infra/docker-compose.yml, its own compose project and the external `acca-floci` network; start it
-# and run its bootstrap first). There is no database service: PostgreSQL is not part of the stack.
+# and run its bootstrap first). There is no separate database service.
 # The worker is NOT a service here: it runs on the host with `uv run ai-code-change worker`
 # because it controls the Docker daemon for execution sandboxes (see docs/ARCHITECTURE.md).
 name: ai-code-change-agent
@@ -42,8 +42,3 @@ networks:
   acca-floci: # created by infra/docker-compose.yml (Floci)
     external: true
     name: acca-floci
-
-# The former `acca_pgdata` volume is deliberately not declared: nothing uses it, and
-# `docker compose down --volumes` never removes an undeclared volume. An `acca-postgres` container
-# left by an earlier checkout counts as an orphan here: do not pass `--remove-orphans` while it
-# must keep running.

@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Rules for any coding agent working in this repository. Product: **AI Code Change Agent**: Jira Story to draft pull request for any authorised repository, language or task category.
+Rules for any coding agent working in this repository. Product: **AI Code Change Agent**: Jira Story to draft pull request for any authorised **Python** repository (execution and validation are Python-only). Current architecture: `docs/architecture/HLD.md` and `docs/architecture/LLD.md`.
 
 ## Architecture (fixed)
 - **One parent LangGraph workflow** (`orchestration/langgraph`), **one Deep Agent** (`agents/coding`, Deep Agents SDK `create_deep_agent`) and **one independent Python validation engine** (`validation/`). Do not add agent roles (no separate analyzer or planner agents) or agent services.
@@ -18,7 +18,7 @@ Rules for any coding agent working in this repository. Product: **AI Code Change
 
   The worker also runs the job dispatcher (outbox relay and lost-message sweep) as a loop, not a separate service.
 
-  Persistence is AWS-native (ADR-015): DynamoDB is the only database (application table + checkpoint table), job state lives in DynamoDB and SQS (standard queue + DLQ) only delivers job ids, artifacts are write-once S3 objects, LangGraph checkpoints use `DynamoDBSaver` with S3 offload. The API never calls SQS or S3. No Redis, no PostgreSQL. Locally all of it runs on Floci (ADR-014).
+  Persistence is AWS-native (ADR-015): DynamoDB is the only database (application table + checkpoint table), job state lives in DynamoDB and SQS (standard queue + DLQ) only delivers job ids, artifacts are write-once S3 objects, LangGraph checkpoints use `DynamoDBSaver` with S3 offload. The API never calls SQS or S3. Do not add another database, cache or queue service. Locally all of it runs on Floci (ADR-014, ADR-015).
 
 ## Security invariants
 - The Jira payload never grants access. Repository access requires both:
@@ -40,14 +40,14 @@ Rules for any coding agent working in this repository. Product: **AI Code Change
   - never merge, force-push or write the default branch;
   - off unless `CODE_CHANGE_DELIVERY_ENABLED` and `GITHUB_PR_CREATE_ENABLED`.
 - **Jira writes:** only `integrations/jira/reporting.py` (one outcome comment), off unless `JIRA_REPORTING_ENABLED`.
-- **SDK confinement:** `deepagents`, `langgraph`, `langchain_anthropic`, `jwt` and `cryptography` stay in their packages. `tests/unit/test_architecture.py` guards this.
+- **SDK confinement:** `deepagents`, `langgraph`, `langchain_anthropic`, `langchain_aws`, `langgraph_checkpoint_aws`, `boto3`/`botocore`, `jwt` and `cryptography` stay in their packages. `tests/unit/test_architecture.py` guards this.
 
 ## Engineering
 - Python 3.12 and `uv` only (`uv sync`, `uv add`, `uv run`). Commit `uv.lock`.
 - Pydantic v2, boto3 (DynamoDB, SQS and S3 clients only from `integrations/aws/clients.py`), `langgraph-checkpoint-aws==1.3.0` (exact pin), structlog. There are no migrations: table schemas live in `infra/floci/schema/` and every invariant is a condition expression or transaction.
 - Configuration uses unprefixed names, except the AWS settings, which use `ACCA_` so the shell's `AWS_*` variables never configure the application (see `docs/CONFIGURATION.md`). `.env` is never committed. `.env.example` has placeholders only.
 - **AWS endpoints:** development and test always use the local Floci endpoint (`http://127.0.0.1:4566` from the host, `http://acca-floci:4566` from containers) with the dummy credentials `test`/`test`; never weaken the endpoint guard in `core/config.py`. Real AWS calls need explicit owner authorisation, like real model calls.
-- **Local services:** `docker compose -f infra/docker-compose.yml up -d --wait`, then `sh infra/floci/init/bootstrap.sh`. Never pass `--remove-orphans` to `docker compose` on project `ai-code-change-agent` (it would remove a running `acca-postgres` left by an older checkout). Debugging: `docs/DOCKER-DEBUGGING.md`.
+- **Local services:** `docker compose -f infra/docker-compose.yml up -d --wait`, then `sh infra/floci/init/bootstrap.sh`. Never pass `--remove-orphans` to `docker compose` on project `ai-code-change-agent` (it would remove containers an older checkout left in that project). Debugging: `docs/DOCKER-DEBUGGING.md`.
 - **Quality gate before reporting done:**
   - `uv run ruff check .`
   - `uv run ruff format --check .`

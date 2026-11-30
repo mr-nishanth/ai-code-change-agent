@@ -1,6 +1,6 @@
 """DynamoDB + SQS on Floci: worker crashes never lose a job or run it twice concurrently.
 
-Ports the former PostgreSQL test `test_worker_crash_db.py` (a real SIGKILL while a child job is leased, via
+A real SIGKILL while a child job is leased (via
 `tests/support/job_crash_worker.py`), then 100 randomised kill/restart iterations with fast
 settings: a "kill" cancels the whole worker (its claim loops, handlers and heartbeats) and throws
 away its queue object with the receipt handles, as a dead process would; nothing is released.

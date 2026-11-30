@@ -1,0 +1,937 @@
+# AI Code Change Agent: Low-Level Design
+
+Last verified against commit `1a6e4a9` (main). Code is the source of truth. **UNVERIFIED** marks statements the repository cannot prove.
+
+**Citation convention:** `path:line` references without a top-level directory are relative to `src/ai_code_change_agent/` (for example `composition.py:517` is `src/ai_code_change_agent/composition.py`, line 517). References starting with `infra/`, `docker/`, `config/`, `compose.yaml` or `pyproject.toml` are relative to the repository root. Line numbers match `1a6e4a9` plus the comment-only docstring corrections on this documentation branch, which shift lines by one in `agents/coding/agent.py` (after line 15), `domain/changes/states.py`, `execution/s3_artifacts.py` and `infra/docker-compose.yml` (after line 1).
+
+Companion documents: [HLD.md](HLD.md) (conceptual view), [../ARCHITECTURE.md](../ARCHITECTURE.md), [../aws/DYNAMODB-DATA-MODEL.md](../aws/DYNAMODB-DATA-MODEL.md), [../CONFIGURATION.md](../CONFIGURATION.md), [../SECURITY.md](../SECURITY.md).
+
+## Contents
+
+1. [Repository and module architecture](#1-repository-and-module-architecture)
+2. [Composition](#2-composition)
+3. [Jira intake](#3-jira-intake)
+4. [Persistence](#4-persistence)
+5. [Queue and worker](#5-queue-and-worker)
+6. [Agent orchestration](#6-agent-orchestration)
+7. [Docker execution](#7-docker-execution)
+8. [GitHub integration](#8-github-integration)
+9. [Durable Jira reporting](#9-durable-jira-reporting)
+10. [Artifact storage](#10-artifact-storage)
+11. [State machines](#11-state-machines)
+12. [Configuration reference](#12-configuration-reference)
+13. [CLI reference](#13-cli-reference)
+14. [Observability](#14-observability)
+15. [Known code findings](#15-known-code-findings)
+16. [Deferred items](#16-deferred-items)
+
+## 1. Repository and module architecture
+
+### 1.1 Package tree
+
+```
+src/ai_code_change_agent/
+  main.py                 FastAPI app factory and lifespan (API entry point)
+  composition.py          composition root: wires adapters to ports for API and worker
+  api/
+    routes/health.py      GET /health/live, GET /health/ready
+    routes/jira_webhook.py POST /webhooks/jira
+    middleware/request_id.py  X-Request-ID binding
+  core/                   config.py (Settings), logging.py, tracing.py, reference_hosts.py, errors.py
+  domain/
+    changes/              request, attempt, approval models; attempt state machine; multi-repo declarations
+    repositories/         registry model, profile, command policy, resolution outcomes, templates
+    webhooks/             webhook value objects, scope policy, ports
+    dependencies/         Python dependency policy and manifest discovery
+  application/
+    webhooks/             ReceiveJiraWebhook use case, strict payload parsing
+    jobs/                 JobQueue port and JobStatus (queue.py), Worker (worker.py)
+    changes/              CodeChangeService (transitions, approvals, projections)
+    repositories/         registry service, deterministic resolver, profile reader and validation
+    multirepo/            Coordinator and parent/child models
+    jira/                 durable reporter, Story extraction, comment lines
+    artifacts/            ArtifactService, hashing, kinds, redaction
+    costs/                usage capture, pricing, budget guard, reports
+    delivery/             manifest, branch/commit naming, PR text
+    git_providers/        baseline and publisher registries, delivery ports
+    workspaces/           workspace ports, protected path rules, registry baseline provider
+    dependencies/, references/  ports
+    retry.py, errors.py
+  orchestration/
+    langgraph/            graph.py, nodes.py, routing.py, state.py, runner.py, checkpointer.py, ports.py
+    steps.py              CodeChangeSteps: the logic of every workflow node
+    intake.py             job handlers: intake, resume, child, parent_report
+    dead_jobs.py          AttemptRecovery (dead-job hooks)
+  agents/coding/          the one Deep Agent: agent.py, configuration.py, prompts.py, schemas.py, tools.py, untrusted.py
+  providers/llm/factory.py  ChatAnthropic / ChatBedrockConverse
+  execution/
+    docker/               sandbox.py, runtime.py, process.py, dependencies.py, dependency_mount.py,
+                          egress_proxy.py, resolver_network.py, metadata_verifier.py
+    s3_artifacts.py       S3ArtifactStore
+    artifacts.py          LocalFilesystemArtifactStore (unused, see section 15)
+    baseline.py, fs.py
+  validation/             engine.py, rules.py, decision.py, git_inspector.py, security_scanner.py, test_runner.py, schemas.py
+  integrations/
+    aws/                  AwsClients (DynamoDB, SQS, S3), S3 helpers
+    github/               App auth, credentials, baseline reader, publisher, repositories, references, gitobj
+    jira/                 REST client, issues, mapper, ADF, pagination, webhook signature, reporting
+    web/                  reference fetcher, Anthropic documentation search
+  persistence/dynamodb/   keys, codec, table, transactions, clock, errors and the stores:
+                          change_store, job_queue, job_items, webhook_repository, registry_store,
+                          multirepo_store, jira_report_store, usage_store
+  cli/                    main.py (argparse, repositories), operations.py (worker, reports, jobs, costs, changes), stores.py
+```
+
+Main package responsibilities:
+
+| Package | Responsibility | Evidence |
+|---|---|---|
+| `api/` | Three routes and one middleware | `api/routes/health.py:15-48`, `api/routes/jira_webhook.py:19-93`, `api/middleware/request_id.py:1-23` |
+| `composition.py` | The only place that wires adapters to ports | `composition.py:1-6` |
+| `domain/changes` | Attempt state machine and invariants | `domain/changes/states.py:21-55`, `domain/changes/models.py:121-165` |
+| `application/jobs` | Job port, worker loop, heartbeat, dispatcher, maintenance, shutdown | `application/jobs/queue.py:1-112`, `application/jobs/worker.py` |
+| `orchestration/langgraph` | Parent StateGraph and DynamoDB checkpointer | `orchestration/langgraph/graph.py:1-45`, `orchestration/langgraph/checkpointer.py` |
+| `orchestration/steps.py` | Node logic | `orchestration/steps.py:381-1158` |
+| `agents/coding` | One Deep Agent (`create_deep_agent`) | `agents/coding/agent.py:1-28` |
+| `execution/docker` | Sandbox, runtime, dependency provisioning, egress proxy | `execution/docker/sandbox.py:1-18`, `execution/docker/dependencies.py:1-25` |
+| `validation/` | Independent, non-AI validation | `validation/engine.py:1-8` |
+| `persistence/dynamodb` | The only application database | `persistence/dynamodb/__init__.py:1-4` |
+
+### 1.2 Entry points
+
+| Entry point | Process | Evidence |
+|---|---|---|
+| `uvicorn ai_code_change_agent.main:app` | API | `main.py:49-52`; `docker/api/Dockerfile:19` |
+| `ai-code-change` console script (`cli.main:main`) | CLI; subcommand `worker` runs the worker | `pyproject.toml:25-26`; `cli/operations.py:41-42, 104-126` |
+| `langgraph.json` (`studio/agent_graph.py`, `studio/api.py`) | Development only (`langgraph dev`); not imported by `src/` | `langgraph.json:1-29` |
+| `deep-agent-ui/` | Development only React viewer | `deep-agent-ui/package.json` |
+| `scripts/verify_research_agent.py` | Manual live check; makes real model calls | `scripts/verify_research_agent.py:1-13` |
+
+## 2. Composition
+
+### 2.1 API (`build_api`)
+
+- `ApiApp` holds `webhook_service` (or `None`) and `readiness` (`composition.py:497-502`).
+- The webhook service is built only when `settings.jira_webhook_configured` (secret set and project keys non-empty) (`composition.py:505-514`; `core/config.py:456-458`). Otherwise `POST /webhooks/jira` answers 503 `webhook_not_configured` (`api/routes/jira_webhook.py:63-66`).
+- `build_webhook_service` = `JiraCloudSignatureVerifier(secret)` + `DynamoWebhookRepository(app table, job_max_attempts, delivery_retention_days)` + `ScopePolicy` (`composition.py:157-173`).
+- Readiness probe: `DescribeTable` on the application table must be `ACTIVE`, through its own DynamoDB client bounded by `READINESS_TIMEOUT_SECONDS` (`composition.py:111-122`).
+- The API builds no SQS or S3 client (`composition.py:1-6`) and does not check the checkpoint table.
+
+Lifespan (`main.py:18-45`): `configure_logging`, `build_api(cfg)`, store service and probe on `app.state`, log `app_started`/`app_stopped`; middleware `RequestIdMiddleware`; routers `health` and `jira_webhook` only.
+
+### 2.2 Worker (`worker_app`, `composition.py:517-664`)
+
+Startup order:
+
+1. `configure_tracing` (LangSmith, worker only) (`:521`), `AwsClients` (`:522`).
+2. Fail fast: Jira REST configured (`:523-526`); GitHub App configured (`:527-530`); `WORKSPACE_ROOT` and `WORKSPACE_IMAGE` (`:292-297`, `:533`); `ARTIFACT_ROOT` for the dependency preparer (`:316-320`, `:603`); app and checkpoint tables `ACTIVE` (`require_tables`, `:125-134`, `:554`). The model factory raises when `LLM_MODEL` and the provider's key or region are missing (`providers/llm/factory.py:47-81`).
+3. Build: registry unit of work, `CodeChangeService(max_repairs)` (`:489-493`), `DockerWorkspaceRuntime` (`:299-313`), `DynamoUsageStore`, `DynamoSqsJobQueue` with separate heartbeat clients (`:137-149`), `CostReporter`, `PriceTable`, `UsageTracker` with the phase budget (`:545-552`), `DynamoDBSaver` (`:555`), `ArtifactService` on S3 (`:279-289`, `:556`), `DurableJiraReporter` (`:558-561`), `RepositoryResolver` (`:562`), multi-repo `Coordinator` (`:563-572`), the dependency preparer plus a best-effort cleanup of dependency containers and build directories a dead worker left behind (`_reap_dependency_orphans`, `:323-333`, `:573-574`), `StepDependencies` including `CodingAgent` (`:575-609`), `ValidationEngine` (`:709-712`), delivery publishers (GitHub publisher only when `GITHUB_PR_CREATE_ENABLED`, `:268-275`).
+4. Graph: `WorkflowRunner(build_graph(CodeChangeSteps(deps), saver))` (`:610-611`); `AttemptRecovery` (`:613-619`).
+5. Handlers per job kind (`:630-643`), dead hooks (`:652-657`), periodic task `("jira_report_retry", reporter.retry_due)` (`:658`), `Worker(...)` (`:644-659`).
+6. Shutdown (`finally`): close the Jira client; flush traces when tracing is on (`:661-664`).
+
+Execution images: `{"python": WORKSPACE_IMAGE}` only (`composition.py:421-424`).
+
+### 2.3 Configuration loading
+
+- `Settings` is a pydantic-settings `BaseSettings` reading the environment and `.env` (`extra="ignore"`, case-insensitive) (`core/config.py:63-66`). The environment name is the field name upper-cased unless a `validation_alias` (`ACCA_*`) is set.
+- Empty strings count as unset for a listed set of fields (`core/config.py:31-54`, `:239-242`).
+- `get_settings()` is `lru_cache`d (`core/config.py:515-517`).
+- Cross-field rules are in section 12.2.
+
+## 3. Jira intake
+
+### 3.1 Webhook verification (API)
+
+Order (route `api/routes/jira_webhook.py:61-93`, then `ReceiveJiraWebhook.handle`, `application/webhooks/receive.py:49-85`):
+
+1. Webhook service not configured: 503 `webhook_not_configured` (`api/routes/jira_webhook.py:63-66`).
+2. Body cap `JIRA_WEBHOOK_MAX_BODY_BYTES` via `Content-Length` and streaming count (413), before any other check (`api/routes/jira_webhook.py:47-58`, `:69-73`).
+3. Content type `application/json` (else 415).
+4. HMAC-SHA256 of the raw bytes, header `X-Hub-Signature: sha256=<hex>`, only `sha256`, constant-time compare, secret of at least 16 characters (`integrations/jira/webhook.py:1-49`). Any signature failure is 401.
+5. Non-empty body; delivery id header `x-atlassian-webhook-identifier` matching `[!-~]{1,255}` (400).
+6. JSON parse and strict model: `issue.id` `^[0-9]{1,20}$`, `issue.key` `^[A-Z][A-Z0-9_]{0,63}-[0-9]{1,10}$`, project key, issue type name (`application/webhooks/payload.py:11-72`).
+7. Scope policy: event equals `JIRA_WEBHOOK_EVENT`, project in `JIRA_PROJECT_KEYS`, issue type in `JIRA_STORY_ISSUE_TYPES`; otherwise `IGNORED` with `event_not_supported`, `project_out_of_scope` or `issue_type_out_of_scope` (`domain/webhooks/policy.py:8-22`).
+8. Record (section 3.2).
+
+Also recorded: `x-atlassian-webhook-retry`, `x-atlassian-webhook-flow`, and `payload_sha256`; the payload itself is never stored (`domain/webhooks/models.py:55-57`).
+
+Responses: 200 `{"status": "accepted" | "ignored" | "duplicate", "deliveryId", "reason"?}`; errors `{"error": {"code", "request_id"}}`; `PersistenceError` is 500 `internal_error` (`api/routes/jira_webhook.py:22-40`, `:77-93`).
+
+### 3.2 Dedupe and enqueue (one transaction)
+
+`DynamoWebhookRepository.record` (`persistence/dynamodb/webhook_repository.py:90-146`):
+
+- **Ignored:** one conditional `PutItem` of `DELIVERY#<id>/DELIVERY`.
+- **Accepted:** one `TransactWriteItems`, every item `attribute_not_exists(PK)`:
+  1. `DELIVERY#<id>` / `DELIVERY` (TTL `expires_at`),
+  2. `JIRAISSUE#<jira_issue_id>` / `GUARD` (permanent, points at the request),
+  3. `REQ#<rid>` / `REQUEST` (status `RECEIVED`),
+  4. `JOBKEY#code_change.intake:<rid>` / `GUARD` (permanent),
+  5. `JOB#<jid>` / `JOB` (`QUEUED`, GSI3 `DISPATCH`), payload `{code_change_request_id, jira_issue_id, jira_issue_key}`.
+- Delivery already exists: `DUPLICATE`. Issue guard exists: the delivery is written alone as `DUPLICATE_ISSUE` linked to the existing request: `DUPLICATE`.
+- The API never sends to SQS; the worker relay does (section 5.2).
+
+### 3.3 Intake job (`code_change.intake`)
+
+`IntakeHandler.__call__` (`orchestration/intake.py:80-135`):
+
+1. Re-read the Story from Jira REST (`:87`). Not found: refuse `jira_issue_not_found`. Transient (`unexpected_content_type`, `malformed_json`, 408, 425): `JobRetryableError`. Other non-retryable errors: refuse with their code. Retryable errors re-raise for backoff (`:45-55`, `:86-98`).
+2. Project changed: refuse `jira_project_changed` (`:99-100`).
+3. `parse_story` declarations; `DeclarationError` refuses (`:101-106`). More than one declaration: `Coordinator.start` (or refuse `multi_repository_disabled`) (`:107-116`).
+4. Single repository: `build_resolution_request` then `RepositoryResolver.resolve`; unresolved refuses `repository_<outcome lower>` (`:117-129`).
+5. Resolved: `assign_repository`, `start_attempt`, start the workflow (`:130-135`).
+
+Refusal (`_refused`, `:199-226`): set the request `BLOCKED` and raise `JobFailedError(code)` so the job ends `DEAD`. A Jira comment is sent only when the refusal carries a text and reporting is enabled: then the report `intake-<rid>` is stored before `BLOCKED` is written and posted after it. Refusals with a text: invalid declarations (`:103-106`), a blocked multi-repository start (`:114-115`) and an unresolved repository (`:118-129`). Refusals without a text, so no comment: `jira_issue_not_found` (`:89`), a non-retryable Jira error (`:97`), `jira_project_changed` (`:100`) and `multi_repository_disabled` (`:109`); the dead hook does not comment either, because the request is no longer `RECEIVED` (`:165-166`).
+
+Dead hook (`:137-181`): an attempt exists: `AttemptRecovery.end_attempt` (`FAILED`, `job_attempts_exhausted`); a multi-repo parent exists: advance it; still `RECEIVED`: one "could not start" report and request `BLOCKED`.
+
+### 3.4 Repository resolution (deterministic, no model, no network)
+
+- References: marker regex `(repository|repo)\s*:\s*<ref>` in summary and description (up to 10), plus the optional `JIRA_REPOSITORY_FIELD` custom field (text/option/options) (`application/repositories/resolver.py:34-81`).
+- More than one distinct reference: `AMBIGUOUS_REFERENCE`. Registry key syntax: alias lookup; else provider parsers produce a locator (`github:<owner>/<name>`, lower-cased, never fetched; `integrations/github/references.py:1-42`). No reference: the project's ACTIVE mappings decide (0: `MISSING_REFERENCE`, more than 1: `AMBIGUOUS_REFERENCE`) (`resolver.py:112-139`).
+- Authorisation: repository ACTIVE, ACTIVE mapping to the project, active published profile version that re-validates (`resolver.py:141-173`).
+- Outcomes: `RESOLVED`, `MISSING_REFERENCE`, `UNKNOWN_REPOSITORY`, `AMBIGUOUS_REFERENCE`, `DISABLED_REPOSITORY`, `PROJECT_NOT_AUTHORISED`, `PROFILE_MISSING`, `PROFILE_INVALID` (`domain/repositories/resolution.py:8-16`).
+
+## 4. Persistence
+
+![DynamoDB data model](diagrams/dynamodb-data-model.png)
+
+Source: [diagrams/dynamodb-data-model.html](diagrams/dynamodb-data-model.html). Full model: [../aws/DYNAMODB-DATA-MODEL.md](../aws/DYNAMODB-DATA-MODEL.md).
+
+### 4.1 Tables
+
+| Table | Default name (env) | Keys | Indexes | TTL attribute | Evidence |
+|---|---|---|---|---|---|
+| Application | `acca-local-app` (`ACCA_DYNAMODB_TABLE_NAME`) | `PK` (S), `SK` (S) | GSI1 (`GSI1PK`/`GSI1SK`, KEYS_ONLY), GSI2 (`GSI2PK`/`GSI2SK`, INCLUDE `entity_type`, `entity_id`), GSI3 (`GSI3PK`/`GSI3SK`, KEYS_ONLY) | `expires_at` | `infra/floci/schema/acca-app.json:36-101`; `infra/floci/init/60-dynamodb.sh:82` |
+| Checkpoints | `acca-local-checkpoints` (`ACCA_DYNAMODB_CHECKPOINT_TABLE_NAME`) | `PK`, `SK` | none | `ttl` | `infra/floci/schema/acca-checkpoints.json:1-24`; `infra/floci/init/60-dynamodb.sh:83` |
+
+Both are PAY_PER_REQUEST in the local schema. Production table settings are UNVERIFIED.
+
+### 4.2 Index usage
+
+| Index | Partitions | Purpose | Evidence |
+|---|---|---|---|
+| GSI1 | `ISSUEKEY#<key>`, `REPOMAPS#<repo>` | requests by Jira key; mappings by repository | `persistence/dynamodb/keys.py:110-118`, `:224-229` |
+| GSI2 | `LIST#ATTEMPT`, `LIST#REPOSITORY`, `LIST#MAPPING`, `LIST#AUDIT`, `LIST#JIRAREPORT` | listings for the CLI | `keys.py:35-39` |
+| GSI3 | `DISPATCH` | outbox: job written, message never sent | `keys.py:40-43` |
+| GSI3 | `SWEEP` | message sent, job not terminal (lost-message sweep) | `keys.py:40-43` |
+| GSI3 | `DEADHOOK` | DEAD job whose dead hook has not run | `keys.py:40-43` |
+| GSI3 | `REPORTDUE` | Jira report not yet settled | `keys.py:40-43` |
+
+GSI3 sort keys are `<due timestamp>#<id>`, so a range query `GSI3SK <= now` returns due work.
+
+### 4.3 Entities and key patterns
+
+Paths in this table are under `persistence/dynamodb/`.
+
+| Entity | PK | SK | Index keys / notes | Evidence |
+|---|---|---|---|---|
+| jira_delivery | `DELIVERY#<delivery_id>` | `DELIVERY` | TTL `expires_at` | `keys.py:91-92` |
+| jira_issue_guard | `JIRAISSUE#<jira_issue_id>` | `GUARD` | permanent | `keys.py:95-96` |
+| code_change_request | `REQ#<rid>` | `REQUEST` | GSI1 `ISSUEKEY#<key>` / `REQ#<ts>#<rid>` | `keys.py:102-118` |
+| attempt | `REQ#<rid>` | `ATT#<aid>` | GSI2 `LIST#ATTEMPT` / `<ts>#<aid>` | `keys.py:121-126` |
+| attempt_pointer | `ATTEMPT#<aid>` | `PTR` | | `keys.py:129-134` |
+| agent_thread | `ATTEMPT#<aid>` | `THREAD#<thread_id>` | | `keys.py:137-138` |
+| active_attempt guard | `REQ#<rid>` | `ACTIVE#<repo_id>` | deleted when the attempt is terminal | `keys.py:141-142` |
+| approval (append-only) | `REQ#<rid>` | `APR#<aid>#<decided_at>#<approval_id>` | | `keys.py:145-151` |
+| multi_repo_parent | `REQ#<rid>` | `PARENT` | | `keys.py:154-155` |
+| parent_pointer | `PARENT#<pid>` | `PTR` | | `keys.py:158-159` |
+| multi_repo_child | `REQ#<rid>` | `CHILD#<cid>` | | `keys.py:162-163` |
+| child_pointer | `CHILD#<cid>` | `PTR` | | `keys.py:166-167` |
+| child_attempt_link | `CHILDATT#<aid>` | `PTR` | | `keys.py:170-171` |
+| repository | `REPO#<id>` | `REPO` | GSI2 `LIST#REPOSITORY` / `<repository_key>` | `keys.py:177-186` |
+| alias | `ALIAS#<alias>` | `ALIAS` | reverse `REPO#<id>` / `ALIAS#<alias>` | `keys.py:189-194` |
+| locator guard | `LOCATOR#<canonical_locator>` | `GUARD` | | `keys.py:197-198` |
+| provider_identity guard | `PROVIDERREPO#<provider>#<provider_repo_id>` | `GUARD` | | `keys.py:201-203` |
+| profile_version | `REPO#<id>` | `PV#<version:06d>` | | `keys.py:206-209` |
+| profile_version_pointer | `PROFILEVERSION#<vid>` | `PTR` | | `keys.py:212-213` |
+| project_mapping | `PROJECT#<jira_key>` | `MAP#<repo_id>` | GSI1 `REPOMAPS#<repo>` / `<project>`; GSI2 `LIST#MAPPING` | `keys.py:216-234` |
+| audit_event | `AUDIT#<type>#<id or ->` | `EV#<ts>#<event_id>` | GSI2 `LIST#AUDIT` | `keys.py:237-249` |
+| llm_usage (attempt copy) | `USAGE#ATT#<aid>` | `<ts>#<call_id>` | | `keys.py:255-264` |
+| llm_usage (session copy) | `USAGE#SES#<session_id>` | `<ts>#<call_id>` | | `keys.py:259-268` |
+| llm_call_guard | `LLMCALL#<call_id>` | `GUARD` | | `keys.py:271-272` |
+| provider_message_guard | `LLMMSG#<provider_message_id>` | `GUARD` | | `keys.py:275-276` |
+| job | `JOB#<jid>` | `JOB` | GSI3 `DISPATCH`, `SWEEP` or `DEADHOOK` / `<due_ts>#<jid>` | `keys.py:282-295`; `job_items.py:71-86` |
+| job_dedupe_guard | `JOBKEY#<dedupe_key>` | `GUARD` | permanent | `keys.py:290-291` |
+| jira report state | `JIRAREPORT#<report_id>` | `REPORT` | GSI3 `REPORTDUE`; GSI2 `LIST#JIRAREPORT` | `keys.py:301-314` |
+| jira report text (write-once) | `JIRAREPORT#<report_id>` | `TEXT` | | `keys.py:305-306` |
+
+### 4.4 Conditional writes, `row_version` and transactions
+
+- `TxBuilder`: at most 100 `TransactWriteItems` entries with a `ClientRequestToken`; a cancelled transaction is retried with a fresh token; `ConditionalCheckFailed` is mapped per item to an `on_failed` handler (`persistence/dynamodb/transactions.py:1-11`, `:60`).
+- `DynamoUnitOfWork`: strongly consistent reads are remembered with their `row_version`; commit is one transaction plus a `ConditionCheck` for every read the decision depended on; a conflict raises `ConcurrentModificationError`, which the service retries (`transactions.py:12-38`).
+- `row_version` is the optimistic-lock attribute of every mutable entity (`transactions.py:37`, `:61`; `job_queue.py:24`, `:70`).
+- Transaction users: webhook intake (5 items), job enqueue (guard + job, `job_queue.py:211-226`), usage ledger add (up to 4 items, `usage_store.py:5-11`), registry and change units of work, multi-repo create (up to 42 items, `multirepo_store.py:15-17`), Jira report create (TEXT + REPORT).
+
+### 4.5 Idempotency guards
+
+| Guard | Prevents |
+|---|---|
+| `DELIVERY#<id>` | processing the same webhook delivery twice |
+| `JIRAISSUE#<id>/GUARD` | two requests for one Story (permanent) |
+| `JOBKEY#<dedupe_key>/GUARD` | two jobs for one logical step: `code_change.intake:<rid>`, `code_change.resume:<aid>:<approval_id>`, `code_change.child:<cid>:<runs>`, `code_change.parent_report:<pid>:<round>` |
+| `REQ#<rid>/ACTIVE#<repo_id>` | two live attempts for one request and repository |
+| `LLMCALL#`, `LLMMSG#` | double-counting a model call in the cost ledger |
+| `LOCATOR#`, `PROVIDERREPO#`, `ALIAS#` | duplicate repository registrations |
+| `JIRAREPORT#<id>` (create with `attribute_not_exists`) | two reports with one id |
+
+### 4.6 Transactional outbox
+
+- A new job is a `JOBKEY#` guard plus a `JOB#` item (`payload_json`, GSI3PK `DISPATCH`) in the same transaction as the domain write (`persistence/dynamodb/job_items.py:1-13`, `:41-87`).
+- The API's intake jobs always start in `DISPATCH` (`job_queue.py:7-8`).
+- Worker-side `enqueue`: commit, send `{"job_id"}` at once, then move `DISPATCH` to `SWEEP` with `dispatched_at` (`job_queue.py:211-244`).
+- Relay `dispatch_pending`: query GSI3 `DISPATCH` with `GSI3SK <= now` (batch 100), re-read with a consistent `BatchGetItem`, send, mark `SWEEP` (`job_queue.py:492-509`, `:668-673`).
+- Sweep: query GSI3 `SWEEP`; re-send when a job is `QUEUED` and due, or `RUNNING` with an expired lease, overdue by more than the 300 s grace and not sent within it (`job_queue.py:511-526`, `:675-686`, `:131`).
+- Terminal jobs drop GSI3 keys (`SUCCEEDED`) or move to `DEADHOOK` until the dead hook has run (`job_queue.py:72-75`).
+
+### 4.7 Checkpoints and S3 offload
+
+- `DynamoDBSaver` from `langgraph-checkpoint-aws==1.3.0` (`pyproject.toml:22`) on the checkpoint table, `consistent_read=True`, TTL `ACCA_CHECKPOINT_TTL_DAYS * 86400` in attribute `ttl` (`orchestration/langgraph/checkpointer.py:55-83`).
+- Payloads over the library's 358,400-byte threshold are offloaded to the artifact bucket under `checkpoints/`; the saver installs a matching S3 lifecycle rule (`checkpointer.py:1-13`, `:33`, `:61`).
+- Serializer allow-list: `ImplementationPlan`, `ImplementationReport`, `PlannedChange` (`checkpointer.py:35-52`).
+- Thread ids: workflow `attempt:<aid>` (`orchestration/langgraph/runner.py:18-19`); agent runs `attempt:<aid>:planning:<8 hex>` and `attempt:<aid>:implementation:<repair_count>:<8 hex>` (`orchestration/steps.py:547-549`, `:710-713`); under 200 characters (`orchestration/langgraph/ports.py:9-19`).
+
+### 4.8 TTL and retention
+
+| Item | Attribute | Retention | Evidence |
+|---|---|---|---|
+| Webhook delivery | `expires_at` | `ACCA_JIRA_DELIVERY_RETENTION_DAYS` (30) | `webhook_repository.py:170` |
+| Terminal job | `expires_at` | 90 days | `job_queue.py:60`, `:71`, `:382` |
+| Settled Jira report | `expires_at` | 90 days | `jira_report_store.py:31`, `:166-200` |
+| Checkpoint | `ttl` | `ACCA_CHECKPOINT_TTL_DAYS` (30) | `checkpointer.py:74`, `:82-83` |
+| Issue and job dedupe guards | none | permanent | `webhook_repository.py:17-21` |
+| Registry items | none | never deleted | `registry_store.py:16-17` |
+
+In the change store only `ACTIVE#` guards are deleted (`change_store.py:27`); in the multi-repo store only superseded `CHILDATT` links (`multirepo_store.py:20-21`).
+
+## 5. Queue and worker
+
+![Data and messaging flow](diagrams/data-messaging-flow.png)
+
+Source: [diagrams/data-messaging-flow.html](diagrams/data-messaging-flow.html)
+
+### 5.1 Queue and message format
+
+- SQS standard queue plus DLQ `<name>-dlq`; VisibilityTimeout 300, ReceiveMessageWaitTimeSeconds 20, RedrivePolicy `maxReceiveCount` 20 (`infra/floci/init/10-sqs.sh:1-58`).
+- Message body is exactly `{"job_id": "<uuid>"}`. DynamoDB is authoritative; SQS says only "look at job <id>" (`persistence/dynamodb/job_queue.py:3-4`, `:98-110`).
+
+### 5.2 Relay
+
+See 4.6. Worker dispatcher task: relay every `JOB_RELAY_SECONDS` (30), sweep every `JOB_SWEEP_SECONDS` (300) (`application/jobs/worker.py:157-165`).
+
+### 5.3 Claim, lease and heartbeat
+
+- Receive: `MaxNumberOfMessages=1`, `WaitTimeSeconds=20`, `VisibilityTimeout` = lease (`job_queue.py:248-264`).
+- Claim: conditional `UpdateItem` `attempts < max_attempts AND ((QUEUED AND available_at <= now) OR (RUNNING AND lease_expires_at < now))` sets `RUNNING`, `lease_owner`, `lease_expires_at`, `attempts + 1` (`job_queue.py:266-302`).
+- Not claimable (`job_queue.py:304-357`): terminal job: delete message; `QUEUED` but not due: visibility until `available_at`; leased elsewhere: visibility = remaining lease; attempts exhausted and lease expired: `DEAD` `lease_expired_attempts_exhausted` and delete; invalid body or unknown job: left for the DLQ.
+- Heartbeat: conditional on `RUNNING` + owner + lease not expired; extends the lease and SQS visibility; separate bounded clients, one attempt (`job_queue.py:388-412`; `composition.py:137-149`). The worker heartbeats every `JOB_HEARTBEAT_SECONDS` (60) with a margin of at most 5 s (a tenth of shorter leases); a lost lease cancels the handler (`worker.py:50-53`, `:353-404`).
+- Concurrency: `MAX_CONCURRENT_JOBS` claim slots (`worker.py:120-130`).
+
+### 5.4 Retries and failure
+
+- `JobFailedError`: `DEAD` at once. Any other exception: retry with backoff `min(30 * 2^(attempts-1), 900)` seconds, raised to a handler's `retry_after_seconds` hint (`application/jobs/queue.py:29-46`; `worker.py:292-320`).
+- Retry sets `QUEUED`, `available_at = now + delay`, removes the lease and reuses the same SQS message by setting its visibility to the delay (`job_queue.py:435-466`). With no attempts left the job becomes `DEAD`, goes to GSI3 `DEADHOOK` and its message is deleted (`job_queue.py:467-488`).
+- Unknown kind: `DEAD` `no_handler` (`worker.py:222-228`).
+
+### 5.5 DLQ
+
+Messages reach the DLQ only through `maxReceiveCount` (malformed body, unknown job, or a valid job's message received 20 times). Attempt counting is in DynamoDB (`JOB_MAX_ATTEMPTS`, default 3), not the receive count. A non-terminal job whose message went to the DLQ stays in GSI3 `SWEEP` and is re-sent by the sweep. There is no automatic redrive; `ai-code-change jobs dlq` only peeks (`cli/operations.py:56-61`, `:256-271`).
+
+### 5.6 Job kinds
+
+| Kind | Producer | Dedupe key | Handler | Dead hook |
+|---|---|---|---|---|
+| `code_change.intake` | API webhook transaction | `code_change.intake:<rid>` | `IntakeHandler` (`orchestration/intake.py:58-135`) | `IntakeHandler.on_dead` (`intake.py:137-181`) |
+| `code_change.resume` | CLI `changes approve` / `reject` | `code_change.resume:<aid>:<approval_id>` (`cli/operations.py:216-220`) | `ResumeHandler` (`intake.py:305-382`) | `AttemptRecovery.resume_dead` (`orchestration/dead_jobs.py:111`) |
+| `code_change.child` | `Coordinator.advance` | `code_change.child:<cid>:<runs>` (`application/multirepo/coordinator.py:313-316`) | `ChildHandler` (`intake.py:243-284`) | `AttemptRecovery.child_dead` (`composition.py:655`) |
+| `code_change.parent_report` | `Coordinator.report` | `code_change.parent_report:<pid>:<round>` (`coordinator.py:384-387`) | `ParentReportHandler` (`intake.py:287-302`) | `parent_report_dead` -> `settle_report` (`composition.py:667-677`) |
+
+### 5.7 Dead hooks and maintenance
+
+- Maintenance runs on the sweep cadence with a 60 s budget (`worker.py:167-180`, `:204-211`):
+  - **Dead hooks:** `dead_pending` from GSI3 `DEADHOOK`, claim window 300 s, at most 5 hook failures per job, then abandoned (`job_queue.py:63-67`, `:580-663`).
+  - **Periodic `jira_report_retry`:** `DurableJiraReporter.retry_due` (`composition.py:658`).
+- An attempt that died in `DELIVERING` is reported as delivered when its latest delivery result says the pull request was created; otherwise it becomes `FAILED` `delivery_outcome_unknown` (see [../aws/DYNAMODB-DATA-MODEL.md](../aws/DYNAMODB-DATA-MODEL.md)).
+
+### 5.8 Graceful shutdown
+
+`worker.py:21-26`, `:100`, `:132-151`, `:257-272`, `:334-339`; `cli/operations.py:104-164`; `job_queue.py:528-576`:
+
+1. First SIGINT/SIGTERM: stop claiming; a running handler gets `shutdown_grace_seconds=30`, then is cancelled; its lease is released with the attempt refunded (at most `MAX_SHUTDOWN_REFUNDS=3` per job, counted in `shutdown_refunds`). A release keeps the job `RUNNING` with an expired lease, so the next claim takes it. Jobs claimed during the stop are given back refunded.
+2. Second signal: force cancel.
+3. Third signal or `SHUTDOWN_DEADLINE_SECONDS=90`: `os._exit(130)`.
+4. On exit the CLI prints the session cost summary (`cli/operations.py:125-126`).
+
+## 6. Agent orchestration
+
+![Agent orchestration](diagrams/agent-orchestration.png)
+
+Source: [diagrams/agent-orchestration.html](diagrams/agent-orchestration.html)
+
+### 6.1 LangGraph workflow graph
+
+One `StateGraph(WorkflowState)`, compiled with the checkpointer, name `code-change-workflow` (`orchestration/langgraph/graph.py:18-45`).
+
+State: `{attempt_id: str, status?: str, feedback?: str | None, failure_code?: str | None}`. Only ids and codes; DynamoDB and artifacts are the source of truth (`orchestration/langgraph/state.py:1-11`).
+
+| Edge | Condition | Evidence |
+|---|---|---|
+| `START -> prepare` | always | `graph.py:33` |
+| `prepare -> plan` | status `PLANNING`, else `cleanup` | `graph.py:34` |
+| `plan -> plan_gate` | status `AWAITING_PLAN_APPROVAL`, else `cleanup` | `graph.py:35-37` |
+| `plan_gate -> implement` | `PLAN_APPROVED`, else `cleanup` | `graph.py:38` |
+| `implement -> validate` | `VALIDATING`, else `cleanup` | `graph.py:39` |
+| `validate -> implement` | `IMPLEMENTING` (repair) | `graph.py:40`; `routing.py:17-23` |
+| `validate -> final_gate` | `AWAITING_FINAL_APPROVAL` | same |
+| `validate -> cleanup` | otherwise | same |
+| `final_gate -> deliver` | `FINAL_APPROVED`, else `cleanup` | `graph.py:41` |
+| `deliver -> report` | `REPORTING`, else `cleanup` | `graph.py:42` |
+| `report -> cleanup` | always | `graph.py:43` |
+| `cleanup -> END` | always | `graph.py:44` |
+
+Nodes are thin adapters over `WorkflowSteps` (`orchestration/langgraph/nodes.py:1-65`). Gate nodes call `steps.gate`: approved returns `<GATE>_APPROVED`, rejected returns `REJECTED`, pending calls `interrupt({"attempt_id", "awaiting": gate})`. The resume value is only a wake-up; the decision is re-read from DynamoDB (`nodes.py:34-55`).
+
+Runner (`orchestration/langgraph/runner.py:11-42`): thread `attempt:<aid>`; `start` resumes an existing thread instead of running twice; `resume` sends `Command(resume=True)` and raises `CheckpointExpiredError` (`checkpoint_expired`) on an empty thread.
+
+### 6.2 Steps (`orchestration/steps.py`)
+
+| Step | Behaviour | Evidence |
+|---|---|---|
+| prepare | `PENDING -> PREPARING`; the profile toolchain needs an image and no network/INSTALL commands, else `BLOCKED` (`no_execution_image_for_toolchain`, `dependency_preparation_requires_network`); pin the baseline commit; `-> PLANNING` | `:289-296`, `:502-522` |
+| plan | read-only workspace and sandbox; discover dependencies; `agent.plan` (fresh thread); complete plan scope; store `repository_dependencies` and `implementation_plan`; clarification needed: `FAILED` `story_needs_clarification`; record plan hash; `-> AWAITING_PLAN_APPROVAL` | `:524-570` |
+| gate | valid approval for the current hash: approved; rejected or terminal: rejected; automatic mode: `_decide_automatically`; manual: pending | `:572-604` |
+| implement | `-> IMPLEMENTING` (domain re-checks approval); optional dependency bundle and `dependency_lock`; writable workspace; `agent.implement`; disk check; changeset extracted from baseline vs work manifests; store `implementation_report`, `changeset`; `-> VALIDATING` | `:669-741` |
+| validate | `ValidationEngine` with a fresh baseline (Git host retries 2 s, 8 s); store `validation_report`; infrastructure failure: `FAILED` `validation_infrastructure_unavailable`; `command_not_found`: `FAILED` `validation_command_not_found`; failure with repair budget left: `-> IMPLEMENTING` with feedback; else `FAILED` `validation_failed`; pass: `delivery_manifest`, record its hash, `-> AWAITING_FINAL_APPROVAL` | `:743-833` |
+| deliver | delivery not enabled: pseudo-status `DELIVERY_DISABLED` (attempt stays `AWAITING_FINAL_APPROVAL`), then cleanup; else `-> DELIVERING`, re-check repository and mapping, re-read baseline, publish, store `delivery_result`; `PULL_REQUEST_CREATED -> REPORTING`; `DELIVERY_OUTCOME_UNKNOWN` stays `DELIVERING`; else `FAILED` | `:877-970` |
+| report | Jira text with branch, draft PR URL, validation commands; `-> COMPLETED` | `:972-1007` |
+| cleanup | a terminal, non-`COMPLETED` attempt is reported once | `:1009-1019` |
+
+Automatic gate policy reasons (`steps.py:606-655`):
+
+- PLAN: dependency policy error, `plan_exceeds_changed_file_limit`, `plan_path_invalid`, `plan_touches_protected_path`, `profile_defines_no_test_command`.
+- FINAL: `independent_validation_not_passed`, `manifest_plan_mismatch`, `tests_not_executed_and_passed`.
+
+An automatic decision stores an `automatic_decision` artifact and an approval with actor `policy:automatic` (`steps.py:572-604`).
+
+### 6.3 Approvals
+
+- `CodeChangeService.decide` binds a decision to the exact artifact hash; a rejection makes the attempt `REJECTED` at once; a `code_change.resume` job is enqueued (`application/changes/service.py:246-273`; `cli/operations.py:210-223`).
+- Domain invariants: `IMPLEMENTING` from the plan gate requires a valid PLAN approval for the current plan hash; `DELIVERING` requires a valid FINAL approval; repair budget enforced; `FAILED`/`BLOCKED` require a `failure_code` (`domain/changes/models.py:121-165`).
+- Actor pattern `[a-z]{2,16}:...`; CLI actor `cli:<os user>` with `actor_verified=False` (`domain/changes/models.py:29-30`, `:49-59`; `cli/operations.py:99-101`).
+
+### 6.4 The Deep Agent
+
+- One agent built with `create_deep_agent` (`deepagents>=0.7.41`, `pyproject.toml:18`; `agents/coding/agent.py:160-171`). The implicit general-purpose subagent (`task`) is disabled through a `HarnessProfile` (`agent.py:66-72`).
+- Phases (`agent.py:3-8`, `:137-170`):
+
+| Phase | Sandbox | Output schema | Notes |
+|---|---|---|---|
+| PLANNING | read-only | `ImplementationPlan` | `PLANNING_SYSTEM` prompt |
+| IMPLEMENTATION | writable | `ImplementationReport` | `TodoListMiddleware`; a repair run is an implementation run with validation feedback (`steps.py:705-715`) |
+
+- Backend: `CompositeBackend(default=DockerSandbox)` with `/large_tool_results/` and `/conversation_history/` routed to `StateBackend` (`agent.py:60-63`, `:141-143`).
+- Tools: SDK built-ins (`ls`, `read_file`, `write_file`, `edit_file`, `glob`, `grep`, `execute`, `write_todos`) on the sandbox backend (`agent.py:10-14`); harness tools `fetch_reference` (when the allow-list is non-empty) and `search_docs` (when `REFERENCE_SEARCH_ENABLED` and the provider is `anthropic` with a key; Anthropic server tool `web_search_20250305` restricted to allow-listed hosts) (`composition.py:359-418`; `agents/coding/tools.py:94`, `:146`; `integrations/web/search.py:1-37`). No Git, GitHub or Jira tools.
+- `fetch_reference`: HTTPS only, exact allow-listed hosts from `config/reference_sources.yaml`, public IPs only, redirects re-checked, GET only, size cap (`integrations/web/fetcher.py:1-21`).
+- Middleware: `ContextEditingMiddleware` (`ClearToolUsesEdit`, trigger `LLM_CONTEXT_TOKENS // 2`, keep 5), `BoundStructuredOutputRetries` (limit 3), `ModelCallLimitMiddleware` (run limit `DEEP_AGENT_MAX_MODEL_CALLS`, exit `error`) (`agent.py:144-157`).
+- Limits per phase: `DEEP_AGENT_RECURSION_LIMIT` (250), wall clock `DEEP_AGENT_RUN_TIMEOUT_SECONDS` (5400) through `asyncio.timeout` (`agent.py:175-201`). Error codes: `agent_cost_budget_exceeded`, `agent_model_call_limit`, `agent_run_timeout`, `agent_output_invalid` (`agent.py:192-207`).
+
+### 6.5 Model providers
+
+| `LLM_PROVIDER` | Class | Where | Requires |
+|---|---|---|---|
+| `anthropic` (default) | `ChatAnthropic` | development and test only | `LLM_MODEL`, `ANTHROPIC_API_KEY` |
+| `bedrock` | `ChatBedrockConverse` | required in staging and production; locally optionally through the Floci Bedrock proxy (`ACCA_BEDROCK_ENDPOINT_URL`, dummy credentials, development/test only) | `LLM_MODEL`, `BEDROCK_REGION` |
+
+Evidence: `providers/llm/factory.py:47-99`; `core/config.py:133`, `:384-387`, `:429-453`. Optional client-side pacing with `InMemoryRateLimiter` (`LLM_REQUESTS_PER_MINUTE`) (`factory.py:39-43`).
+
+### 6.6 Cost ledger and budget
+
+- `UsageCallbackHandler` captures every model call (`on_llm_end`/`on_llm_error`) and persists it to DynamoDB as an attempt copy and a session copy, guarded by `LLMCALL#` and `LLMMSG#` (`application/costs/usage.py:136-216`; `persistence/dynamodb/usage_store.py:1-22`).
+- Built-in prices for `claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-opus-5-5` (`PRICING_VERSION` `anthropic-api-2026-11-25`); Bedrock ids map to the base model; `LLM_PRICING_FILE` overrides (`application/costs/pricing.py:29-30`, `:101-127`). The ledger provider is `bedrock-floci` for the local proxy (`core/config.py:482-488`). An unpriced model logs a warning and costs are "unknown" (`composition.py:538-544`).
+- `BudgetGuard` raises `BudgetExceededError` (`agent_cost_budget_exceeded`) before the next model call once priced spend reaches `LLM_MAX_COST_PER_PHASE_USD` (2.0); web searches count against the budget and are refused when it is spent (`usage.py:226-249`, `:288-314`, `:345-346`).
+- There is no per-attempt, per-Story or global USD cap (section 15).
+- `CostReporter` wraps `runner.start`/`resume` and prints per-attempt reports and a session summary recomputed from the ledger (`composition.py:460-486`, `:624`, `:637-640`). See [../LLM-COST-TRACKING.md](../LLM-COST-TRACKING.md).
+
+### 6.7 Tracing
+
+LangSmith, worker only, off by default. `configure_tracing` exports `LANGSMITH_*`, removes legacy `LANGCHAIN_*` variables, uses `APP_NAME` as the default project, honours hide-inputs/outputs, and traces are flushed on exit (`core/tracing.py:1-55`; `composition.py:521`, `:661-664`). Agent runs are tagged `ai-code-change-agent` and `phase:<phase>` (`agents/coding/agent.py:175-183`).
+
+## 7. Docker execution
+
+![Docker execution security](diagrams/docker-execution-security.png)
+
+Source: [diagrams/docker-execution-security.html](diagrams/docker-execution-security.html)
+
+### 7.1 Image
+
+One execution image for toolchain `python` = `WORKSPACE_IMAGE` (`composition.py:421-424`). `docker/execution/Dockerfile`: `python:3.12-slim` pinned by digest; `pip install --require-hashes` of pytest, ruff, mypy, fastapi, uvicorn, pydantic, httpx; network only at build time (`docker/execution/Dockerfile:1-26`). Containers run with `--pull never` (`execution/docker/sandbox.py:96-97`; `execution/docker/runtime.py:534-535`).
+
+### 7.2 Agent sandbox (one per phase)
+
+`docker run --detach ... sleep <lifetime>` (`execution/docker/sandbox.py:85-137`):
+
+| Flag | Value |
+|---|---|
+| `--network` | `none` |
+| `--read-only` | root filesystem read-only |
+| `--cap-drop` | `ALL` |
+| `--security-opt` | `no-new-privileges` |
+| `--pids-limit` | `WORKSPACE_PIDS_LIMIT` (256) |
+| `--memory` / `--memory-swap` | `WORKSPACE_MEMORY_LIMIT_MB` (2048m) |
+| `--cpus` | `WORKSPACE_CPU_LIMIT` (1.0) |
+| `--ulimit` | `nofile=1024:1024` |
+| `--user` | worker uid:gid (uid 0 refused) |
+| `--tmpfs` | `/tmp:rw,nosuid,nodev,size=256m` |
+| mounts | workspace copy at `/workspace` (`readonly` in planning); optional dependency bundle read-only at `/opt/deps` |
+| env / labels | fixed environment only; labels `aica.*` |
+
+Default seccomp, no Docker socket, no host paths, no credentials (`sandbox.py:7-13`). Commands run through `docker exec` under `timeout -s KILL`; disk use is checked after every command (`sandbox.py:14-15`, `:214-233`).
+
+### 7.3 Workspace baseline (no git clone)
+
+`integrations/github/baseline.py:1-22`, `:357-445`:
+
+1. Read-only installation token; pin `git/ref/heads/<default_branch>`; verify `git/commits`; read `git/trees?recursive=1`.
+2. `tarball/<sha>` redirects to `codeload.github.com`, fetched without the token and parsed in memory.
+3. Every member is verified against the tree; limits 5,000 files, 1 MiB per file, 50 MiB total; symlinks and submodules refused.
+4. The runtime copies files into `baseline` and `work` directories under `WORKSPACE_ROOT` (mode 0700) (`execution/docker/runtime.py:171-250`). Earlier workspaces of the same attempt are destroyed first (`orchestration/steps.py:459`).
+
+### 7.4 Validation
+
+`ValidationEngine` (`validation/engine.py:1-8`) rebuilds a fresh workspace from the baseline, applies the changeset, proves tree = baseline + changes, runs the profile commands in new containers (`docker run --rm`, same hardening, `--tmpfs /tmp:rw,noexec,nosuid,size=64m`; `execution/docker/runtime.py:74-83`, `:520-573`), checks protected paths and secrets (`validation/rules.py:42-48`; `validation/security_scanner.py`) and decides. Commands come only from the platform `CommandPolicy` (python toolchain; kinds test, build, lint, format_check, install; allowed env `CI`, `PYTHONHASHSEED`, `TZ`, `LANG`) (`domain/repositories/command_policy.py:1-40`).
+
+### 7.5 Dependency provisioning and egress proxy
+
+`execution/docker/dependencies.py:1-25`, `:346-427`; `execution/docker/dependency_mount.py:1-19`; `execution/docker/resolver_network.py:1-169`; `execution/docker/egress_proxy.py:7-99`. See also [../DYNAMIC-DEPENDENCY-PROVISIONING.md](../DYNAMIC-DEPENDENCY-PROVISIONING.md).
+
+| Container | Network | Hardening | Job |
+|---|---|---|---|
+| Resolver | Docker `--internal` network `DEPENDENCY_RESOLVER_NETWORK` (`aica-dep-resolver`) only | read-only, cap-drop ALL, no-new-privileges, pids 256, memory 1024m, non-root, tmpfs `/tmp` 512m | `pip download --only-binary=:all:` from `DEPENDENCY_INDEX_URL` |
+| Egress proxy | the internal network and the default bridge | read-only, cap-drop ALL, pids 64, memory 128m, user 65534 | allows only `CONNECT host:443` to index hosts resolving to global IPs |
+| Installer | `none` | as above | `pip install --no-index --require-hashes --no-deps --target /site` |
+
+The worker hashes the wheels, cross-checks index metadata (unverified hashes refused unless `DEPENDENCY_ALLOW_UNVERIFIED_INDEX`) and writes a lock. Bundles are cached under `<ARTIFACT_ROOT>/dependency-bundles` by a content key that includes the image id, and mounted read-only at `/opt/deps`. Repositories whose preparation needs network inside the sandbox are `BLOCKED` (`orchestration/steps.py:289-296`).
+
+Recovery (`execution/docker/dependencies.py:165-198`, `:262-334`, `:364-392`):
+
+- Resolver and installer containers carry `aica.owner.host` and `aica.owner.pid` labels, as the egress proxy already does (`:336-362`; `execution/docker/resolver_network.py:117-140`).
+- `reap_orphans` removes `aica-resolver-*` / `aica-installer-*` containers on this host whose owner process is dead. It runs before every build and once at worker startup, which also reaps dead workers' egress proxies and removes `.tmp-*` build directories older than twice the container timeout (`composition.py:323-333`).
+- A container that times out or whose job is cancelled is removed by name.
+- A host `OSError` during preparation becomes `dependency_preparation_failed`. An unreadable cached bundle becomes `dependency_bundle_corrupted` and is quarantined, then rebuilt.
+
+### 7.6 Cleanup
+
+The sandbox is removed (`docker rm -f`) and the workspace destroyed in the `finally` of every step's workspace context (`orchestration/steps.py:472-475`; `sandbox.py:387`); the runtime removes containers by label `aica.workspace` (`runtime.py:585-600`). `DockerWorkspaceRuntime.sweep(older_than_seconds)` exists but has no caller (`runtime.py:303`).
+
+The worker is a host process that controls the Docker daemon; it is not a Compose service (`compose.yaml:5-6`).
+
+## 8. GitHub integration
+
+- **App authentication** (`integrations/github/authentication.py:1-167`): RS256 JWT (`iat = now - 60`, `exp = now + 540`), then `POST /app/installations/<id>/access_tokens` with `repository_ids: [id]`. Permission sets: read `{metadata: read, contents: read}`; write `{metadata: read, contents: write, pull_requests: write}`; metadata-only for registration. Granted permissions and repositories are re-verified from the response; tokens live in memory with a 300 s refresh margin. One `GitHubAppAuth` per process (`composition.py:238-249`).
+- **Private key**: read once from `GITHUB_APP_PRIVATE_KEY_PATH` (absolute path), at most 16 KiB, RSA of at least 2048 bits (`integrations/github/credentials.py:1-17`; `core/config.py:316-325`).
+- **Registration** (CLI only): `repositories register --from-provider OWNER/NAME --project KEY --enable` reads id, owner, name and default branch with a metadata-only token, creates the repository `DISABLED`, publishes the standard python profile, maps the project, then enables it (`cli/main.py:92-114`, `:211-230`, `:371-416`). Every registry write is audited (`AUDIT#` items).
+- **Publishing** (`integrations/github/publisher.py:1-10`, `:266-496`): Git Database REST API only: `git/blobs`, `git/trees`, `git/commits`, `git/refs` (create only), `pulls`. No ref update, force, merge, delete or default-branch write. Remote state is re-read before writes for reconciliation.
+- **Naming** (`application/delivery/naming.py:5-32`): branch `aica/<issue-key lower>-a<n>-<changeset sha[:12]>`; commit message contains identifiers and hashes only.
+- **Pull request**: `PullRequestSpec(draft=True)`; the body states it is never merged automatically (`application/delivery/pull_request.py:28-59`).
+- **Flags**: the publisher is registered only with `GITHUB_PR_CREATE_ENABLED` (`composition.py:268-275`); the deliver step needs `CODE_CHANGE_DELIVERY_ENABLED` and `GITHUB_PR_CREATE_ENABLED` (`orchestration/steps.py:880-881`). Both default to false.
+- **Protected paths** (`application/workspaces/paths.py:14-61`: dot-file or dot-directory components, `Jenkinsfile`, SSH key and host files, Dockerfiles and compose files, key and certificate stores, `*-ci.yml`, `pipelines.yml`) are checked at plan scope (`steps.py:349`), the automatic PLAN policy (`steps.py:628-629`), runtime `apply_changes` (`runtime.py:382-383`), validation (`validation/rules.py:42-48`) and the publisher (`publisher.py:181-182`).
+
+## 9. Durable Jira reporting
+
+- Off unless `JIRA_REPORTING_ENABLED=true` (requires the REST trio) (`core/config.py:121`, `:366-368`). The Story re-read uses the same read-only REST client and is always required by the worker.
+- `DurableJiraReporter` = `JiraOutcomeReporter` + `DynamoJiraReportStore` (`composition.py:558-561`).
+- Report ids: `attempt-<aid>`, `intake-<rid>`, `parent-<pid>-r<n>` (`application/jira/reports.py:137-140`; `orchestration/intake.py:229-231`).
+- Store (`persistence/dynamodb/jira_report_store.py:1-31`): `TEXT` (write-once text + SHA-256) and `REPORT` (state, attempts, `next_retry_at`, `last_error`, `comment_id`, claim token, `row_version`); unsettled reports in GSI3 `REPORTDUE`; settled ones get `expires_at` (90 days).
+- A report is stored before what it reports is written; a stored report whose premise no longer holds is cancelled (`FAILED_PERMANENT` `report_cancelled`) (`reports.py:232-239`).
+- Delivery (`reports.py:9-57`, `:297-310`): a claim moves a due `PENDING` or a stale (300 s) `IN_PROGRESS` report to `IN_PROGRESS` and counts one round. Up to `TRIES_PER_ROUND=3` POSTs per round with pauses up to 10 s (`Retry-After` honoured); between rounds 30 s doubling to 900 s with jitter; after `MAX_ROUNDS=6`, `FAILED_PERMANENT` `retries_exhausted:<code>`. The maintenance round handles at most 10 reports within 45 s.
+- Dedupe marker: the comment ends with `Report ID: aica-report-<id>`; before any repeat POST the newest comments written by the reporting account (`/myself`) are searched for the marker; a match is recorded as `POSTED` (`reports.py:14-16`; `integrations/jira/reporting.py:121-123`, `:180-221`). Residual duplicate windows are documented at `reports.py:24-33`.
+- Classification: permanent for HTTP 400, 401, 403, 404, 405, 410, 413, 422 and an invalid issue key; retryable for 429, 5xx, timeout and transport errors (`integrations/jira/reporting.py:24-80`, `:159-170`). Body is ADF, at most 8000 characters.
+- Reporting never changes the execution outcome (`reports.py:21-22`; `steps.py:1017`).
+
+## 10. Artifact storage
+
+- `S3ArtifactStore` on `ACCA_S3_BUCKET_NAME` (`composition.py:279-289`).
+- Keys: `artifacts/<request-uuid>/<attempt-uuid>/<artifact-id>.blob` and `.meta.json`; the same bucket holds checkpoint offload under `checkpoints/` (`execution/s3_artifacts.py:4-5`, `:55-57`).
+- Write-once: `PutObject` with `IfNoneMatch="*"`; never updated or deleted (`s3_artifacts.py:8-10`).
+- Integrity: every read re-hashes the bytes and compares size and SHA-256 with the metadata; callers compare with the hash recorded in DynamoDB (`load_verified`) (`s3_artifacts.py:11-19`; `application/artifacts/hashing.py`).
+- Id `art_<32 hex>`. Kinds: `repository_snapshot`, `repository_dependencies`, `implementation_plan`, `changeset`, `implementation_report`, `validation_report`, `validation_evidence`, `delivery_manifest`, `delivery_result`, `delivery_progress`, `dependency_lock`, `automatic_decision`, `jira_report`, `cross_repo_contract` (`application/artifacts/models.py:9-26`).
+- Redaction: refuse-on-secret for snapshot, dependencies, plan, changeset, manifest and cross-repo contract; redact for reports and evidence (`application/artifacts/service.py:1-40`).
+- Limits: `ARTIFACT_MAX_BYTES` (5 MiB) per artifact, `ARTIFACT_MAX_ATTEMPT_BYTES` (100 MiB) per attempt; changed-file read cap 1 MiB (`steps.py:280`).
+- Lifecycle: no lifecycle or retention rule for `artifacts/` in the repository (UNVERIFIED for production).
+
+## 11. State machines
+
+All diagrams use the enum values in the code. A transition not drawn is not allowed.
+
+### 11.1 Request lifecycle
+
+The request status is a string projection (`domain/changes/models.py:72-81`; `domain/changes/states.py:11-15`; `application/changes/service.py:119-130`): `RECEIVED` before any attempt; `BLOCKED` when no attempt will start from the intake (refusal, or the intake job ended `DEAD` by any path); otherwise the status of the current attempt. For a multi-repository Story the coordinator sets the request status itself (`set_request_status`): `BLOCKED` when the start is refused, `PENDING` when the parent starts or a child is retried, and the parent's final status (`COMPLETED`, `PARTIALLY_COMPLETED`, `FAILED`) when it finishes (`application/multirepo/coordinator.py:248`, `:271`, `:335`, `:704`).
+
+```mermaid
+stateDiagram-v2
+    [*] --> RECEIVED: webhook accepted (one transaction)
+    RECEIVED --> BLOCKED: intake refused, or intake job DEAD before any attempt
+    RECEIVED --> AttemptProjection: single repository, attempt started
+    state AttemptProjection {
+        [*] --> mirrors_current_attempt_status
+    }
+    RECEIVED --> ParentProjection: multi-repository start
+    state ParentProjection {
+        [*] --> PENDING: parent started or child retried
+        PENDING --> COMPLETED: parent finished
+        PENDING --> PARTIALLY_COMPLETED: parent finished
+        PENDING --> FAILED: parent finished
+        COMPLETED --> PENDING: retry-child
+        PARTIALLY_COMPLETED --> PENDING: retry-child
+        FAILED --> PENDING: retry-child
+    }
+    RECEIVED --> BLOCKED_MR: multi-repository start refused
+    state "BLOCKED" as BLOCKED_MR
+    BLOCKED --> [*]
+```
+
+### 11.2 Job lifecycle (`JobStatus`)
+
+`application/jobs/queue.py:12-16`; `persistence/dynamodb/job_queue.py:266-488`, `:528-576`.
+
+```mermaid
+stateDiagram-v2
+    [*] --> QUEUED: enqueue (GSI3 DISPATCH)
+    QUEUED --> RUNNING: claim (due, attempts left)
+    RUNNING --> RUNNING: heartbeat, or re-claim after lease expiry (attempts left)
+    RUNNING --> QUEUED: retryable failure (backoff, same SQS message)
+    RUNNING --> SUCCEEDED: handler returned
+    RUNNING --> DEAD: JobFailedError, no_handler, or last attempt failed
+    RUNNING --> DEAD: lease expired with attempts exhausted (lease_expired_attempts_exhausted)
+    SUCCEEDED --> [*]: GSI3 keys removed, TTL 90 days
+    DEAD --> [*]: GSI3 DEADHOOK until the dead hook ran, TTL 90 days
+```
+
+A shutdown release keeps the job `RUNNING` with an expired lease (attempt refunded), so the next claim takes it.
+
+### 11.3 Attempt lifecycle (`AttemptStatus`)
+
+`domain/changes/states.py:21-55`. Every non-terminal state except `REPORTING` may also go to `FAILED` or `CANCELLED`; those edges are drawn once for readability.
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING
+    PENDING --> PREPARING
+    PREPARING --> PLANNING
+    PREPARING --> BLOCKED
+    PLANNING --> AWAITING_PLAN_APPROVAL
+    AWAITING_PLAN_APPROVAL --> IMPLEMENTING: valid PLAN approval for plan hash
+    AWAITING_PLAN_APPROVAL --> REJECTED
+    IMPLEMENTING --> VALIDATING
+    VALIDATING --> IMPLEMENTING: repair (budget MAX_REPAIR_ATTEMPTS left)
+    VALIDATING --> AWAITING_FINAL_APPROVAL
+    AWAITING_FINAL_APPROVAL --> DELIVERING: valid FINAL approval for manifest hash
+    AWAITING_FINAL_APPROVAL --> REJECTED
+    DELIVERING --> REPORTING
+    REPORTING --> COMPLETED
+    state "any of PENDING, PREPARING, PLANNING, AWAITING_PLAN_APPROVAL, IMPLEMENTING, VALIDATING, AWAITING_FINAL_APPROVAL, DELIVERING" as NonTerminal
+    NonTerminal --> FAILED
+    NonTerminal --> CANCELLED
+    COMPLETED --> [*]
+    BLOCKED --> [*]
+    FAILED --> [*]
+    CANCELLED --> [*]
+    REJECTED --> [*]
+```
+
+`FAILED` from a gate state happens with `checkpoint_expired` (`states.py:47`). With delivery disabled the attempt stays in `AWAITING_FINAL_APPROVAL` (section 15).
+
+### 11.4 Durable Jira report lifecycle (`ReportState`)
+
+`application/jira/reports.py:5-19`, `:68-72`, `:232-239`, `:262-343`; `persistence/dynamodb/jira_report_store.py:186-208` (cancel is PENDING-only). A missing text item (`report_text_missing`) and `reporting_disabled` settle inside a claimed round.
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING: stored (TEXT + REPORT), due now
+    PENDING --> IN_PROGRESS: claim (due), one round counted
+    IN_PROGRESS --> IN_PROGRESS: stale claim (300 s) taken over
+    IN_PROGRESS --> POSTED: Jira confirmed, or marker found
+    IN_PROGRESS --> PENDING: retryable failure (next_retry_at)
+    IN_PROGRESS --> FAILED_PERMANENT: permanent error, MAX_ROUNDS reached, text missing, or reporting disabled
+    PENDING --> FAILED_PERMANENT: cancelled (report_cancelled)
+    POSTED --> [*]: TTL 90 days
+    FAILED_PERMANENT --> [*]: TTL 90 days
+```
+
+### 11.5 Multi-repository parent and child
+
+Implemented in `application/multirepo/coordinator.py` and `orchestration/intake.py`, `orchestration/dead_jobs.py`; enums in `application/multirepo/models.py:12-44`.
+
+Parent (`ParentStatus`):
+
+```mermaid
+stateDiagram-v2
+    [*] --> RUNNING: start (all repositories resolved, graph valid)
+    [*] --> BLOCKED: start refused (any repository or dependency problem)
+    RUNNING --> COMPLETED: all children COMPLETED
+    RUNNING --> PARTIALLY_COMPLETED: some children COMPLETED
+    RUNNING --> FAILED: no child COMPLETED
+    COMPLETED --> RUNNING: retry-child (reopen)
+    PARTIALLY_COMPLETED --> RUNNING: retry-child (reopen)
+    FAILED --> RUNNING: retry-child (reopen)
+```
+
+Child (`ChildStatus`):
+
+```mermaid
+stateDiagram-v2
+    [*] --> WAITING: created with the parent
+    WAITING --> QUEUED: dependencies COMPLETED with contract (code_change.child job)
+    WAITING --> BLOCKED: upstream failed or published no contract
+    QUEUED --> RUNNING: ChildHandler starts its attempt
+    RUNNING --> RUNNING: handler re-run after a crash
+    RUNNING --> COMPLETED: child_finished, attempt COMPLETED
+    RUNNING --> REJECTED: child_finished, attempt REJECTED
+    RUNNING --> FAILED: attempt ended otherwise, or child job DEAD
+    QUEUED --> FAILED: child job DEAD, or child_finished with attempt not COMPLETED
+    FAILED --> WAITING: retry-child (runs + 1, new attempt)
+    REJECTED --> WAITING: retry-child
+    BLOCKED --> WAITING: retry-child, or upstream retried (upstream_*)
+```
+
+`child_finished` updates from `{QUEUED, RUNNING}` (`coordinator.py:572-573`); retry from `{FAILED, REJECTED, BLOCKED}` (`coordinator.py:672-702`).
+
+Parent report round (`ReportState` in `application/multirepo/models.py:34-44`): `PENDING` (stored as null) -> `IN_PROGRESS` -> `SUCCEEDED`, `RETRYABLE_FAILURE` or `PERMANENT_FAILURE`; `RETRYABLE_FAILURE` can be claimed again; `DISABLED` when reporting is off. When the parent's durable report settles, `settle_report` maps `POSTED` to `SUCCEEDED`, `FAILED_PERMANENT` to `PERMANENT_FAILURE`, and an unsettled report to `RETRYABLE_FAILURE` (`report_delivery_pending`).
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING
+    PENDING --> IN_PROGRESS: claim_report
+    RETRYABLE_FAILURE --> IN_PROGRESS: claim_report
+    IN_PROGRESS --> IN_PROGRESS: stale claim taken over
+    IN_PROGRESS --> SUCCEEDED
+    IN_PROGRESS --> RETRYABLE_FAILURE
+    IN_PROGRESS --> PERMANENT_FAILURE
+    [*] --> DISABLED: JIRA_REPORTING_ENABLED=false
+```
+
+## 12. Configuration reference
+
+Env names are case-insensitive. No values of secrets are shown; secrets are `SecretStr` (or, for the GitHub key, a file path). "Process": API, W (worker), CLI. Line numbers refer to `core/config.py`. Settings are read from the environment and `.env`; see [../CONFIGURATION.md](../CONFIGURATION.md) and `.env.example`.
+
+### 12.1 Fields
+
+**Application**
+
+| Env var | Default | Required | Secret | Process | Purpose |
+|---|---|---|---|---|---|
+| `APP_ENV` | `development` | no | no | all | `development`, `test`, `staging` or `production`; drives the guards in 12.2 (:69) |
+| `APP_NAME` | `ai-code-change-agent` | no | no | W | default LangSmith project (:70) |
+| `APP_HOST` | `127.0.0.1` | no | no | API | bind host (:71) |
+| `APP_PORT` | `8000` | no | no | API | bind port (:72) |
+| `LOG_LEVEL` | `INFO` | no | no | all | log level (:73) |
+| `LOG_JSON` | `true` | no | no | all | JSON logs (:74) |
+| `READINESS_TIMEOUT_SECONDS` | `2.0` | no | no | API | `/health/ready` probe timeout (:75) |
+
+**AWS**
+
+| Env var | Default | Required | Secret | Process | Purpose |
+|---|---|---|---|---|---|
+| `ACCA_AWS_REGION` | `us-east-1` | no | no | all | AWS region (:81) |
+| `ACCA_AWS_ENDPOINT_URL` | none | yes in development/test; forbidden in staging/production | no | all | Floci endpoint (:82, :403-427) |
+| `ACCA_DYNAMODB_TABLE_NAME` | `acca-local-app` | no | no | all | application table (:83-85) |
+| `ACCA_DYNAMODB_CHECKPOINT_TABLE_NAME` | `acca-local-checkpoints` | no | no | W | checkpoint table (:86-88) |
+| `ACCA_SQS_JOB_QUEUE_NAME` | `acca-local-jobs` | no | no | W, CLI | job queue (:89-91) |
+| `ACCA_S3_BUCKET_NAME` | `acca-local-artifacts` | no | no | W | artifacts and checkpoint offload (:92-94) |
+| `ACCA_CHECKPOINT_TTL_DAYS` | `30` | no | no | W | checkpoint TTL (:98-100) |
+| `ACCA_JIRA_DELIVERY_RETENTION_DAYS` | `30` | no | no | API | delivery record TTL (:101-103) |
+
+**Jira**
+
+| Env var | Default | Required | Secret | Process | Purpose |
+|---|---|---|---|---|---|
+| `JIRA_BASE_URL` | none | yes for the worker | no | W | Jira Cloud https origin (:106, :258-266) |
+| `JIRA_EMAIL` | none | yes for the worker | no | W | REST basic auth user (:107) |
+| `JIRA_API_TOKEN` | none | yes for the worker | yes | W | REST basic auth token (:108) |
+| `JIRA_WEBHOOK_SECRET` | none | to enable the webhook; yes in staging/production | yes | API | HMAC secret, at least 16 characters (:109) |
+| `JIRA_PROJECT_KEYS` | empty | to enable the webhook; yes in staging/production | no | API | comma-separated project allow-list (:110, :244-256) |
+| `JIRA_STORY_ISSUE_TYPES` | `Story` | no | no | API | accepted issue types (:111) |
+| `JIRA_WEBHOOK_EVENT` | `jira:issue_created` | no | no | API | accepted event (:112) |
+| `JIRA_WEBHOOK_MAX_BODY_BYTES` | `1048576` | no | no | API | body cap, 1 KiB to 10 MiB (:113) |
+| `JIRA_REPOSITORY_FIELD` | none | no | no | W | custom field holding the repository reference (:114) |
+| `JIRA_CONNECT_TIMEOUT_SECONDS` | `5.0` | no | no | W | REST connect timeout (:115) |
+| `JIRA_READ_TIMEOUT_SECONDS` | `20.0` | no | no | W | REST read timeout (:116) |
+| `JIRA_MAX_RETRIES` | `3` | no | no | W | REST retries (:117) |
+| `JIRA_MAX_RESPONSE_BYTES` | `5242880` | no | no | W | response cap (:118) |
+| `JIRA_COMMENT_PAGE_SIZE` | `100` | no | no | W | comment page size (:119) |
+| `JIRA_MAX_COMMENTS` | `500` | no | no | W | comments read at most (:120) |
+| `JIRA_REPORTING_ENABLED` | `false` | no | no | W | post outcome comments (:121) |
+
+**GitHub**
+
+| Env var | Default | Required | Secret | Process | Purpose |
+|---|---|---|---|---|---|
+| `GITHUB_APP_ID` | none | yes for the worker | no | W, CLI | App id (:124) |
+| `GITHUB_APP_INSTALLATION_ID` | none | yes for the worker | no | W, CLI | installation id (:125) |
+| `GITHUB_APP_PRIVATE_KEY_PATH` | none | yes for the worker | path to a secret file | W, CLI | absolute path of the App private key (:126, :316-325) |
+| `GITHUB_PR_CREATE_ENABLED` | `false` | no | no | W | register the GitHub publisher (:127) |
+| `CODE_CHANGE_DELIVERY_ENABLED` | `false` | no | no | W | allow the deliver step (:128) |
+
+**LLM and Deep Agent**
+
+| Env var | Default | Required | Secret | Process | Purpose |
+|---|---|---|---|---|---|
+| `LLM_PROVIDER` | `anthropic` | `bedrock` in staging/production | no | W | `anthropic` or `bedrock` (:133) |
+| `LLM_MODEL` | none | yes for the worker | no | W | model id (:134) |
+| `ANTHROPIC_API_KEY` | none | with `anthropic` | yes | W | Anthropic key; also enables `search_docs` (:135) |
+| `BEDROCK_REGION` | none | with `bedrock` | no | W | Bedrock region (:138) |
+| `BEDROCK_CREDENTIALS_PROFILE` | none | no | no (profile name) | W | named AWS profile (:139) |
+| `ACCA_BEDROCK_ENDPOINT_URL` | none | no; development/test only | no | W | Floci Bedrock proxy (:144-146, :429-453) |
+| `LLM_REQUEST_TIMEOUT_SECONDS` | `180.0` | no | no | W | model request timeout (:147) |
+| `LLM_MAX_RETRIES` | `2` | no | no | W | model retries (:148) |
+| `LLM_MAX_OUTPUT_TOKENS` | `8192` | no | no | W | max output tokens (:149) |
+| `LLM_CONTEXT_TOKENS` | `128000` | no | no | W | usable context; drives context editing (:152) |
+| `LLM_REQUESTS_PER_MINUTE` | none (unlimited) | no | no | W | client-side pacing (:154) |
+| `LLM_PRICING_FILE` | none | no | no | W | JSON price override (:156) |
+| `DEEP_AGENT_RECURSION_LIMIT` | `250` | no | no | W | graph recursion limit per phase (:157) |
+| `DEEP_AGENT_MAX_MODEL_CALLS` | `80` | no | no | W | model calls per phase (:160) |
+| `LLM_MAX_COST_PER_PHASE_USD` | `2.0` | no | no | W | USD budget per phase (:161) |
+| `DEEP_AGENT_EXECUTE_TIMEOUT_SECONDS` | `300` | no | no | W | timeout of one `execute` command (:162) |
+| `DEEP_AGENT_RUN_TIMEOUT_SECONDS` | `5400` | no | no | W | wall clock per phase (:163) |
+
+**Sandbox and artifacts**
+
+| Env var | Default | Required | Secret | Process | Purpose |
+|---|---|---|---|---|---|
+| `WORKSPACE_ROOT` | none | yes for the worker | no | W | absolute workspace directory (:166) |
+| `ARTIFACT_ROOT` | none | yes for the worker (dependency bundles) | no | W | absolute directory for `dependency-bundles` (:167) |
+| `WORKSPACE_IMAGE` | none | yes for the worker | no | W | Python execution image (:168) |
+| `WORKSPACE_CPU_LIMIT` | `1.0` | no | no | W | `--cpus` (:169) |
+| `WORKSPACE_MEMORY_LIMIT_MB` | `2048` | no | no | W | `--memory` (:170) |
+| `WORKSPACE_PIDS_LIMIT` | `256` | no | no | W | `--pids-limit` (:171) |
+| `WORKSPACE_DISK_LIMIT_MB` | `1024` | no | no | W | workspace size cap (:172) |
+| `WORKSPACE_TIMEOUT_SECONDS` | `7200` | no | no | W | sandbox lifetime (:173) |
+| `WORKSPACE_NETWORK_POLICY` | `none` | no | no | none | only value `none`; no reader in code (:174) |
+| `ARTIFACT_MAX_BYTES` | 5 MiB | no | no | W | per artifact (:175) |
+| `ARTIFACT_MAX_ATTEMPT_BYTES` | 100 MiB | no | no | W | per attempt (:176) |
+
+**Dependency preparation**
+
+| Env var | Default | Required | Secret | Process | Purpose |
+|---|---|---|---|---|---|
+| `DEPENDENCY_INDEX_URL` | `https://pypi.org/simple` | no | no | W | the only index (:179) |
+| `DEPENDENCY_MAX_PACKAGES` | `60` | no | no | W | wheels per bundle (:180) |
+| `DEPENDENCY_MAX_BYTES` | 300 MiB | no | no | W | bundle size cap (:181) |
+| `DEPENDENCY_TIMEOUT_SECONDS` | `600.0` | no | no | W | preparation timeout (:182) |
+| `DEPENDENCY_ALLOW_UNVERIFIED_INDEX` | `false` | no | no | W | accept wheels without index hashes (:184) |
+| `DEPENDENCY_RESOLVER_NETWORK` | `aica-dep-resolver` | no | no | W | internal Docker network (:186-188) |
+
+**Reference fetching and search**
+
+| Env var | Default | Required | Secret | Process | Purpose |
+|---|---|---|---|---|---|
+| `REFERENCE_SOURCES_FILE` | `config/reference_sources.yaml` | no | no | all (loaded in validation) | exact allowed hosts (:193, :345-347) |
+| `REFERENCE_MAX_FETCHES` | `20` | no | no | W | fetches per phase (:196) |
+| `REFERENCE_MAX_URL_CHARS` | `300` | no | no | W | URL length cap (:198) |
+| `REFERENCE_MAX_REDIRECTS` | `3` | no | no | W | redirects, each re-checked (:199) |
+| `REFERENCE_SEARCH_MAX_HITS` | `8` | no | no | W | hits per search (:200) |
+| `REFERENCE_SEARCH_ENABLED` | `true` | no | no | W | offer `search_docs` (:202) |
+| `REFERENCE_MAX_SEARCHES` | `5` | no | no | W | searches per phase (:203) |
+| `REFERENCE_MAX_BYTES` | 1 MiB | no | no | W | response cap (:204) |
+| `REFERENCE_TIMEOUT_SECONDS` | `20.0` | no | no | W | fetch timeout (:205) |
+
+**LangSmith**
+
+| Env var | Default | Required | Secret | Process | Purpose |
+|---|---|---|---|---|---|
+| `LANGSMITH_TRACING` | `false` | no | no | W | enable tracing (:209) |
+| `LANGSMITH_API_KEY` | none | when tracing | yes | W | API key (:210) |
+| `LANGSMITH_ENDPOINT` | none | no | no | W | https API URL (:211) |
+| `LANGSMITH_WORKSPACE_ID` | none | no | no | W | workspace (:212) |
+| `LANGSMITH_AGENT_ID` | none | no (exclusive with project) | no | W | agent-based workspace (:213-215) |
+| `LANGSMITH_AGENT_ENVIRONMENT` | `local` | no | no | W | `local`, `development`, `staging` or `production` (:216) |
+| `LANGSMITH_PROJECT` | none (tracing falls back to `APP_NAME`) | no (exclusive with agent id) | no | W | project (:217) |
+| `LANGSMITH_HIDE_INPUTS` | `false` | no | no | W | hide inputs in traces (:218) |
+| `LANGSMITH_HIDE_OUTPUTS` | `false` | no | no | W | hide outputs in traces (:219) |
+
+**Jobs and workflow**
+
+| Env var | Default | Required | Secret | Process | Purpose |
+|---|---|---|---|---|---|
+| `WORKFLOW_APPROVAL_MODE` | `automatic` | no | no | W | `automatic` or `manual` gates (:224) |
+| `MAX_CONCURRENT_JOBS` | `2` | no | no | W | claim slots per worker (:225) |
+| `JOB_LEASE_SECONDS` | `300` | no | no | W | lease and SQS visibility (:227) |
+| `JOB_HEARTBEAT_SECONDS` | `60` | no | no | W | heartbeat interval, at most lease / 2 (:228) |
+| `JOB_MAX_ATTEMPTS` | `3` | no | no | API, W | attempts per job (:229) |
+| `JOB_RELAY_SECONDS` | `30.0` | no | no | W | outbox relay interval (:233) |
+| `JOB_SWEEP_SECONDS` | `300.0` | no | no | W | sweep and maintenance interval, at least the relay interval (:234) |
+| `MULTI_REPO_MAX_REPOSITORIES` | `5` | no | no | W | repositories per Story (:235) |
+| `MAX_REPAIR_ATTEMPTS` | `1` | no | no | W | repair runs, 0 to 3 (:236) |
+
+### 12.2 Cross-field rules (`core/config.py:343-453`)
+
+- GitHub App id, installation id and key path: all or none; `GITHUB_PR_CREATE_ENABLED` needs the App.
+- Jira base URL, email and token: all or none; `JIRA_REPORTING_ENABLED` needs them.
+- `LANGSMITH_TRACING` needs the key; agent id and project are mutually exclusive; the endpoint must be https.
+- `JOB_HEARTBEAT_SECONDS * 2 <= JOB_LEASE_SECONDS`; `JOB_SWEEP_SECONDS >= JOB_RELAY_SECONDS`.
+- `staging`/`production` require `LLM_PROVIDER=bedrock`, `JIRA_WEBHOOK_SECRET` and `JIRA_PROJECT_KEYS`.
+- `development`/`test` require `ACCA_AWS_ENDPOINT_URL` (http, loopback or single-label Docker host, no path or credentials); `staging`/`production` forbid it (`:403-427`, `:497-512`). Ambient AWS profile and config files are disabled locally and `AWS_ENDPOINT_URL*` is ignored (`integrations/aws/clients.py:38-53`).
+- `ACCA_BEDROCK_ENDPOINT_URL`: development/test only, `bedrock` provider only, no named profile (`:429-453`).
+
+## 13. CLI reference
+
+Program `ai-code-change`, global `--json` (`cli/main.py:65-73`). There is no HTTP admin API (`cli/main.py:68`).
+
+| Command | Purpose | Evidence |
+|---|---|---|
+| `worker [--once]` | run the job worker | `cli/operations.py:41-42`, `:104-164` |
+| `reports list [--state S] [--limit N]` | newest durable Jira reports and their state | `cli/operations.py:43-51`, `:226-250` |
+| `reports show <report_id>` | one report (never its text) | `cli/operations.py:52-53` |
+| `jobs dlq [--max 1..10]` | peek at DLQ messages (no redrive) | `cli/operations.py:54-61`, `:256-271` |
+| `costs [--issue K] [--attempt U] [--session U]` | LLM cost reports from the ledger | `cli/operations.py:62-65`, `:167-183` |
+| `changes show <attempt>` | an attempt and its approvals | `cli/operations.py:73-74` |
+| `changes approve <attempt> --gate PLAN or FINAL --sha256 H` | record a hash-bound approval and enqueue a resume job | `cli/operations.py:75-85`, `:210-223` |
+| `changes reject <attempt> --gate PLAN or FINAL --sha256 H [--reason R]` | record a rejection; the reason is refused if it looks like a secret | `cli/operations.py:75-96` |
+| `changes retry-child <child>` | re-run a failed, rejected or blocked child | `cli/operations.py:68-72`, `:189-192` |
+| `repositories register --from-provider OWNER/NAME --project KEY --enable` | register a GitHub repository | `cli/main.py:92-114` |
+| `repositories validate-profile`, `toolchains`, `list`, `show`, `init-profile`, `create-version`, `publish`, `activate-version`, `enable`, `disable`, `alias-add`, `map-project`, `unmap-project`, `mappings`, `audit`, `resolve` | registry management (every write audited) | `cli/main.py:75-162` |
+
+## 14. Observability
+
+- **Logging:** structlog, JSON by default, ISO UTC timestamps, context variables (`request_id`), a redaction processor for keys matching `secret`, `token`, `password`, `authorization`, `signature`, `api_key`, `credential`; output to stdout (`core/logging.py:10-42`). Configured by the API (`main.py:20`) and the worker (`cli/operations.py:107`). Story text is never logged (`application/jobs/worker.py:214`).
+- **Event names** include `webhook_processed`, `job_claimed`, `job_succeeded`, `job_dead`, `job_lease_lost`, `automatic_decision`, `workflow_finished`, `jira_report_cancelled`.
+- **Request ids:** `RequestIdMiddleware` accepts `X-Request-ID` matching `^[A-Za-z0-9._-]{1,128}$` or generates one, binds it to the log context and echoes it (`api/middleware/request_id.py:11-23`).
+- **Health:** `GET /health/live` returns `{"status": "alive", "version"}`; `GET /health/ready` returns 503 `{"status": "not_ready", "dependencies": {"dynamodb": false}}` on any failure of the table probe (`api/routes/health.py:15-48`).
+- **Tracing:** LangSmith, worker only (6.7).
+- **Costs:** per-attempt and session reports (6.6), `ai-code-change costs`.
+- **Metrics and alarms:** none in code. CloudWatch log groups exist only in the Floci bootstrap; no log shipping in code (UNVERIFIED for production).
+
+## 15. Known code findings
+
+**Documented, not fixed in this change.** Each item was observed in code at `cfb5d1d` and re-checked at `1a6e4a9`.
+
+| # | Finding | Evidence |
+|---|---|---|
+| F1 | Manual approvals are unauthenticated: actor = OS user, `actor_verified=False`; anyone with DynamoDB and SQS access can approve | `cli/main.py:4-6`; `domain/changes/models.py:10`, `:30`; `cli/operations.py:99-101` |
+| F2 | No per-attempt, per-Story or global spend cap; only per phase (an attempt has up to 1 + `MAX_REPAIR_ATTEMPTS` + 1 phases) and per model-call count | `core/config.py:158-161`; `application/costs/usage.py:226-249` |
+| F3 | Delivery disabled leaves an approved attempt non-terminal in `AWAITING_FINAL_APPROVAL` (pseudo-status `DELIVERY_DISABLED`); the path to deliver it later is UNVERIFIED | `orchestration/steps.py:880-881` |
+| F4 | Dead code: `DockerWorkspaceRuntime.sweep` has no caller; orphan cleanup after a hard crash relies on the same attempt re-running | `execution/docker/runtime.py:303`; `orchestration/steps.py:459` |
+| F5 | Dead code: `LocalFilesystemArtifactStore` is unused; `ARTIFACT_ROOT` only hosts dependency bundles | `execution/artifacts.py:103`; `composition.py:316-320` |
+| F6 | `WORKSPACE_NETWORK_POLICY` has no reader | `core/config.py:174` |
+| F7 | SQS `maxReceiveCount` 20 vs `JOB_MAX_ATTEMPTS` 3: a valid job's message can be dead-lettered after 20 receives (for example repeated not-due visibility changes); recovery relies on the sweep; no DLQ redrive in code | `infra/floci/init/10-sqs.sh:15`; `persistence/dynamodb/job_queue.py:9-11`, `:511-526` |
+| F8 | FastAPI `/docs` and `/openapi.json` are not disabled; whether they are exposed in production is UNVERIFIED | `main.py:39` |
+| F9 | The API does not check the checkpoint table; only the worker fails fast on both tables | `composition.py:111-134`, `:554` |
+| F10 | The Floci bootstrap creates ECR, Secrets Manager, CloudWatch Logs and a scratch bucket that the application never uses | `infra/floci/init/20-s3.sh:8`, `30-ecr.sh`, `40-secrets.sh`, `50-logs.sh` |
+| F11 | No production IaC; `infra/terraform/local` is validate-only against Floci. Production topology, IAM, PITR, deletion protection and artifact lifecycle are UNVERIFIED | `infra/terraform/local/versions.tf:1-3`, `main.tf:59` |
+| F12 | No S3 lifecycle rule for `artifacts/` (only the checkpoint saver's rule) | `orchestration/langgraph/checkpointer.py:61` |
+| F13 | Stale docstring: `application/jira/reports.py` says the worker's dispatcher calls `retry_due` on its relay tick; it runs as the periodic `jira_report_retry` step of the maintenance task on the sweep cadence | `application/jira/reports.py:19`; `application/jobs/worker.py:167-180`; `composition.py:658` |
+
+**Corrected in this change (comment-only edits, no behaviour change):** stale docstrings or headers in `execution/s3_artifacts.py` (S3 store is wired), `infra/docker-compose.yml` (Floci is the local AWS endpoint of the API and worker), `agents/coding/agent.py` (both harness tools, `fetch_reference` and `search_docs`), `integrations/github/credentials.py` (env name `GITHUB_APP_PRIVATE_KEY_PATH`) and `domain/changes/states.py` (gates decided automatically by default or by an operator). `StepDependencies` still defaults to `manual` (`orchestration/steps.py:282`), but composition always passes `WORKFLOW_APPROVAL_MODE`.
+
+## 16. Deferred items
+
+Not implemented in `main`.
+
+| Item | Current behaviour | Evidence |
+|---|---|---|
+| O2: crash-resume of model calls | A phase interrupted by a crash re-runs from the last workflow checkpoint with a fresh agent thread (new 8-hex suffix); its model calls are repeated and billed; in-flight calls are not resumed | `orchestration/steps.py:547-549`, `:710-713`; [../LLM-COST-TRACKING.md](../LLM-COST-TRACKING.md) |
+| Jira Story snapshot semantics | The Story is read from Jira at intake and again at planning and at implementation (`_story`); there is no snapshot, so an edit after the PLAN approval changes the implementation input while the approved plan hash is unchanged | `orchestration/intake.py:87`; `orchestration/steps.py:411-439`, `:529`, `:681` |
+| Reconciliation of old `RECEIVED` requests | DEAD job items without GSI3 keys are never listed by the maintenance round, so their requests can remain `RECEIVED` and attempts non-terminal; no automatic backfill in code; setting `GSI3PK = DEADHOOK` and `GSI3SK = <now>#<job id>` on such items lets the next maintenance round run their idempotent hooks | `persistence/dynamodb/job_queue.py:580-663` |
+
+Last verified commit: `1a6e4a9`.

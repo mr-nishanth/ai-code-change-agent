@@ -1,6 +1,6 @@
-"""The DynamoDB webhook intake adapter against Floci (DYNAMODB-ACCESS-PATTERNS.md 1, W1-W7).
+"""The DynamoDB webhook intake adapter against Floci (LLD.md section 3.2).
 
-Scenarios ported from the former PostgreSQL test `test_webhook_repository.py` (git history). Each test runs on its own `s2116-<uuid>` table; counts come from a consistent scan."""
+Each test runs on its own `s2116-<uuid>` table; counts come from a consistent scan."""
 
 import asyncio
 import json

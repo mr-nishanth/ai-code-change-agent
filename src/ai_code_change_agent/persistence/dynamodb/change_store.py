@@ -1,4 +1,4 @@
-"""DynamoDB adapter for the change ports (DYNAMODB-ACCESS-PATTERNS.md 2, C1-C11).
+"""DynamoDB adapter for the change ports (DYNAMODB-DATA-MODEL.md section 4).
 
 One `DynamoChangeUnitOfWork` = one `TransactWriteItems` on commit (the `DynamoUnitOfWork` pattern in
 `transactions.py`): reads are strongly consistent and remembered, writes are buffered
