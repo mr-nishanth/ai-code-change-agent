@@ -35,6 +35,10 @@ class AcceptanceReport(TypedDict):
     technical_acceptance: TechnicalAcceptance
     owner_operational_authorization: dict[str, OwnerState]
     h2: Literal["OPEN"]
+    vendor_writes_forced_off: bool
+    operator_delivery_enabled: bool
+    operator_pr_create_enabled: bool
+    operator_jira_reporting_enabled: bool
     synthetic_approval_is_owner_authorization: Literal[False]
     gates: list[dict[str, object]]
     tests_passed: int
@@ -73,6 +77,10 @@ def build_report(
     coverage_percent: float | None,
     checkboxes: dict[str, Checkbox],
     documents_unchanged: bool,
+    vendor_writes_forced_off: bool,
+    operator_delivery_enabled: bool,
+    operator_pr_create_enabled: bool,
+    operator_jira_reporting_enabled: bool,
 ) -> AcceptanceReport:
     owner = owner_authorization()
     ordered = [results[spec.gate_id] for spec in CATALOG]
@@ -102,6 +110,10 @@ def build_report(
         "technical_acceptance": decision,
         "owner_operational_authorization": owner,
         "h2": "OPEN",
+        "vendor_writes_forced_off": vendor_writes_forced_off,
+        "operator_delivery_enabled": operator_delivery_enabled,
+        "operator_pr_create_enabled": operator_pr_create_enabled,
+        "operator_jira_reporting_enabled": operator_jira_reporting_enabled,
         "synthetic_approval_is_owner_authorization": False,
         "gates": [_gate(item) for item in ordered],
         "tests_passed": passed,
@@ -194,6 +206,10 @@ def _summary(report: AcceptanceReport) -> str:
         f"- Floci endpoint: {report['floci_endpoint']}",
         f"- AWS account: {report['aws_account']}",
         f"- External provider mode: {report['external_provider_mode']}",
+        f"- Vendor writes forced off: {report['vendor_writes_forced_off']}",
+        f"- Operator delivery flag: {report['operator_delivery_enabled']}",
+        f"- Operator pull-request flag: {report['operator_pr_create_enabled']}",
+        f"- Operator Jira reporting flag: {report['operator_jira_reporting_enabled']}",
         f"- Policy: {report['policy_version']}",
         f"- Tests passed: {report['tests_passed']}",
         f"- Tests failed: {report['tests_failed']}",
@@ -304,6 +320,10 @@ def _handoff(report: AcceptanceReport) -> str:
             f"- Commit: `{report['commit']}`",
             f"- Run: `{report['run_id']}` at {report['timestamp']}",
             f"- External provider mode: {report['external_provider_mode']}",
+            f"- Vendor writes forced off: {report['vendor_writes_forced_off']}",
+            f"- Operator delivery flag: {report['operator_delivery_enabled']}",
+            f"- Operator pull-request flag: {report['operator_pr_create_enabled']}",
+            f"- Operator Jira reporting flag: {report['operator_jira_reporting_enabled']}",
             "",
             "Command: `uv run ai-code-change acceptance local`",
             "",

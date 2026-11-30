@@ -6,9 +6,11 @@ import json
 from collections.abc import Sequence
 from pathlib import Path
 
+import pytest
+
 from ai_code_change_agent.acceptance.catalog import CATALOG
 from ai_code_change_agent.acceptance.model import CommandResult, GitInfo
-from ai_code_change_agent.acceptance.pipeline import run_local
+from ai_code_change_agent.acceptance.pipeline import _settings_for_run, run_local
 from ai_code_change_agent.acceptance.report import AcceptanceReport
 from ai_code_change_agent.core.config import Settings
 
@@ -92,6 +94,18 @@ def _write_coverage(argv: Sequence[str], percent: float) -> None:
     raw = next(part.split("=", 1)[1] for part in argv if part.startswith("--cov-report="))
     cov = Path(raw.removeprefix("json:"))
     cov.write_text(json.dumps({"totals": {"percent_covered": percent}}), encoding="utf-8")
+
+
+def test_the_acceptance_loader_forces_vendor_writes_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("APP_ENV", "development")
+    monkeypatch.setenv("ACCA_AWS_ENDPOINT_URL", "http://127.0.0.1:4566")
+    monkeypatch.setenv("CODE_CHANGE_DELIVERY_ENABLED", "true")
+    forced, operator, overlay = _settings_for_run(None)
+    assert overlay is True
+    assert forced.code_change_delivery_enabled is False
+    assert forced.github_pr_create_enabled is False
+    assert forced.jira_reporting_enabled is False
+    assert operator["code_change_delivery_enabled"] is True
 
 
 def test_a_green_local_run_approves_only_the_technical_gate(tmp_path: Path) -> None:

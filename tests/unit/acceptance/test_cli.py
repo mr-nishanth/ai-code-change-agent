@@ -27,6 +27,10 @@ def _report(decision: str) -> AcceptanceReport:
         "technical_acceptance": decision,  # type: ignore[typeddict-item]
         "owner_operational_authorization": owner,  # type: ignore[typeddict-item]
         "h2": "OPEN",
+        "vendor_writes_forced_off": False,
+        "operator_delivery_enabled": False,
+        "operator_pr_create_enabled": False,
+        "operator_jira_reporting_enabled": False,
         "synthetic_approval_is_owner_authorization": False,
         "gates": [],
         "tests_passed": 0,

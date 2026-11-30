@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import time
 from collections.abc import Sequence
@@ -10,6 +11,13 @@ from pathlib import Path
 from ai_code_change_agent.acceptance.model import AcceptanceCommandError, CommandResult
 
 _EXTERNAL = ("amazonaws.com", "api.anthropic.com", "api.github.com", "atlassian.net")
+# The acceptance process does not publish. These override the operator environment for the
+# child only. .env is not modified.
+VENDOR_WRITE_ENV = {
+    "CODE_CHANGE_DELIVERY_ENABLED": "false",
+    "GITHUB_PR_CREATE_ENABLED": "false",
+    "JIRA_REPORTING_ENABLED": "false",
+}
 
 
 def guard_argv(argv: Sequence[str]) -> None:
@@ -36,6 +44,8 @@ class SubprocessRunner:
         command = tuple(argv)
         guard_argv(command)
         started = time.monotonic()
+        env = os.environ.copy()
+        env.update(VENDOR_WRITE_ENV)
         try:
             done = subprocess.run(  # noqa: S603 - catalog argv, shell is never used
                 command,
@@ -44,6 +54,7 @@ class SubprocessRunner:
                 capture_output=True,
                 text=True,
                 check=False,
+                env=env,
             )
         except subprocess.TimeoutExpired as exc:
             elapsed = time.monotonic() - started
