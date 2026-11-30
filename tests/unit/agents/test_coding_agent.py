@@ -286,6 +286,29 @@ async def test_a_runaway_loop_stops_at_the_model_call_cap(tmp_path: Path) -> Non
     assert len(looping.seen) <= 5  # stopped after a few calls, not at the recursion limit
 
 
+async def test_five_tool_calls_without_a_plan_stop_before_a_sixth_provider_call(
+    tmp_path: Path,
+) -> None:
+    """The KAN-31 cap: five completed planning calls, then the next call is refused.
+
+    The script never returns a plan. The limit is checked before the provider
+    call, so the sixth scripted reply is never consumed. The tool is in-process.
+    """
+    from ai_code_change_agent.agents.coding.configuration import CodingAgentConfig
+
+    @tool
+    def note(text: str) -> str:
+        """Record one planning note."""
+        return text
+
+    script = [call("note", {"text": f"n{i}"}, i) for i in range(1, 20)]
+    looping = ScriptedChatModel(script=script)
+    agent = CodingAgent(looping, CodingAgentConfig(max_model_calls=5), tools=lambda _thread: [note])
+    with pytest.raises(AgentRunError, match=r"^agent_model_call_limit$"):
+        await agent.plan(STORY, sandbox(tmp_path, False), thread_id="attempt:1:planning")
+    assert len(looping.script) == 14
+
+
 async def test_the_phase_cost_budget_stops_the_next_model_call() -> None:
     from decimal import Decimal
 
