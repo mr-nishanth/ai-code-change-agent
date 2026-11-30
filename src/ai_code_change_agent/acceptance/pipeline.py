@@ -56,6 +56,7 @@ def run_local(
         raise AcceptanceError(f"not a directory: {root}")
     say = emit or (lambda _line: None)
     info = git if git is not None else read_git(root)
+    settings, operator, vendor_writes_forced_off = _settings_for_run(settings)
     checker = None if credentials_ok is None else (lambda _settings: credentials_ok)
     safety = inspect_safety(root, info, settings=settings, credentials=checker)
     before = document_hashes(root)
@@ -129,12 +130,51 @@ def run_local(
         coverage_percent=coverage,
         checkboxes=checkbox_state(root),
         documents_unchanged=unchanged,
+        vendor_writes_forced_off=vendor_writes_forced_off,
+        operator_delivery_enabled=operator["code_change_delivery_enabled"],
+        operator_pr_create_enabled=operator["github_pr_create_enabled"],
+        operator_jira_reporting_enabled=operator["jira_reporting_enabled"],
     )
     if safety.may_write_report:
         write_reports(root, report)
     say(f"TECHNICAL_ACCEPTANCE={decision}")
     say("OWNER_OPERATIONAL_AUTHORIZATION=UNAUTHORIZED")
     return report
+
+
+def _settings_for_run(
+    settings: Settings | None,
+) -> tuple[Settings, dict[str, bool], bool]:
+    """Use the caller's settings, or load them with vendor writes forced off.
+
+    The forced path does not edit ``.env``. Init values override the file. The child
+    process also receives the same three variables as false.
+    """
+    if settings is not None:
+        return (
+            settings,
+            {
+                "code_change_delivery_enabled": settings.code_change_delivery_enabled,
+                "github_pr_create_enabled": settings.github_pr_create_enabled,
+                "jira_reporting_enabled": settings.jira_reporting_enabled,
+            },
+            False,
+        )
+    raw = Settings()
+    forced = Settings(
+        code_change_delivery_enabled=False,
+        github_pr_create_enabled=False,
+        jira_reporting_enabled=False,
+    )
+    return (
+        forced,
+        {
+            "code_change_delivery_enabled": raw.code_change_delivery_enabled,
+            "github_pr_create_enabled": raw.github_pr_create_enabled,
+            "jira_reporting_enabled": raw.jira_reporting_enabled,
+        },
+        True,
+    )
 
 
 def _safety_gate(safety: Safety) -> GateResult:

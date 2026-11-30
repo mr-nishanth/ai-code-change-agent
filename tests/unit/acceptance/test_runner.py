@@ -37,7 +37,20 @@ def test_apply_push_and_vendor_hosts_are_refused(tmp_path: Path) -> None:
             runner.run(argv, cwd=tmp_path, timeout=5)
 
 
-def test_a_local_process_is_captured(tmp_path: Path) -> None:
+def test_child_processes_keep_vendor_writes_off(tmp_path: Path) -> None:
+    result = SubprocessRunner().run(
+        [
+            sys.executable,
+            "-c",
+            "import os; print(os.environ['CODE_CHANGE_DELIVERY_ENABLED']);"
+            "print(os.environ['GITHUB_PR_CREATE_ENABLED']);"
+            "print(os.environ['JIRA_REPORTING_ENABLED'])",
+        ],
+        cwd=tmp_path,
+        timeout=30,
+    )
+    assert result.exit_code == 0
+    assert result.stdout.splitlines() == ["false", "false", "false"]
     result = SubprocessRunner().run([sys.executable, "-c", "print('ok')"], cwd=tmp_path, timeout=30)
     assert result.exit_code == 0
     assert "ok" in result.stdout
