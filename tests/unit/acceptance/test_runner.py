@@ -1,0 +1,63 @@
+"""Catalog argv stays inside the local machine, and a refused command does not start."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+
+from ai_code_change_agent.acceptance.catalog import CATALOG
+from ai_code_change_agent.acceptance.model import AcceptanceCommandError
+from ai_code_change_agent.acceptance.runner import SubprocessRunner, guard_argv
+
+
+def test_catalog_commands_are_allowed_and_do_not_apply() -> None:
+    for spec in CATALOG:
+        for command in spec.commands:
+            guard_argv(command)
+            assert "apply" not in command
+            assert "push" not in command
+
+
+def test_apply_push_and_vendor_hosts_are_refused(tmp_path: Path) -> None:
+    refused = (
+        ["terraform", "apply"],
+        ["terraform", "-chdir=infra/terraform/local", "apply"],
+        ["git", "push", "origin", "HEAD"],
+        ["git", "commit", "-m", "no"],
+        ["gh", "pr", "create"],
+        ["aws", "sts", "get-caller-identity"],
+        ["curl", "https://api.anthropic.com/v1/messages"],
+        ["uv", "run", "pytest", "https://dynamodb.us-east-1.amazonaws.com"],
+    )
+    runner = SubprocessRunner()
+    for argv in refused:
+        with pytest.raises(AcceptanceCommandError):
+            runner.run(argv, cwd=tmp_path, timeout=5)
+
+
+def test_a_local_process_is_captured(tmp_path: Path) -> None:
+    result = SubprocessRunner().run([sys.executable, "-c", "print('ok')"], cwd=tmp_path, timeout=30)
+    assert result.exit_code == 0
+    assert "ok" in result.stdout
+
+
+def test_a_timeout_is_exit_124(tmp_path: Path) -> None:
+    result = SubprocessRunner().run(
+        [sys.executable, "-c", "import time; time.sleep(30)"], cwd=tmp_path, timeout=0.5
+    )
+    assert result.exit_code == 124
+
+
+def test_selectors_point_at_files_that_exist() -> None:
+    root = Path(__file__).resolve().parents[3]
+    assert [spec.gate_id for spec in CATALOG] == [f"G{i:02d}" for i in range(1, 24)]
+    assert all(spec.mandatory for spec in CATALOG)
+    for spec in CATALOG:
+        for selector in spec.selectors:
+            path = root / selector
+            if selector.endswith("/"):
+                assert path.is_dir(), selector
+            else:
+                assert path.is_file(), selector
