@@ -12,6 +12,7 @@ class CheckKind(StrEnum):
     CHANGESET_PRESENT = "changeset_present"
     PATH_SAFETY = "path_safety"
     PROTECTED_PATHS = "protected_paths"
+    TEST_HARNESS = "test_harness"
     PLAN_SCOPE = "plan_scope"
     CHANGE_LIMITS = "change_limits"
     SECRETS = "secrets"

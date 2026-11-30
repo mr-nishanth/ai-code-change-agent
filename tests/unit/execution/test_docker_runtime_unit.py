@@ -247,10 +247,44 @@ async def test_only_fixed_and_policy_allowed_environment_reaches_the_container(
     (cli,) = fake.runs()
     env = {cli[i + 1].split("=")[0] for i, a in enumerate(cli) if a == "--env"}
     assert env == {
-        "HOME", "PYTHONDONTWRITEBYTECODE", "MYPY_CACHE_DIR", "RUFF_CACHE_DIR", "PYTEST_ADDOPTS", "TZ",
+        "HOME", "PYTHONDONTWRITEBYTECODE", "MYPY_CACHE_DIR", "RUFF_CACHE_DIR", "PYTEST_ADDOPTS",
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD", "TZ",
     }  # fmt: skip
+    autoload = next(a for a in cli if a.startswith("PYTEST_DISABLE_PLUGIN_AUTOLOAD="))
+    assert autoload.endswith("=1")
     assert "do-not-leak" not in " ".join(cli)
     assert cli[cli.index("--workdir") + 1] == "/workspace/src"
+
+
+async def test_pytest_plugin_autoload_is_disabled_only_for_pytest(tmp_path: Path) -> None:
+    runtime, fake, h = await created(tmp_path)
+    await runtime.run_command(
+        h,
+        ApprovedCommand("lint", "python", CommandKind.LINT, ("ruff", "check", "src"), ".", 30),
+    )
+    await runtime.run_command(
+        h,
+        ApprovedCommand(
+            "tests",
+            "python",
+            CommandKind.TEST,
+            ("python", "-m", "pytest", "-q"),
+            ".",
+            30,
+            {"TZ": "UTC"},
+        ),
+    )
+    lint, tests = fake.runs()
+
+    def value(cli: list[str], key: str) -> str | None:
+        prefix = f"{key}="
+        found = [a.split("=", 1)[1] for a in cli if a.startswith(prefix)]
+        return found[0] if found else None
+
+    assert value(lint, "PYTEST_DISABLE_PLUGIN_AUTOLOAD") is None
+    assert value(tests, "PYTEST_DISABLE_PLUGIN_AUTOLOAD") == "1"
+    # a profile env cannot turn autoload back on; -p on the argv still loads a named plugin
+    assert "pytest" in tests and "-q" in tests
 
 
 @pytest.mark.parametrize(
