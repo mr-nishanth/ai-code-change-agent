@@ -10,11 +10,15 @@ import pytest
 from pydantic import SecretStr
 
 from ai_code_change_agent.agents.coding.schemas import ImplementationPlan
-from ai_code_change_agent.application.artifacts.hashing import load_verified
+from ai_code_change_agent.application.artifacts.hashing import load_verified, store_model
 from ai_code_change_agent.application.artifacts.models import ArtifactKind
 from ai_code_change_agent.application.dependencies.ports import DependencyBundle, LockedPackage
 from ai_code_change_agent.application.jira.reports import DurableJiraReporter, ReportState
-from ai_code_change_agent.domain.changes.models import AUTOMATIC_ACTOR, ApprovalGate
+from ai_code_change_agent.domain.changes.models import (
+    AUTOMATIC_ACTOR,
+    ApprovalDecision,
+    ApprovalGate,
+)
 from ai_code_change_agent.domain.changes.states import AttemptStatus
 from ai_code_change_agent.domain.dependencies.policy import DependencyPolicyError, DependencyRequest
 from ai_code_change_agent.execution.docker.process import ProcessResult
@@ -22,6 +26,7 @@ from ai_code_change_agent.integrations.jira.authentication import BasicAuthentic
 from ai_code_change_agent.integrations.jira.reporting import JiraOutcomeReporter
 from ai_code_change_agent.orchestration.steps import (
     CodeChangeSteps,
+    DependencyLockDoc,
     JiraReportDoc,
     complete_plan_scope,
 )
@@ -237,8 +242,11 @@ async def test_requested_dependencies_are_prepared_and_mounted_read_only(tmp_pat
         "dependency_conflict",
         "dependency_bundle_corrupted",
         "dependency_preparation_timeout",
+        "dependency_preparation_failed",
         "dependency_limit_exceeded",
         "dependency_image_unavailable",
+        "dependency_metadata_unavailable",
+        "dependency_hash_mismatch",
     ],
 )
 async def test_a_dependency_failure_fails_the_attempt_without_a_pr(
@@ -255,6 +263,52 @@ async def test_a_dependency_failure_fails_the_attempt_without_a_pr(
     assert att.failure_code == code
     assert rig.publisher.requests == []
     assert not any(s.writable for s in rig.sandboxes.started)  # implementation never started
+    attempt_kinds = await kinds(rig)
+    assert ArtifactKind.DEPENDENCY_LOCK not in attempt_kinds
+    assert ArtifactKind.DELIVERY_MANIFEST not in attempt_kinds
+    ((_, text),) = rig.reporter.reports
+    assert code in text and "No pull request was created" in text
+    expected_retryable = (
+        "Retryable: yes" if ("timeout" in code or "unavailable" in code) else "Retryable: no"
+    )
+    assert expected_retryable in text
+
+
+async def test_implement_with_dependency_lock_and_empty_bundle_fails_with_bundle_changed(
+    tmp_path: Path,
+) -> None:
+    rig = await make_rig(
+        tmp_path, approval_mode="manual", dependencies=FakePreparer(tmp_path / "deps")
+    )
+    steps = CodeChangeSteps(rig.deps)
+    await steps.prepare(rig.attempt_id)
+    att = await rig.deps.changes.get_attempt(rig.attempt_id)
+    scope = CodeChangeSteps._scope(att)
+    stored_plan = await store_model(
+        rig.artifacts, scope, ArtifactKind.IMPLEMENTATION_PLAN, workflow.PLAN
+    )
+    await rig.deps.changes.record_plan(rig.attempt_id, stored_plan.ref, stored_plan.sha256)
+    await rig.deps.changes.transition(rig.attempt_id, S.AWAITING_PLAN_APPROVAL)
+    await rig.deps.changes.decide(
+        rig.attempt_id,
+        ApprovalGate.PLAN,
+        stored_plan.sha256,
+        ApprovalDecision.APPROVED,
+        AUTOMATIC_ACTOR,
+    )
+    await store_model(
+        rig.artifacts,
+        scope,
+        ArtifactKind.DEPENDENCY_LOCK,
+        DependencyLockDoc(key="k1", lock_sha256="b" * 64, packages=[]),
+    )
+    res = await steps.implement(rig.attempt_id, None)
+    assert res.status == S.FAILED.value
+    assert res.failure_code == "dependency_bundle_changed"
+    failed = await rig.deps.changes.get_attempt(rig.attempt_id)
+    assert failed.failure_code == "dependency_bundle_changed"
+    assert rig.publisher.requests == []
+    assert not any(s.writable for s in rig.sandboxes.started)
 
 
 async def test_validation_refuses_a_bundle_that_changed_since_implementation(
