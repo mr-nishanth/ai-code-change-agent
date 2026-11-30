@@ -504,13 +504,13 @@ async def test_unexpected_statuses_are_typed_failures(tmp_path: Path) -> None:
     rig.hub.faults.append(Fault("GET", r"/repositories/", status=404))
     await fails(rig, "repository_inaccessible")
     rig.hub.faults.append(Fault("GET", r"/repositories/", status=418))
-    await fails(rig, "provider_unavailable")
+    await fails(rig, "provider_response_unexpected")  # a definite answer: never retried
     rig.hub.faults.append(Fault("GET", r"/repositories/", status=200, body={"id": 1}))
     await fails(rig, "target_identity_invalid")
     rig.hub.faults.append(Fault("GET", r"/git/trees/", status=404))
     await fails(rig, "baseline_incomplete")
     rig.hub.faults.append(Fault("GET", r"/git/commits/", status=418))
-    await fails(rig, "provider_unavailable")
+    await fails(rig, "provider_response_unexpected")
 
 
 async def test_a_non_json_answer_is_a_typed_failure(tmp_path: Path) -> None:

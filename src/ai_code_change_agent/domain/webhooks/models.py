@@ -43,13 +43,14 @@ class WebhookRejected(Exception):  # noqa: N818 - domain term, not an error suff
 class PersistenceError(Exception):
     """Storage failed. Message holds only an error class name (never driver text/DSN).
 
-    `transient` is set by the adapter for a failure a later run can clear (throttling, a 5xx or a
-    connection failure that outlasted the adapter's own bounded retries); everything else is
-    False."""
+    Set by the adapter: `aws_code` names the AWS error code (or botocore exception name) when
+    known; `transient` marks a failure a later run can clear (throttling, a 5xx or a connection
+    failure that outlasted the adapter's own bounded retries), False for everything else."""
 
-    def __init__(self, *args: object, transient: bool = False) -> None:
+    def __init__(self, *args: object, transient: bool = False, aws_code: str | None = None) -> None:
         super().__init__(*args)
         self.transient = transient
+        self.aws_code = aws_code  # the AWS error code or botocore exception name, when known
 
 
 @dataclass(frozen=True)

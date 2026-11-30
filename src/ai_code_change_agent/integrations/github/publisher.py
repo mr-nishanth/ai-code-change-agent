@@ -34,6 +34,7 @@ from ai_code_change_agent.application.workspaces.paths import (
 )
 from ai_code_change_agent.integrations.github.authentication import (
     HEADERS,
+    UNEXPECTED_RESPONSE,
     GitHubAppAuth,
     GitHubAuthError,
     rate_limited,
@@ -251,7 +252,7 @@ class GitHubAppPublisher:
         if response.status_code in (403, 404):
             raise DeliveryError("repository_inaccessible")
         if response.status_code != 200:
-            raise DeliveryError("provider_unavailable")
+            raise DeliveryError(UNEXPECTED_RESPONSE)
         body = _json(response)
         if str(body.get("id")) != t.provider_repository_id:
             raise DeliveryError("target_identity_invalid")
@@ -267,14 +268,14 @@ class GitHubAppPublisher:
         if response.status_code in (404, 422):
             raise DeliveryError("base_commit_missing")
         if response.status_code != 200:
-            raise DeliveryError("provider_unavailable")
+            raise DeliveryError(UNEXPECTED_RESPONSE)
         commit = _json(response)
         base_tree = str((commit.get("tree") or {}).get("sha", ""))
         if commit.get("sha") != request.base_commit_sha or not _SHA1.fullmatch(base_tree):
             raise DeliveryError("baseline_mismatch")
         response = await api.call("GET", f"{repo}/git/trees/{base_tree}", params={"recursive": "1"})
         if response.status_code != 200:
-            raise DeliveryError("provider_unavailable")
+            raise DeliveryError(UNEXPECTED_RESPONSE)
         listing = _json(response)
         if listing.get("truncated") is not False:
             raise DeliveryError("baseline_too_large")
@@ -300,7 +301,7 @@ class GitHubAppPublisher:
                 raise DeliveryError("baseline_mismatch")
             blob = await api.call("GET", f"{repo}/git/blobs/{entries[c.path][1]}")
             if blob.status_code != 200:
-                raise DeliveryError("provider_unavailable")
+                raise DeliveryError(UNEXPECTED_RESPONSE)
             body = _json(blob)
             try:
                 data = base64.b64decode(str(body.get("content", "")), validate=False)
@@ -394,7 +395,7 @@ class GitHubAppPublisher:
         if response.status_code == 404:
             return None
         if response.status_code != 200:
-            raise DeliveryError("provider_unavailable")
+            raise DeliveryError(UNEXPECTED_RESPONSE)
         body = _json(response)
         if body.get("ref") != f"refs/heads/{branch}":
             raise DeliveryError("branch_conflict")
@@ -417,7 +418,7 @@ class GitHubAppPublisher:
                 raise DeliveryError("branch_conflict")
             steps.append(DeliveryStep("ref", "REUSED", commit))
             return
-        raise DeliveryError("provider_unavailable")
+        raise DeliveryError(UNEXPECTED_RESPONSE)
 
     async def _find_pull_request(
         self, api: _Api, repo: str, request: DeliveryRequest, commit: str
@@ -434,7 +435,7 @@ class GitHubAppPublisher:
             },
         )
         if response.status_code != 200:
-            raise DeliveryError("provider_unavailable")
+            raise DeliveryError(UNEXPECTED_RESPONSE)
         found = [p for p in _json(response) if (p.get("head") or {}).get("ref") == request.branch]
         if not found:
             return None
@@ -495,7 +496,7 @@ class GitHubAppPublisher:
         # Only a re-read proves what exists now.
         response = await api.call("GET", f"{repo}/pulls/{number}")
         if response.status_code != 200:
-            raise DeliveryError(UNKNOWN_OUTCOME_CODE if created else "provider_unavailable")
+            raise DeliveryError(UNKNOWN_OUTCOME_CODE if created else UNEXPECTED_RESPONSE)
         pr = _json(response)
         if not self._matches(pr, request, commit) or pr.get("merged") is True:
             raise DeliveryError("pull_request_conflict")

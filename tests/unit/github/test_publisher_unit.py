@@ -25,6 +25,7 @@ from ai_code_change_agent.integrations.github.credentials import (
 from ai_code_change_agent.integrations.github.publisher import (
     GitHubAppPublisher,
 )
+from ai_code_change_agent.orchestration.transient import transient_cause
 from tests.support.fake_github import Fault, make_key
 from tests.support.publishing import publish_rig
 
@@ -170,6 +171,18 @@ async def test_a_forbidden_write_is_a_permission_failure(tmp_path: Path) -> None
     x.hub.faults.append(Fault("POST", r"/git/blobs$", status=403))
     receipt = await x.publish()
     assert receipt.failure_code == "permission_missing"
+
+
+async def test_an_unexpected_status_on_a_read_is_a_definite_failure_not_an_outage(
+    tmp_path: Path,
+) -> None:
+    """A 403 that is not a rate limit is an answer, not a 5xx: its own non-transient code."""
+    x = publish_rig(tmp_path)
+    x.hub.faults.append(Fault("GET", r"/git/ref/heads/", status=403))
+    receipt = await x.publish()
+    assert receipt.outcome.value == "DELIVERY_FAILED"
+    assert receipt.failure_code == "provider_response_unexpected" and receipt.branch is None
+    assert transient_cause(DeliveryError(receipt.failure_code)) is None
 
 
 async def test_a_ref_created_concurrently_with_the_same_commit_is_reused(tmp_path: Path) -> None:

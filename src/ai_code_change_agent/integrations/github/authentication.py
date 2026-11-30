@@ -48,6 +48,12 @@ class GitHubAuthError(Exception):
         super().__init__(code)
 
 
+# A response GitHub did give, with a status the caller does not expect (a non-rate-limit 403, 409,
+# 410, 451, a 3xx...). Never a 5xx, a timeout or a transport failure (those are
+# `provider_unavailable`/`provider_timeout`): a definite refusal, so it is not retried.
+UNEXPECTED_RESPONSE = "provider_response_unexpected"
+
+
 def rate_limited(response: httpx.Response) -> bool:
     if response.status_code == 429:
         return True
