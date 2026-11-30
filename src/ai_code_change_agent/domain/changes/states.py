@@ -1,4 +1,5 @@
-"""Attempt lifecycle for the one Deep Agent workflow (two controlled phases, two human gates).
+"""Attempt lifecycle for the one Deep Agent workflow (two controlled phases, two
+approval gates: automatic by default, an operator decides when WORKFLOW_APPROVAL_MODE=manual).
 
 PENDING -> PREPARING -> PLANNING -> AWAITING_PLAN_APPROVAL -> IMPLEMENTING -> VALIDATING
         -> AWAITING_FINAL_APPROVAL -> DELIVERING -> REPORTING -> COMPLETED

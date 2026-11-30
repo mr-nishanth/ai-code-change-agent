@@ -2,7 +2,7 @@
 """Real Docker: the resolver's only way out is the allow-list egress proxy (ADR-010).
 
 A container on the resolver route has no direct route to the internet, the Docker host
-(host.docker.internal, where Postgres/the API listen), or cloud metadata (169.254.169.254). Through
+(host.docker.internal, where Floci and the API listen), or cloud metadata (169.254.169.254). Through
 the proxy, only CONNECT to the index hosts on 443 succeeds; other hosts, IP literals, plain HTTP and
 names resolving to internal addresses are refused.
 """

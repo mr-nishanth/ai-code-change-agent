@@ -10,7 +10,7 @@ added to `compose.yaml` or `infra/docker-compose.yml`.
 |---|---|---|---|
 | `ai-code-change-agent` | `compose.yaml` | `acca-api` (webhook intake, `127.0.0.1:8000`) | external `acca-floci` |
 | `acca-floci` | `infra/docker-compose.yml` | `acca-floci` (DynamoDB, SQS, S3, Bedrock Runtime on `127.0.0.1:4566`) | `acca-floci` |
-| none (started by Floci) | - | the web console sidecar (`127.0.0.1:4500`), the ECR registry sidecar, RDS/ECS/Lambda containers of the S2115 tests; all labelled `floci=true` | `acca-floci` |
+| none (started by Floci) | - | the web console sidecar (`127.0.0.1:4500`), the ECR registry sidecar, RDS/ECS/Lambda containers of the Floci emulator tests (`tests/integration/floci/test_floci_containers.py`); all labelled `floci=true` | `acca-floci` |
 | none (started by the worker) | - | sandboxes `aica-sbx-*`, validation and command containers `aica-<attempt>-*`, dependency `aica-resolver-*` / `aica-installer-*`, the allow-list proxy `aica-egress-*`; all labelled `aica.managed=true` | `none`, or the `--internal` `aica-dep-resolver` network |
 
 The worker itself is a host process (`uv run ai-code-change worker`), not a container.
@@ -25,8 +25,8 @@ docker compose -f infra/docker-compose.yml logs -f --tail 200 floci
 docker inspect --format '{{json .State.Health}}' acca-floci
 ```
 
-Never pass `--remove-orphans` (or run `down`) on project `ai-code-change-agent` while an `acca-postgres`
-container from an older checkout must keep running: Compose counts it as an orphan of this project.
+Never pass `--remove-orphans` (or run `down`) on project `ai-code-change-agent` while containers that an
+older checkout left in this project must keep running: Compose counts them as orphans of this project.
 `docker compose -f infra/docker-compose.yml down -v` deletes all local DynamoDB, SQS and S3 data.
 
 ## Sandboxes and other worker containers: safe filters
@@ -100,8 +100,6 @@ uv run ai-code-change reports show attempt-<attempt-id>      # one report (never
   and after the worker returned, `asyncio.run` waits up to 300 s for executor threads still blocked
   in a Docker or AWS call. The grace, the second-signal cancel and the hard deadline now bound all
   three.
-- DEAD jobs written before the dead-job hooks existed are not listed by them; see the migration note
-  in [DYNAMODB-DATA-MODEL.md 8.5](aws/DYNAMODB-DATA-MODEL.md).
 
 ## lazydocker (terminal UI)
 

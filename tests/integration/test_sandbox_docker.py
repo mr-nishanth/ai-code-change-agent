@@ -57,7 +57,7 @@ def docker_ready() -> None:
     if _docker("version", "--format", "{{.Server.Version}}").returncode != 0:
         pytest.skip("docker daemon not reachable")
     if _docker("image", "inspect", IMAGE).returncode != 0:
-        pytest.skip(f"execution image '{IMAGE}' is not built (see docs/SETUP-LOCAL.md)")
+        pytest.skip(f"execution image '{IMAGE}' is not built (see docs/GETTING-STARTED.md)")
 
 
 def leftovers() -> list[str]:

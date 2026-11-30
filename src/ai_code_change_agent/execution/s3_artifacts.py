@@ -1,4 +1,5 @@
-"""S3 artifact store (DYNAMODB-DATA-MODEL.md section 12). Not wired into composition yet.
+"""S3 artifact store (DYNAMODB-DATA-MODEL.md section 12), built by
+`composition.build_artifact_service`.
 
 Layout (one bucket, shared with the checkpoint offload under its own prefix):
 `artifacts/<request-uuid>/<attempt-uuid>/<artifact-id>.blob` and `.meta.json`.

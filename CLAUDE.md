@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-Follow [AGENTS.md](AGENTS.md). Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/ARCHITECTURE-DECISIONS.md](docs/ARCHITECTURE-DECISIONS.md) and [docs/SECURITY.md](docs/SECURITY.md) before changing behaviour.
+Follow [AGENTS.md](AGENTS.md). The authoritative architecture is [docs/architecture/HLD.md](docs/architecture/HLD.md) and [docs/architecture/LLD.md](docs/architecture/LLD.md). Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/ARCHITECTURE-DECISIONS.md](docs/ARCHITECTURE-DECISIONS.md) and [docs/SECURITY.md](docs/SECURITY.md) before changing behaviour.
 
 ```bash
 uv sync

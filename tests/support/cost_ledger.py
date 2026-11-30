@@ -1,8 +1,7 @@
 """A fixed LLM usage ledger and the cost reports built from it (Task 8 golden test).
 
-The same fixture fed the PostgreSQL usage store once, to produce
-`tests/integration/floci/golden/usage_reports.txt`; the DynamoDB store must reproduce that text
-exactly. `render` asks the cost query the same questions `CostReporter` asks (the attempt, then the
+The DynamoDB store must reproduce `tests/integration/floci/golden/usage_reports.txt` from this
+fixture exactly. `render` asks the cost query the same questions `CostReporter` asks (the attempt, then the
 whole Story; the session, then every Story it touched), plus a few edge filters, and prints the
 rows in full so ordering, joins and decimal text are compared, not just the rounded totals.
 

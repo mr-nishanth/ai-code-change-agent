@@ -1,0 +1,193 @@
+# AI Code Change Agent: High-Level Design
+
+Last verified against commit `cfb5d1d` (main). Code is the source of truth; where this document and the code disagree, the code wins. Statements that cannot be proven from the repository are marked **UNVERIFIED**.
+
+Related: [../ARCHITECTURE.md](../ARCHITECTURE.md) (short architecture summary), [../SECURITY.md](../SECURITY.md), [../ARCHITECTURE-DECISIONS.md](../ARCHITECTURE-DECISIONS.md), and the implementation-level companion [LLD.md](LLD.md).
+
+## 1. Purpose
+
+The system turns a Jira Story into a draft GitHub pull request for one registered Python repository (or several, for a multi-repository Story). One coding agent plans and implements the change inside an offline Docker sandbox; an independent, non-AI validation engine checks the result; approval gates bind each step to the exact plan and change hashes; and the outcome is reported back to Jira as one comment.
+
+## 2. Scope
+
+In scope (implemented on `main`):
+
+- Jira Cloud webhook intake for newly created Stories in configured projects.
+- Deterministic repository resolution against an operator-maintained registry (no automatic registration).
+- One LangGraph workflow per attempt, with one Deep Agent used in two phases (planning, implementation) and a bounded repair loop.
+- Independent validation in fresh, network-less containers.
+- Delivery as a draft pull request through a GitHub App (create-only branch, never merge).
+- Durable Jira outcome comments (optional, off by default).
+- Multi-repository Stories (up to `MULTI_REPO_MAX_REPOSITORIES`, default 5) as a parent with one child attempt per repository.
+- Python repositories only: one execution image and a `python`-only command policy.
+
+Out of scope: non-Python toolchains, automatic merging, Jira transitions or field edits, any HTTP admin API (operations are a CLI), and production infrastructure as code (none exists in the repository).
+
+## 3. System overview
+
+| Aspect | Description |
+|---|---|
+| Trigger | Jira webhook `POST /webhooks/jira`, event `jira:issue_created` (configurable), signed with HMAC-SHA256 |
+| Inputs | The Story (re-read from Jira REST by the worker; the webhook payload is not trusted), the repository registry and published repository profile, the repository's default-branch commit read through the GitHub API |
+| Processing | Intake job, then the LangGraph workflow: prepare, plan, plan gate, implement, validate (with repair), final gate, deliver, report, cleanup |
+| Outputs | A draft pull request on a new `aica/...` branch; write-once artifacts in S3 (plan, changeset, reports, manifest); one Jira comment per outcome; an LLM cost ledger in DynamoDB |
+| External dependencies | Jira Cloud (webhook + REST), GitHub (App API, codeload tarball), the model provider (Anthropic API locally or AWS Bedrock), optional LangSmith tracing, the Python package index (dependency resolution only), allow-listed documentation hosts (reference fetch/search) |
+| Managed services | AWS DynamoDB (two tables), SQS (job queue + DLQ), S3 (artifacts and checkpoint offload) |
+
+## 4. System context
+
+![System context](diagrams/system-context.png)
+
+Source: [diagrams/system-context.html](diagrams/system-context.html)
+
+Actors and systems around the agent:
+
+- **Jira Cloud** sends the webhook, is read through REST (read-only) and optionally receives one comment per outcome.
+- **GitHub** is reached only through a GitHub App installation: read-only tokens for the baseline, write tokens only at delivery.
+- **Model provider**: Anthropic (`ChatAnthropic`) for local development and tests, AWS Bedrock (`ChatBedrockConverse`) required in staging and production.
+- **Operator** uses the `ai-code-change` CLI to register repositories, approve or reject in manual mode, inspect reports, jobs and costs.
+- **AWS** DynamoDB, SQS and S3 hold all state. Locally these are emulated by Floci.
+
+## 5. Container and runtime architecture
+
+![High-level architecture](diagrams/high-level-architecture.png)
+
+Source: [diagrams/high-level-architecture.html](diagrams/high-level-architecture.html)
+
+| Runtime unit | What it is | Holds credentials for | Notes |
+|---|---|---|---|
+| API process | FastAPI app (`uvicorn ai_code_change_agent.main:app`), container `docker/api/Dockerfile`, non-root | Jira webhook secret, AWS (DynamoDB only) | Verifies, deduplicates and records webhooks in one DynamoDB transaction. Never calls SQS, Jira REST, GitHub or a model. Health: `/health/live`, `/health/ready` |
+| Worker process | `ai-code-change worker`, a trusted host process (not containerised) that controls the local Docker daemon | Jira REST, GitHub App private key, model provider, AWS, optional LangSmith | Relays the outbox, claims jobs, runs the workflow, the agent, validation, delivery, Jira reporting and maintenance |
+| Sandbox containers | Per-phase agent sandbox and per-command validation containers from `WORKSPACE_IMAGE` | none | `--network none`, read-only root, all capabilities dropped |
+| Dependency containers | Resolver (internal network only) and installer (`--network none`), plus an allow-list egress proxy | none | Only for repositories with declared Python dependencies |
+| Managed services | DynamoDB app + checkpoint tables, SQS queue + DLQ, S3 bucket | n/a | Locally: Floci emulator |
+| External services | Jira Cloud, GitHub, Anthropic or Bedrock, LangSmith, package index, documentation hosts | n/a | |
+
+Development-only tools that are not part of the API or worker runtime: `studio/` (LangGraph Agent Server graphs for `langgraph dev`), `deep-agent-ui/` (React viewer), `scripts/verify_research_agent.py` (manual live check that makes real model calls).
+
+## 6. End-to-end workflow
+
+![End-to-end workflow](diagrams/end-to-end-workflow.png)
+
+Source: [diagrams/end-to-end-workflow.html](diagrams/end-to-end-workflow.html)
+
+1. **Webhook.** Jira posts the event. The API checks content type, HMAC signature, body size, delivery id and strict payload shape, then applies scope policy (event, project key, issue type). Out-of-scope deliveries are recorded as ignored.
+2. **Record.** In one DynamoDB transaction the API writes the delivery record, a permanent per-issue guard, the request (`RECEIVED`), a job dedupe guard and an intake job in the outbox. It answers 200 at once. Duplicate deliveries and duplicate Stories are detected by the conditional writes.
+3. **Relay.** The worker queries the outbox and sends `{"job_id": ...}` to SQS. DynamoDB holds the job's state; SQS only delivers the id.
+4. **Claim.** A worker receives the message and claims the job with a conditional update (lease, attempt count). A heartbeat extends the lease.
+5. **Intake.** The worker re-reads the Story from Jira, parses repository declarations and resolves the repository deterministically against the registry. One repository starts one attempt; several start a multi-repository parent with child jobs.
+6. **Prepare.** Checks that the profile's toolchain has an execution image and needs no network; pins the default-branch commit.
+7. **Plan.** The Deep Agent runs in a read-only sandbox and returns a structured implementation plan. The plan is stored as an artifact and its hash recorded.
+8. **Plan gate.** Automatic mode (default) decides by deterministic policy; manual mode pauses the workflow until an operator approves the exact plan hash.
+9. **Implement.** The same Deep Agent, in a new thread, edits a writable copy of the workspace in an offline sandbox. The platform, not the agent, extracts the changeset.
+10. **Validate.** The validation engine rebuilds a fresh workspace from the pinned baseline, applies the changeset, proves the result, runs the profile's commands in network-less containers and checks protected paths and secrets. A failure can go back to implementation up to `MAX_REPAIR_ATTEMPTS` times (default 1).
+11. **Final gate.** Automatic or manual decision bound to the delivery manifest hash.
+12. **Deliver.** Only when both `CODE_CHANGE_DELIVERY_ENABLED` and `GITHUB_PR_CREATE_ENABLED` are true: the worker re-checks the registry, mints a write token for that one repository, creates blobs, tree, commit, a new branch and a draft pull request through the GitHub REST API.
+13. **Report.** One Jira comment per attempt outcome, through a durable, deduplicated report (only when `JIRA_REPORTING_ENABLED=true`).
+14. **Cleanup.** Sandboxes and workspaces are removed; a failed or rejected attempt is reported once.
+
+### 6.1 Approval gates
+
+| Mode | Setting | Behaviour |
+|---|---|---|
+| Automatic (default) | `WORKFLOW_APPROVAL_MODE=automatic` | A deterministic policy decides each gate and records an approval with actor `policy:automatic` and an `automatic_decision` artifact. PLAN is refused when, for example, the plan exceeds the changed-file limit, touches a protected path, has an invalid path, violates dependency policy or the profile defines no test command. FINAL is refused when independent validation did not pass, the manifest does not match the plan, or tests were not executed and passed |
+| Manual | `WORKFLOW_APPROVAL_MODE=manual` | The workflow interrupts at the gate. An operator runs `ai-code-change changes approve` (or `reject`) with `<attempt> --gate PLAN` (or `FINAL`) `--sha256 <hash>`; this records a hash-bound approval and enqueues a resume job |
+
+In both modes the approval is bound to the exact artifact hash; any change to the artifact invalidates it. A rejection ends the attempt as `REJECTED`.
+
+### 6.2 Refusal, retry and failure paths
+
+| Situation | Result |
+|---|---|
+| Webhook invalid (signature, size, schema) or webhook not configured | HTTP 401, 400, 413, 415, or 503 `webhook_not_configured`; nothing stored. A storage failure returns 500 `internal_error` |
+| Out-of-scope event, project or issue type | Recorded as ignored (200) |
+| Repository missing, unknown, ambiguous, disabled, not authorised for the project, or profile missing/invalid; invalid repository declarations; blocked multi-repository start | Intake refuses: the request becomes `BLOCKED`, the job ends `DEAD`, and one Jira comment explains why (when `JIRA_REPORTING_ENABLED=true`) |
+| Story not found, project changed, multi-repository disabled, or a non-retryable Jira read error | Intake refuses silently: the request becomes `BLOCKED` and the job ends `DEAD`; no Jira comment |
+| Transient Jira, AWS or GitHub error in a job | Job retried with exponential backoff (30 s doubling, capped at 900 s), up to `JOB_MAX_ATTEMPTS` (default 3) |
+| Worker crash | Lease expires; another claim resumes from the LangGraph checkpoint; a stale workspace is destroyed first |
+| Job attempts exhausted | Job `DEAD`; the kind's dead hook ends the attempt `FAILED` (`job_attempts_exhausted`) or blocks the request, and reports once |
+| Dependencies need network | Attempt `BLOCKED` |
+| Story unclear | Attempt `FAILED` (`story_needs_clarification`) |
+| Validation fails after the repair budget | Attempt `FAILED` (`validation_failed`) |
+| Agent cost, call or time budget exceeded | Phase fails with `agent_cost_budget_exceeded`, `agent_model_call_limit` or `agent_run_timeout` |
+| GitHub outcome unknown | Publisher re-reads remote state and reconciles; create-only refs prevent duplicates |
+| Jira comment fails | Retried in rounds; reporting never changes the execution outcome |
+
+## 7. Infrastructure
+
+![Infrastructure](diagrams/infrastructure.png)
+
+Source: [diagrams/infrastructure.html](diagrams/infrastructure.html)
+
+### 7.1 Local (development and test)
+
+- **Floci** (`infra/docker-compose.yml`, image `floci/floci:2.5.0` pinned by digest) emulates DynamoDB, SQS and S3 on `127.0.0.1:4566`. It is local emulation only and is never a production component.
+- `infra/floci/init/bootstrap.sh` creates the two tables (from `infra/floci/schema/*.json`), the queue and its DLQ, and the bucket. It also creates ECR, Secrets Manager, CloudWatch Logs and a scratch bucket that the application does not use.
+- `compose.yaml` runs only the API container, on the `acca-floci` network, read-only, all capabilities dropped. The worker runs on the host (`uv run ai-code-change worker`).
+- Settings require `ACCA_AWS_ENDPOINT_URL` (a loopback or single-label Docker host) in `development`/`test` and use dummy credentials.
+- `infra/terraform/local` is a validate-only mirror of the Floci bootstrap, pinned to the loopback endpoint; it is never applied to real AWS.
+
+### 7.2 Staging and production
+
+What the code enforces for `APP_ENV=staging|production`:
+
+- `LLM_PROVIDER=bedrock` is required (Anthropic API is refused).
+- `JIRA_WEBHOOK_SECRET` and `JIRA_PROJECT_KEYS` are required.
+- `ACCA_AWS_ENDPOINT_URL` must not be set; AWS clients use the default credential chain of the process.
+
+What is **UNVERIFIED**: the production topology. There is no production infrastructure as code in the repository (no production Terraform, CloudFormation, CDK or Helm). Where the API and worker run, IAM roles, network layout, table/queue/bucket creation, point-in-time recovery, deletion protection, S3 lifecycle for artifacts, log shipping, metrics and alarms are not defined in the repository. [../ARCHITECTURE.md](../ARCHITECTURE.md#future-worker-deployment-proposed-not-implemented) lists options for hosting the worker; none is implemented.
+
+## 8. Security architecture
+
+![Docker execution security](diagrams/docker-execution-security.png)
+
+Source: [diagrams/docker-execution-security.html](diagrams/docker-execution-security.html)
+
+| Control | Design |
+|---|---|
+| Webhook authentication | HMAC-SHA256 over the exact raw body (`X-Hub-Signature: sha256=...`), constant-time compare, secret of at least 16 characters, body size cap, strict payload schema. The payload is never stored (only its SHA-256) and the Story is re-read from Jira |
+| Process separation | The API holds only the webhook secret and DynamoDB access. All other credentials live in the worker |
+| GitHub App | Installation tokens are minted per repository with least permissions (read: metadata + contents; write: + pull requests), verified from the response, kept in memory. The private key is read from a file path |
+| Secrets | `SecretStr` settings, a redacting log processor, error messages expose codes or class names only |
+| Sandbox isolation | `--network none`, read-only root filesystem, `--cap-drop ALL`, `no-new-privileges`, non-root user, CPU/memory/PID/disk/time limits, no Docker socket, no host paths, no credentials; the planning phase mounts the workspace read-only |
+| Dependency egress | Resolver container only on an internal Docker network whose single exit is an allow-list proxy permitting `CONNECT host:443` to the package index; installation runs offline with `--require-hashes`; the bundle is mounted read-only |
+| Agent web access | Only harness-side tools (`fetch_reference`, `search_docs`) on exact allow-listed hosts, HTTPS, public IPs, redirects re-checked |
+| Model access | Worker only; Bedrock required in staging/production |
+| Artifact integrity | Write-once S3 objects (`IfNoneMatch="*"`), re-hashed on every read and compared with the hash recorded in DynamoDB; secret-bearing artifacts refused or redacted |
+| Approval gates | Hash-bound approvals; automatic policy or manual operator decision. Manual CLI approvals are not authenticated (see Known limitations) |
+| Delivery | Draft pull requests only, create-only refs, no default-branch write, no merge; protected paths (CI files, Dockerfiles, keys, dot-files) are refused at five checkpoints |
+| Failure containment | Conditional writes and transactions, leases with fencing by owner, bounded retries, dead hooks that settle every request, per-phase cost and call caps |
+
+## 9. Operational considerations
+
+- **Processes:** run the API (`uvicorn`) and one or more workers. `MAX_CONCURRENT_JOBS` (default 2) bounds jobs per worker. The worker needs a local Docker daemon and the execution image built in advance (`--pull never`).
+- **Startup checks:** the worker fails fast without Jira REST, GitHub App, workspace configuration, or ACTIVE DynamoDB tables. The API readiness probe checks only the application table.
+- **Shutdown:** the first SIGINT/SIGTERM stops claiming and gives a running job 30 s before releasing its lease (attempt refunded); a second signal cancels; a third or a 90 s deadline exits.
+- **Background work in the worker:** outbox relay every 30 s, lost-message sweep every 300 s, maintenance (dead hooks and Jira report retries) on the sweep cadence.
+- **Observability:** structured JSON logs to stdout with request ids; optional LangSmith tracing (worker only); per-attempt and per-session LLM cost reports. No metrics or alarms are defined in code.
+- **Retention:** webhook delivery records 30 days, terminal jobs and settled reports 90 days, checkpoints 30 days (DynamoDB TTL). Artifacts under `artifacts/` have no lifecycle rule in the repository.
+
+## 10. Known limitations
+
+- Manual approvals through the CLI are not authenticated: the actor is the OS user and the approval is stored with `actor_verified=False`. Anyone with DynamoDB and SQS access can approve.
+- Cost is capped per agent phase (`LLM_MAX_COST_PER_PHASE_USD`, default 2.0 USD) and per number of model calls; there is no per-attempt, per-Story or global spend cap.
+- When delivery is disabled, an approved attempt stays in `AWAITING_FINAL_APPROVAL`; how it is delivered later is UNVERIFIED.
+- No automatic DLQ redrive; `jobs dlq` only peeks. Non-terminal jobs are recovered by the sweep.
+- Orphaned sandboxes after a hard crash are removed only when the same attempt runs again; the stale-workspace sweep exists but has no caller.
+- Python repositories only.
+- Production topology and IaC are absent (UNVERIFIED).
+
+The full list with code references is in [LLD.md section 15](LLD.md#15-known-code-findings).
+
+## 11. Deferred decisions (not implemented)
+
+| Item | Current behaviour | Status |
+|---|---|---|
+| O2: crash-resume of model calls | A phase interrupted by a crash re-runs with a fresh agent thread; its model calls are made again and billed again. In-flight model calls are not resumed | Deferred |
+| Jira Story snapshot semantics | The Story is re-read from Jira at intake, at planning and at implementation; it is not snapshotted. An edit after plan approval reaches the implementation phase while the approved plan hash stays the same | Deferred |
+| Reconciliation of old `RECEIVED` requests | DEAD job items written without work-index (GSI3) keys are never listed, so their requests can stay `RECEIVED`. There is no automatic backfill in code; an operator would have to set `GSI3PK = DEADHOOK` on such items so the next maintenance round runs their (idempotent) hooks | Deferred |
+| Dependency readiness follow-ups | Work exists on the unmerged branch `fix/dependency-readiness-remaining-gaps`; it is not in `main` and is not described in these documents | Pending, not merged |
+
+## 12. Last verified
+
+Commit `cfb5d1d` ("Merge pull request #7 from mr-nishanth/fix/worker-recovery-and-jira-reporting").

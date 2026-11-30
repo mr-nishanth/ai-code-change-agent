@@ -1,35 +1,28 @@
 # ADR-015: DynamoDB, SQS and S3 as the application's persistence
 
-Status: accepted (2026-11-27, owner-approved in S2116). **Supersedes** decisions C1 and C8 of
+Status: accepted (2026-11-27, owner-approved). Defines decisions C1 and C8 of
 [ARCHITECTURE-DECISIONS.md](../ARCHITECTURE-DECISIONS.md). **Extends**
-[ADR-014](ADR-014-floci-local-aws-emulator.md): Floci is no longer test-only, it is the local AWS endpoint
-of the API and the worker in development and test.
+[ADR-014](ADR-014-floci-local-aws-emulator.md): Floci is the local AWS endpoint of the API and the worker in
+development and test. Current architecture: [architecture/HLD.md](../architecture/HLD.md),
+[architecture/LLD.md](../architecture/LLD.md).
 
 Design: [DYNAMODB-DATA-MODEL.md](../aws/DYNAMODB-DATA-MODEL.md) ·
-[DYNAMODB-ACCESS-PATTERNS.md](../aws/DYNAMODB-ACCESS-PATTERNS.md) ·
-[S2116-IMPLEMENTATION-AUDIT.md](../aws/S2116-IMPLEMENTATION-AUDIT.md) ·
 [AWS-DEPLOYMENT-READINESS.md](../aws/AWS-DEPLOYMENT-READINESS.md).
 
 ## Context
 
-The application kept all state in one PostgreSQL instance: domain tables, a job queue claimed with
-row locks (C1) and LangGraph checkpoints in their own schema (C8). The owner chose AWS-native
-persistence for the AWS deployment, built and tested locally against the Floci 2.5.0 emulator, without
-disturbing the live runtime that keeps serving Jira from the main checkout.
+The application needs durable domain state, a durable job queue (C1) and LangGraph checkpoints (C8). The
+owner chose AWS-native persistence for the AWS deployment, built and tested locally against the Floci
+2.5.0 emulator.
 
 ## Decision
 
-- **Fresh start, no migration.** DynamoDB starts empty. No data is copied from PostgreSQL, there is no
-  dump, no dual-write period, no backend flag or switch-over setting and no PostgreSQL fallback. The
-  composition switched in one cut; PostgreSQL then left the code, the dependencies, `compose.yaml` and
-  the tests. The historical schema migrations were deleted (git history keeps them). An existing
-  `acca-postgres` container and its volume are left alone: nothing in this branch uses or removes them.
+- **Fresh start.** DynamoDB starts empty; there is no backend flag and no second database.
 - **DynamoDB is the only application database.** Two on-demand tables, `STANDARD` class:
   - the application table (`ACCA_DYNAMODB_TABLE_NAME`): every entity the application owns (requests,
     attempts, approvals, multi-repository parents and children, the registry and its audit events, the
     usage ledger, Jira delivery records, jobs, uniqueness guards and the outbox) in item collections with
-    key prefixes; invariants that used to be constraints and triggers are condition expressions and
-    `TransactWriteItems`; three sparse GSIs with minimal projections;
+    key prefixes; invariants are condition expressions and `TransactWriteItems`; three sparse GSIs with minimal projections;
   - the checkpoint table (`ACCA_DYNAMODB_CHECKPOINT_TABLE_NAME`), whose schema belongs to the checkpoint
     library.
 
@@ -88,9 +81,6 @@ disturbing the live runtime that keeps serving Jira from the main checkout.
   lifecycle configuration), and Bedrock. See [SECURITY.md](../SECURITY.md#aws-access-iam).
 - **Orphans.** An interrupted artifact write can leave an S3 blob without its metadata object; it is
   invisible to readers and nothing deletes it (the store holds no delete permission).
-- **The live checkout keeps PostgreSQL** until this branch is merged and deployed. From this branch, never
-  run `docker compose ... --remove-orphans` on project `ai-code-change-agent`: it would remove the
-  `acca-postgres` container that the live runtime still uses.
 
 ## Bedrock through Floci: canary (2026-11-27, owner-approved)
 
@@ -104,8 +94,8 @@ model ids (`us.anthropic.claude-haiku-5-5-v1:0` was only a mapping key).
 
 ## Rejected alternatives
 
-- **Migrating PostgreSQL data, dual-write or a backend flag:** owner ruled out; DynamoDB starts empty.
-- **One DynamoDB table per PostgreSQL table:** the change aggregate is read and written together under one
+- **Dual-write or a backend flag:** owner ruled out; DynamoDB starts empty.
+- **One DynamoDB table per entity:** the change aggregate is read and written together under one
   optimistic lock; one item collection does that cheapest.
 - **RDS:** keeps the operational model the owner chose to leave.
 - **SQS FIFO:** its 5-minute deduplication window cannot replace permanent dedupe; nothing needs ordering.
@@ -116,4 +106,4 @@ model ids (`us.anthropic.claude-haiku-5-5-v1:0` was only a mapping key).
 - **LiteLLM between Floci and Anthropic:** an extra container holding the key; the direct proxy proved
   sufficient.
 - **`aioboto3`, a custom DynamoDB fake, Floci init hooks, Testcontainers:** not needed; tests run against the
-  pinned Floci instance and `Stubber` (S2116 audit 9.1 and 9.2).
+  pinned Floci instance and `Stubber`.
