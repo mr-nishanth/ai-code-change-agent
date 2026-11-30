@@ -43,6 +43,7 @@ from ai_code_change_agent.application.jira.comment_lines import (
 )
 from ai_code_change_agent.application.jira.ports import JiraIssueReader
 from ai_code_change_agent.application.jira.story import story_of
+from ai_code_change_agent.application.jobs.queue import JobRetryableError
 from ai_code_change_agent.application.repositories.ports import RegistryUnitOfWork
 from ai_code_change_agent.application.repositories.profile_reader import ProfileReader
 from ai_code_change_agent.application.workspaces.errors import WorkspaceLimitError
@@ -229,7 +230,7 @@ VALIDATION_INFRA_CODES = INFRA_CODES | {
     "workspace_runtime_failed",
     "sandbox_start_failed",
 }
-_RETRYABLE = (
+_TRANSIENT = (  # failure codes of a temporary cause (the comment names an operator's check)
     "timeout",
     "unavailable",
     "rate_limited",
@@ -238,7 +239,12 @@ _RETRYABLE = (
     "connection",
     "outcome",
 )
+_NEW_STORY = (
+    "This attempt has ended and this Story starts no other (editing or moving it does not); "
+    "once the cause is resolved, file a new Story"
+)
 DELIVERY_UNKNOWN = "delivery_outcome_unknown"  # a dead job left the attempt in DELIVERING
+FAILURE_REPORT_UNSAVED = "failure_report_unsaved"
 _STAGES = (
     ("dependency", "dependency preparation"),
     ("agent", "agent"),
@@ -248,6 +254,27 @@ _STAGES = (
     ("repository", "repository authorisation"),
     ("story", "planning"),
 )
+
+
+class DeliveryOutcomeUnknownError(JobRetryableError):
+    """The publisher could not tell whether its writes reached the Git host (a write timeout, a
+    transport error or a 5xx on a POST, or an unreadable re-read). The attempt stays DELIVERING and
+    the job is retried: the graph re-enters `deliver` from its last checkpoint and the publisher
+    re-reads the branch and pull request before any write, so the retry reconciles. When the job's
+    attempts run out its dead-job hook ends the attempt FAILED with `delivery_outcome_unknown`
+    (`AttemptRecovery.end_attempt`), which is reported once."""
+
+    def __init__(self) -> None:
+        super().__init__(DELIVERY_UNKNOWN)
+
+
+class FailureReportError(JobRetryableError):
+    """The failure report of a terminal attempt could not be built or stored. Nothing else would
+    ever deliver it, so the job (or the dead-job hook, which is then listed again) runs once more;
+    the report is keyed by the attempt, so a re-run never posts twice."""
+
+    def __init__(self) -> None:
+        super().__init__(FAILURE_REPORT_UNSAVED)
 
 
 class DeliveryResultDoc(BaseModel):
@@ -884,6 +911,8 @@ class CodeChangeSteps:
             return StepResult(a.status.value)
         try:
             return await self._publish(a)
+        except DeliveryOutcomeUnknownError:
+            raise  # the job is retried; the attempt stays DELIVERING
         except Exception as exc:
             return await self._fail(attempt_id, _code(exc))
 
@@ -966,7 +995,9 @@ class CodeChangeSteps:
             a = await self._d.changes.transition(a.id, S.REPORTING)
             return StepResult(a.status.value)
         if receipt.outcome is DeliveryOutcome.DELIVERY_OUTCOME_UNKNOWN:
-            return StepResult(S.DELIVERING.value, failure_code=receipt.failure_code)  # reconcile
+            _log.warning("delivery_outcome_unknown", attempt_id=str(a.id),
+                         code=receipt.failure_code)  # fmt: skip
+            raise DeliveryOutcomeUnknownError
         return await self._fail(a.id, receipt.failure_code or "delivery_failed")
 
     async def report(self, attempt_id: uuid.UUID) -> StepResult:
@@ -1008,14 +1039,22 @@ class CodeChangeSteps:
 
     async def cleanup(self, attempt_id: uuid.UUID) -> None:
         """Workspaces are destroyed by the step that created them. An attempt that ended without
-        a pull request is reported to Jira once."""
+        a pull request is reported to Jira once.
+
+        Building or storing that report must not fail silently: nothing else would ever deliver it
+        (the durable reporter's retries only cover a report it has stored). Any error here raises
+        `FailureReportError` (retryable), so the job, or the dead-job hook, runs this again; a
+        re-run is idempotent (report id `attempt-<id>`, first stored text wins, JIRA_REPORT
+        artifact). The attempt's outcome never changes."""
         a = await self._attempt(attempt_id)
         if a.status in TERMINAL and a.status is not S.COMPLETED:
             try:
-                request = await self._d.changes.get_request(a.request_id)
-                await self._report_once(a, request.jira_issue_key, await self._failure_text(a))
-            except Exception as exc:  # reporting never changes the outcome
+                if await self._report_pending(a):
+                    request = await self._d.changes.get_request(a.request_id)
+                    await self._report_once(a, request.jira_issue_key, await self._failure_text(a))
+            except Exception as exc:
                 _log.warning("jira_report_failed", attempt_id=str(a.id), code=_code(exc))
+                raise FailureReportError from exc
         _log.info("workflow_finished", attempt_id=str(attempt_id))
 
     async def _repository_name(self, a: CodeChangeAttempt) -> str:
@@ -1060,14 +1099,18 @@ class CodeChangeSteps:
             )
             reason = f"{doc.gate} policy rejected: " + "; ".join(doc.reasons)[:600]
             stage = f"automatic {doc.gate.lower()} policy gate"
-        # an operator's own words never make the attempt look retryable
-        retryable = not operator and any(word in reason for word in _RETRYABLE)
+        # A failure reported here is final: temporary causes were retried by the job before the
+        # attempt ended, and nothing starts another attempt for this Story (its webhook guard is
+        # permanent, so editing or moving it creates nothing). Only a new Story starts again.
+        # An operator's own words never make the cause look temporary.
+        transient = not operator and any(word in reason for word in _TRANSIENT)
         advice = (
-            "yes, after the temporary cause is resolved"
-            if retryable
-            else "no, an operator rejected this attempt"
+            "no, an operator rejected this attempt"
             if operator
-            else "no, the cause must be fixed first"
+            else "not automatically; an operator must investigate the temporary cause. "
+            + _NEW_STORY
+            if transient
+            else "no, fix the cause first. " + _NEW_STORY
         )
         request = await self._d.changes.get_request(a.request_id)
         return (
@@ -1079,7 +1122,7 @@ class CodeChangeSteps:
             f"Retryable: {advice}.\n"
             + (
                 "A branch or draft pull request may exist for this attempt (its delivery outcome "
-                "is unknown); check the repository before retrying."
+                "is unknown); check the repository before filing a new Story."
                 if a.failure_code == DELIVERY_UNKNOWN
                 else "No pull request was created by this attempt."
             )
@@ -1123,6 +1166,14 @@ class CodeChangeSteps:
         )
         return validation_detail(report)
 
+    async def _report_pending(self, a: CodeChangeAttempt) -> bool:
+        """False for a multi-repository child (its parent reports) and for an attempt whose report
+        is already settled (a JIRA_REPORT artifact)."""
+        if self._d.multirepo is not None and await self._d.multirepo.is_child(a.id):
+            return False
+        artifacts = await self._d.artifacts.list(self._scope(a))
+        return not any(m.kind is ArtifactKind.JIRA_REPORT for m in artifacts)
+
     async def _report_once(self, a: CodeChangeAttempt, issue_key: str, text: str) -> None:
         """One Jira comment per attempt outcome, keyed `attempt-<id>`: the durable reporter stores
         the report before it posts, retries a transient failure (in the call, then from the
@@ -1131,11 +1182,9 @@ class CodeChangeSteps:
         with 400/401/403/404 or similar, or the retries ran out). A pending retry (FAILED) stores
         nothing. Reporting never changes or re-runs the attempt. A multi-repository child reports
         nothing here: its parent posts one aggregated comment."""
-        if self._d.multirepo is not None and await self._d.multirepo.is_child(a.id):
+        if not await self._report_pending(a):
             return
         scope = self._scope(a)
-        if any(m.kind is ArtifactKind.JIRA_REPORT for m in await self._d.artifacts.list(scope)):
-            return
         outcome = await self._d.reporter.report(issue_key, text, report_id=f"attempt-{a.id}")
         _log.info("jira_report", attempt_id=str(a.id), outcome=str(outcome))
         if str(outcome) == "PERMANENT_FAILURE":
