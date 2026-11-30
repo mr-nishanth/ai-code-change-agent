@@ -5,7 +5,11 @@ from collections.abc import Sequence
 from ai_code_change_agent.agents.coding.schemas import ImplementationPlan
 from ai_code_change_agent.application.workspaces.errors import UnsafePathError
 from ai_code_change_agent.application.workspaces.models import ChangeOp, FileChange
-from ai_code_change_agent.application.workspaces.paths import is_protected, validate_relative_path
+from ai_code_change_agent.application.workspaces.paths import (
+    is_protected,
+    is_test_harness_control,
+    validate_relative_path,
+)
 from ai_code_change_agent.domain.repositories.profile import RepositoryProfile
 from ai_code_change_agent.validation.schemas import CheckKind, CheckRecord, CheckStatus
 
@@ -45,6 +49,17 @@ def protected_paths(changes: Sequence[FileChange]) -> CheckRecord:
         kind=CheckKind.PROTECTED_PATHS,
         status=F if bad else P,
         detail=f"protected paths changed: {_list(bad)}" if bad else None,
+    )
+
+
+def test_harness_controls(changes: Sequence[FileChange], plan: ImplementationPlan) -> CheckRecord:
+    """A harness control file is allowed only when the approved plan names that exact path."""
+    listed = {change.path for change in plan.changes} | set(plan.tests)
+    bad = [c.path for c in changes if is_test_harness_control(c.path) and c.path not in listed]
+    return CheckRecord(
+        kind=CheckKind.TEST_HARNESS,
+        status=F if bad else P,
+        detail=f"test_harness_control_unapproved: {_list(bad)}" if bad else None,
     )
 
 

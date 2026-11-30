@@ -79,6 +79,7 @@ class ValidationEngine:
             rules.changeset_present(changes),
             rules.path_safety(changes),
             rules.protected_paths(changes),
+            rules.test_harness_controls(changes, data.plan),
             rules.plan_scope(changes, data.plan),
             rules.change_limits(changes, data.profile),
             secrets(changes),

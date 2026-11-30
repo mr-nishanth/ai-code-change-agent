@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 
+from ai_code_change_agent.agents.coding.schemas import PlannedChange
 from ai_code_change_agent.application.artifacts.hashing import load_verified
 from ai_code_change_agent.application.artifacts.models import ArtifactKind, ArtifactScope
 from ai_code_change_agent.application.artifacts.service import ArtifactService
@@ -55,6 +56,32 @@ def test_static_rules() -> None:
     assert rules.plan_scope(wrong_op, PLAN).status is CheckStatus.FAILED
     planned_test = (FileChange("tests/test_greeting.py", ChangeOp.CREATE, b"def test(): pass\n"),)
     assert rules.plan_scope(planned_test, PLAN).status is CheckStatus.PASSED
+    nested = (
+        FileChange(
+            "tests/unit/conftest.py", ChangeOp.MODIFY, b"def pytest_configure():\n    pass\n"
+        ),
+    )
+    harness = rules.test_harness_controls(nested, PLAN)
+    assert harness.status is CheckStatus.FAILED
+    assert harness.detail == "test_harness_control_unapproved: tests/unit/conftest.py"
+    for name in ("pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml", "noxfile.py"):
+        touched = (FileChange(name, ChangeOp.MODIFY, b"x\n"),)
+        failed = rules.test_harness_controls(touched, PLAN)
+        assert failed.status is CheckStatus.FAILED
+        assert failed.detail == f"test_harness_control_unapproved: {name}"
+    approved = PLAN.model_copy(
+        update={
+            "changes": (
+                *PLAN.changes,
+                PlannedChange(path="tests/conftest.py", operation="modify", purpose="fixture"),
+            )
+        }
+    )
+    listed = (
+        FileChange("tests/conftest.py", ChangeOp.MODIFY, b"def pytest_configure():\n    pass\n"),
+    )
+    assert rules.test_harness_controls(listed, approved).status is CheckStatus.PASSED
+    assert rules.test_harness_controls(GOOD, PLAN).status is CheckStatus.PASSED
     many = tuple(FileChange(f"f{i}.py", ChangeOp.CREATE, b"") for i in range(60))
     assert rules.change_limits(many, PROFILE).detail == "too_many_files"
     huge = (FileChange("a.py", ChangeOp.CREATE, b"x" * 2_000_000),)

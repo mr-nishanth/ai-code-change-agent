@@ -50,6 +50,18 @@ def validate_relative_path(value: str) -> str:
     return path
 
 
+# Test-harness files a changeset may touch only when the approved plan names that exact path.
+# Not part of is_protected: a plan that lists one is allowed to change it.
+_HARNESS_CONTROL_NAMES = frozenset(
+    {"conftest.py", "pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml", "noxfile.py"}
+)
+
+
+def is_test_harness_control(path: str) -> bool:
+    """conftest.py at any depth, and the named pytest/tox/nox/packaging control files."""
+    return PurePosixPath(path).name.lower() in _HARNESS_CONTROL_NAMES
+
+
 def is_protected(path: str) -> bool:
     parts = [p.lower() for p in PurePosixPath(path).parts]
     name = parts[-1]

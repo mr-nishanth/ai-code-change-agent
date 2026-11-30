@@ -15,7 +15,7 @@ import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from ai_code_change_agent.application.artifacts.errors import ArtifactStorageError
@@ -67,6 +67,27 @@ _FIXED_ENV = {
     "RUFF_CACHE_DIR": f"{_CONTAINER_TMP}/.ruff_cache",
     "PYTEST_ADDOPTS": "-p no:cacheprovider",
 }
+
+
+def _runs_pytest(argv: Sequence[str]) -> bool:
+    """True for `pytest` / `py.test` and `python -m pytest`. Other commands are left alone."""
+    if not argv:
+        return False
+    head = PurePosixPath(argv[0]).name
+    if head in {"pytest", "py.test"}:
+        return True
+    return len(argv) >= 3 and head.startswith("python") and argv[1] == "-m" and argv[2] == "pytest"
+
+
+def _container_env(argv: Sequence[str], env: Mapping[str, str]) -> dict[str, str]:
+    merged = {**_FIXED_ENV, **env}
+    if _runs_pytest(argv):
+        # After the profile env, so a command cannot turn plugin autoload back on.
+        # `-p name` on the argv still loads a plugin the profile asked for.
+        merged["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+    return merged
+
+
 Clock = Callable[[], datetime]
 
 
@@ -568,7 +589,7 @@ class DockerWorkspaceRuntime:
             "--workdir",
             workdir,
         ]
-        for key, value in {**_FIXED_ENV, **env}.items():
+        for key, value in _container_env(argv, env).items():
             cli += ["--env", f"{key}={value}"]
         return [*cli, image, *argv]
 
