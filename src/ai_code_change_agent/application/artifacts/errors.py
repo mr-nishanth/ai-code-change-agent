@@ -34,3 +34,6 @@ class ArtifactSecretError(ArtifactError):
 
 class ArtifactStorageError(ArtifactError):
     code = "artifact_storage_error"
+    # True only for an outage a later run can clear (an S3 5xx, throttling or a connection
+    # failure); set by the adapter. Never for a missing, corrupt or refused object.
+    transient: bool = False

@@ -60,11 +60,13 @@ ALREADY_EXISTS = "artifact_already_exists"
 
 
 class S3StorageError(ArtifactStorageError):
-    """An S3 or transport failure. The message is fixed; `aws_code` names the error code only."""
+    """An S3 or transport failure. The message is fixed; `aws_code` names the error code only.
+    `transient` (a 5xx, throttling or a connection failure) comes from `S3Unavailable`."""
 
-    def __init__(self, aws_code: str) -> None:
+    def __init__(self, aws_code: str, *, transient: bool = False) -> None:
         super().__init__(STORAGE_UNAVAILABLE)
         self.aws_code = aws_code
+        self.transient = transient
 
 
 def _mapped[T](call: Callable[[], T]) -> T:
@@ -78,7 +80,7 @@ def _mapped[T](call: Callable[[], T]) -> T:
     except S3ObjectTooLarge:
         raise ArtifactTooLargeError from None
     except S3Unavailable as exc:
-        raise S3StorageError(exc.aws_code) from None
+        raise S3StorageError(exc.aws_code, transient=exc.transient) from None
 
 
 class S3ArtifactStore:

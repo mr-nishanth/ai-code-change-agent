@@ -83,11 +83,13 @@ from ai_code_change_agent.domain.dependencies.policy import (
 from ai_code_change_agent.domain.repositories.command_policy import CommandKind
 from ai_code_change_agent.domain.repositories.models import MappingStatus, RepositoryStatus
 from ai_code_change_agent.domain.repositories.profile import RepositoryProfile
+from ai_code_change_agent.domain.webhooks.models import PersistenceError
 from ai_code_change_agent.orchestration.langgraph.ports import (
     GateState,
     StepResult,
     checked_thread_id,
 )
+from ai_code_change_agent.orchestration.transient import GITHUB_TRANSIENT_CODES, transient_cause
 from ai_code_change_agent.validation.engine import ValidationEngine, ValidationInput
 from ai_code_change_agent.validation.git_inspector import (
     changed_paths,
@@ -282,6 +284,19 @@ class FailureReportError(JobRetryableError):
         super().__init__(FAILURE_REPORT_UNSAVED)
 
 
+class TransientStepError(JobRetryableError):
+    """A step failed for a temporary infrastructure cause (`orchestration.transient`): the attempt
+    keeps its status and the job is retried with backoff; the graph re-enters the step from its
+    last checkpoint. A step's writes before the failure are safe to repeat (artifacts are new
+    immutable objects, the latest wins; plan and manifest are re-recorded while their status
+    holds; the publisher reconciles the branch and pull request before any write). Rate-limit
+    hints (`retry_after_seconds`) are passed on to the worker's backoff."""
+
+    def __init__(self, code: str, *, retry_after_seconds: float | None = None) -> None:
+        super().__init__(code[:64])
+        self.retry_after_seconds = retry_after_seconds
+
+
 class DeliveryResultDoc(BaseModel):
     outcome: str
     pr_url: str | None = None
@@ -410,6 +425,14 @@ def _code(exc: BaseException) -> str:
     return str(code) if isinstance(code, str) and code else type(exc).__name__.lower()[:64]
 
 
+def _transient_code(exc: BaseException, cause: BaseException) -> str:
+    """The job's failure code for a temporary step failure: the error's fixed code, or for a
+    DynamoDB error (which has none) its AWS error code, e.g. `persistence:ThrottlingException`."""
+    if isinstance(cause, PersistenceError) and not isinstance(getattr(exc, "code", None), str):
+        return f"persistence:{str(cause)[:48]}"
+    return _code(exc)
+
+
 class CodeChangeSteps:
     def __init__(self, deps: StepDependencies) -> None:
         self._d = deps
@@ -429,6 +452,22 @@ class CodeChangeSteps:
             a = await self._attempt(attempt_id)
         _log.warning("attempt_failed", attempt_id=str(attempt_id), code=code)
         return StepResult(a.status.value, failure_code=code)
+
+    async def _fail_unless_transient(self, attempt_id: uuid.UUID, exc: Exception) -> StepResult:
+        """A step's catch-all: a retryable error propagates (the job is retried), as does a
+        temporary infrastructure failure, as `TransientStepError`; anything else fails the
+        attempt with the error's fixed code, as before."""
+        if isinstance(exc, JobRetryableError):
+            raise exc
+        cause = transient_cause(exc)
+        if cause is None:
+            return await self._fail(attempt_id, _code(exc))
+        code = _transient_code(exc, cause)
+        _log.warning("step_transient_failure", attempt_id=str(attempt_id), code=code)
+        hint = getattr(cause, "retry_after_seconds", None)
+        raise TransientStepError(
+            code, retry_after_seconds=hint if isinstance(hint, int | float) else None
+        ) from exc
 
     async def _agent_thread(self, attempt_id: uuid.UUID, thread_id: str) -> str:
         """The checked thread id of a new agent run, indexed under the attempt for the studio's live
@@ -551,7 +590,7 @@ class CodeChangeSteps:
             a = await self._d.changes.transition(attempt_id, S.PLANNING)
             return StepResult(a.status.value)
         except Exception as exc:
-            return await self._fail(attempt_id, _code(exc))
+            return await self._fail_unless_transient(attempt_id, exc)
 
     async def plan(self, attempt_id: uuid.UUID) -> StepResult:
         a = await self._attempt(attempt_id)
@@ -599,7 +638,7 @@ class CodeChangeSteps:
             a = await self._d.changes.transition(attempt_id, S.AWAITING_PLAN_APPROVAL)
             return StepResult(a.status.value)
         except Exception as exc:
-            return await self._fail(attempt_id, _code(exc))
+            return await self._fail_unless_transient(attempt_id, exc)
 
     async def gate(self, attempt_id: uuid.UUID, gate: str) -> GateState:
         a = await self._attempt(attempt_id)
@@ -770,7 +809,7 @@ class CodeChangeSteps:
             a = await self._d.changes.transition(attempt_id, S.VALIDATING)
             return StepResult(a.status.value)
         except Exception as exc:
-            return await self._fail(attempt_id, _code(exc))
+            return await self._fail_unless_transient(attempt_id, exc)
 
     async def validate(self, attempt_id: uuid.UUID) -> StepResult:
         a = await self._attempt(attempt_id)
@@ -862,7 +901,7 @@ class CodeChangeSteps:
             a = await self._d.changes.transition(attempt_id, S.AWAITING_FINAL_APPROVAL)
             return StepResult(a.status.value)
         except Exception as exc:
-            return await self._fail(attempt_id, _code(exc))
+            return await self._fail_unless_transient(attempt_id, exc)
 
     async def _manifest(
         self,
@@ -919,7 +958,7 @@ class CodeChangeSteps:
         except DeliveryOutcomeUnknownError:
             raise  # the job is retried; the attempt stays DELIVERING
         except Exception as exc:
-            return await self._fail(attempt_id, _code(exc))
+            return await self._fail_unless_transient(attempt_id, exc)
 
     async def _publish(self, a: CodeChangeAttempt) -> StepResult:
         assert a.manifest_ref and a.manifest_sha256  # noqa: S101
@@ -1003,6 +1042,12 @@ class CodeChangeSteps:
             _log.warning("delivery_outcome_unknown", attempt_id=str(a.id),
                          code=receipt.failure_code)  # fmt: skip
             raise DeliveryOutcomeUnknownError
+        if receipt.failure_code in GITHUB_TRANSIENT_CODES:
+            # a read, the installation token or a rate limit failed for a temporary cause (writes
+            # that may have happened are UNKNOWN above): the retry reconciles from the re-reads
+            _log.warning("step_transient_failure", attempt_id=str(a.id),
+                         code=receipt.failure_code)  # fmt: skip
+            raise TransientStepError(receipt.failure_code)
         return await self._fail(a.id, receipt.failure_code or "delivery_failed")
 
     async def report(self, attempt_id: uuid.UUID) -> StepResult:

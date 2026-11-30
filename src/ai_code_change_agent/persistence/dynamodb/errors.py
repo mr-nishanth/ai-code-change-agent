@@ -18,7 +18,14 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
-from botocore.exceptions import BotoCoreError, ClientError  # type: ignore[import-untyped]
+from botocore.exceptions import (  # type: ignore[import-untyped]
+    BotoCoreError,
+    ClientError,
+    HTTPClientError,
+)
+from botocore.exceptions import (
+    ConnectionError as BotoConnectionError,
+)
 
 from ai_code_change_agent.domain.changes.errors import ConcurrentModificationError
 from ai_code_change_agent.domain.webhooks.models import PersistenceError
@@ -41,6 +48,9 @@ THROTTLE_CODES = frozenset(
 )
 CONFLICT_CODES = frozenset({"TransactionConflictException"})
 THROTTLE_REASONS = frozenset({"ThrottlingError", "ProvisionedThroughputExceeded"})
+# Server-side failures DynamoDB documents as safe to retry (HTTP 500/503); botocore has already
+# retried them. With throttling they make a `PersistenceError` transient (a later job run retries).
+SERVER_CODES = frozenset({"InternalServerError", "ServiceUnavailable"})
 
 
 class DocumentTooLargeError(PersistenceError):
@@ -126,12 +136,15 @@ def terminal_error(classified: Classified) -> PersistenceError | ConcurrentModif
     """The error for a non-condition failure once retries are exhausted (or not allowed)."""
     if classified.kind is _Kind.CONFLICT:
         return ConcurrentModificationError()
-    return PersistenceError(classified.code)
+    transient = classified.kind is _Kind.THROTTLE or classified.code in SERVER_CODES
+    return PersistenceError(classified.code, transient=transient)
 
 
 def transport_error(exc: BotoCoreError) -> PersistenceError:
-    """Connection, timeout and parameter errors raised by botocore itself."""
-    return PersistenceError(type(exc).__name__)
+    """Connection, timeout and parameter errors raised by botocore itself. Connection failures and
+    timeouts are transient; parameter and other client-side errors are not."""
+    transient = isinstance(exc, BotoConnectionError | HTTPClientError)
+    return PersistenceError(type(exc).__name__, transient=transient)
 
 
 def _system_random() -> float:
