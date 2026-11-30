@@ -1,6 +1,7 @@
 """The Docker runtime with a scripted docker client: argv hardening, lifecycle, failure paths."""
 
 import asyncio
+import errno
 import json
 import os
 import uuid
@@ -19,6 +20,7 @@ from ai_code_change_agent.application.workspaces.models import (
     WorkspaceStatus,
 )
 from ai_code_change_agent.domain.repositories.command_policy import CommandKind
+from ai_code_change_agent.execution import fs
 from ai_code_change_agent.execution.docker.process import ProcessResult
 from ai_code_change_agent.execution.docker.runtime import (
     ContainerLimits,
@@ -388,6 +390,30 @@ async def test_docker_being_unavailable_is_a_runtime_error_not_a_pass(tmp_path: 
     fake.on_run = lambda argv: FileNotFoundError("docker")
     with pytest.raises(e.WorkspaceRuntimeError, match="docker_unavailable"):
         await runtime.run_command(h, PYTEST)
+    assert h.status is WorkspaceStatus.ACTIVE  # the failed command did not publish a workspace
+    assert fake.runs() and fake.runs()[0][0] == "docker"
+    assert fake.runs()[0][fake.runs()[0].index("--network") + 1] == "none"
+    assert all(call[0] == "docker" for call in fake.calls)  # no host execution of the command
+
+
+async def test_a_full_disk_during_create_is_cleaned_and_a_later_create_works(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime, _ = make_runtime(tmp_path)
+    real = fs.write_file
+
+    def full(*_a: object, **_k: object) -> None:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(fs, "write_file", full)
+    with pytest.raises(e.WorkspaceRuntimeError, match="disk_exhausted"):
+        await runtime.create(spec(), ListBaseline(FILES))
+    root = tmp_path / "ws"
+    assert list(root.rglob("meta.json")) == []
+    monkeypatch.setattr(fs, "write_file", real)
+    handle = await runtime.create(spec(), ListBaseline(FILES))
+    assert handle.status is WorkspaceStatus.ACTIVE
+    assert (root / str(handle.attempt_id) / handle.id / "meta.json").is_file()
 
 
 async def test_a_command_that_fills_the_disk_is_reported(tmp_path: Path) -> None:

@@ -6,6 +6,7 @@ configurable per request, per repository, or by a model.
 """
 
 import asyncio
+import errno
 import json
 import os
 import re
@@ -105,6 +106,16 @@ class ContainerLimits:
     nofile: int = 1024
 
 
+def _mkdir_or_disk(path: Path, *, exist_ok: bool = True) -> None:
+    """Create a workspace directory. A full disk is a runtime error, not a successful workspace."""
+    try:
+        path.mkdir(mode=0o700, exist_ok=exist_ok)
+    except OSError as exc:
+        if exc.errno == errno.ENOSPC:
+            raise e.WorkspaceRuntimeError("disk_exhausted") from None
+        raise
+
+
 class DockerWorkspaceRuntime:
     def __init__(
         self,
@@ -195,12 +206,12 @@ class DockerWorkspaceRuntime:
         attempt_dir = self._attempt_dir(spec.attempt_id)
         if attempt_dir.is_symlink():
             raise e.WorkspaceExistsError
-        attempt_dir.mkdir(mode=0o700, exist_ok=True)
+        _mkdir_or_disk(attempt_dir)
         if any(attempt_dir.iterdir()):  # one workspace per attempt at a time
             raise e.WorkspaceExistsError
         workspace_id = f"ws_{uuid.uuid4().hex}"
         base = attempt_dir / workspace_id
-        base.mkdir(mode=0o700)
+        _mkdir_or_disk(base, exist_ok=False)
         try:
             (base / "baseline").mkdir(mode=0o700)
             (base / "work").mkdir(mode=0o700)
@@ -247,6 +258,11 @@ class DockerWorkspaceRuntime:
                 json.dumps(meta, sort_keys=True).encode(),
                 create=True,
             )
+        except OSError as exc:
+            await asyncio.to_thread(shutil.rmtree, base, True)
+            if exc.errno == errno.ENOSPC:
+                raise e.WorkspaceRuntimeError("disk_exhausted") from None
+            raise
         except BaseException:
             await asyncio.to_thread(shutil.rmtree, base, True)
             raise

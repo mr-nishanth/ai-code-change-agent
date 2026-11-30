@@ -137,13 +137,15 @@ async def test_throttling_is_retried_then_surfaces_as_persistence_error(
 ) -> None:
     table, stub = stubbed
     failed(stub, "put_item", "ThrottlingException")
+    failed(stub, "put_item", "RequestLimitExceeded")
     failed(stub, "put_item", "ProvisionedThroughputExceededException")
-    failed(stub, "put_item", "ThrottlingException")
 
     with pytest.raises(PersistenceError) as raised:
         await table.put({"PK": "A", "SK": "X"})
 
-    assert str(raised.value) == "ThrottlingException"
+    assert str(raised.value) == "ProvisionedThroughputExceededException"
+    assert raised.value.transient is True
+    assert raised.value.aws_code == "ProvisionedThroughputExceededException"
     assert not isinstance(raised.value, ConcurrentModificationError)
     assert_clean(raised.value)
     assert len(sleeps.delays) == 2
