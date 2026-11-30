@@ -16,7 +16,7 @@ missing from the totals."""
 
 import logging
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -349,6 +349,3 @@ class UsageTracker:
             # any handler after a raising guard would never be awaited (RuntimeWarning).
             handlers.append(guard)
         return handlers
-
-
-CallbackFactory = Callable[[str], Sequence[BaseCallbackHandler]]

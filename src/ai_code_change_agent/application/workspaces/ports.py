@@ -1,6 +1,5 @@
 """Workspace ports. The Docker adapter is the only code that starts containers."""
 
-import uuid
 from collections.abc import AsyncIterator, Sequence
 from typing import Literal, Protocol
 
@@ -23,17 +22,6 @@ class BaselineSource(Protocol):
     """Streams the files of one exact commit. Implementations enforce their own bounds."""
 
     def files(self) -> AsyncIterator[BaselineFile]: ...
-
-
-class BaselineProvider(Protocol):
-    """Where an attempt's baseline files come from (a fixture today, the Git provider in Gate D).
-
-    The provider is chosen by the composition root from the registry, never by a Story or a model.
-    """
-
-    async def baseline_for(
-        self, *, repository_id: uuid.UUID, profile_version_id: uuid.UUID, base_commit_sha: str
-    ) -> BaselineSource: ...
 
 
 class WorkspaceRuntime(Protocol):

@@ -1,14 +1,17 @@
 """POST /webhooks/jira. Thin: size cap -> use case -> HTTP mapping. Acknowledges quickly: the
 accepted Story becomes a durable job in the same transaction; no agent work happens here."""
 
-import re
 from typing import Any
 
 import structlog
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
-from ai_code_change_agent.application.webhooks.receive import DELIVERY_ID_HEADER, ReceiveJiraWebhook
+from ai_code_change_agent.application.webhooks.receive import (
+    DELIVERY_ID_HEADER,
+    ReceiveJiraWebhook,
+    _printable,
+)
 from ai_code_change_agent.core.logging import get_logger
 from ai_code_change_agent.domain.webhooks.models import (
     PersistenceError,
@@ -40,10 +43,6 @@ def _error(status: int, code: str) -> JSONResponse:
     return JSONResponse({"error": {"code": code, "request_id": request_id}}, status_code=status)
 
 
-def _printable(value: str | None) -> str | None:
-    return None if value is None else re.sub(r"[^ -~]", "?", value)[:64]
-
-
 async def _read_capped(request: Request, limit: int) -> bytes:
     declared = request.headers.get("content-length", "")
     if declared.isascii() and declared.isdigit() and int(declared) > limit:
@@ -65,7 +64,7 @@ async def receive_jira_webhook(request: Request) -> JSONResponse:
         _log.error("webhook_unavailable", reason="not_configured")
         return _error(503, "webhook_not_configured")
 
-    delivery = _printable(request.headers.get(DELIVERY_ID_HEADER))
+    delivery = _printable(request.headers.get(DELIVERY_ID_HEADER), 64)
     try:
         body = await _read_capped(request, request.app.state.settings.jira_webhook_max_body_bytes)
     except _TooLarge:

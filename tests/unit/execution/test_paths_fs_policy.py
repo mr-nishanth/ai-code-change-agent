@@ -18,7 +18,7 @@ from ai_code_change_agent.application.workspaces.policy import authorise_command
 from ai_code_change_agent.domain.repositories.command_policy import CommandKind, CommandPolicy
 from ai_code_change_agent.domain.repositories.profile import RepositoryProfile
 from ai_code_change_agent.execution import fs
-from ai_code_change_agent.execution.baseline import DirectoryBaseline
+from tests.support.directory_baseline import DirectoryBaseline
 
 
 @pytest.mark.parametrize(

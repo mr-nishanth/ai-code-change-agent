@@ -11,7 +11,6 @@ repository's identity read-only while registering it (when a provider client is 
 
 import argparse
 import asyncio
-import getpass
 import json
 import re
 import shlex
@@ -164,11 +163,6 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _actor() -> str:
-    name = re.sub(r"[^A-Za-z0-9_.@-]", "_", getpass.getuser())[:64] or "unknown"
-    return f"cli:{name}"
-
-
 def _fmt(path: Path, forced: str | None) -> Literal["json", "toml"]:
     kind = forced or ("toml" if path.suffix == ".toml" else "json")
     return "toml" if kind == "toml" else "json"
@@ -208,7 +202,7 @@ async def _run(
 ) -> None:
     j: bool = args.json
     cmd: str = args.command
-    actor = _actor()
+    actor = operations._actor()
     if cmd == "register":
         _fill_register_defaults(args)
         repo = await svc.register_repository(await _new_repository(args, svc), actor=actor)

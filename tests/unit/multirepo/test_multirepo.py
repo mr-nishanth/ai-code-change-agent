@@ -52,7 +52,6 @@ from ai_code_change_agent.domain.repositories.resolution import (
     ResolutionOutcome,
     ResolutionResult,
 )
-from ai_code_change_agent.execution.artifacts import LocalFilesystemArtifactStore
 from ai_code_change_agent.integrations.jira.reporting import CommentResult, CommentStatus
 from ai_code_change_agent.orchestration.intake import ChildHandler, IntakeHandler, ResumeHandler
 from ai_code_change_agent.orchestration.langgraph.graph import build_graph
@@ -63,6 +62,7 @@ from ai_code_change_agent.orchestration.langgraph.runner import (
 from ai_code_change_agent.orchestration.steps import CodeChangeSteps
 from tests.support.changes import MemoryChanges
 from tests.support.jira_reports import MemoryReportStore
+from tests.support.local_artifact_store import LocalFilesystemArtifactStore
 from tests.support.workflow import FakeJira, make_rig
 
 STORY = """Implement order tracking across the existing applications.

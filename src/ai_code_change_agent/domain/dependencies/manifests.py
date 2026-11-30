@@ -14,7 +14,6 @@ import stat
 import tomllib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from enum import StrEnum
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, Protocol
 from urllib.parse import urlsplit
@@ -166,12 +165,6 @@ _UNSAFE_UV_SOURCE_KEYS = frozenset(
     }
 )
 _SAFE_UV_SOURCE_KEYS = frozenset({"marker", "extra"})
-
-
-class DependencyCategory(StrEnum):
-    RUNTIME = "runtime"
-    TEST_DEV = "test_dev"
-    OPTIONAL = "optional"
 
 
 @dataclass(frozen=True)

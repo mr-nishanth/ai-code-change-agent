@@ -81,7 +81,7 @@ def _tree_digest(root: Path) -> tuple[str, int]:
     for path in sorted(root.rglob("*")):
         rel = path.relative_to(root).as_posix()
         if path.is_symlink():
-            raise DependencyPolicyError("dependency_bundle_corrupted")
+            raise DependencyPolicyError(DependencyFailureCode.BUNDLE_CORRUPTED)
         if path.is_dir():
             digest.update(f"d {rel}\n".encode())
             continue
@@ -146,10 +146,10 @@ class DockerDependencyPreparer:
                     max_output=4096,
                 )
             except OSError:  # Docker itself is unavailable
-                raise DependencyPolicyError("dependency_preparation_failed") from None
+                raise DependencyPolicyError(DependencyFailureCode.PREPARATION_FAILED) from None
             image_id = (result.stdout or b"").decode(errors="replace").strip()
             if result.exit_code != 0 or not image_id.startswith("sha256:"):
-                raise DependencyPolicyError("dependency_image_unavailable")
+                raise DependencyPolicyError(DependencyFailureCode.IMAGE_UNAVAILABLE)
             self._image_id = image_id
         return self._image_id
 
@@ -193,7 +193,7 @@ class DockerDependencyPreparer:
                 error_type=type(exc).__name__,
             )
             raise DependencyPolicyError(
-                DependencyFailureCode.PREPARATION_FAILED.value,
+                DependencyFailureCode.PREPARATION_FAILED,
                 detail=exc.strerror or type(exc).__name__,
             ) from None
 
@@ -227,7 +227,7 @@ class DockerDependencyPreparer:
             await self._install(tmp)
             site_sha, site_bytes = await asyncio.to_thread(_tree_digest, tmp / "site")
             if site_bytes > self._max_bytes * 4:  # wheels expand; bound the installed size too
-                raise DependencyPolicyError("dependency_limit_exceeded")
+                raise DependencyPolicyError(DependencyFailureCode.LIMIT_EXCEEDED)
             lock_sha = hashlib.sha256(lock_text.encode()).hexdigest()
             meta = {
                 "key": key,
@@ -373,21 +373,21 @@ class DockerDependencyPreparer:
                 await asyncio.shield(self._remove_container(name))
             raise
         except OSError:
-            raise DependencyPolicyError("dependency_preparation_failed") from None
+            raise DependencyPolicyError(DependencyFailureCode.PREPARATION_FAILED) from None
         if result.timed_out:
             if name is not None:
                 await self._remove_container(name)
-            raise DependencyPolicyError("dependency_preparation_timeout")
+            raise DependencyPolicyError(DependencyFailureCode.PREPARATION_TIMEOUT)
         if result.exit_code != 0:
             out = (result.stdout or b"") + (result.stderr or b"")
             if b"Invalid requirement" in out:
-                raise DependencyPolicyError("dependency_request_invalid")
+                raise DependencyPolicyError(DependencyFailureCode.REQUEST_INVALID)
             if b"No matching distribution" in out or b"Could not find a version" in out:
-                raise DependencyPolicyError("dependency_wheel_unavailable")
+                raise DependencyPolicyError(DependencyFailureCode.WHEEL_UNAVAILABLE)
             if b"ResolutionImpossible" in out or b"conflicting dependencies" in out:
-                raise DependencyPolicyError("dependency_conflict")
+                raise DependencyPolicyError(DependencyFailureCode.CONFLICT)
             if b"Requires-Python" in out:
-                raise DependencyPolicyError("dependency_python_unsupported")
+                raise DependencyPolicyError(DependencyFailureCode.PYTHON_UNSUPPORTED)
             raise DependencyPolicyError(failure)
         return result.stdout or b""
 
@@ -411,7 +411,7 @@ class DockerDependencyPreparer:
                 "--dest", "/wheels", "-r", "/req/requirements.in",
             ],
         )  # fmt: skip
-        await self._run(argv, "dependency_preparation_failed", name=name)
+        await self._run(argv, DependencyFailureCode.PREPARATION_FAILED, name=name)
 
     async def _install(self, tmp: Path) -> None:
         name = f"aica-installer-{uuid.uuid4().hex[:10]}"
@@ -428,27 +428,27 @@ class DockerDependencyPreparer:
                 "-r", "/deps/requirements.lock",
             ],
         )  # fmt: skip
-        await self._run(argv, "dependency_install_failed", name=name)
+        await self._run(argv, DependencyFailureCode.INSTALL_FAILED, name=name)
 
     def _lock_wheels(self, wheels: Path) -> tuple[LockedPackage, ...]:
         files = sorted(p for p in wheels.iterdir())
         if not files:
-            raise DependencyPolicyError("dependency_preparation_failed")
+            raise DependencyPolicyError(DependencyFailureCode.PREPARATION_FAILED)
         if len(files) > self._max_packages:
-            raise DependencyPolicyError("dependency_limit_exceeded")
+            raise DependencyPolicyError(DependencyFailureCode.LIMIT_EXCEEDED)
         total = 0
         packages: list[LockedPackage] = []
         for path in files:
             if path.is_symlink() or not path.is_file() or path.suffix != ".whl":
-                raise DependencyPolicyError("dependency_wheel_unavailable")
+                raise DependencyPolicyError(DependencyFailureCode.WHEEL_UNAVAILABLE)
             name, version = wheel_identity(path.name)
             size = path.stat().st_size
             total += size
             if total > self._max_bytes:
-                raise DependencyPolicyError("dependency_limit_exceeded")
+                raise DependencyPolicyError(DependencyFailureCode.LIMIT_EXCEEDED)
             packages.append(LockedPackage(name, version, path.name, _sha256(path), size))
         if len({p.name for p in packages}) != len(packages):
-            raise DependencyPolicyError("dependency_conflict")
+            raise DependencyPolicyError(DependencyFailureCode.CONFLICT)
         return tuple(packages)
 
     def _verify_declared_hashes(
@@ -460,9 +460,9 @@ class DockerDependencyPreparer:
                 continue
             pkg = by_name.get(req.name)
             if pkg is None:
-                raise DependencyPolicyError("dependency_wheel_unavailable")
+                raise DependencyPolicyError(DependencyFailureCode.WHEEL_UNAVAILABLE)
             if pkg.sha256 not in req.hashes:
-                raise DependencyPolicyError("dependency_hash_mismatch")
+                raise DependencyPolicyError(DependencyFailureCode.HASH_MISMATCH)
 
     def _verify(
         self,
@@ -475,20 +475,20 @@ class DockerDependencyPreparer:
             packages = tuple(LockedPackage(**p) for p in meta["packages"])
             lock_text = (final / "wheels" / "requirements.lock").read_bytes()
         except (OSError, ValueError, KeyError, TypeError):
-            raise DependencyPolicyError("dependency_bundle_corrupted") from None
+            raise DependencyPolicyError(DependencyFailureCode.BUNDLE_CORRUPTED) from None
         if meta.get("key") != key or hashlib.sha256(lock_text).hexdigest() != meta.get(
             "lock_sha256"
         ):
-            raise DependencyPolicyError("dependency_bundle_corrupted")
+            raise DependencyPolicyError(DependencyFailureCode.BUNDLE_CORRUPTED)
         if requests is not None and meta.get("requests") != [r.cache_token() for r in requests]:
-            raise DependencyPolicyError("dependency_bundle_corrupted")
+            raise DependencyPolicyError(DependencyFailureCode.BUNDLE_CORRUPTED)
         try:
             present = {p.name for p in (final / "wheels").iterdir() if p.suffix == ".whl"}
             if present != {p.filename for p in packages}:
-                raise DependencyPolicyError("dependency_bundle_corrupted")
+                raise DependencyPolicyError(DependencyFailureCode.BUNDLE_CORRUPTED)
             for p in packages:
                 if _sha256(final / "wheels" / p.filename) != p.sha256:
-                    raise DependencyPolicyError("dependency_bundle_corrupted")
+                    raise DependencyPolicyError(DependencyFailureCode.BUNDLE_CORRUPTED)
             checks = meta.get("verification")
             checked = (
                 sorted(str(c.get("filename")) for c in checks if isinstance(c, dict))
@@ -496,12 +496,13 @@ class DockerDependencyPreparer:
                 else None
             )
             if checked != sorted(p.filename for p in packages):
-                raise DependencyPolicyError("dependency_bundle_corrupted")  # never cross-checked
+                # never cross-checked
+                raise DependencyPolicyError(DependencyFailureCode.BUNDLE_CORRUPTED)
             site = final / "site"
             if not site.is_dir() or meta.get("site_sha256") != _tree_digest(site)[0]:
-                raise DependencyPolicyError("dependency_bundle_corrupted")
+                raise DependencyPolicyError(DependencyFailureCode.BUNDLE_CORRUPTED)
         except OSError:
-            raise DependencyPolicyError(DependencyFailureCode.BUNDLE_CORRUPTED.value) from None
+            raise DependencyPolicyError(DependencyFailureCode.BUNDLE_CORRUPTED) from None
         return DependencyBundle(key, str(meta["lock_sha256"]), str(site), packages)
 
 

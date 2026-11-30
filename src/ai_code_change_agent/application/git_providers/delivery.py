@@ -15,14 +15,12 @@ from ai_code_change_agent.application.workspaces.models import FileChange
 
 
 class DeliveryOutcome(StrEnum):
-    """What a publisher reports. Gate D values are kept unchanged for compatibility; Gate D.1 adds
-    explicit values for the hosted pull request flow."""
+    """What a publisher reports. Older values stay so a stored row still loads."""
 
     DELIVERY_DISABLED = "DELIVERY_DISABLED"  # nothing was done
     LOCAL_BRANCH_DELIVERED = "LOCAL_BRANCH_DELIVERED"  # a branch in a local bare repository
-    PR_CREATED = "PR_CREATED"  # Gate D placeholder: no adapter returns it; never accepted
-    FAILED = "FAILED"  # Gate D failure value (local publisher and read-only boundary)
-    # Gate D.1 (hosted provider pull request publisher)
+    PR_CREATED = "PR_CREATED"  # no adapter returns it; never accepted
+    FAILED = "FAILED"
     GITHUB_BRANCH_PUBLISHED = "GITHUB_BRANCH_PUBLISHED"  # progress only: branch exists, no PR yet
     PULL_REQUEST_CREATED = "PULL_REQUEST_CREATED"  # confirmed by a re-read of the pull request
     DELIVERY_FAILED = "DELIVERY_FAILED"

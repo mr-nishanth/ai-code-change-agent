@@ -28,12 +28,12 @@ from ai_code_change_agent.application.repositories.profile_reader import Profile
 from ai_code_change_agent.application.workspaces.models import BaselineFile, WorkspaceHandle
 from ai_code_change_agent.application.workspaces.registry_baseline import RegistryBaselineProvider
 from ai_code_change_agent.execution import fs
-from ai_code_change_agent.execution.artifacts import LocalFilesystemArtifactStore
 from ai_code_change_agent.orchestration.langgraph.graph import build_graph
 from ai_code_change_agent.orchestration.langgraph.runner import WorkflowRunner
 from ai_code_change_agent.orchestration.steps import CodeChangeSteps, StepDependencies
 from ai_code_change_agent.validation.engine import ValidationEngine
 from tests.support.changes import MemoryChanges, python_profile
+from tests.support.local_artifact_store import LocalFilesystemArtifactStore
 from tests.support.registry_fixtures import new_repo
 from tests.support.registry_memory import InMemoryRegistry
 from tests.unit.execution.fakes import make_runtime

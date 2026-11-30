@@ -40,6 +40,7 @@ from ai_code_change_agent.application.workspaces.paths import (
 )
 from ai_code_change_agent.application.workspaces.ports import BaselineSource, Tree
 from ai_code_change_agent.core.logging import get_logger
+from ai_code_change_agent.domain.dependencies.policy import DependencyFailureCode
 from ai_code_change_agent.domain.repositories.command_policy import CommandPolicy
 from ai_code_change_agent.execution import fs
 from ai_code_change_agent.execution.artifacts import ensure_private_root
@@ -186,7 +187,7 @@ class DockerWorkspaceRuntime:
             or not path.is_dir()
             or not _SAFE_MOUNT_PATH.fullmatch(str(path))
         ):
-            raise e.WorkspaceRuntimeError("dependency_dir_not_allowed")
+            raise e.WorkspaceRuntimeError(DependencyFailureCode.DIR_NOT_ALLOWED)
         return str(path)
 
     async def create(self, spec: WorkspaceSpec, baseline: BaselineSource) -> WorkspaceHandle:
@@ -320,42 +321,6 @@ class DockerWorkspaceRuntime:
         if destroyed:
             _log.info("stale_workspaces_destroyed", attempt_id=str(attempt_id), count=destroyed)
         return destroyed
-
-    async def sweep(self, older_than_seconds: int) -> int:
-        """Destroy workspaces (and their containers) older than the limit. Returns the count."""
-        swept = 0
-        entries = [
-            ws
-            for attempt in sorted(self._root.iterdir())
-            if attempt.is_dir() and not attempt.is_symlink()
-            for ws in sorted(attempt.iterdir())
-        ]
-        for entry in entries:
-            try:
-                meta = self._read_meta(entry)
-                created = datetime.fromisoformat(str(meta["created_at"]))
-            except (e.WorkspaceError, KeyError, ValueError):
-                continue
-            if (self._clock() - created).total_seconds() < older_than_seconds:
-                continue
-            handle = WorkspaceHandle(
-                id=str(meta["id"]),
-                request_id=uuid.UUID(meta["request_id"]),
-                attempt_id=uuid.UUID(meta["attempt_id"]),
-                repository_id=uuid.UUID(meta["repository_id"]),
-                profile_version_id=uuid.UUID(meta["profile_version_id"]),
-                base_commit_sha=str(meta["base_commit_sha"]),
-                baseline_tree_hash=str(meta["baseline_tree_hash"]),
-                created_at=created,
-            )
-            await self.destroy(handle)
-            swept += 1
-        for attempt in sorted(self._root.iterdir()):  # stale empty parents of finished attempts
-            if attempt.is_dir() and not attempt.is_symlink() and not any(attempt.iterdir()):
-                age = time.time() - attempt.stat().st_mtime  # file times are wall-clock
-                if age >= older_than_seconds:
-                    attempt.rmdir()
-        return swept
 
     # ----- files ---------------------------------------------------------------------------
     async def manifest(self, handle: WorkspaceHandle, tree: Tree = "work") -> TreeManifest:

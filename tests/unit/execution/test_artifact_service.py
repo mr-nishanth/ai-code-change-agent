@@ -17,7 +17,7 @@ from ai_code_change_agent.application.artifacts.service import (
     REFUSE_ON_SECRET,
     ArtifactService,
 )
-from ai_code_change_agent.execution.artifacts import LocalFilesystemArtifactStore
+from tests.support.local_artifact_store import LocalFilesystemArtifactStore
 
 K = ArtifactKind
 SCOPE = ArtifactScope(uuid.uuid4(), uuid.uuid4())
