@@ -3,6 +3,7 @@
 import hashlib
 import re
 from collections.abc import Mapping
+from typing import overload
 
 from ai_code_change_agent.application.webhooks.payload import envelope_event, issue_ref, load_json
 from ai_code_change_agent.core.logging import get_logger
@@ -26,7 +27,17 @@ _FLOWS = frozenset({"Primary", "Secondary"})
 _log = get_logger("webhook")
 
 
-def _printable(value: str, limit: int = 100) -> str:
+@overload
+def _printable(value: None, limit: int = 100) -> None: ...
+
+
+@overload
+def _printable(value: str, limit: int = 100) -> str: ...
+
+
+def _printable(value: str | None, limit: int = 100) -> str | None:
+    if value is None:
+        return None
     return re.sub(r"[^ -~]", "?", value)[:limit]
 
 

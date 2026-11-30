@@ -28,11 +28,11 @@ from ai_code_change_agent.application.workspaces.models import (
 from ai_code_change_agent.application.workspaces.policy import authorise_command
 from ai_code_change_agent.domain.repositories.command_policy import CommandPolicy
 from ai_code_change_agent.domain.repositories.profile import RepositoryProfile
-from ai_code_change_agent.execution.baseline import DirectoryBaseline
 from ai_code_change_agent.execution.docker.runtime import (
     ContainerLimits,
     DockerWorkspaceRuntime,
 )
+from tests.support.directory_baseline import DirectoryBaseline
 
 pytestmark = pytest.mark.docker
 IMAGE = os.environ.get("WORKSPACE_IMAGE", "ai-code-change-agent/execution-python:0.2.0")

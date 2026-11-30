@@ -77,6 +77,7 @@ from ai_code_change_agent.domain.dependencies.manifests import (
     merge_dependency_requests,
 )
 from ai_code_change_agent.domain.dependencies.policy import (
+    DependencyFailureCode,
     DependencyPolicyError,
     DependencyRequest,
 )
@@ -764,7 +765,7 @@ class CodeChangeSteps:
         if not requests:
             return None
         if self._d.dependencies is None:
-            raise DependencyPolicyError("dependency_preparation_unavailable")
+            raise DependencyPolicyError(DependencyFailureCode.PREPARATION_UNAVAILABLE)
         return await self._d.dependencies.prepare(requests)
 
     async def implement(self, attempt_id: uuid.UUID, feedback: str | None) -> StepResult:
@@ -799,7 +800,7 @@ class CodeChangeSteps:
                     ),
                 )
             elif await self._latest_optional(a, ArtifactKind.DEPENDENCY_LOCK) is not None:
-                raise DependencyPolicyError("dependency_bundle_changed")
+                raise DependencyPolicyError(DependencyFailureCode.BUNDLE_CHANGED)
             async with self._workspace(
                 a, writable=True, dependency_dir=bundle.site_dir if bundle else None
             ) as (handle, sandbox):
@@ -864,9 +865,9 @@ class CodeChangeSteps:
                     self._d.artifacts, scope, lock_ref, lock_sha, DependencyLockDoc
                 )
                 if used.lock_sha256 != bundle.lock_sha256:
-                    raise DependencyPolicyError("dependency_bundle_changed")
+                    raise DependencyPolicyError(DependencyFailureCode.BUNDLE_CHANGED)
             elif await self._latest_optional(a, ArtifactKind.DEPENDENCY_LOCK) is not None:
-                raise DependencyPolicyError("dependency_bundle_changed")
+                raise DependencyPolicyError(DependencyFailureCode.BUNDLE_CHANGED)
 
             async def fresh_baseline() -> Any:
                 # Transient Git host failures (5xx, 429, timeouts) are retried with backoff here,

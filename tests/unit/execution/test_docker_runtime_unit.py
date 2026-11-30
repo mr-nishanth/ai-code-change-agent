@@ -448,20 +448,6 @@ async def test_a_symlink_in_place_of_the_workspace_directory_is_unlinked_not_fol
     assert (victim / "keep.txt").read_text() == "keep" and not ws.exists()
 
 
-async def test_sweep_removes_only_expired_workspaces(tmp_path: Path) -> None:
-    runtime, _fake, old = await created(tmp_path)
-    meta_path = tmp_path / "ws" / str(old.attempt_id) / old.id / "meta.json"
-    meta_path.chmod(0o600)
-    doc = json.loads(meta_path.read_text())
-    doc["created_at"] = "2026-11-25T08:00:00+00:00"  # four hours before the test clock
-    meta_path.write_text(json.dumps(doc))
-    fresh = await runtime.create(spec(), ListBaseline(FILES))
-    (tmp_path / "ws" / "not-a-workspace").mkdir()
-    assert await runtime.sweep(3600) == 1
-    assert list((tmp_path / "ws" / str(old.attempt_id)).iterdir()) == []
-    assert (tmp_path / "ws" / str(fresh.attempt_id) / fresh.id).exists()
-
-
 async def test_check_ready_reports_docker_and_images(tmp_path: Path) -> None:
     runtime, fake, _ = await created(tmp_path)
     assert await runtime.check_ready() == {"docker": True, "image:python": True}
@@ -514,15 +500,3 @@ async def test_a_new_workspace_for_the_same_attempt_never_reuses_a_path(tmp_path
     assert second.id != first.id and parent.stat().st_ino == inode  # parent kept, child renamed
     await runtime.run_command(second, PYTEST)
     assert str(tmp_path / "ws" / str(s.attempt_id) / second.id / "work") in " ".join(fake.runs()[0])
-
-
-async def test_sweep_also_removes_stale_empty_attempt_directories(tmp_path: Path) -> None:
-    import os
-    import time
-
-    runtime, _ = make_runtime(tmp_path)
-    handle = await runtime.create(spec(), ListBaseline(FILES))
-    await runtime.destroy(handle)
-    parent = tmp_path / "ws" / str(handle.attempt_id)
-    os.utime(parent, (time.time() - 99_999, time.time() - 99_999))
-    assert await runtime.sweep(3600) == 0 and not parent.exists()

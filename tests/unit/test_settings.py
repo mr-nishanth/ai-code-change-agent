@@ -49,7 +49,7 @@ def test_delivery_outside_development_and_test_requires_a_manual_final_gate(
 
 def test_defaults_are_safe() -> None:
     d = s()
-    assert d.app_env == "development" and d.workspace_network_policy == "none"
+    assert d.app_env == "development"
     assert not (
         d.github_pr_create_enabled or d.code_change_delivery_enabled or d.jira_reporting_enabled
     )
@@ -87,7 +87,6 @@ def test_unprefixed_names_are_read_from_the_environment(monkeypatch: pytest.Monk
         {"workspace_image": "img; rm -rf /"},
         {"job_lease_seconds": 60, "job_heartbeat_seconds": 40},
         {"max_concurrent_jobs": 0},
-        {"workspace_network_policy": "bridge"},
         {"llm_provider": "openai"},
         {"app_env": "production"},
     ],

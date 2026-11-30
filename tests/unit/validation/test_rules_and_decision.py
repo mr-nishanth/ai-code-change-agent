@@ -13,7 +13,6 @@ from ai_code_change_agent.application.artifacts.models import ArtifactKind, Arti
 from ai_code_change_agent.application.artifacts.service import ArtifactService
 from ai_code_change_agent.application.workspaces.models import ChangeOp, FileChange
 from ai_code_change_agent.domain.repositories.profile import RepositoryProfile
-from ai_code_change_agent.execution.artifacts import LocalFilesystemArtifactStore
 from ai_code_change_agent.execution.docker.process import ProcessResult
 from ai_code_change_agent.validation import rules
 from ai_code_change_agent.validation.decision import commands_check, decide, required_tests
@@ -29,6 +28,7 @@ from ai_code_change_agent.validation.schemas import (
 )
 from ai_code_change_agent.validation.security_scanner import secrets
 from tests.support.changes import python_profile
+from tests.support.local_artifact_store import LocalFilesystemArtifactStore
 from tests.support.workflow import FILES, PLAN
 from tests.unit.execution.fakes import ListBaseline, make_runtime
 

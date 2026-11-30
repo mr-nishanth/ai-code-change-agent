@@ -1,6 +1,6 @@
 """Baselines of registered repositories, read through the provider's verified baseline reader.
 
-This is the production `BaselineProvider`: the repository is looked up in the registry by id (never
+This is the production baseline source: the repository is looked up in the registry by id (never
 taken from a Story or a model), must be ACTIVE with the given published profile version, and is
 read at the exact commit the attempt pinned. The Jira project mapping is checked by the resolver
 before every workflow run and by the delivery service before every publish.

@@ -2,7 +2,6 @@
 
 from ai_code_change_agent.domain.dependencies.manifests import (
     CategorizedDependencies,
-    DependencyCategory,
     ManifestDiscoveryResult,
     discover_dependencies_from_files,
     discover_repository_dependencies,
@@ -31,7 +30,6 @@ __all__ = [
     "MAX_MANIFEST_REQUEST_LENGTH",
     "MAX_REQUEST_LENGTH",
     "CategorizedDependencies",
-    "DependencyCategory",
     "DependencyError",
     "DependencyFailureCode",
     "DependencyPolicyError",

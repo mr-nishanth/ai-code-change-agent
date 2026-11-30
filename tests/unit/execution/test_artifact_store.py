@@ -14,11 +14,9 @@ from ai_code_change_agent.application.artifacts.models import (
     ArtifactMeta,
     ArtifactScope,
 )
-from ai_code_change_agent.execution.artifacts import (
-    LocalFilesystemArtifactStore,
-    ensure_private_root,
-)
+from ai_code_change_agent.execution.artifacts import ensure_private_root
 from tests.support.artifact_contract import LIMIT, ArtifactStoreContract
+from tests.support.local_artifact_store import LocalFilesystemArtifactStore
 
 K = ArtifactKind
 SCOPE = ArtifactScope(uuid.uuid4(), uuid.uuid4())

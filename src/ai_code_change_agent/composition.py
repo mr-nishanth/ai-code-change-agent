@@ -39,7 +39,6 @@ from ai_code_change_agent.application.references.ports import SearchResult
 from ai_code_change_agent.application.repositories.ports import RegistryUnitOfWork
 from ai_code_change_agent.application.repositories.profile_reader import ProfileReader
 from ai_code_change_agent.application.repositories.resolver import RepositoryResolver
-from ai_code_change_agent.application.repositories.service import RepositoryRegistryService
 from ai_code_change_agent.application.webhooks.receive import ReceiveJiraWebhook
 from ai_code_change_agent.application.workspaces.registry_baseline import RegistryBaselineProvider
 from ai_code_change_agent.core.config import Settings
@@ -221,12 +220,6 @@ def build_jira_reporter(settings: Settings) -> JiraOutcomeReporter:
 def registry_uow_factory(settings: Settings, aws: AwsClients) -> Callable[[], RegistryUnitOfWork]:
     table = app_table(settings, aws)
     return lambda: DynamoRegistryUnitOfWork(table)
-
-
-def build_registry_service(
-    settings: Settings, aws: AwsClients, providers: GitProviderRegistry | None = None
-) -> RepositoryRegistryService:
-    return RepositoryRegistryService(registry_uow_factory(settings, aws), providers=providers)
 
 
 def build_repository_resolver(settings: Settings, aws: AwsClients) -> RepositoryResolver:

@@ -27,7 +27,6 @@ from pathlib import Path
 from typing import Any
 
 PRICING_VERSION = "anthropic-api-2026-11-25"
-PRICING_SOURCE = "https://platform.claude.com/docs/en/about-claude/pricing"
 _MTOK = Decimal(1_000_000)
 US_GEO_MULTIPLIER = Decimal("1.1")
 # Anthropic web search: $10 per 1,000 searches, on top of the tokens (same price list).

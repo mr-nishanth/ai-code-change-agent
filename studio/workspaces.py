@@ -167,9 +167,3 @@ def placeholder_sandbox(writable: bool) -> DockerSandbox:
         uid=os.getuid(),
         gid=os.getgid(),
     )
-
-
-async def destroy_all() -> None:
-    for ws in list(_workspaces.values()):
-        await _runtime().destroy(ws.handle)
-    _workspaces.clear()

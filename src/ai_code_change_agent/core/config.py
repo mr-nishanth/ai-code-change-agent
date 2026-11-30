@@ -171,7 +171,6 @@ class Settings(BaseSettings):
     workspace_pids_limit: int = Field(default=256, ge=16, le=4096)
     workspace_disk_limit_mb: int = Field(default=1024, ge=16, le=65_536)
     workspace_timeout_seconds: int = Field(default=7200, ge=60, le=86_400)  # whole sandbox life
-    workspace_network_policy: Literal["none"] = "none"  # the only supported policy
     artifact_max_bytes: int = Field(default=5 * 1024 * 1024, ge=1024, le=64 * 1024 * 1024)
     artifact_max_attempt_bytes: int = Field(default=100 * 1024 * 1024, ge=1024, le=1024**3)
 

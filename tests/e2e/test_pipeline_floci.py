@@ -51,7 +51,6 @@ from ai_code_change_agent.composition import (
     WorkerApp,
     app_table,
     build_change_service,
-    build_registry_service,
     worker_app,
 )
 from ai_code_change_agent.core.config import Settings, get_settings
@@ -97,6 +96,7 @@ from tests.support.fake_github import FakeGitHub
 from tests.support.github_repos import commit
 from tests.support.jira import body_bytes, headers
 from tests.support.models import ScriptedChatModel
+from tests.support.registry_factory import build_registry_service
 from tests.support.registry_fixtures import new_repo
 
 pytestmark = [pytest.mark.floci, pytest.mark.docker, pytest.mark.integration]

@@ -43,7 +43,6 @@ Settings are defined in `src/ai_code_change_agent/core/config.py` (Pydantic Sett
 | WORKSPACE_ROOT, ARTIFACT_ROOT | - | | worker (absolute paths) |
 | WORKSPACE_IMAGE | - | | worker (execution image) |
 | WORKSPACE_CPU_LIMIT, WORKSPACE_MEMORY_LIMIT_MB, WORKSPACE_PIDS_LIMIT, WORKSPACE_DISK_LIMIT_MB, WORKSPACE_TIMEOUT_SECONDS | 1.0, 2048, 256, 1024, 7200 | | worker |
-| WORKSPACE_NETWORK_POLICY | none | | worker (only value) |
 | ARTIFACT_MAX_BYTES, ARTIFACT_MAX_ATTEMPT_BYTES | 5 MiB, 100 MiB | | worker |
 | MAX_CONCURRENT_JOBS, JOB_LEASE_SECONDS, JOB_HEARTBEAT_SECONDS, JOB_MAX_ATTEMPTS, MAX_REPAIR_ATTEMPTS | 2, 300, 60, 3, 1 | | worker, API (`JOB_MAX_ATTEMPTS`) |
 | JOB_RELAY_SECONDS, JOB_SWEEP_SECONDS | 30 (1..3600), 300 (10..86400) | | worker dispatcher: outbox relay (fallback for unsent jobs) and lost-message sweep; each tick is one GSI3 Query (docs/aws/DYNAMODB-DATA-MODEL.md 13) |

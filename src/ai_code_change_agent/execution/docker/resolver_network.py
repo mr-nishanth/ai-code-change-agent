@@ -21,7 +21,10 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from ai_code_change_agent.core.logging import get_logger
-from ai_code_change_agent.domain.dependencies.policy import DependencyPolicyError
+from ai_code_change_agent.domain.dependencies.policy import (
+    DependencyFailureCode,
+    DependencyPolicyError,
+)
 from ai_code_change_agent.execution.docker.process import ProcessRunner
 
 _log = get_logger("resolver_network")
@@ -92,7 +95,7 @@ class ResolverEgress:
         try:
             r = await self._runner.run([self._docker, *args], deadline=deadline, max_output=65536)
         except OSError:
-            raise DependencyPolicyError("dependency_preparation_failed") from None
+            raise DependencyPolicyError(DependencyFailureCode.PREPARATION_FAILED) from None
         out = ((r.stdout or b"") + (r.stderr or b"")).decode(errors="replace")
         code = 124 if r.timed_out or r.exit_code is None else r.exit_code
         return code, out
@@ -104,7 +107,7 @@ class ResolverEgress:
         if code == 0:
             if out.strip() != "true":  # never run the resolver on a routable network
                 _log.error("resolver_network_not_internal", network=self._network)
-                raise DependencyPolicyError("dependency_preparation_failed")
+                raise DependencyPolicyError(DependencyFailureCode.PREPARATION_FAILED)
             return
         code, out = await self._docker_run(
             "network", "create", "--driver", "bridge", "--internal",
@@ -112,7 +115,7 @@ class ResolverEgress:
         )  # fmt: skip
         if code != 0 and "already exists" not in out:
             _log.error("resolver_network_create_failed", output=out[-500:])
-            raise DependencyPolicyError("dependency_preparation_failed")
+            raise DependencyPolicyError(DependencyFailureCode.PREPARATION_FAILED)
 
     async def reap_orphans(self) -> list[str]:
         """Remove proxy containers whose owning worker process on THIS host is dead (killed
@@ -157,12 +160,12 @@ class ResolverEgress:
         )  # fmt: skip
         if code != 0:
             _log.error("egress_proxy_start_failed", output=out[-500:])
-            raise DependencyPolicyError("dependency_preparation_failed")
+            raise DependencyPolicyError(DependencyFailureCode.PREPARATION_FAILED)
         try:
             code, out = await self._docker_run("network", "connect", "bridge", name)
             if code != 0:
                 _log.error("egress_proxy_connect_failed", output=out[-500:])
-                raise DependencyPolicyError("dependency_preparation_failed")
+                raise DependencyPolicyError(DependencyFailureCode.PREPARATION_FAILED)
             await self._wait_ready(name)
             yield ResolverRoute(self._network, f"http://{name}:{_PORT}")
         finally:
@@ -174,4 +177,4 @@ class ResolverEgress:
             if code == 0 and "egress ready" in out:
                 return
             await asyncio.sleep(0.2)
-        raise DependencyPolicyError("dependency_preparation_failed")
+        raise DependencyPolicyError(DependencyFailureCode.PREPARATION_FAILED)

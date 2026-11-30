@@ -21,7 +21,6 @@ from ai_code_change_agent.composition import (
     build_change_service,
     build_job_queue,
     build_readiness_probe,
-    build_registry_service,
     build_repository_resolver,
     build_usage_store,
     note_manual_final_approval,
@@ -50,6 +49,7 @@ from ai_code_change_agent.persistence.dynamodb.usage_store import DynamoUsageSto
 from ai_code_change_agent.persistence.dynamodb.webhook_repository import DynamoWebhookRepository
 from tests.support.fake_github import make_key
 from tests.support.jira import PROJECT, SECRET
+from tests.support.registry_factory import build_registry_service
 
 ROOT = Path(__file__).resolve().parents[2]
 LOCAL = "http://127.0.0.1:4566"
