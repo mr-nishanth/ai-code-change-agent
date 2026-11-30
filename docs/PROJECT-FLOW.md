@@ -26,16 +26,21 @@ Jira Story created ("Repository: owner/repo")
   1 prepare    pin the default branch to one commit (GitHub App token scoped to this repository)
   2 plan       Deep Agent in a read-only, offline sandbox -> structured ImplementationPlan
                (may use search_docs / fetch_reference, which run in the worker)
-  3 PLAN gate  automatic policy: safe paths, no protected files, limits, valid dependency
-               request, a test command exists -> approved (bound to the plan's hash)
-  4 deps       if the plan asks for packages: a trusted resolver container downloads hash-locked
-               wheels -> read-only bundle mounted into the offline sandbox (ADR-010)
+  3 PLAN gate  automatic policy, unless WORKFLOW_APPROVAL_MODE=manual: safe paths, no protected
+               files, limits, valid dependency request, a test command exists -> approved
+               (bound to the plan's hash). Staging/production delivery does not change this gate
+  4 deps       if the plan asks for packages: a trusted resolver container on an internal network
+               downloads hash-locked wheels -> read-only bundle mounted into the offline sandbox
+               (ADR-010, DYNAMIC-DEPENDENCY-PROVISIONING.md)
   5 implement  Deep Agent in a writable offline sandbox: edits, runs tests, reports
-  6 validate   independent engine: fresh rebuild, checks, test command offline
+  6 validate   independent engine: fresh rebuild, harness-control check, test command offline
+               with pytest plugin autoload disabled
                -> failed code -> one bounded correction run (MAX_REPAIR_ATTEMPTS) -> validate again
-               -> transient Git host error -> retried, never sent to the agent
-  7 FINAL gate automatic policy: validation passed, manifest matches the plan
-  8 deliver    create branch + commit + DRAFT PR through the GitHub App (create-only, never merge)
+               -> Git host outage during the baseline fetch -> retried inside this step
+  7 FINAL gate development/test: the approval mode. staging/production with both delivery flags:
+               a person must approve. policy:automatic cannot publish
+  8 deliver    the same FINAL check runs again, then create branch + commit + DRAFT PR
+               (create-only, never merge). An unknown write outcome retries the job
   9 report     one Jira comment with the PR link; LLM cost printed in the worker terminal
 ```
 

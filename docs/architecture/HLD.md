@@ -80,9 +80,9 @@ Source: [diagrams/end-to-end-workflow.html](diagrams/end-to-end-workflow.html)
 7. **Plan.** The Deep Agent runs in a read-only sandbox and returns a structured implementation plan. The plan is stored as an artifact and its hash recorded.
 8. **Plan gate.** Automatic mode (default) decides by deterministic policy; manual mode pauses the workflow until an operator approves the exact plan hash.
 9. **Implement.** The same Deep Agent, in a new thread, edits a writable copy of the workspace in an offline sandbox. The platform, not the agent, extracts the changeset.
-10. **Validate.** The validation engine rebuilds a fresh workspace from the pinned baseline, applies the changeset, proves the result, runs the profile's commands in network-less containers and checks protected paths and secrets. A failure can go back to implementation up to `MAX_REPAIR_ATTEMPTS` times (default 1).
-11. **Final gate.** Automatic or manual decision bound to the delivery manifest hash.
-12. **Deliver.** Only when both `CODE_CHANGE_DELIVERY_ENABLED` and `GITHUB_PR_CREATE_ENABLED` are true: the worker re-checks the registry, mints a write token for that one repository, creates blobs, tree, commit, a new branch and a draft pull request through the GitHub REST API.
+10. **Validate.** The validation engine rebuilds a fresh workspace from the pinned baseline, applies the changeset, proves the result, runs the profile's commands in network-less containers and checks protected paths, test-harness control files and secrets. Pytest in those containers runs with plugin autoload disabled. A code failure can go back to implementation up to `MAX_REPAIR_ATTEMPTS` times (default 1). That repair budget is not a job retry.
+11. **Final gate.** Bound to the delivery manifest hash. In development and test, `WORKFLOW_APPROVAL_MODE` decides it. In staging and production, when both delivery flags are on, a person must approve. See 6.1.
+12. **Deliver.** Only when both `CODE_CHANGE_DELIVERY_ENABLED` and `GITHUB_PR_CREATE_ENABLED` are true, and the delivery step's own check allows it: the worker re-checks the registry, mints a write token for that one repository, creates blobs, tree, commit, a new branch and a draft pull request through the GitHub REST API. The FINAL check runs again here, before any GitHub write.
 13. **Report.** One Jira comment per attempt outcome, through a durable, deduplicated report (only when `JIRA_REPORTING_ENABLED=true`).
 14. **Cleanup.** Sandboxes and workspaces are removed; a failed or rejected attempt is reported once.
 
@@ -92,8 +92,15 @@ Source: [diagrams/end-to-end-workflow.html](diagrams/end-to-end-workflow.html)
 |---|---|---|
 | Automatic (default) | `WORKFLOW_APPROVAL_MODE=automatic` | A deterministic policy decides each gate and records an approval with actor `policy:automatic` and an `automatic_decision` artifact. PLAN is refused when, for example, the plan exceeds the changed-file limit, touches a protected path, has an invalid path, violates dependency policy or the profile defines no test command. FINAL is refused when independent validation did not pass, the manifest does not match the plan, or tests were not executed and passed |
 | Manual | `WORKFLOW_APPROVAL_MODE=manual` | The workflow interrupts at the gate. An operator runs `ai-code-change changes approve` (or `reject`) with `<attempt> --gate PLAN` (or `FINAL`) `--sha256 <hash>`; this records a hash-bound approval and enqueues a resume job |
+| FINAL override | `APP_ENV` is `staging` or `production`, and both `CODE_CHANGE_DELIVERY_ENABLED` and `GITHUB_PR_CREATE_ENABLED` are true | `Settings.manual_final_approval_required` is true. The PLAN gate is unchanged and can still auto-approve. The FINAL gate does not. `policy:automatic` is not enough to publish. There is no `local` environment value; development and test keep the mode in the rows above. One delivery flag off does not turn the override on |
 
-In both modes the approval is bound to the exact artifact hash; any change to the artifact invalidates it. A rejection ends the attempt as `REJECTED`.
+The override is enforced in the worker, at the gate and again in `deliver` before any GitHub write. It is not a planning-UI rule and not an earlier workflow stage. While the attempt is `AWAITING_FINAL_APPROVAL` and the latest hash-matched FINAL approval is missing or is `policy:automatic`, `deliver` returns without transitioning to `DELIVERING` and without publishing. If the attempt is already `DELIVERING` and that check fails, the attempt fails with `manual_final_approval_required` and the publisher is not called. The check reads approvals from DynamoDB on each call, so a restarted worker or a duplicate queue delivery sees the same row. A later `cli:` approval for the same manifest hash supersedes an earlier `policy:automatic` record. The domain transition into `DELIVERING` still accepts any valid FINAL approval; the manual check lives in `deliver`, which is the only caller of that transition.
+
+When the mode is `automatic` and the override is on, worker startup logs `manual_final_approval_required`. The warning means FINAL will wait for a person. It does not itself block delivery.
+
+In every mode the approval is bound to the exact artifact hash; any change to the artifact invalidates it. A rejection ends the attempt as `REJECTED`.
+
+Operator approvals also store `caller_identity` from STS `GetCallerIdentity` on the same boto3 session and endpoint as DynamoDB, SQS and S3. That field is attribution. It does not authenticate the operator, and delivery does not require `actor_verified`. See [../SECURITY.md](../SECURITY.md). Old approval items without the attribute still load.
 
 ### 6.2 Refusal, retry and failure paths
 
@@ -103,15 +110,18 @@ In both modes the approval is bound to the exact artifact hash; any change to th
 | Out-of-scope event, project or issue type | Recorded as ignored (200) |
 | Repository missing, unknown, ambiguous, disabled, not authorised for the project, or profile missing/invalid; invalid repository declarations; blocked multi-repository start | Intake refuses: the request becomes `BLOCKED`, the job ends `DEAD`, and one Jira comment explains why (when `JIRA_REPORTING_ENABLED=true`) |
 | Story not found, project changed, multi-repository disabled, or a non-retryable Jira read error | Intake refuses silently: the request becomes `BLOCKED` and the job ends `DEAD`; no Jira comment |
-| Transient Jira, AWS or GitHub error in a job | Job retried with exponential backoff (30 s doubling, capped at 900 s), up to `JOB_MAX_ATTEMPTS` (default 3) |
-| Worker crash | Lease expires; another claim resumes from the LangGraph checkpoint; a stale workspace is destroyed first |
-| Job attempts exhausted | Job `DEAD`; the kind's dead hook ends the attempt `FAILED` (`job_attempts_exhausted`) or blocks the request, and reports once |
+| Transient infrastructure or provider error inside a workflow step | The attempt keeps its status. The step raises `TransientStepError` (a `JobRetryableError`). The job is retried with exponential backoff (30 s doubling, capped at 900 s, raised to a `Retry-After` hint), up to `JOB_MAX_ATTEMPTS` (default 3). Classification is by exception type and fixed code (`orchestration/transient.py`): DynamoDB and S3 transient errors, Jira 429/5xx/timeouts, transient model errors, and GitHub read codes `provider_unavailable`, `provider_timeout`, `provider_rate_limited`. Any other exception fails the attempt. A definite provider refusal, such as an unexpected GitHub status, is terminal for the attempt and is not a job retry |
+| Delivery outcome unknown | The attempt stays `DELIVERING`. `DeliveryOutcomeUnknownError` retries the job. The publisher re-reads the branch and pull request before any write. A write timeout, transport error or 5xx on a write is this case. A definite failed publish fails the attempt and is not retried. Create-only refs prevent a second branch. This budget is `JOB_MAX_ATTEMPTS`, not `MAX_REPAIR_ATTEMPTS` |
+| Failure report could not be stored | `FailureReportError` retries the job or the dead-job hook. The report id is `attempt-<id>`; the first stored text wins, so a repeat does not post twice. The attempt outcome does not change |
+| Worker crash | Lease expires; another claim calls `WorkflowRunner.start` on thread `attempt:<id>`. If a checkpoint exists, that call resumes with `Command(resume=True)`. A gate interrupt re-reads the approval from DynamoDB. A step that raised before it finished is entered again from the last checkpoint. When that attempt next opens a workspace, `destroy_attempt_workspaces` removes the previous workspaces of the same attempt. Agent phase threads are separate and are not resumed (section 11) |
+| Job attempts exhausted | Job `DEAD`. The kind's dead hook ends a non-terminal attempt as `FAILED` with `job_attempts_exhausted`, or `delivery_outcome_unknown` when it died in `DELIVERING` without a stored pull-request-created result. An attempt already in `REPORTING` completes through the report step. The failure comment says automatic retries were exhausted on a temporary cause. The same Jira issue does not start another attempt; its webhook guard is permanent |
 | Dependencies need network | Attempt `BLOCKED` |
 | Story unclear | Attempt `FAILED` (`story_needs_clarification`) |
-| Validation fails after the repair budget | Attempt `FAILED` (`validation_failed`) |
 | Agent cost, call or time budget exceeded | Phase fails with `agent_cost_budget_exceeded`, `agent_model_call_limit` or `agent_run_timeout` |
-| GitHub outcome unknown | Publisher re-reads remote state and reconciles; create-only refs prevent duplicates |
-| Jira comment fails | Retried in rounds; reporting never changes the execution outcome |
+| Validation code failure | Up to `MAX_REPAIR_ATTEMPTS` (default 1) implementation repairs, then `FAILED` `validation_failed`. A command timeout spends a repair. It is not a job retry |
+| Validation infrastructure failure returned in the report | `FAILED` `validation_infrastructure_unavailable`, no repair. A transient exception raised while validating, before that report, is a job retry (row above). Git host `INFRA_CODES` during the validation baseline fetch are retried inside the step (2 s, then 8 s) and do not spend a repair or a job attempt |
+| Jira comment fails | The durable reporter retries a stored report on its own schedule. A failure report that was never stored is the `FailureReportError` row. Reporting never changes the execution outcome |
+| Agent structured-output or provider retries | `BoundStructuredOutputRetries` (limit 3) and `LLM_MAX_RETRIES` (default 2) are inside one phase. They do not consume `JOB_MAX_ATTEMPTS` |
 
 ## 7. Infrastructure
 
@@ -154,14 +164,14 @@ Source: [diagrams/docker-execution-security.html](diagrams/docker-execution-secu
 | Agent web access | Only harness-side tools (`fetch_reference`, `search_docs`) on exact allow-listed hosts, HTTPS, public IPs, redirects re-checked |
 | Model access | Worker only; Bedrock required in staging/production |
 | Artifact integrity | Write-once S3 objects (`IfNoneMatch="*"`), re-hashed on every read and compared with the hash recorded in DynamoDB; secret-bearing artifacts refused or redacted |
-| Approval gates | Hash-bound approvals; automatic policy or manual operator decision. Manual CLI approvals are not authenticated (see Known limitations) |
+| Approval gates | Hash-bound approvals. PLAN follows `WORKFLOW_APPROVAL_MODE`. FINAL follows that mode in development and test, and stays manual in staging and production when both delivery flags are on (6.1). STS `caller_identity` attributes a CLI approval. It does not authorise delivery (see Known limitations) |
 | Delivery | Draft pull requests only, create-only refs, no default-branch write, no merge; protected paths (CI files, Dockerfiles, keys, dot-files) are refused at five checkpoints |
 | Failure containment | Conditional writes and transactions, leases with fencing by owner, bounded retries, dead hooks that settle every request, per-phase cost and call caps |
 
 ## 9. Operational considerations
 
 - **Processes:** run the API (`uvicorn`) and one or more workers. `MAX_CONCURRENT_JOBS` (default 2) bounds jobs per worker. The worker needs a local Docker daemon and the execution image built in advance (`--pull never`).
-- **Startup checks:** the worker fails fast without Jira REST, GitHub App, workspace configuration, or ACTIVE DynamoDB tables. The API readiness probe checks only the application table.
+- **Startup checks:** the worker fails fast without Jira REST, GitHub App, workspace configuration, or ACTIVE DynamoDB tables. The API readiness probe checks only the application table. When automatic mode cannot approve FINAL, startup logs `manual_final_approval_required` (6.1).
 - **Shutdown:** the first SIGINT/SIGTERM stops claiming and gives a running job 30 s before releasing its lease (attempt refunded); a second signal cancels; a third or a 90 s deadline exits.
 - **Background work in the worker:** outbox relay every 30 s, lost-message sweep every 300 s, maintenance (dead hooks and Jira report retries) on the sweep cadence.
 - **Observability:** structured JSON logs to stdout with request ids; optional LangSmith tracing (worker only); per-attempt and per-session LLM cost reports. No metrics or alarms are defined in code.
@@ -169,11 +179,12 @@ Source: [diagrams/docker-execution-security.html](diagrams/docker-execution-secu
 
 ## 10. Known limitations
 
-- Manual approvals through the CLI are not authenticated: the actor is the OS user and the approval is stored with `actor_verified=False`. Anyone with DynamoDB and SQS access can approve.
+- CLI approvals record the OS user in `actor` and, when STS succeeds, the Arn in `caller_identity` with `actor_verified=true`. That is attribution, not authentication or authorisation. A principal who can write the application table can still forge an approval, including `actor_verified`. Delivery does not read `actor_verified`. It rejects a missing FINAL approval and, under the 6.1 override, `policy:automatic`. H2 is not closed. The remaining gap is IAM: the worker role and any operator role that can `PutItem` an approval are not separated in this repository, and there is no production IAM policy here (UNVERIFIED).
+- In development and test, STS failure stores `caller_identity` as `unverified:<os user>` and `actor_verified` stays false. In staging and production, STS failure refuses the CLI decision and writes nothing. Floci on this workstation answered `GetCallerIdentity` on 2026-11-30 (`arn:aws:iam::000000000000:root`). That local Arn is not a production identity.
 - Cost is capped per agent phase (`LLM_MAX_COST_PER_PHASE_USD`, default 2.0 USD) and per number of model calls; there is no per-attempt, per-Story or global spend cap.
 - When delivery is disabled, an approved attempt stays in `AWAITING_FINAL_APPROVAL`; how it is delivered later is UNVERIFIED.
 - No automatic DLQ redrive; `jobs dlq` only peeks. Non-terminal jobs are recovered by the sweep.
-- Orphaned sandboxes after a hard crash are removed only when the same attempt runs again; the stale-workspace sweep exists but has no caller.
+- `DockerWorkspaceRuntime.sweep` has been removed. `destroy_attempt_workspaces` removes workspaces and containers of the attempt that is starting a workspace. There is no age-based reaper for workspaces left by a different attempt. Dependency resolver and installer containers have a separate orphan reap (`reap_orphans`); that reap does not cover attempt workspaces.
 - Python repositories only.
 - Production topology and IaC are absent (UNVERIFIED).
 
@@ -189,4 +200,4 @@ The full list with code references is in [LLD.md section 15](LLD.md#15-known-cod
 
 ## 12. Last verified
 
-Commit `1a6e4a9` ("Merge pull request #8 from mr-nishanth/fix/dependency-readiness-remaining-gaps").
+Commit `cf07578` on `chore/end-to-end-reliability-and-codebase-cleanup` ("refactor: remove proven dead code without changing runtime behaviour"). Sections 6.1, 6.2 and 10 were re-checked against that tree. Older diagram PNGs may still show an earlier caption; the HTML source of the end-to-end workflow was updated in the same change, and this document is the wording to follow until the PNG is re-rendered.

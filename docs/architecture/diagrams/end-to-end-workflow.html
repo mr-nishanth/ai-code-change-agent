@@ -182,8 +182,8 @@ path.aws { stroke: var(--color-ink); stroke-width:1.6; fill:none; }
 <body>
 <div class="page">
   <header class="head">
-    <div><div class="kicker">ai-code-change-agent / architecture / verified at 1a6e4a9</div><h1>End-to-end workflow</h1></div>
-    <p class="lede">One Jira Story from webhook to draft pull request and Jira report. Gates are automatic policy by default (WORKFLOW_APPROVAL_MODE=automatic) or CLI approvals in manual mode.</p>
+    <div><div class="kicker">ai-code-change-agent / architecture / verified at cf07578</div><h1>End-to-end workflow</h1></div>
+    <p class="lede">One Jira Story from webhook to draft pull request and Jira report. PLAN follows WORKFLOW_APPROVAL_MODE. FINAL follows that mode in development and test. In staging and production, with both delivery flags on, FINAL stays a manual CLI approval.</p>
   </header>
   <div class="scroller"><div class="canvas">
 <div class="group gb" style="left:170px; top:40px; width:520px; height:210px;"><div class="g-label">API process (webhook intake)</div></div>

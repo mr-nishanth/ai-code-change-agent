@@ -51,7 +51,7 @@ sequenceDiagram
     G->>A: implementation phase (writable sandbox, no network)
     G->>V: changeset -> fresh workspace -> profile commands -> decision
     V-->>G: PASSED (manifest) / FAILED (bounded repair or fail)
-    G-->>G: FINAL gate on the manifest hash (default automatic policy; manual: interrupt, operator approves via CLI)
+    G-->>G: FINAL gate on the manifest hash (automatic in development/test; manual in staging/production when both delivery flags are on)
     G->>GH: re-verify installation + registry, create-only branch/commit, draft PR, re-read
     G->>J: one outcome comment per attempt, success or failure (only if JIRA_REPORTING_ENABLED)
 ```

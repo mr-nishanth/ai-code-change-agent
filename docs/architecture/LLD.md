@@ -1,8 +1,8 @@
 # AI Code Change Agent: Low-Level Design
 
-Last verified against commit `1a6e4a9` (main). Code is the source of truth. **UNVERIFIED** marks statements the repository cannot prove.
+Last re-checked against commit `cf07578`. Code is the source of truth. **UNVERIFIED** marks statements the repository cannot prove. Sections 5.4, 6.2, 6.3, 7.4, 7.6, the sandbox settings table, and findings F1 and F4–F6 were checked against that tree by symbol. Older `path:line` citations elsewhere in this document were not all re-walked and may have drifted.
 
-**Citation convention:** `path:line` references without a top-level directory are relative to `src/ai_code_change_agent/` (for example `composition.py:517` is `src/ai_code_change_agent/composition.py`, line 517). References starting with `infra/`, `docker/`, `config/`, `compose.yaml` or `pyproject.toml` are relative to the repository root. Line numbers match `1a6e4a9` plus the comment-only docstring corrections on this documentation branch, which shift lines by one in `agents/coding/agent.py` (after line 15), `domain/changes/states.py`, `execution/s3_artifacts.py` and `infra/docker-compose.yml` (after line 1).
+**Citation convention:** `path:line` references without a top-level directory are relative to `src/ai_code_change_agent/` (for example `composition.py` is `src/ai_code_change_agent/composition.py`). References starting with `infra/`, `docker/`, `config/`, `compose.yaml` or `pyproject.toml` are relative to the repository root. Prefer the symbol named in the sentence when a line number and the file disagree.
 
 Companion documents: [HLD.md](HLD.md) (conceptual view), [../ARCHITECTURE.md](../ARCHITECTURE.md), [../aws/DYNAMODB-DATA-MODEL.md](../aws/DYNAMODB-DATA-MODEL.md), [../CONFIGURATION.md](../CONFIGURATION.md), [../SECURITY.md](../SECURITY.md).
 
@@ -68,11 +68,11 @@ src/ai_code_change_agent/
     docker/               sandbox.py, runtime.py, process.py, dependencies.py, dependency_mount.py,
                           egress_proxy.py, resolver_network.py, metadata_verifier.py
     s3_artifacts.py       S3ArtifactStore
-    artifacts.py          LocalFilesystemArtifactStore (unused, see section 15)
-    baseline.py, fs.py
+    artifacts.py          shared artifact codec and root check (S3 is the production store)
+    fs.py
   validation/             engine.py, rules.py, decision.py, git_inspector.py, security_scanner.py, test_runner.py, schemas.py
   integrations/
-    aws/                  AwsClients (DynamoDB, SQS, S3), S3 helpers
+    aws/                  AwsClients (DynamoDB, SQS, S3, STS), identity.py (GetCallerIdentity), S3 helpers
     github/               App auth, credentials, baseline reader, publisher, repositories, references, gitobj
     jira/                 REST client, issues, mapper, ADF, pagination, webhook signature, reporting
     web/                  reference fetcher, Anthropic documentation search
@@ -333,6 +333,7 @@ See 4.6. Worker dispatcher task: relay every `JOB_RELAY_SECONDS` (30), sweep eve
 - `JobFailedError`: `DEAD` at once. Any other exception: retry with backoff `min(30 * 2^(attempts-1), 900)` seconds, raised to a handler's `retry_after_seconds` hint (`application/jobs/queue.py:29-46`; `worker.py:292-320`).
 - Retry sets `QUEUED`, `available_at = now + delay`, removes the lease and reuses the same SQS message by setting its visibility to the delay (`job_queue.py:435-466`). With no attempts left the job becomes `DEAD`, goes to GSI3 `DEADHOOK` and its message is deleted (`job_queue.py:467-488`).
 - Unknown kind: `DEAD` `no_handler` (`worker.py:222-228`).
+- This budget is the job's. It is not `MAX_REPAIR_ATTEMPTS`, not `LLM_MAX_RETRIES`, and not the structured-output retry limit. Workflow steps opt into it by raising `JobRetryableError` (`TransientStepError`, `DeliveryOutcomeUnknownError`, `FailureReportError`). A `JobFailedError` is `DEAD` at once. Which exceptions count as transient is `orchestration/transient.py`. The dead-hook outcomes are in 5.7 and [HLD.md section 6.2](HLD.md#62-refusal-retry-and-failure-paths).
 
 ### 5.5 DLQ
 
@@ -400,10 +401,10 @@ Runner (`orchestration/langgraph/runner.py:11-42`): thread `attempt:<aid>`; `sta
 |---|---|---|
 | prepare | `PENDING -> PREPARING`; the profile toolchain needs an image and no network/INSTALL commands, else `BLOCKED` (`no_execution_image_for_toolchain`, `dependency_preparation_requires_network`); pin the baseline commit; `-> PLANNING` | `:289-296`, `:502-522` |
 | plan | read-only workspace and sandbox; discover dependencies; `agent.plan` (fresh thread); complete plan scope; store `repository_dependencies` and `implementation_plan`; clarification needed: `FAILED` `story_needs_clarification`; record plan hash; `-> AWAITING_PLAN_APPROVAL` | `:524-570` |
-| gate | valid approval for the current hash: approved; rejected or terminal: rejected; automatic mode: `_decide_automatically`; manual: pending | `:572-604` |
+| gate | valid approval for the current hash: approved, unless it is a `policy:automatic` FINAL approval while `manual_final_approval` is set; rejected or terminal: rejected; automatic mode calls `_decide_automatically` except for FINAL when that flag is set; otherwise pending | `CodeChangeSteps.gate` |
 | implement | `-> IMPLEMENTING` (domain re-checks approval); optional dependency bundle and `dependency_lock`; writable workspace; `agent.implement`; disk check; changeset extracted from baseline vs work manifests; store `implementation_report`, `changeset`; `-> VALIDATING` | `:669-741` |
 | validate | `ValidationEngine` with a fresh baseline (Git host retries 2 s, 8 s); store `validation_report`; infrastructure failure: `FAILED` `validation_infrastructure_unavailable`; `command_not_found`: `FAILED` `validation_command_not_found`; failure with repair budget left: `-> IMPLEMENTING` with feedback; else `FAILED` `validation_failed`; pass: `delivery_manifest`, record its hash, `-> AWAITING_FINAL_APPROVAL` | `:743-833` |
-| deliver | delivery not enabled: pseudo-status `DELIVERY_DISABLED` (attempt stays `AWAITING_FINAL_APPROVAL`), then cleanup; else `-> DELIVERING`, re-check repository and mapping, re-read baseline, publish, store `delivery_result`; `PULL_REQUEST_CREATED -> REPORTING`; `DELIVERY_OUTCOME_UNKNOWN` stays `DELIVERING`; else `FAILED` | `:877-970` |
+| deliver | both delivery flags off: pseudo-status `DELIVERY_DISABLED` (attempt stays `AWAITING_FINAL_APPROVAL`); while `AWAITING_FINAL_APPROVAL`, `_final_publish_blocked` returns before `DELIVERING` and before `_publish` when the override is on and the latest FINAL approval is missing or `policy:automatic`; if already `DELIVERING` and that check fails: `FAILED` `manual_final_approval_required` and `_publish` does not run; else publish and store `delivery_result`; `PULL_REQUEST_CREATED -> REPORTING`; `DELIVERY_OUTCOME_UNKNOWN` raises `DeliveryOutcomeUnknownError` (attempt stays `DELIVERING`, job retried); GitHub transient read codes raise `TransientStepError`; any other receipt fails the attempt | `CodeChangeSteps.deliver`, `_publish` |
 | report | Jira text with branch, draft PR URL, validation commands; `-> COMPLETED` | `:972-1007` |
 | cleanup | a terminal, non-`COMPLETED` attempt is reported once | `:1009-1019` |
 
@@ -418,7 +419,7 @@ An automatic decision stores an `automatic_decision` artifact and an approval wi
 
 - `CodeChangeService.decide` binds a decision to the exact artifact hash; a rejection makes the attempt `REJECTED` at once; a `code_change.resume` job is enqueued (`application/changes/service.py:246-273`; `cli/operations.py:210-223`).
 - Domain invariants: `IMPLEMENTING` from the plan gate requires a valid PLAN approval for the current plan hash; `DELIVERING` requires a valid FINAL approval; repair budget enforced; `FAILED`/`BLOCKED` require a `failure_code` (`domain/changes/models.py:121-165`).
-- Actor pattern `[a-z]{2,16}:...`; CLI actor `cli:<os user>` with `actor_verified=False` (`domain/changes/models.py:29-30`, `:49-59`; `cli/operations.py:99-101`).
+- Actor pattern `[a-z]{2,16}:...`. CLI actor stays `cli:<os user>` (`cli/operations.py` `_actor`). `caller_identity` is a separate optional field: the STS Arn, or `unverified:<os user>` in development and test when STS fails. `actor_verified` is true only when `caller_identity` starts with `arn:`. An old item without the attribute loads as null (`change_store.py` `_opt_str`). Staging and production raise `ApproverIdentityError` and write nothing when STS fails (`_approver`). `AwsClients.sts` uses the same session, region and `endpoint_url` as the other clients (`integrations/aws/clients.py`, `integrations/aws/identity.py` `caller_arn`). Delivery does not require `actor_verified`. Forgery by a DynamoDB writer remains (F1).
 
 ### 6.4 The Deep Agent
 
@@ -499,7 +500,13 @@ Default seccomp, no Docker socket, no host paths, no credentials (`sandbox.py:7-
 
 ### 7.4 Validation
 
-`ValidationEngine` (`validation/engine.py:1-8`) rebuilds a fresh workspace from the baseline, applies the changeset, proves tree = baseline + changes, runs the profile commands in new containers (`docker run --rm`, same hardening, `--tmpfs /tmp:rw,noexec,nosuid,size=64m`; `execution/docker/runtime.py:74-83`, `:520-573`), checks protected paths and secrets (`validation/rules.py:42-48`; `validation/security_scanner.py`) and decides. Commands come only from the platform `CommandPolicy` (python toolchain; kinds test, build, lint, format_check, install; allowed env `CI`, `PYTHONHASHSEED`, `TZ`, `LANG`) (`domain/repositories/command_policy.py:1-40`).
+`ValidationEngine` (`validation/engine.py`) rebuilds a fresh workspace from the baseline, applies the changeset, proves tree = baseline + changes, runs the profile commands in new containers (`docker run --rm`, same hardening, `--tmpfs /tmp:rw,noexec,nosuid,size=64m`), checks protected paths, test-harness control files and secrets (`validation/rules.py`; `validation/security_scanner.py`) and decides. Static checks run before any command. A static failure skips command execution.
+
+Pytest plugin autoload is off for sandbox pytest only. `_container_env` sets `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` after the profile environment when `_runs_pytest` matches `pytest`, `py.test`, or `python* -m pytest` (including `python3`). The profile cannot turn that variable off. A `-p` argument on the command still loads that plugin. Other commands do not get the variable. `PYTEST_ADDOPTS=-p no:cacheprovider` remains on every command. This repository's `uv run pytest` is not a sandbox command and still autoloads plugins. A published profile that needs a plugin such as pytest-asyncio must pass `-p <plugin>` on the command.
+
+`is_test_harness_control` matches the file name, lowercased, at any depth: `conftest.py`, `pytest.ini`, `tox.ini`, `setup.cfg`, `pyproject.toml`, `noxfile.py`. These names are not in `is_protected`, so a plan may list them. `test_harness_controls` fails when a changed path is one of those names and that exact path is not in `plan.changes` or `plan.tests`. The check detail is `test_harness_control_unapproved: <paths>`. `CheckKind.TEST_HARNESS` is `test_harness`. Listing `tests/conftest.py` does not approve `tests/unit/conftest.py`. `complete_plan_scope` can add a path that the plan text says changes when the path is not `is_protected`. A harness file is not protected, so a plan that names one can pick it up before approval; the approved plan then lists it and this check allows it.
+
+Commands come only from the platform `CommandPolicy` (python toolchain; kinds test, build, lint, format_check, install; allowed env `CI`, `PYTHONHASHSEED`, `TZ`, `LANG`) (`domain/repositories/command_policy.py`).
 
 ### 7.5 Dependency provisioning and egress proxy
 
@@ -522,7 +529,7 @@ Recovery (`execution/docker/dependencies.py:165-198`, `:262-334`, `:364-392`):
 
 ### 7.6 Cleanup
 
-The sandbox is removed (`docker rm -f`) and the workspace destroyed in the `finally` of every step's workspace context (`orchestration/steps.py:472-475`; `sandbox.py:387`); the runtime removes containers by label `aica.workspace` (`runtime.py:585-600`). `DockerWorkspaceRuntime.sweep(older_than_seconds)` exists but has no caller (`runtime.py:303`).
+The sandbox is removed (`docker rm -f`) and the workspace destroyed in the `finally` of every step's workspace context. The runtime removes containers by label `aica.workspace`. At the start of `_workspace`, `destroy_attempt_workspaces` removes workspaces and containers recorded for that same attempt (`execution/docker/runtime.py`). `DockerWorkspaceRuntime.sweep` has been removed. There is no age-based reaper for workspaces that belong to another attempt. Dependency `reap_orphans` (7.5) does not cover those workspaces.
 
 The worker is a host process that controls the Docker daemon; it is not a Compose service (`compose.yaml:5-6`).
 
@@ -807,9 +814,8 @@ Env names are case-insensitive. No values of secrets are shown; secrets are `Sec
 | `WORKSPACE_PIDS_LIMIT` | `256` | no | no | W | `--pids-limit` (:171) |
 | `WORKSPACE_DISK_LIMIT_MB` | `1024` | no | no | W | workspace size cap (:172) |
 | `WORKSPACE_TIMEOUT_SECONDS` | `7200` | no | no | W | sandbox lifetime (:173) |
-| `WORKSPACE_NETWORK_POLICY` | `none` | no | no | none | only value `none`; no reader in code (:174) |
-| `ARTIFACT_MAX_BYTES` | 5 MiB | no | no | W | per artifact (:175) |
-| `ARTIFACT_MAX_ATTEMPT_BYTES` | 100 MiB | no | no | W | per attempt (:176) |
+| `ARTIFACT_MAX_BYTES` | 5 MiB | no | no | W | per artifact (:174) |
+| `ARTIFACT_MAX_ATTEMPT_BYTES` | 100 MiB | no | no | W | per attempt (:175) |
 
 **Dependency preparation**
 
@@ -908,12 +914,12 @@ Program `ai-code-change`, global `--json` (`cli/main.py:65-73`). There is no HTT
 
 | # | Finding | Evidence |
 |---|---|---|
-| F1 | Manual approvals are unauthenticated: actor = OS user, `actor_verified=False`; anyone with DynamoDB and SQS access can approve | `cli/main.py:4-6`; `domain/changes/models.py:10`, `:30`; `cli/operations.py:99-101` |
+| F1 | STS `caller_identity` is attribution, not authentication. `actor_verified` does not authorise delivery, and `deliver` does not require it. A principal who can `PutItem` an approval can still forge one, including a verified Arn. Staging and production refuse the CLI decision when STS fails; development and test store `unverified:<os user>`. No production IAM split is in this repository (UNVERIFIED). Do not treat H2 as closed | `cli/main.py` module docstring; `cli/operations.py` `_approver`; `domain/changes/models.py` `Approval`; `orchestration/steps.py` `_final_publish_blocked` |
 | F2 | No per-attempt, per-Story or global spend cap; only per phase (an attempt has up to 1 + `MAX_REPAIR_ATTEMPTS` + 1 phases) and per model-call count | `core/config.py:158-161`; `application/costs/usage.py:226-249` |
 | F3 | Delivery disabled leaves an approved attempt non-terminal in `AWAITING_FINAL_APPROVAL` (pseudo-status `DELIVERY_DISABLED`); the path to deliver it later is UNVERIFIED | `orchestration/steps.py:880-881` |
-| F4 | Dead code: `DockerWorkspaceRuntime.sweep` has no caller; orphan cleanup after a hard crash relies on the same attempt re-running | `execution/docker/runtime.py:303`; `orchestration/steps.py:459` |
-| F5 | Dead code: `LocalFilesystemArtifactStore` is unused; `ARTIFACT_ROOT` only hosts dependency bundles | `execution/artifacts.py:103`; `composition.py:316-320` |
-| F6 | `WORKSPACE_NETWORK_POLICY` has no reader | `core/config.py:174` |
+| F4 | No age-based workspace reaper. `sweep` was removed. `destroy_attempt_workspaces` cleans only the attempt that is opening a workspace. Orphans from another attempt remain | `execution/docker/runtime.py` `destroy_attempt_workspaces`; `orchestration/steps.py` `_workspace` |
+| F5 | Corrected: `LocalFilesystemArtifactStore` and `DirectoryBaseline` moved to `tests/support/`. Production artifacts are `S3ArtifactStore`. `ARTIFACT_ROOT` still hosts dependency bundles | `execution/s3_artifacts.py`; `execution/artifacts.py` |
+| F6 | Corrected: `WORKSPACE_NETWORK_POLICY` was removed. Sandbox network is hard-coded `--network none`. Do not document the setting as live | `execution/docker/sandbox.py`; `core/config.py` |
 | F7 | SQS `maxReceiveCount` 20 vs `JOB_MAX_ATTEMPTS` 3: a valid job's message can be dead-lettered after 20 receives (for example repeated not-due visibility changes); recovery relies on the sweep; no DLQ redrive in code | `infra/floci/init/10-sqs.sh:15`; `persistence/dynamodb/job_queue.py:9-11`, `:511-526` |
 | F8 | FastAPI `/docs` and `/openapi.json` are not disabled; whether they are exposed in production is UNVERIFIED | `main.py:39` |
 | F9 | The API does not check the checkpoint table; only the worker fails fast on both tables | `composition.py:111-134`, `:554` |

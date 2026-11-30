@@ -1,6 +1,6 @@
 # Configuration (environment contract)
 
-Settings are defined in `src/ai_code_change_agent/core/config.py` (Pydantic Settings). They are read from the environment or `.env`, with no prefix, except the AWS settings, which carry `ACCA_` ([AWS services](#aws-services-dynamodb-sqs-s3)). `.env.example` lists every variable; `tests/unit/test_settings_docs.py` checks that every `ACCA_` setting appears in both files.
+Settings are defined in `src/ai_code_change_agent/core/config.py` (Pydantic Settings). They are read from the environment or `.env`, with no prefix, except the AWS settings, which carry `ACCA_` ([AWS services](#aws-services-dynamodb-sqs-s3)). `.env.example` lists every Settings field, with the default the code uses when the variable is unset. `tests/unit/test_settings_docs.py` checks that every `ACCA_` setting appears in both files. Private attributes (`_reference_hosts`, `_reference_secondary_hosts`) are not settings. `WORKSPACE_NETWORK_POLICY` was removed; sandbox network is `--network none` in code.
 
 - **Secrets** are `SecretStr` and never logged.
 - **The GitHub App private key** is referenced by absolute path only.
@@ -59,7 +59,7 @@ Requested names that are **deliberately absent**, because nothing uses them:
 
 ## AWS services (DynamoDB, SQS, S3)
 
-These variables carry the `ACCA_` prefix so the standard `AWS_*` variables of a shell (`AWS_PROFILE`, `AWS_REGION`, `AWS_ENDPOINT_URL*`) never configure the application. Clients are built only in `integrations/aws/clients.py` (`AwsClients`: one `boto3` session, clients `dynamodb`, `sqs` and `s3` created on first use, `connect_timeout` 5 s, `read_timeout` 60 s, standard retry mode, `ignore_configured_endpoint_urls=True`). The API uses only DynamoDB (the application table); the worker and the CLI use all three ([ADR-015](decisions/ADR-015-dynamodb-sqs-s3-persistence.md)). Create the local resources with `sh infra/floci/init/bootstrap.sh`.
+These variables carry the `ACCA_` prefix so the standard `AWS_*` variables of a shell (`AWS_PROFILE`, `AWS_REGION`, `AWS_ENDPOINT_URL*`) never configure the application. Clients are built only in `integrations/aws/clients.py` (`AwsClients`: one `boto3` session, clients `dynamodb`, `sqs`, `s3` and `sts` created on first use, `connect_timeout` 5 s, `read_timeout` 60 s, standard retry mode, `ignore_configured_endpoint_urls=True`). STS uses that same session, region and endpoint for `GetCallerIdentity` when the CLI records an approval. The API uses only DynamoDB (the application table); the worker and the CLI use the others ([ADR-015](decisions/ADR-015-dynamodb-sqs-s3-persistence.md)). Create the local resources with `sh infra/floci/init/bootstrap.sh`.
 
 | Variable | Default | Secret | Notes |
 |---|---|---|---|
@@ -90,7 +90,7 @@ The Floci container itself is configured only with documented `FLOCI_*` variable
 
 | Variable | Default | Secret | Used by |
 |---|---|---|---|
-| WORKFLOW_APPROVAL_MODE | automatic | | worker (`automatic`: policy decides PLAN and FINAL; `manual`: operator CLI) |
+| WORKFLOW_APPROVAL_MODE | automatic | | worker (`automatic`: policy decides PLAN, and FINAL in development and test; `manual`: operator CLI). Not a bypass of the production FINAL gate: when `APP_ENV` is `staging` or `production` and both delivery flags are true, `manual_final_approval_required()` forces a person at FINAL. There is no environment variable for that override. Startup logs `manual_final_approval_required` when automatic mode cannot approve FINAL. See [architecture/HLD.md](architecture/HLD.md#61-approval-gates) |
 | DEPENDENCY_INDEX_URL | https://pypi.org/simple | | worker (the only index the resolver container may use; https, no credentials) |
 | DEPENDENCY_MAX_PACKAGES, DEPENDENCY_MAX_BYTES, DEPENDENCY_TIMEOUT_SECONDS | 60, 314572800, 600 | | worker (per bundle) |
 | DEPENDENCY_ALLOW_UNVERIFIED_INDEX | false | | worker (accept wheels whose sha256 the index does not publish; recorded as `unverified`; a mismatch always fails) |

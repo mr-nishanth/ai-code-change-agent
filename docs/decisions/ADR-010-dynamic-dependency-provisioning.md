@@ -9,7 +9,7 @@
 
 - **No human dependency approval.** The plan's `dependencies` list (requirement strings) is validated by `domain/dependencies/policy.py`, which refuses URLs, paths, VCS refs, extras, markers, options, duplicates and over-limit counts. The automatic PLAN policy rejects invalid requests.
 - `execution/docker/dependencies.py::DockerDependencyPreparer` (port `application/dependencies/ports.py`):
-  1. A **resolver container** (bridge network, read-only rootfs, caps dropped, non-root, no app env, no workspace) runs only `pip download --only-binary=:all: --index-url <DEPENDENCY_INDEX_URL>`.
+  1. A **resolver container** (Docker `--internal` network `DEPENDENCY_RESOLVER_NETWORK`, read-only rootfs, caps dropped, non-root, no app env, no workspace) runs only `pip download --only-binary=:all: --index-url <DEPENDENCY_INDEX_URL>`. Its only exit is the allow-list CONNECT proxy described under Production readiness. It is not attached to a bridge network.
   2. The worker accepts wheels only, enforces `DEPENDENCY_MAX_PACKAGES` and `DEPENDENCY_MAX_BYTES`, and writes `requirements.lock` with sha256 hashes.
   3. An **installer container** (`--network none`) runs `pip install --no-index --require-hashes --no-deps --target`.
   4. The bundle is frozen read-only and renamed atomically to `ARTIFACT_ROOT/dependency-bundles/<key>`. The key is a sha256 of image + index + requests, and also serves as the cache. Every reuse re-hashes every wheel.

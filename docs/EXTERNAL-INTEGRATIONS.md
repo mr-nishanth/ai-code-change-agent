@@ -12,4 +12,6 @@
 | AWS DynamoDB, SQS, S3 (locally Floci) | All state, job state and delivery, checkpoints, cost ledger, artifacts ([ADR-015](decisions/ADR-015-dynamodb-sqs-s3-persistence.md)) | `ACCA_*` ([CONFIGURATION.md](CONFIGURATION.md#aws-services-dynamodb-sqs-s3)) | Floci integration tests; real AWS not yet |
 | LangSmith (optional) | Tracing (off by default) | `LANGSMITH_*` | Configuration tests |
 
+Variable names and defaults: [CONFIGURATION.md](CONFIGURATION.md). Approval and delivery rules: [architecture/HLD.md](architecture/HLD.md#61-approval-gates). STS caller identity is attribution, not authorisation: [SECURITY.md](SECURITY.md).
+
 Setup guides: [SETUP-GITHUB-APP.md](SETUP-GITHUB-APP.md) and [SETUP-JIRA-WEBHOOK.md](SETUP-JIRA-WEBHOOK.md).

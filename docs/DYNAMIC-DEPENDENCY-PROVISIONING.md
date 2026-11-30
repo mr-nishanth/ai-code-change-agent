@@ -1,240 +1,55 @@
 # Dynamic dependency provisioning
 
-Status: **implemented** in the simplified, automatic form recorded in [ADR-010](decisions/ADR-010-dynamic-dependency-provisioning.md): there is no human dependency approval; the automatic PLAN policy validates requests. The design below remains the reference; the roadmap items not yet built are the per-attempt image digest pin, a resolver egress firewall and an offline vulnerability audit.
+Current behaviour of [ADR-010](decisions/ADR-010-dynamic-dependency-provisioning.md). Implementation detail and the container table: [architecture/LLD.md](architecture/LLD.md#75-dependency-provisioning-and-egress-proxy). The agent may request packages. Only the worker downloads, checks and installs them. The coding sandbox and the validation container stay `--network none`.
 
-Core principle: **the agent may request dependencies; only trusted infrastructure acquires, verifies and prepares them. The coding sandbox stays offline.**
+Sandbox network is `--network none` in code. The removed name `WORKSPACE_NETWORK_POLICY` is not a setting.
 
-## 1. Current dependency architecture (audited 2026-11-25)
+## Flow
 
-| Concern | Implementation (as found) |
+1. The plan's `dependencies` are requirement strings. `domain/dependencies/policy.py` refuses URLs, paths, VCS references, extras, markers, options, duplicates and counts over `DEPENDENCY_MAX_PACKAGES`. The automatic PLAN policy rejects an invalid request. There is no separate human approval of the package list. The PLAN approval is bound to the plan hash, so a changed list needs a new approval.
+2. After PLAN approval, `DockerDependencyPreparer` (`execution/docker/dependencies.py`) runs in the worker:
+   1. A resolver container, attached only to the `--internal` network `DEPENDENCY_RESOLVER_NETWORK` (default `aica-dep-resolver`), runs `pip download --only-binary=:all: --index-url <DEPENDENCY_INDEX_URL>`. The only index is that one URL (default `https://pypi.org/simple`). The name is `DEPENDENCY_INDEX_URL`, singular. The container has a read-only root, all capabilities dropped, no new privileges, a non-root user, no application environment and no workspace. Its only exit is the allow-list CONNECT proxy (index hosts, port 443, public addresses). The proxy itself is also on the default bridge so it can reach the index. The resolver is not.
+   2. The worker accepts wheels only, enforces `DEPENDENCY_MAX_PACKAGES` and `DEPENDENCY_MAX_BYTES`, hashes every file, and cross-checks hashes against index metadata. A wheel whose index publishes no hash is refused unless `DEPENDENCY_ALLOW_UNVERIFIED_INDEX` is true. A hash mismatch always fails (`dependency_hash_mismatch`).
+   3. An installer container with `--network none` runs `pip install --no-index --require-hashes --no-deps`.
+   4. The bundle is made read-only and moved atomically to `ARTIFACT_ROOT/dependency-bundles/<key>`. The key includes the execution image id, the index and the requests. Reuse re-hashes every wheel. The lock is stored as a `dependency_lock` artifact. The `site` directory is mounted read-only at `/opt/deps`.
+3. A repository profile that needs network or an INSTALL command inside the sandbox is `BLOCKED` (`dependency_preparation_requires_network`). A toolchain other than Python is `BLOCKED` (`no_execution_image_for_toolchain`). Network is never turned on to work around either.
+
+## Container lifecycle
+
+- Resolver and installer containers are labelled with the owner host and pid. `reap_orphans` removes `aica-resolver-*` and `aica-installer-*` containers on this host whose owner process is dead. It runs before a build and once at worker startup. Startup also reaps dead workers' egress proxies and removes `.tmp-*` build directories older than twice the container timeout.
+- A container that times out or whose job is cancelled is removed by name. The preparation timeout is `DEPENDENCY_TIMEOUT_SECONDS` (default 600).
+- A host `OSError` during preparation becomes `dependency_preparation_failed`. An unreadable cached bundle becomes `dependency_bundle_corrupted`, is quarantined, and is rebuilt.
+
+## Workspace cleanup is a different mechanism
+
+`destroy_attempt_workspaces` removes workspaces and sandbox containers that belong to the attempt currently opening a workspace. `DockerWorkspaceRuntime.sweep` has been removed. Nothing scans the workspace root by age. A workspace left by a different attempt is not reaped by dependency `reap_orphans` and is not reaped by `destroy_attempt_workspaces`. That orphan gap is open. See [architecture/HLD.md](architecture/HLD.md#10-known-limitations).
+
+## Failure codes
+
+`DependencyFailureCode` in `domain/dependencies/policy.py`. The attempt fails closed. Nothing falls back to network inside the sandbox.
+
+| Code | Meaning |
 |---|---|
-| Execution image | `docker/execution/Dockerfile`: `python:3.12-slim` pinned by digest; `pip install --require-hashes --no-deps -r requirements.txt`; `pip check`. An operator builds it once; network is used at **build time only** |
-| Inputs | `docker/execution/requirements.in` (hand-maintained). Each tool must be allowed by `CommandPolicy` |
-| Lock | `requirements.txt` generated by `uv pip compile requirements.in --generate-hashes --python-version 3.12 --python-platform aarch64-unknown-linux-gnu`. Hashes enforced at install |
-| Image selection | One global `WORKSPACE_IMAGE` (Settings → `composition._image`). Not per repository or profile, and not pinned per attempt |
-| Profiles | `domain/repositories/profile.py`: `commands[]` with `kind` (test, lint, build, format, install), `toolchain`, `argv`, `network: none | package_registry`. `CommandPolicy` (default-v1) now has only the `python` family (pytest, ruff, mypy); no install commands |
-| Blocking | `orchestration/steps.py::dependency_preparation` returns BLOCKED (`dependency_preparation_requires_network`) if any command is INSTALL or has `network != none`, and `no_execution_image_for_toolchain` for any toolchain other than `python` |
-| Worker ↔ sandbox | Worker host process → Docker CLI (`execution/docker/sandbox.py`, `runtime.py`): one bind mount, `/workspace` (`readonly` in planning), plus a `/tmp` tmpfs; `--network none` |
-| Validation | Fresh network-less container; runs only profile commands re-checked against the policy |
-| Artifacts | `ArtifactService` under `ARTIFACT_ROOT` (plans, manifests), content-hashed; not mounted into sandboxes |
-| Dependency cache | **None** |
-| Plan schema | `ImplementationPlan` has **no dependency field**; dependencies appear only in free text |
+| `dependency_request_invalid` | The plan's requirement string is not an allowed pin |
+| `dependency_conflict` | Requests disagree |
+| `dependency_limit_exceeded` | Count or size cap |
+| `dependency_wheel_unavailable` | No binary wheel |
+| `dependency_python_unsupported` | Wheel does not match the image Python |
+| `dependency_platform_unsupported` | Wheel platform does not match |
+| `dependency_manifest_invalid` | Repository manifest could not be read as data |
+| `dependency_preparation_timeout` | Preparation exceeded `DEPENDENCY_TIMEOUT_SECONDS` |
+| `dependency_preparation_failed` | Host error during preparation |
+| `dependency_preparation_unavailable` | Preparer could not run |
+| `dependency_install_failed` | Offline install failed |
+| `dependency_image_unavailable` | Execution image missing |
+| `dependency_bundle_corrupted` | Cached bundle failed verification |
+| `dependency_bundle_changed` | Validation would not use the bundle the agent used |
+| `dependency_dir_not_allowed` | Mount path outside the bundle root |
+| `dependency_hash_mismatch` | Wheel hash is not the index hash |
+| `dependency_metadata_unavailable` | Index metadata could not be checked |
 
-## 2. Current limitations
+## Supply chain
 
-- Dependencies are known only when the image is built. A Story that needs a new package (found during planning) cannot be implemented or validated; at best it is BLOCKED.
-- One image serves every repository: adding packages for one repository enlarges every sandbox and changes every repository's environment.
-- The image is selected at run time, not pinned per attempt, so an approved attempt can run on a different image than the one it was planned on.
-- The plan names dependencies only in prose, so the PLAN approval does not bind them structurally.
+Manifests (`uv.lock`, then `pyproject.toml`, then requirements files) are parsed as data. They are not executed. The resolver has no application credentials. The sandbox never receives the index URL as a network route. Bundles are content-addressed and re-hashed on reuse.
 
-## 3. Dependency manifest design
-
-A new `dependencies` section in `ImplementationPlan` (agent proposal) and a platform-produced **lock manifest** (trusted result).
-
-### 3.1 Agent proposal (part of the plan, covered by the plan hash)
-
-```json
-{
-  "schema_version": 1,
-  "ecosystem": "python",
-  "python_version": "3.12",
-  "requested": [
-    {"name": "fastapi", "specifier": "==0.165.0", "scope": "runtime", "reason": "HTTP API framework"},
-    {"name": "httpx", "specifier": "==0.28.1", "scope": "test", "reason": "FastAPI TestClient"}
-  ]
-}
-```
-
-### 3.2 Lock manifest (trusted output, an immutable artifact)
-
-```json
-{
-  "schema_version": 1,
-  "plan_sha256": "<approved plan hash>",
-  "repository_id": "<registry id>", "story": "KAN-7", "base_commit_sha": "<sha>",
-  "target": {"python": "3.12", "implementation": "cp", "abi": "cp312", "platform": "manylinux_2_17_aarch64"},
-  "index": "https://pypi.org/simple",
-  "packages": [
-    {"name": "fastapi", "version": "0.165.0", "direct": true, "filename": "fastapi-0.165.0-py3-none-any.whl",
-     "sha256": "<hash>", "requested_by": ["plan"]},
-    {"name": "starlette", "version": "1.10.0", "direct": false, "filename": "...whl", "sha256": "<hash>",
-     "requested_by": ["fastapi"]}
-  ],
-  "lock_sha256": "<sha256 of the canonical JSON above>"
-}
-```
-
-### 3.3 Validation rules (platform code, never trusting the model)
-
-| Rule | Check |
-|---|---|
-| Name | PEP 508 name, normalised (PEP 503); rejects URLs, paths, VCS references, extras-injection and environment markers |
-| Pinning | Exactly `==X.Y.Z` (PEP 440); no ranges, wildcards or `latest` |
-| Duplicates / conflicts | One entry per normalised name; conflicting pins are rejected |
-| Allowed scopes | `runtime` or `test` |
-| Limits | At most N direct packages (e.g. 20) and M resolved (e.g. 150) |
-| Policy | Optional deny list (known-malicious or typosquat names) and allow list per organisation |
-| Python compatibility | Resolved `Requires-Python` must admit the target version |
-| Transitives | Resolved by trusted infrastructure, recorded in the lock with `requested_by` |
-| Hashes | Every file sha256; installation uses `--require-hashes` |
-| Provenance | Index URL, resolver version, time, plan hash |
-| Approval | Lock `direct` set must equal the approved plan's `requested` set |
-
-## 4. Trusted preparation architecture (option B)
-
-```
-plan (agent, offline) ──► PLAN gate (human approves plan hash incl. requested deps)
-          │
-          ▼
-worker: DependencyPreparer port ──► adapter: short-lived "resolver" container
-          │                         (network: egress to the approved index only; no credentials of
-          │                          the app; no workspace; no Docker socket)
-          │                         pip download --only-binary=:all: --no-deps per resolved pin,
-          │                         --platform/--python-version/--implementation/--abi
-          ▼
-worker verifies: lock ⇔ approved request, every wheel sha256, filenames match target tags
-          │
-          ▼
-immutable bundle artifact  (wheels + requirements.lock + lock manifest)  ── cache key ──► reuse
-          │
-          ▼
-sandbox (offline): bundle bind-mounted READ-ONLY at /deps;
-pip install --no-index --find-links=/deps --require-hashes --no-deps -r /deps/requirements.lock
-into a writable venv inside the workspace or tmpfs; the agent implements; validation repeats the
-same offline install in its fresh container
-```
-
-The design follows the existing architecture:
-
-- An application port `DependencyPreparer` (`application/dependencies/ports.py`) with one Docker adapter (`execution/docker/dependencies.py`).
-- Pure domain validators: `domain/dependencies/policy.py` (dependency requests and manifest requirements) and `domain/dependencies/manifests.py` (manifest and lock discovery and validation).
-- A new workflow step between PLAN approval and implementation.
-- No new agent, service, queue or datastore.
-
-Requirements met:
-
-- **Outside the sandbox:** the resolver container is started by the worker and never runs agent code. It receives only the validated pin list. It downloads wheels only (`--only-binary=:all:`), so no `setup.py` or build backend ever executes, not even on the host.
-- **Approved registries only:** an index allow-list (`DEPENDENCY_INDEX_URLS`, default PyPI). The resolver container can reach only that index, through a dedicated Docker network with an egress proxy, or the host firewall. Private registry credentials, if ever used, are passed only to the resolver container, never to the sandbox.
-- **Resolution:** `uv pip compile` (already a dev dependency) with `--generate-hashes --python-platform <target> --python-version 3.12` on a generated `requirements.in` of the approved pins. This is the same proven process as the image lock.
-- **Platform fit:** the target triple comes from the execution image (`python -c 'import sysconfig'`), recorded in the lock, and every wheel filename tag is checked.
-- **Source-only or native builds:** no compatible wheel means **BLOCKED** (`dependency_wheel_unavailable`), with a request for a controlled build (an image update by an operator). There is never a fallback to sdist or network.
-- **Bundle storage:** `ARTIFACT_ROOT/deps/<lock_sha256>/`, mode 0500/0400, written atomically (temp dir + rename), then never modified.
-
-## 5. Artifact integrity model
-
-1. The worker writes the bundle and computes the lock hash over the canonical lock JSON, which includes every wheel sha256.
-2. Before each sandbox or validation start, the worker re-hashes every wheel against the lock (fail closed: `dependency_bundle_corrupted`), then bind-mounts the directory `readonly`.
-3. The sandbox can't modify the bundle (read-only mount plus the non-root user). pip's `--require-hashes` re-verifies at install.
-4. The attempt records `dependency_lock_sha256`. The FINAL manifest and validation record it too, so delivery proves which bundle was validated.
-
-## 6. Offline installation process
-
-```bash
-python -m venv /workspace/.venv        # or /tmp/venv: tmpfs, never part of the changeset
-python -m pip install --no-index --find-links=/deps --require-hashes --no-deps -r /deps/requirements.lock
-python -m pip check
-```
-
-- The validation engine does the same in its fresh container.
-- `.venv` is excluded from the changeset (it's already a non-source path; add it to protected or ignored paths).
-- The sandbox keeps `--network none`. The install is offline by construction (`--no-index`); no network exists to fall back to.
-
-## 7. Approval requirements
-
-- The PLAN approval binds the plan hash. The plan now contains the structured `dependencies.requested` and the target environment (image digest and Python), together with the repository id, Story key and base commit that the attempt already binds.
-- The preparer refuses any lock whose direct set differs from the approved request. Transitive packages are shown in the FINAL manifest and approved there.
-- If the agent needs another package during implementation, it reports `blocked` with the request. The workflow produces a revised plan, which gets a new hash, so the previous approval is invalidated by construction, and a fresh PLAN approval is required.
-- Pin the **image digest** per attempt (record it at attempt start), closing the "different image after approval" gap (section 2).
-
-## 8. Cache design
-
-- **Key:** `sha256(target triple + index URL + sorted(name==version + file sha256 for every package))`, i.e. the `lock_sha256`. Python version, OS, architecture and ABI are all inside the target triple.
-- **Storage:** local filesystem under `ARTIFACT_ROOT/deps/<key>/`. Immutable after the atomic rename; read-only for every consumer.
-- **Hit:** the directory exists and all hashes verify, so it's reused across repositories. A different hash is a different key, so a package can't be substituted.
-- **Miss:** the same trusted preparation path.
-- **Eviction:** an operator sweep by age (like workspaces); never mutate in place.
-- No new datastore, no new service.
-
-## 9. Failure handling (all fail closed; attempt BLOCKED with a code)
-
-| Code | Cause |
-|---|---|
-| `dependency_manifest_invalid` | name, pin, duplicate, scope or limit violation |
-| `dependency_not_approved` | lock direct set ≠ approved request |
-| `dependency_conflict` | resolver cannot satisfy pins together |
-| `dependency_python_unsupported` | `Requires-Python` excludes the target |
-| `dependency_wheel_unavailable` | only sdist or native build available → controlled build required |
-| `dependency_hash_mismatch` | downloaded file ≠ locked hash |
-| `dependency_index_not_allowed` | resolution referenced a non-allowed index or URL |
-| `dependency_bundle_corrupted` | re-hash before mount failed, or the cached bundle is unreadable (quarantined and rebuilt) |
-| `dependency_preparation_failed` | resolver container error, timeout, size limit or a host filesystem error |
-
-## 10. Supply-chain security
-
-| Risk | Control |
-|---|---|
-| Prompt-injected Story asks for a malicious package | Human PLAN approval of the exact names and pins; deny list; limit on count |
-| Typosquatting | Same, plus optional allow list; names shown normalised at approval |
-| Install-time code execution | Wheels only, `--no-deps` from a pre-resolved lock; no sdist builds anywhere |
-| Tampering after approval | Content hashes in the lock, re-verified before mount and by pip |
-| Exfiltration | Sandbox stays `--network none`; the resolver never sees workspace content or the Story |
-| Registry credential leakage | Credentials, if any, only in the resolver container's environment |
-| Runtime malicious code in an approved package | Remains possible (it runs offline in the sandbox and validation). Mitigated by offline isolation, resource limits and human review. Consider `pip-audit` against an offline advisory DB as a later step |
-
-## 11. Implementation roadmap (after ADR-010 approval)
-
-1. **Domain:** `domain/dependencies/policy.py` (request model and validation) and `domain/dependencies/manifests.py` (manifest and lock validation), with unit tests.
-2. **Plan schema:** `ImplementationPlan.dependencies` (optional, default empty) and prompt guidance; plan hash covers it.
-3. **Port and adapter:**
-   - `application/dependencies/ports.py` (`DependencyPreparer`, `DependencyBundleStore`);
-   - `execution/docker/dependencies.py` (resolver container + verification);
-   - the bundle store on `ARTIFACT_ROOT`.
-4. **Workflow:**
-   - a `prepare_dependencies` step after PLAN approval;
-   - replace the blanket block in `steps.dependency_preparation` with "bundle ready or BLOCKED";
-   - record `dependency_lock_sha256` and the image digest on the attempt (as attributes of the attempt item).
-5. **Sandbox and validation:**
-   - optional read-only `/deps` mount in `sandbox_run_argv` and the validation runner;
-   - an offline install command in the command policy (`pip install --no-index ...`, network none).
-6. **Configuration:** `DEPENDENCY_INDEX_URLS`, size and count limits, preparation timeout.
-7. **Docs:** update C2 in ARCHITECTURE-DECISIONS.md, plus SECURITY.md and ARCHITECTURE.md.
-8. **Egress restriction** for the resolver container: implemented (internal network + allow-list proxy) and verified by `tests/integration/test_resolver_network.py`; see ADR-010 *Production readiness*.
-
-## 12. ADR C2 impact
-
-C2 stays true for the **coding sandbox** and the **validation container**: no network, ever. What changes is "when dependencies cannot be prepared offline the attempt is BLOCKED". The new rule: a trusted, agent-free resolver container with egress **only to approved package indexes** may prepare hash-locked wheels for **human-approved** dependencies. See ADR-010; this needs owner approval.
-
-## 13. First-Story readiness (implemented; historical record)
-
-The stored plan (attempt `c6139a8c`, plan sha256 `28dec3b9356c…`) declares FastAPI, Uvicorn and Pydantic as runtime dependencies, plus pytest and httpx (TestClient) for tests. Changes:
-
-- `docker/execution/requirements.in`: + `fastapi`, `uvicorn`, `pydantic`, `httpx`. Re-locked with hashes (same `uv pip compile` command), giving fastapi 0.165.0, uvicorn 0.54.0, pydantic 2.14.4 (+ pydantic-core 2.50.5), httpx 0.28.1, starlette 1.10.0, anyio, h11, httpcore, certifi, idna, click, annotated-types/-doc, typing-inspection and opentelemetry-api.
-- Image `ai-code-change-agent/execution-python:0.2.0` built. Verified with `--network none --read-only --cap-drop ALL --user 501:20`: `pip check` clean and a FastAPI `TestClient` request works offline. Starlette warns that it prefers `httpx2` (a deprecation only).
-- `WORKSPACE_IMAGE` updated to `0.2.0` in `.env`, `.env.example`, README, SETUP-LOCAL and the integration-test default (17 Docker integration tests pass).
-- `automate-connector` profile **v2** published and active: `test` command `python -m pytest -q` (network none, 300 s), capability `test_run`.
-- **Caveat:** pending attempt 5 is pinned to profile **v1** (no commands). If its plan is approved, the agent can run pytest itself (the image is global), but the independent validation engine will run **no tests**. For validated tests, start a fresh KAN-7 attempt (re-plan on v2). This is an owner decision.
-
-## 14. Test design (no real downloads)
-
-| Case | Level | Expected |
-|---|---|---|
-| Valid manifest (2 pinned packages) | unit, domain | accepted, normalised names |
-| Invalid name (`../x`, `git+https://...`, `pkg; os_name=="nt"`) | unit | `dependency_manifest_invalid` |
-| Unpinned (`fastapi`, `>=1`, `==1.*`) | unit | rejected |
-| Duplicate or conflicting pins (`Foo==1`, `foo==2`) | unit | `dependency_conflict` |
-| Unsupported Python (`Requires-Python <3.10`) | unit with fake metadata | `dependency_python_unsupported` |
-| Missing wheel (sdist only) | adapter with fake index (local dir) | `dependency_wheel_unavailable`, no build attempted |
-| Hash mismatch | adapter, tampered wheel | `dependency_hash_mismatch` |
-| Unexpected source (URL or non-allowed index in lock) | unit | `dependency_index_not_allowed` |
-| Unapproved dependency (lock has an extra direct pin) | unit | `dependency_not_approved` |
-| Changed after approval (plan edited) | workflow, in-memory | plan hash changes → approval invalid → gate re-opens |
-| Cache hit | unit, tmp dir | same key, no preparer call, hashes re-verified |
-| Cache miss | unit | preparer called once, bundle immutable (0400/0500) |
-| Corrupted artifact (byte flipped after store) | unit | `dependency_bundle_corrupted`, no mount |
-| Offline install | Docker integration, local wheelhouse fixture | install with `--no-index` succeeds under `--network none` |
-| Sandbox network isolation with `/deps` mounted | Docker integration | outbound connection fails; `/deps` is read-only |
-| Preparation failure (resolver exits non-zero or times out) | adapter, fake runner | `dependency_preparation_failed`, attempt BLOCKED |
-| Native dependency (platform-specific only, wrong arch) | unit, fake index | `dependency_wheel_unavailable` |
-| Resolver container has no app credentials or workspace | unit on argv | env and mounts asserted empty except the output dir |
-
-The current hardening, supported inputs, failure codes and live-verified behaviour are recorded in [ADR-010](decisions/ADR-010-dynamic-dependency-provisioning.md#hardening-and-verified-behaviour-2026-11-26).
+What this repository does not do: a per-attempt image digest pin beyond the cache key's image id, and an offline vulnerability audit. Those are not implemented. Do not describe them as running.
