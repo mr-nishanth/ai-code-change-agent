@@ -13,6 +13,40 @@ def s(**kw: object) -> Settings:
     return Settings(_env_file=None, **kw)  # type: ignore[arg-type]
 
 
+def test_delivery_outside_development_and_test_requires_a_manual_final_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("ACCA_AWS_ENDPOINT_URL", raising=False)
+    delivery = {
+        "code_change_delivery_enabled": True,
+        "github_pr_create_enabled": True,
+        "github_app_id": 1,
+        "github_app_installation_id": 2,
+        "github_app_private_key_path": "/opt/github-app.pem",
+        "workflow_approval_mode": "automatic",
+    }
+    for env in ("staging", "production"):
+        loaded = s(
+            app_env=env,
+            llm_provider="bedrock",
+            jira_webhook_secret="x",
+            jira_project_keys="SHOP",
+            **delivery,
+        )
+        assert loaded.manual_final_approval_required()
+    for env in ("development", "test"):
+        loaded = s(app_env=env, ACCA_AWS_ENDPOINT_URL="http://127.0.0.1:4566", **delivery)
+        assert not loaded.manual_final_approval_required()
+    off = s(
+        app_env="production",
+        llm_provider="bedrock",
+        jira_webhook_secret="x",
+        jira_project_keys="SHOP",
+        workflow_approval_mode="automatic",
+    )
+    assert not off.manual_final_approval_required()
+
+
 def test_defaults_are_safe() -> None:
     d = s()
     assert d.app_env == "development" and d.workspace_network_policy == "none"

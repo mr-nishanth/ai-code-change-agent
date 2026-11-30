@@ -222,6 +222,16 @@ class Settings(BaseSettings):
     # automatic: PLAN and FINAL gates are decided by deterministic policy (hash-bound records,
     # actor policy:automatic). manual: an operator decides with `ai-code-change changes approve`.
     workflow_approval_mode: Literal["automatic", "manual"] = "automatic"
+
+    def manual_final_approval_required(self) -> bool:
+        """Staging and production with delivery on: the FINAL gate is a person, even when
+        WORKFLOW_APPROVAL_MODE is automatic. development and test are unchanged."""
+        return (
+            self.app_env in ("staging", "production")
+            and self.code_change_delivery_enabled
+            and self.github_pr_create_enabled
+        )
+
     max_concurrent_jobs: int = Field(default=2, ge=1, le=32)
     # at most 3,600 s, well under the SQS visibility-timeout cap of 43,200 s
     job_lease_seconds: int = Field(default=300, ge=30, le=3600)

@@ -7,7 +7,9 @@ Safety guarantees kept from the previous platform:
 - an approval binds a gate to the exact artifact hash; recording a different plan or manifest
   makes every earlier approval for that gate invalid (it no longer matches);
 - the baseline commit is pinned once and never changes;
-- approvals are recorded with `actor_verified=False` until operator SSO exists.
+- `actor_verified` is true only when STS GetCallerIdentity supplied `caller_identity`.
+  That records who ran the CLI. It does not authenticate the caller or stop a DynamoDB
+  writer from forging an approval item.
 """
 
 import re
@@ -27,6 +29,8 @@ from ai_code_change_agent.domain.changes.states import TERMINAL, AttemptStatus, 
 SHA256 = re.compile(r"[0-9a-f]{64}")
 COMMIT_SHA = re.compile(r"[0-9a-f]{40}")
 ACTOR = re.compile(r"[a-z]{2,16}:[A-Za-z0-9_.@-]{1,64}")
+# STS Arn, or the explicit unverified identity recorded when STS is down in development/test.
+CALLER_IDENTITY = re.compile(r"arn:[A-Za-z0-9:/=+\-_.@,]{1,2048}|unverified:[A-Za-z0-9_.@-]{1,64}")
 AUTOMATIC_ACTOR = "policy:automatic"  # the automatic approval mode's decisions, never an operator
 REASON_MAX = 500
 # One line of printable text: no C0/C1 controls, no zero-width, bidi-override or isolate marks and
@@ -57,12 +61,19 @@ class Approval:
     id: uuid.UUID = field(default_factory=uuid.uuid4)
     decided_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     reason: str | None = None  # an operator's optional reason for a rejection (one line)
+    caller_identity: str | None = None  # STS Arn, or unverified:<os user>; absent on old rows
 
     def __post_init__(self) -> None:
         if not SHA256.fullmatch(self.artifact_sha256):
             raise ChangeValidationError("approval_hash_invalid")
         if not ACTOR.fullmatch(self.actor):
             raise ChangeValidationError("actor_invalid")
+        if self.caller_identity is not None and not CALLER_IDENTITY.fullmatch(self.caller_identity):
+            raise ChangeValidationError("caller_identity_invalid")
+        if self.actor_verified and (
+            self.caller_identity is None or not self.caller_identity.startswith("arn:")
+        ):
+            raise ChangeValidationError("actor_verified_without_arn")
         if self.reason is not None and (
             self.decision is not ApprovalDecision.REJECTED or not REASON.fullmatch(self.reason)
         ):
@@ -197,6 +208,8 @@ class CodeChangeAttempt:
         actor: str,
         *,
         reason: str | None = None,
+        caller_identity: str | None = None,
+        actor_verified: bool = False,
     ) -> Approval:
         """An operator decision. Only for the gate the attempt is waiting at and only for the
         artifact it currently holds: a decision about any other hash is refused as stale."""
@@ -207,4 +220,13 @@ class CodeChangeAttempt:
             raise InvalidTransitionError("not_awaiting_this_approval")
         if artifact_sha256 != self._artifact(gate):
             raise StaleApprovalError("artifact_changed")
-        return Approval(self.id, gate, artifact_sha256, decision, actor, reason=reason)
+        return Approval(
+            self.id,
+            gate,
+            artifact_sha256,
+            decision,
+            actor,
+            actor_verified=actor_verified,
+            reason=reason,
+            caller_identity=caller_identity,
+        )

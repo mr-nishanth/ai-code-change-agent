@@ -94,6 +94,16 @@ def test_decisions_only_at_the_waiting_gate_and_with_a_valid_actor() -> None:
     with pytest.raises(ChangeValidationError):
         w.decide(ApprovalGate.PLAN, A, ApprovalDecision.APPROVED, "not an actor")
     assert w.decide(ApprovalGate.PLAN, A, ApprovalDecision.APPROVED, OP).actor_verified is False
+    verified = w.decide(
+        ApprovalGate.PLAN, A, ApprovalDecision.APPROVED, OP,
+        caller_identity="arn:aws:iam::123456789012:user/ops", actor_verified=True,
+    )  # fmt: skip
+    assert verified.actor_verified is True and verified.caller_identity is not None
+    with pytest.raises(ChangeValidationError, match="actor_verified_without_arn"):
+        w.decide(
+            ApprovalGate.PLAN, A, ApprovalDecision.APPROVED, OP,
+            caller_identity="unverified:ops", actor_verified=True,
+        )  # fmt: skip
 
 
 def test_the_baseline_is_pinned_once() -> None:

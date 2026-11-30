@@ -602,6 +602,7 @@ async def worker_app(settings: Settings, aws: AwsClients | None = None) -> Async
             agent_checkpointer=saver,
             dependencies=preparer,
             approval_mode=settings.workflow_approval_mode,
+            manual_final_approval=settings.manual_final_approval_required(),
             max_dependency_packages=settings.dependency_max_packages,
             dependency_index_url=settings.dependency_index_url,
             multirepo=coordinator,
@@ -657,11 +658,26 @@ async def worker_app(settings: Settings, aws: AwsClients | None = None) -> Async
             },
             periodic=[("jira_report_retry", reporter.retry_due)],
         )
+        note_manual_final_approval(settings)
         yield WorkerApp(worker, runner, changes, costs)
     finally:
         await jira.aclose()
         if tracing:
             flush_traces()
+
+
+def note_manual_final_approval(settings: Settings) -> None:
+    """Startup warning: automatic mode does not approve FINAL when a draft PR can be opened."""
+    if settings.workflow_approval_mode != "automatic":
+        return
+    if not settings.manual_final_approval_required():
+        return
+    _log.warning(
+        "manual_final_approval_required",
+        app_env=settings.app_env,
+        note="FINAL stays manual while code-change delivery is enabled; "
+        "WORKFLOW_APPROVAL_MODE=automatic does not apply to FINAL",
+    )
 
 
 def parent_report_dead(coordinator: Coordinator) -> Callable[[Job], Coroutine[Any, Any, None]]:

@@ -147,6 +147,7 @@ def _approval(item: Item) -> Approval:
         id=decode_uuid(item.get("id"), "id"),
         decided_at=decode_timestamp(item.get("decided_at"), "decided_at"),
         reason=_opt_str(item, "reason"),  # absent on approvals and on older rejections
+        caller_identity=_opt_str(item, "caller_identity"),  # absent on rows written before it
     )
 
 
@@ -386,6 +387,7 @@ class DynamoChangeStore:
             "decided_at": encode_timestamp(approval.decided_at),
         }
         _set_optional(item, "reason", approval.reason)
+        _set_optional(item, "caller_identity", approval.caller_identity)
         self._u.create(item, on_exists=ChangeConflictError("approval_exists"))
 
     async def list_approvals(self, attempt_id: uuid.UUID) -> list[Approval]:

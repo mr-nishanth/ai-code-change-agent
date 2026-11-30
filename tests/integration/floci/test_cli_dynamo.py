@@ -15,7 +15,9 @@ import pytest
 
 from ai_code_change_agent.application.jira.reports import ReportState
 from ai_code_change_agent.cli.main import main
-from ai_code_change_agent.core.config import get_settings
+from ai_code_change_agent.core.config import Settings, get_settings
+from ai_code_change_agent.integrations.aws.clients import AwsClients
+from ai_code_change_agent.integrations.aws.identity import CallerIdentityError, caller_arn
 from ai_code_change_agent.persistence.dynamodb import Table, keys
 from tests.integration.floci.test_change_store_dynamo import PLAN, attempt_at_plan_approval
 from tests.integration.floci.test_usage_dynamo import ledger
@@ -24,6 +26,21 @@ from tests.support.dynamo import JobQueues
 from tests.support.floci import unique_name
 
 pytestmark = [pytest.mark.floci, pytest.mark.integration]
+
+
+def test_floci_sts_get_caller_identity(floci: str) -> None:
+    """Record whether this Floci build answers STS. A miss is not a product failure:
+    development and test then store unverified:<user> and still record the decision."""
+    settings = Settings(
+        _env_file=None,
+        app_env="test",
+        ACCA_AWS_ENDPOINT_URL=floci,
+    )
+    try:
+        arn = caller_arn(AwsClients(settings).sts)
+    except CallerIdentityError:
+        pytest.skip("Floci STS GetCallerIdentity is unavailable; local approvals stay unverified")
+    assert arn.startswith("arn:")
 
 
 def _env(monkeypatch: pytest.MonkeyPatch, floci: str, table: str, queue: str) -> None:
@@ -109,10 +126,14 @@ async def test_changes_approve_is_hash_bound_and_sends_the_resume_job(
     code, out, _ = await acli("changes", "show", str(aid))
     shown = json.loads(out)
     assert code == 0 and shown["attempt_id"] == str(aid)
-    assert [
-        (a["gate"], a["decision"], a["sha256"], a["actor_verified"]) for a in shown["approvals"]
-    ] == [("PLAN", "APPROVED", PLAN, False)]
-    assert shown["approvals"][0]["actor"].startswith("cli:")
+    row = shown["approvals"][0]
+    assert (row["gate"], row["decision"], row["sha256"]) == ("PLAN", "APPROVED", PLAN)
+    assert row["actor"].startswith("cli:")
+    # Floci may or may not implement STS. Either way the stored identity matches the flag.
+    if row["actor_verified"]:
+        assert str(row["caller_identity"]).startswith("arn:")
+    else:
+        assert str(row["caller_identity"]).startswith("unverified:")
     # sent directly to SQS by the CLI (worker-side producer); exactly one message
     messages = job_queues.sqs.receive_message(
         QueueUrl=job_queues.url, MaxNumberOfMessages=10, WaitTimeSeconds=1

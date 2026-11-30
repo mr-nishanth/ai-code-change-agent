@@ -113,6 +113,12 @@ class AwsClients:
         return self._client("s3", client_config())
 
     @cached_property
+    def sts(self) -> Any:
+        """STS on the same session and endpoint as DynamoDB, SQS and S3. Used to name the
+        operator who records an approval (GetCallerIdentity)."""
+        return self._client("sts", client_config())
+
+    @cached_property
     def dynamodb_heartbeat(self) -> Any:
         """DynamoDB for the job lease renewal only (`heartbeat_config`)."""
         return self._client("dynamodb", heartbeat_config())

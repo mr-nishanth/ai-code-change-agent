@@ -66,6 +66,38 @@ async def kinds(rig: Any) -> list[ArtifactKind]:
     return [m.kind for m in await rig.artifacts.list(CodeChangeSteps._scope(att))]
 
 
+async def test_automatic_mode_still_waits_for_a_person_before_a_production_pull_request(
+    tmp_path: Path,
+) -> None:
+    """Delivery outside development/test: PLAN may stay automatic; FINAL may not, and an
+    automatic FINAL record cannot open the pull request."""
+    rig = await make_rig(tmp_path, approval_mode="automatic", manual_final_approval=True)
+    await rig.runner.start(rig.attempt_id)
+    att = await rig.deps.changes.get_attempt(rig.attempt_id)
+    assert att.status is S.AWAITING_FINAL_APPROVAL and att.manifest_sha256
+    approvals = await rig.deps.changes.approvals(rig.attempt_id)
+    assert [(a.gate, a.actor) for a in approvals] == [(ApprovalGate.PLAN, AUTOMATIC_ACTOR)]
+    assert rig.publisher.requests == []
+    assert await rig.runner.waiting_for(rig.attempt_id) == "FINAL"
+
+    await rig.deps.changes.decide(
+        att.id, ApprovalGate.FINAL, att.manifest_sha256, ApprovalDecision.APPROVED, AUTOMATIC_ACTOR
+    )
+    published = await CodeChangeSteps(rig.deps).deliver(att.id)
+    assert published.status == S.AWAITING_FINAL_APPROVAL.value
+    assert rig.publisher.requests == []
+    await rig.runner.resume(rig.attempt_id)
+    assert (await rig.deps.changes.get_attempt(rig.attempt_id)).status is S.AWAITING_FINAL_APPROVAL
+    assert rig.publisher.requests == []
+
+    await rig.deps.changes.decide(
+        att.id, ApprovalGate.FINAL, att.manifest_sha256, ApprovalDecision.APPROVED, "cli:operator"
+    )
+    await rig.runner.resume(rig.attempt_id)
+    assert (await rig.deps.changes.get_attempt(rig.attempt_id)).status is S.COMPLETED
+    assert len(rig.publisher.requests) == 1 and rig.publisher.requests[0].pull_request is not None
+
+
 async def test_story_to_draft_pull_request_without_any_human_decision(tmp_path: Path) -> None:
     rig = await make_rig(tmp_path, approval_mode="automatic")
     assert await run(rig) is S.COMPLETED

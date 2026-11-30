@@ -201,6 +201,7 @@ async def make_rig(
     delivery: bool = True,
     max_repairs: int = 1,
     approval_mode: str = "manual",
+    manual_final_approval: bool = False,
     dependencies: Any = None,
 ) -> Rig:
     registry = InMemoryRegistry()
@@ -247,6 +248,7 @@ async def make_rig(
         pr_create_enabled=delivery,
         max_repairs=max_repairs,
         approval_mode=approval_mode,
+        manual_final_approval=manual_final_approval,
         dependencies=dependencies,
     )
     graph_runner = WorkflowRunner(build_graph(CodeChangeSteps(deps), MemorySaver()))
