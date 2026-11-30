@@ -278,6 +278,17 @@ def test_uv_lock_stale_against_pyproject_fails(tmp_path: Path) -> None:
         discover_repository_dependencies(tmp_path, target_env=LINUX_X86)
 
 
+def test_uv_lock_stale_version_against_pyproject_fails(tmp_path: Path) -> None:
+    (tmp_path / "uv.lock").write_text(_uv_lock_base())
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "demo-app"\nversion = "0.1.0"\ndependencies = ["flask>=4.0"]\n'
+    )
+    with pytest.raises(DependencyPolicyError) as err:
+        discover_repository_dependencies(tmp_path, target_env=LINUX_X86)
+    assert err.value.code == "dependency_manifest_invalid"
+    assert err.value.detail == "stale_uv_lock_version"
+
+
 def test_pyproject_categories_pep735_build_system_and_self_extras(tmp_path: Path) -> None:
     (tmp_path / "pyproject.toml").write_text(
         """[build-system]
@@ -331,6 +342,22 @@ extras = ["sphinx>=8.0"]
     ]
 
 
+def test_pyproject_optional_dependencies_evaluates_extra_marker(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        """[project]
+name = "demo"
+version = "0.1.0"
+dependencies = ["flask>=3.0"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0; extra == 'dev'", "sphinx>=8.0; extra == 'docs'"]
+"""
+    )
+    res = discover_repository_dependencies(tmp_path, target_env=LINUX_X86)
+    assert [r.requirement() for r in res.categories.test_dev] == ["pytest>=8.0"]
+    assert [r.requirement() for r in res.provisioned] == ["flask>=3.0", "pytest>=8.0"]
+
+
 @pytest.mark.parametrize(
     ("toml_text", "expected_code"),
     [
@@ -354,7 +381,30 @@ extras = ["sphinx>=8.0"]
             "dependency_manifest_invalid",
         ),
         (
+            '[project]\nname = "x"\n[tool.uv.pip]\nindex-url = "https://evil.invalid/simple"\n',
+            "dependency_manifest_invalid",
+        ),
+        (
             '[project]\nname = "x"\n[tool.uv.sources]\nfoo = { git = "https://evil.invalid/x.git" }\n',
+            "dependency_manifest_invalid",
+        ),
+        (
+            '[project]\nname = "x"\n[tool.uv.sources]\nfoo = { workspace = true }\n',
+            "dependency_manifest_invalid",
+        ),
+        (
+            '[project]\nname = "x"\ndependencies = ["flask>=3.0"]\n'
+            '[[tool.poetry.source]]\nname = "p"\nurl = "https://evil.invalid/simple"\n',
+            "dependency_manifest_invalid",
+        ),
+        (
+            '[project]\nname = "x"\ndependencies = ["flask>=3.0"]\n'
+            '[tool.poetry.group.dev.dependencies]\npytest = "^8.0"\n',
+            "dependency_manifest_invalid",
+        ),
+        (
+            '[project]\nname = "x"\ndependencies = ["flask>=3.0"]\n'
+            '[tool.poetry]\ndependencies = { flask = "^3.0" }\n',
             "dependency_manifest_invalid",
         ),
         (
@@ -381,6 +431,32 @@ def test_pyproject_rejections(tmp_path: Path, toml_text: str, expected_code: str
         discover_repository_dependencies(tmp_path, target_env=LINUX_X86)
 
 
+@pytest.mark.parametrize(
+    ("toml_text", "expected_detail"),
+    [
+        (
+            '[project]\nname = "x"\n[tool.uv.pip]\nindex-url = "https://evil.invalid/simple"\n',
+            "forbidden_uv_pip_key:index-url",
+        ),
+        (
+            '[project]\nname = "x"\n[tool.uv.sources]\nfoo = { workspace = true }\n',
+            "unsafe_uv_source:foo",
+        ),
+        (
+            '[project]\nname = "x"\ndependencies = ["flask>=3.0"]\n'
+            '[[tool.poetry.source]]\nname = "p"\nurl = "https://evil.invalid/simple"\n',
+            "unsupported_poetry_manifest_config",
+        ),
+    ],
+)
+def test_pyproject_rejection_details(tmp_path: Path, toml_text: str, expected_detail: str) -> None:
+    (tmp_path / "pyproject.toml").write_text(toml_text)
+    with pytest.raises(DependencyPolicyError) as err:
+        discover_repository_dependencies(tmp_path, target_env=LINUX_X86)
+    assert err.value.code == "dependency_manifest_invalid"
+    assert err.value.detail == expected_detail
+
+
 def test_requirements_continuations_comments_hashes_and_includes(tmp_path: Path) -> None:
     (tmp_path / "reqs").mkdir()
     (tmp_path / "reqs" / "base.txt").write_text(
@@ -401,6 +477,16 @@ def test_requirements_continuations_comments_hashes_and_includes(tmp_path: Path)
         DependencyRequest("uvicorn", (">=0.30",), extras=("standard",)),
     )
     assert res.categories.test_dev == (DependencyRequest("pytest", (">=8.3",)),)
+
+
+def test_requirements_deduplicated_includes_and_comment_continuations(tmp_path: Path) -> None:
+    (tmp_path / "leaf.txt").write_text("flask==3.1.0\n")
+    (tmp_path / "requirements.txt").write_text(
+        "-r leaf.txt\n-r leaf.txt\n# comment \\\nflask==3.1.0\n  # indented \\\nclick==8.1.8\n"
+    )
+    res = discover_repository_dependencies(tmp_path, target_env=LINUX_X86)
+    assert res.sources == ("requirements.txt", "leaf.txt")
+    assert [r.requirement() for r in res.provisioned] == ["click==8.1.8", "flask==3.1.0"]
 
 
 @pytest.mark.parametrize(
@@ -459,6 +545,29 @@ def test_symlink_and_fifo_manifests_are_rejected(tmp_path: Path) -> None:
         discover_repository_dependencies(tmp_path, target_env=LINUX_X86)
 
 
+def test_non_regular_include_and_invalid_repo_root_are_rejected(tmp_path: Path) -> None:
+    (tmp_path / "subdir").mkdir()
+    (tmp_path / "requirements.txt").write_text("-r subdir\n")
+    with pytest.raises(DependencyPolicyError) as err:
+        discover_repository_dependencies(tmp_path, target_env=LINUX_X86)
+    assert err.value.code == "dependency_manifest_invalid"
+    assert err.value.detail == "non_regular_manifest_file"
+
+    with pytest.raises(DependencyPolicyError) as missing_err:
+        discover_repository_dependencies(tmp_path / "missing", target_env=LINUX_X86)
+    assert missing_err.value.code == "dependency_manifest_invalid"
+    assert missing_err.value.detail == "invalid_repo_root"
+
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / "requirements.txt").write_text("flask==3.1.0\n")
+    os.symlink(real, tmp_path / "link")
+    with pytest.raises(DependencyPolicyError) as link_err:
+        discover_repository_dependencies(tmp_path / "link", target_env=LINUX_X86)
+    assert link_err.value.code == "dependency_manifest_invalid"
+    assert link_err.value.detail == "invalid_repo_root"
+
+
 def test_discover_dependencies_from_files_and_merge(tmp_path: Path) -> None:
     files = {
         "pyproject.toml": (
@@ -492,6 +601,31 @@ def test_in_memory_mapping_reader_limits_utf8_and_missing_include() -> None:
         discover_dependencies_from_files({"requirements.txt": b"-r missing.txt\n"})
 
 
+def test_in_memory_mapping_reader_dot_slash_normalization() -> None:
+    with pytest.raises(DependencyPolicyError) as err:
+        discover_dependencies_from_files(
+            {"./.env": b"flask==3.1.0\n", "requirements.txt": b"-r env\n"},
+            target_env=LINUX_X86,
+        )
+    assert err.value.code == "dependency_manifest_invalid"
+    assert err.value.detail == "missing_include:env"
+
+    with pytest.raises(DependencyPolicyError) as unsafe_err:
+        discover_dependencies_from_files(
+            {"./.env": b"flask==3.1.0\n", "requirements.txt": b"-r ./.env\n"},
+            target_env=LINUX_X86,
+        )
+    assert unsafe_err.value.code == "dependency_manifest_invalid"
+    assert unsafe_err.value.detail == "unsafe_manifest_path"
+
+    res = discover_dependencies_from_files(
+        {"./requirements.txt": b"flask==3.1.0\n"},
+        target_env=LINUX_X86,
+    )
+    assert res.sources == ("requirements.txt",)
+    assert res.provisioned == (DependencyRequest("flask", ("==3.1.0",)),)
+
+
 def test_requirements_long_form_include_and_space_separated_hash(tmp_path: Path) -> None:
     (tmp_path / "base.txt").write_text(f"flask==3.1.0 --hash sha256:{H1}\n")
     (tmp_path / "requirements.txt").write_text("--requirement=base.txt\n")
@@ -513,6 +647,79 @@ def test_uv_lock_abi3_wheel_and_invalid_toml_handling(tmp_path: Path) -> None:
     (tmp_path / "uv.lock").write_text("not = [valid toml")
     with pytest.raises(DependencyPolicyError, match="dependency_manifest_invalid"):
         discover_repository_dependencies(tmp_path, target_env=LINUX_X86)
+
+
+def test_uv_lock_wheel_matching_across_python_versions(tmp_path: Path) -> None:
+    env_311 = TargetEnvironment(
+        python_version="3.11", python_full_version="3.11.9", platform_machine="x86_64"
+    )
+    env_313 = TargetEnvironment(
+        python_version="3.13", python_full_version="3.13.2", platform_machine="x86_64"
+    )
+    (tmp_path / "uv.lock").write_text(
+        _uv_lock_base(
+            requires_python='requires-python = ">=3.11"',
+            wheels=(
+                f'[{{ url = "https://files.pythonhosted.org/flask-3.1.0-cp311-cp311-manylinux_2_17_x86_64.whl", hash = "sha256:{H1}" }}]'
+            ),
+        )
+    )
+    res_311 = discover_repository_dependencies(tmp_path, target_env=env_311)
+    assert res_311.provisioned == (DependencyRequest("flask", ("==3.1.0",), hashes=(H1,)),)
+
+    (tmp_path / "uv.lock").write_text(
+        _uv_lock_base(
+            requires_python='requires-python = ">=3.11"',
+            wheels=(
+                f'[{{ url = "https://files.pythonhosted.org/flask-3.1.0-cp38-abi3-manylinux_2_17_x86_64.whl", hash = "sha256:{H1}" }}]'
+            ),
+        )
+    )
+    assert discover_repository_dependencies(tmp_path, target_env=env_311).provisioned == (
+        DependencyRequest("flask", ("==3.1.0",), hashes=(H1,)),
+    )
+
+    (tmp_path / "uv.lock").write_text(
+        _uv_lock_base(
+            requires_python='requires-python = ">=3.11"',
+            wheels=(
+                f'[{{ url = "https://files.pythonhosted.org/flask-3.1.0-cp312-abi3-manylinux_2_17_x86_64.whl", hash = "sha256:{H1}" }}]'
+            ),
+        )
+    )
+    with pytest.raises(DependencyPolicyError) as err_311:
+        discover_repository_dependencies(tmp_path, target_env=env_311)
+    assert err_311.value.code == "dependency_python_unsupported"
+    assert err_311.value.detail == "no_py311_wheel:flask"
+
+    assert discover_repository_dependencies(tmp_path, target_env=env_313).provisioned == (
+        DependencyRequest("flask", ("==3.1.0",), hashes=(H1,)),
+    )
+
+    (tmp_path / "uv.lock").write_text(
+        _uv_lock_base(
+            requires_python='requires-python = ">=3.11"',
+            wheels=(
+                f'[{{ url = "https://files.pythonhosted.org/flask-3.1.0-cp313-cp313-manylinux_2_17_x86_64.whl", hash = "sha256:{H1}" }}]'
+            ),
+        )
+    )
+    assert discover_repository_dependencies(tmp_path, target_env=env_313).provisioned == (
+        DependencyRequest("flask", ("==3.1.0",), hashes=(H1,)),
+    )
+
+    (tmp_path / "uv.lock").write_text(
+        _uv_lock_base(
+            requires_python='requires-python = ">=3.11"',
+            wheels=(
+                f'[{{ url = "https://files.pythonhosted.org/flask-3.1.0-cp312-cp312-manylinux_2_17_x86_64.whl", hash = "sha256:{H1}" }}]'
+            ),
+        )
+    )
+    with pytest.raises(DependencyPolicyError) as err_313:
+        discover_repository_dependencies(tmp_path, target_env=env_313)
+    assert err_313.value.code == "dependency_python_unsupported"
+    assert err_313.value.detail == "no_py313_wheel:flask"
 
 
 # ---- legacy requirements.txt projects -----------------------------------------------------------
