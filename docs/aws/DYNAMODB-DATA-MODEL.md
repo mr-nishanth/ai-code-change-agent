@@ -457,9 +457,9 @@ for real Bedrock spend.
 
 | Data | Where | Evidence |
 |---|---|---|
-| Attempt artifacts (plans, changesets, manifests, reports, delivery results, cross-repo contracts) | S3 through `S3ArtifactStore`: `artifacts/<request_id>/<attempt_id>/<artifact_id>.blob` plus `.meta.json`; `put` with `IfNoneMatch="*"` (never overwrites); `get` re-hashes; `list` by prefix | `execution/s3_artifacts.py`; `composition.py:277-287` |
+| Attempt artifacts (plans, changesets, manifests, reports, delivery results, cross-repo contracts) | S3 through `S3ArtifactStore`: `artifacts/<request_id>/<attempt_id>/<artifact_id>.blob` plus `.meta.json`; `put` with `IfNoneMatch="*"` (never overwrites); `get` re-hashes; `list` by prefix | `execution/s3_artifacts.py`; `composition.py:279-289` |
 | LangGraph checkpoint payloads of 350 KB or more | S3 prefix `checkpoints/` through the `DynamoDBSaver` offload | `orchestration/langgraph/checkpointer.py` |
-| Dependency bundles | Local disk, `<ARTIFACT_ROOT>/dependency-bundles`, bind-mounted read-only into sandboxes | `composition.py:314-318` |
+| Dependency bundles | Local disk, `<ARTIFACT_ROOT>/dependency-bundles`, bind-mounted read-only into sandboxes | `composition.py:316-320` |
 | Workspaces | Local disk, `WORKSPACE_ROOT` (Docker sandbox) | `execution/docker/runtime.py` |
 | JSON documents in domain items (declaration, profile content, audit metadata) | DynamoDB string attributes (all far below 400 KB) | section 3 |
 | Studio PR link (development only) | Read through the `ArtifactStore` port (`S3ArtifactStore`) | `studio/stores.py`, `studio/history.py:159` |
