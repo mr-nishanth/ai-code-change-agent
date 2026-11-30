@@ -109,7 +109,7 @@ The design follows the existing architecture:
 - An application port `DependencyPreparer` (`application/dependencies/ports.py`) with one Docker adapter (`execution/docker/dependencies.py`).
 - Pure domain validators: `domain/dependencies/policy.py` (dependency requests and manifest requirements) and `domain/dependencies/manifests.py` (manifest and lock discovery and validation).
 - A new workflow step between PLAN approval and implementation.
-- No new agent, service, queue or Redis.
+- No new agent, service, queue or datastore.
 
 Requirements met:
 
@@ -153,7 +153,7 @@ python -m pip check
 - **Hit:** the directory exists and all hashes verify, so it's reused across repositories. A different hash is a different key, so a package can't be substituted.
 - **Miss:** the same trusted preparation path.
 - **Eviction:** an operator sweep by age (like workspaces); never mutate in place.
-- No Redis, no new service.
+- No new datastore, no new service.
 
 ## 9. Failure handling (all fail closed; attempt BLOCKED with a code)
 
@@ -192,7 +192,7 @@ python -m pip check
 4. **Workflow:**
    - a `prepare_dependencies` step after PLAN approval;
    - replace the blanket block in `steps.dependency_preparation` with "bundle ready or BLOCKED";
-   - record `dependency_lock_sha256` and the image digest on the attempt (then a schema migration; since ADR-015 attributes of the attempt item).
+   - record `dependency_lock_sha256` and the image digest on the attempt (as attributes of the attempt item).
 5. **Sandbox and validation:**
    - optional read-only `/deps` mount in `sandbox_run_argv` and the validation runner;
    - an offline install command in the command policy (`pip install --no-index ...`, network none).

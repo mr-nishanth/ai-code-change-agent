@@ -1,4 +1,4 @@
-"""DynamoDB adapters for the registry ports (DYNAMODB-ACCESS-PATTERNS.md 5, R1-R20).
+"""DynamoDB adapters for the registry ports (DYNAMODB-DATA-MODEL.md section 4).
 
 One `DynamoRegistryUnitOfWork` = one `TransactWriteItems` on commit (the `DynamoUnitOfWork`
 pattern in `transactions.py`): reads are strongly consistent and remembered, writes are buffered

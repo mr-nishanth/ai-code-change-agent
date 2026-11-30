@@ -1,9 +1,7 @@
-"""The DynamoDB multi-repository store against Floci (DYNAMODB-ACCESS-PATTERNS.md 3, M1-M11).
+"""The DynamoDB multi-repository store against Floci (DYNAMODB-DATA-MODEL.md 4).
 
-Ported from the former PostgreSQL test `test_parent_report_db.py` (git history):
-the durable Jira report lifecycle, now driven by an injected clock instead of rewriting
-`jira_report_at` in SQL; plus the create, compare-and-set and attempt-link behaviour the SQL
-constraints and index used to give. Each test runs on its own `s2116-<uuid>` table."""
+The durable Jira report lifecycle, driven by an injected clock, plus the create,
+compare-and-set and attempt-link behaviour. Each test runs on its own `s2116-<uuid>` table."""
 
 import asyncio
 import uuid

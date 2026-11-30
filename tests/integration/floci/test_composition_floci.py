@@ -1,7 +1,6 @@
 """The switched composition against Floci: the API (webhook intake + readiness) and the worker.
 
-Ported from `tests/integration/test_webhook_endpoint_db.py` (the PostgreSQL endpoint test). Each test
-uses its own `s2116-<uuid>` tables, queue (+ DLQ) and bucket, deleted afterwards; Settings carry an
+Each test uses its own `s2116-<uuid>` tables, queue (+ DLQ) and bucket, deleted afterwards; Settings carry an
 explicit loopback endpoint and `app_table` sets `AWS_PROFILE`/`AWS_ENDPOINT_URL` to unusable values
 to prove they are ignored."""
 

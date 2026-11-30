@@ -1,4 +1,4 @@
-"""DynamoDB store for multi-repository parents and children (DYNAMODB-ACCESS-PATTERNS.md 3, M1-M11).
+"""DynamoDB store for multi-repository parents and children (DYNAMODB-DATA-MODEL.md section 4).
 
 Items (DYNAMODB-DATA-MODEL.md 4; the parent and its children live in the Story's item collection
 `PK = REQ#<rid>`):

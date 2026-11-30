@@ -15,8 +15,9 @@ Settings are defined in `src/ai_code_change_agent/core/config.py` (Pydantic Sett
 | Variable | Default | Secret | Used by |
 |---|---|---|---|
 | APP_ENV | development | | all (`development`, `test`, `staging`, `production`) |
-| APP_NAME, APP_HOST, APP_PORT | ai-code-change-agent, 127.0.0.1, 8000 | | API |
+| APP_NAME, APP_HOST, APP_PORT | ai-code-change-agent, 127.0.0.1, 8000 | | API (host, port); worker (APP_NAME: default LangSmith project) |
 | LOG_LEVEL, LOG_JSON | INFO, true | | all |
+| READINESS_TIMEOUT_SECONDS | 2.0 | | API (`/health/ready` DynamoDB probe timeout) |
 | JIRA_BASE_URL, JIRA_EMAIL | - | | worker (read, report) |
 | JIRA_API_TOKEN | - | **yes** | worker |
 | JIRA_WEBHOOK_SECRET | - | **yes** | API |
@@ -25,7 +26,7 @@ Settings are defined in `src/ai_code_change_agent/core/config.py` (Pydantic Sett
 | JIRA_WEBHOOK_EVENT | jira:issue_created | | API |
 | JIRA_WEBHOOK_MAX_BODY_BYTES | 1048576 | | API |
 | JIRA_REPOSITORY_FIELD | - | | worker (custom field with the repository reference; without it the project mapping decides) |
-| JIRA_CONNECT/READ_TIMEOUT_SECONDS, JIRA_MAX_RETRIES, JIRA_MAX_RESPONSE_BYTES, JIRA_COMMENT_PAGE_SIZE, JIRA_MAX_COMMENTS | bounded defaults | | worker |
+| JIRA_CONNECT_TIMEOUT_SECONDS, JIRA_READ_TIMEOUT_SECONDS (5, 20), JIRA_MAX_RETRIES, JIRA_MAX_RESPONSE_BYTES, JIRA_COMMENT_PAGE_SIZE, JIRA_MAX_COMMENTS | bounded defaults | | worker |
 | JIRA_REPORTING_ENABLED | false | | worker |
 | GITHUB_APP_ID, GITHUB_APP_INSTALLATION_ID | - | | worker, CLI |
 | GITHUB_APP_PRIVATE_KEY_PATH | - | path to a secret | worker, CLI |
@@ -49,7 +50,6 @@ Settings are defined in `src/ai_code_change_agent/core/config.py` (Pydantic Sett
 
 Requested names that are **deliberately absent**, because nothing uses them:
 
-- `REDIS_URL`: there is no Redis (decision C1, kept by ADR-015).
 - `GITHUB_API_BASE_URL`: the API host is fixed in code (`https://api.github.com`), so configuration cannot redirect tokens.
 - `GITHUB_APP_CLIENT_ID` and `GITHUB_APP_WEBHOOK_SECRET`: the App does not use OAuth or receive webhooks.
 - `OPENAI_API_KEY`, `GOOGLE_API_KEY`, `OLLAMA_*` and `NVIDIA_*`: only Anthropic and Bedrock are supported (decision C5, amended 2026-11-26).
@@ -114,10 +114,10 @@ The API container needs none of these. It still receives only the webhook settin
 | LANGSMITH_ENDPOINT | (US cloud) | | the API URL for your region or self-hosted instance (https) |
 | LANGSMITH_WORKSPACE_ID | - | | needed when the key can reach several workspaces |
 | LANGSMITH_AGENT_ID, LANGSMITH_AGENT_ENVIRONMENT | -, local | | agent-based workspace destination |
-| LANGSMITH_PROJECT | APP_NAME | | project-based workspace destination; never together with an agent id |
+| LANGSMITH_PROJECT | none (tracing falls back to APP_NAME) | | project-based workspace destination; never together with an agent id |
 | LANGSMITH_HIDE_INPUTS, LANGSMITH_HIDE_OUTPUTS | false | | set true to keep Story and repository content out of LangSmith |
 
-The worker exports exactly these variables at start-up (`core/tracing.py`), removes legacy `LANGCHAIN_PROJECT`/`LANGCHAIN_SESSION` destinations and flushes traces at shutdown. Agent runs are named `coding-agent-<phase>` and carry `thread_id` (`attempt:<id>:<phase>`), `phase` metadata and tags, which child runs inherit. The API process never traces.
+The worker exports exactly these variables at start-up (`core/tracing.py`), removes legacy `LANGCHAIN_PROJECT`/`LANGCHAIN_SESSION` destinations and flushes traces at shutdown. Agent runs are named `coding-agent-<phase>` and carry `thread_id` (`attempt:<id>:planning:<8 hex>` or `attempt:<id>:implementation:<repair count>:<8 hex>`), `phase` metadata and tags, which child runs inherit. The API process never traces.
 
 
 ## LLM cost tracking

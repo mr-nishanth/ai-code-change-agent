@@ -1,4 +1,4 @@
-"""DynamoDB adapter for webhook intake (DYNAMODB-ACCESS-PATTERNS.md 1, W1-W7).
+"""DynamoDB adapter for webhook intake (docs/architecture/LLD.md section 3.2).
 
 An accepted delivery is ONE `TransactWriteItems` (W1), every item created with
 `attribute_not_exists(PK)`, in this order:

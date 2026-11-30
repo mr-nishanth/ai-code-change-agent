@@ -1,6 +1,6 @@
-"""The DynamoDB registry adapter against Floci (DYNAMODB-ACCESS-PATTERNS.md 5, R1-R20).
+"""The DynamoDB registry adapter against Floci (DYNAMODB-DATA-MODEL.md 4).
 
-Scenarios ported from the former PostgreSQL test `test_registry_database.py` (git history). Each test runs on its own `s2116-<uuid>` table through `RepositoryRegistryService` and
+Each test runs on its own `s2116-<uuid>` table through `RepositoryRegistryService` and
 `RepositoryResolver` wired to `DynamoRegistryUnitOfWork`."""
 
 import asyncio
