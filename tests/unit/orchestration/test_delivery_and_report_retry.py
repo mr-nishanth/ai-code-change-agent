@@ -9,6 +9,8 @@ from typing import Any
 
 import pytest
 
+from ai_code_change_agent.application.artifacts.errors import ArtifactStorageError
+from ai_code_change_agent.application.errors import ArtifactIntegrityError
 from ai_code_change_agent.application.git_providers.delivery import (
     DeliveryOutcome,
     DeliveryReceipt,
@@ -18,6 +20,7 @@ from ai_code_change_agent.application.jobs.queue import Job, JobStatus
 from ai_code_change_agent.application.jobs.worker import Worker
 from ai_code_change_agent.domain.changes.states import AttemptStatus
 from ai_code_change_agent.orchestration.dead_jobs import AttemptRecovery
+from ai_code_change_agent.orchestration.intake import IntakeHandler
 from ai_code_change_agent.orchestration.steps import (
     DELIVERY_UNKNOWN,
     FAILURE_REPORT_UNSAVED,
@@ -178,6 +181,36 @@ async def test_deliver_raises_the_retryable_error_and_leaves_the_attempt_deliver
     assert (await status(rig)).status is S.DELIVERING
 
 
+class UnreachableJira:
+    async def get_issue(self, issue_ref: str) -> Any:
+        raise AssertionError("a resumed intake never reads Jira")
+
+
+async def test_an_intake_retry_after_an_unknown_delivery_resumes_deliver_without_jira(
+    tmp_path: Path,
+) -> None:
+    rig = await automatic_rig(tmp_path, UnknownThenCreated(unknown=1))
+    with pytest.raises(DeliveryOutcomeUnknownError):
+        await rig.runner.start(rig.attempt_id)  # the intake job's first run
+    attempt = await status(rig)
+    assert attempt.status is S.DELIVERING
+    handler = IntakeHandler(
+        changes=rig.deps.changes,
+        jira=UnreachableJira(),  # type: ignore[arg-type]
+        resolver=None,  # type: ignore[arg-type]
+        start=rig.runner.start,
+        repository_field_configured=False,
+    )
+    agent_runs = len(rig.agent.threads)
+    await handler(
+        Job(uuid.uuid4(), KIND, {"code_change_request_id": str(attempt.request_id)}, 2, 3)
+    )
+    assert (await status(rig)).status is S.COMPLETED
+    assert len(rig.publisher.requests) == 2 and len(rig.agent.threads) == agent_runs
+    ((_, text),) = rig.reporter.reports
+    assert "Draft PR:" in text
+
+
 class FailingReporter:
     """Storing the report fails `failures` times (DynamoDB down), then it is posted."""
 
@@ -239,6 +272,31 @@ async def test_an_unreadable_failure_text_is_not_swallowed(tmp_path: Path) -> No
     await steps.cleanup(rig.attempt_id)
     ((_, text),) = rig.reporter.reports
     assert "Retryable: not automatically; an operator must investigate the temporary cause" in text
+
+
+@pytest.mark.parametrize("cause", [None, ArtifactStorageError("s3_unavailable")])
+async def test_a_permanently_unreadable_failure_detail_falls_back_to_a_minimal_report(
+    tmp_path: Path, cause: Exception | None
+) -> None:
+    """A corrupt or missing artifact never reads back: the outcome is still reported, in fewer
+    words. A storage outage underneath (wrapped the same way) is retried instead."""
+    rig = await make_rig(tmp_path)
+    rig.changes.force(rig.attempt_id, status=S.FAILED, failure_code="delivery_outcome_unknown")
+    steps = CodeChangeSteps(rig.deps)
+
+    async def corrupt(_: Any) -> str:
+        raise ArtifactIntegrityError("artifact_hash_mismatch") from cause
+
+    steps._failure_text = corrupt  # type: ignore[method-assign,assignment]
+    if cause is not None:
+        with pytest.raises(FailureReportError):
+            await steps.cleanup(rig.attempt_id)
+        assert rig.reporter.reports == []
+        return
+    await steps.cleanup(rig.attempt_id)
+    ((_, text),) = rig.reporter.reports
+    assert "Reason: delivery_outcome_unknown" in text and "may exist" in text
+    assert "an operator must investigate" in text and "file a new Story" in text
 
 
 async def test_a_dead_hook_whose_failure_report_cannot_be_saved_is_listed_again(
