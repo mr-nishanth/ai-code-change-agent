@@ -80,6 +80,13 @@ def test_no_process_execution_or_shell_in_product_code() -> None:
         names = imports(f)
         if f.parent.name == "docker" and f.parent.parent.name == "execution":
             continue  # the controlled execution boundary: fixed docker argv only (own tests)
+        if "acceptance" in f.parts:
+            # Operator gate runner: catalog argv only. shell is still banned.
+            text = f.read_text()
+            assert (
+                "os.system" not in text and "shell=True" not in text and "os.popen" not in text
+            ), f
+            continue
         assert not names & {"subprocess", "pty", "multiprocessing"}, f
         text = f.read_text()
         assert "os.system" not in text and "shell=True" not in text and "os.popen" not in text, f
