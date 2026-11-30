@@ -1,6 +1,6 @@
 # AI Code Change Agent: High-Level Design
 
-Last verified against commit `cfb5d1d` (main). Code is the source of truth; where this document and the code disagree, the code wins. Statements that cannot be proven from the repository are marked **UNVERIFIED**.
+Last verified against commit `1a6e4a9` (main). Code is the source of truth; where this document and the code disagree, the code wins. Statements that cannot be proven from the repository are marked **UNVERIFIED**.
 
 Related: [../ARCHITECTURE.md](../ARCHITECTURE.md) (short architecture summary), [../SECURITY.md](../SECURITY.md), [../ARCHITECTURE-DECISIONS.md](../ARCHITECTURE-DECISIONS.md), and the implementation-level companion [LLD.md](LLD.md).
 
@@ -186,8 +186,7 @@ The full list with code references is in [LLD.md section 15](LLD.md#15-known-cod
 | O2: crash-resume of model calls | A phase interrupted by a crash re-runs with a fresh agent thread; its model calls are made again and billed again. In-flight model calls are not resumed | Deferred |
 | Jira Story snapshot semantics | The Story is re-read from Jira at intake, at planning and at implementation; it is not snapshotted. An edit after plan approval reaches the implementation phase while the approved plan hash stays the same | Deferred |
 | Reconciliation of old `RECEIVED` requests | DEAD job items written without work-index (GSI3) keys are never listed, so their requests can stay `RECEIVED`. There is no automatic backfill in code; an operator would have to set `GSI3PK = DEADHOOK` on such items so the next maintenance round runs their (idempotent) hooks | Deferred |
-| Dependency readiness follow-ups | Work exists on the unmerged branch `fix/dependency-readiness-remaining-gaps`; it is not in `main` and is not described in these documents | Pending, not merged |
 
 ## 12. Last verified
 
-Commit `cfb5d1d` ("Merge pull request #7 from mr-nishanth/fix/worker-recovery-and-jira-reporting").
+Commit `1a6e4a9` ("Merge pull request #8 from mr-nishanth/fix/dependency-readiness-remaining-gaps").

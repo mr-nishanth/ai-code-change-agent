@@ -49,6 +49,7 @@ docker inspect <aica-sbx-...> --format '{{.HostConfig.NetworkMode}} {{.HostConfi
 | `aica.managed=true` | every worker-started container | owned by the worker; it removes them itself |
 | `aica.role` | sandboxes (`agent-sandbox`), dependency containers (`resolver`, `installer`), proxy (`egress`) | what the container does |
 | `aica.attempt`, `aica.workspace` | sandboxes and command containers | the attempt and workspace ids |
+| `aica.owner.host`, `aica.owner.pid` | dependency containers and the egress proxy | the worker host and process that started them; a worker removes those on its host whose owner process is dead |
 | `floci=true` | containers and volumes Floci started | owned by Floci |
 
 Do not stop or exec into a live sandbox while an attempt runs: a stopped or changed sandbox can fail the
@@ -63,6 +64,8 @@ sandboxes with `docker ps --filter label=aica.role=agent-sandbox` and compare th
 with attempts no worker is running (`changes show <attempt-id>`, job not `RUNNING`); then remove only
 that container: `docker rm -f $(docker ps -q --filter label=aica.attempt=<attempt-id>)`. Never remove
 a sandbox whose attempt is still running.
+
+**Orphan dependency containers.** Resolver, installer and egress-proxy containers of a dead worker are removed automatically: at worker startup and before each dependency build, a worker removes those on its own host whose `aica.owner.pid` no longer exists. Containers of live workers and of other hosts are never touched.
 
 A DEAD job no longer leaves its attempt running in the database: its on_dead hook marks the attempt
 FAILED (`job_attempts_exhausted`), so such a sandbox belongs to a FAILED attempt.

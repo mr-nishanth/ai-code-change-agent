@@ -166,8 +166,8 @@ python -m pip check
 | `dependency_wheel_unavailable` | only sdist or native build available → controlled build required |
 | `dependency_hash_mismatch` | downloaded file ≠ locked hash |
 | `dependency_index_not_allowed` | resolution referenced a non-allowed index or URL |
-| `dependency_bundle_corrupted` | re-hash before mount failed |
-| `dependency_preparation_failed` | resolver container error, timeout or size limit |
+| `dependency_bundle_corrupted` | re-hash before mount failed, or the cached bundle is unreadable (quarantined and rebuilt) |
+| `dependency_preparation_failed` | resolver container error, timeout, size limit or a host filesystem error |
 
 ## 10. Supply-chain security
 

@@ -1,6 +1,6 @@
 # Architecture documentation
 
-Current-state architecture of the AI Code Change Agent, last verified against commit `cfb5d1d` (main). The code is the source of truth; these documents describe only what is implemented on `main`. Statements the repository cannot prove are marked **UNVERIFIED**; items not implemented are listed as deferred.
+Current-state architecture of the AI Code Change Agent, last verified against commit `1a6e4a9` (main). The code is the source of truth; these documents describe only what is implemented on `main`. Statements the repository cannot prove are marked **UNVERIFIED**; items not implemented are listed as deferred.
 
 | Document | Audience | Covers |
 |---|---|---|
@@ -39,4 +39,4 @@ Do **not** use the skill's `share.py` or any public gallery: these are internal 
 
 ## Last verified
 
-Commit `cfb5d1d`. When the code changes, re-check the cited `path:line` references in LLD.md and update this line.
+Commit `1a6e4a9`. When the code changes, re-check the cited `path:line` references in LLD.md and update this line.
