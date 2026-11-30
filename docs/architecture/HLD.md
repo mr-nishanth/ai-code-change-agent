@@ -100,7 +100,7 @@ When the mode is `automatic` and the override is on, worker startup logs `manual
 
 In every mode the approval is bound to the exact artifact hash; any change to the artifact invalidates it. A rejection ends the attempt as `REJECTED`.
 
-Operator approvals also store `caller_identity` from STS `GetCallerIdentity` on the same boto3 session and endpoint as DynamoDB, SQS and S3. That field is attribution. It does not authenticate the operator, and delivery does not require `actor_verified`. See [../SECURITY.md](../SECURITY.md). Old approval items without the attribute still load.
+Operator approvals also store `caller_identity` from STS `GetCallerIdentity` on the same boto3 session and endpoint as DynamoDB, SQS and S3. That field is attribution. It does not authenticate the operator, and delivery does not require `actor_verified`. When `APPROVAL_SIGNING_KEY` is set, the accepted approval is an HMAC over the attempt, repository, gate, actor, artifact hash, and expiry. Delivery checks that seal again immediately before the GitHub write. See [../SECURITY.md](../SECURITY.md). Old approval items without the attribute still load.
 
 ### 6.2 Refusal, retry and failure paths
 
@@ -179,7 +179,7 @@ Source: [diagrams/docker-execution-security.html](diagrams/docker-execution-secu
 
 ## 10. Known limitations
 
-- CLI approvals record the OS user in `actor` and, when STS succeeds, the Arn in `caller_identity` with `actor_verified=true`. That is attribution, not authentication or authorisation. A principal who can write the application table can still forge an approval, including `actor_verified`. Delivery does not read `actor_verified`. It rejects a missing FINAL approval and, under the 6.1 override, `policy:automatic`. H2 is not closed. The remaining gap is IAM: the worker role and any operator role that can `PutItem` an approval are not separated in this repository, and there is no production IAM policy here (UNVERIFIED).
+- CLI approvals record the OS user in `actor` and, when STS succeeds, the Arn in `caller_identity` with `actor_verified=true`. That is attribution, not authentication. Delivery does not read `actor_verified`. It rejects a missing FINAL approval and, under the 6.1 override, `policy:automatic`. When the signing key is configured, it also rejects a seal that does not match, an expired or revoked approval, and a second delivery of a different manifest. A table writer without the key cannot forge an accepted approval. The remaining gap is IAM: this repository still has no policy that stops the worker role from deleting a revocation or a consumption item, and there is no production IAM policy here (UNVERIFIED). A stolen signing key can still sign.
 - In development and test, STS failure stores `caller_identity` as `unverified:<os user>` and `actor_verified` stays false. In staging and production, STS failure refuses the CLI decision and writes nothing. Floci on this workstation answered `GetCallerIdentity` on 2026-11-30 (`arn:aws:iam::000000000000:root`). That local Arn is not a production identity.
 - Cost is capped per agent phase (`LLM_MAX_COST_PER_PHASE_USD`, default 2.0 USD) and per number of model calls; there is no per-attempt, per-Story or global spend cap.
 - When delivery is disabled, an approved attempt stays in `AWAITING_FINAL_APPROVAL`; how it is delivered later is UNVERIFIED.

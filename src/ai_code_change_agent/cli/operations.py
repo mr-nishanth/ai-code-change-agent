@@ -4,7 +4,8 @@ Approvals are bound to the exact artifact hash shown by `changes show`. The acto
 `caller_identity` is the STS GetCallerIdentity Arn when that call succeeds (`actor_verified`);
 in development and test a failed call is stored as `unverified:<user>` and the decision still
 proceeds. Elsewhere a failed call refuses the decision. This names the caller. It does not
-authenticate them, and a DynamoDB writer can still forge an approval item. A decision only wakes
+authenticate them. When a signing key is configured, `decide` seals the row and the workflow
+ignores a row whose seal, actor, expiry, or repository does not match. A decision only wakes
 the workflow (a resume job); the workflow re-reads and re-checks the approval itself."""
 
 import argparse
@@ -87,6 +88,9 @@ def add_parsers(top: argparse._SubParsersAction) -> None:  # type: ignore[type-a
                 type=_reason,
                 help=f"why (one line, at most {REASON_MAX} characters; shown in the Jira comment)",
             )
+    revoke = sub.add_parser("revoke", help="revoke one sealed approval so delivery cannot use it")
+    revoke.add_argument("attempt", type=uuid.UUID)
+    revoke.add_argument("approval", type=uuid.UUID)
 
 
 def _reason(text: str) -> str:
@@ -238,11 +242,17 @@ async def _changes(args: argparse.Namespace, out: TextIO) -> None:
                 {"gate": a.gate.value, "decision": a.decision.value,
                  "sha256": a.artifact_sha256,
                  "actor": a.actor, "actor_verified": a.actor_verified,
-                 "caller_identity": a.caller_identity, "reason": a.reason}
+                 "caller_identity": a.caller_identity, "reason": a.reason,
+                 "sealed": a.seal is not None,
+                 "expires_at": a.expires_at.isoformat() if a.expires_at else None}
                 for a in approvals
             ],
         }  # fmt: skip
         out.write(json.dumps(data, indent=2) + "\n")
+        return
+    if args.command == "revoke":
+        await service.revoke(args.attempt, args.approval)
+        out.write(f"revoked {args.approval} on attempt {args.attempt}\n")
         return
     decision = ApprovalDecision.APPROVED if args.command == "approve" else ApprovalDecision.REJECTED
     actor, caller_identity, verified = _approver(stores.settings, stores.aws.sts)

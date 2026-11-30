@@ -51,6 +51,7 @@ _EMPTY_IS_UNSET = (
     "workspace_image",
     "aws_endpoint_url",
     "bedrock_endpoint_url",
+    "approval_signing_key",
 )
 
 
@@ -221,6 +222,17 @@ class Settings(BaseSettings):
     # automatic: PLAN and FINAL gates are decided by deterministic policy (hash-bound records,
     # actor policy:automatic). manual: an operator decides with `ai-code-change changes approve`.
     workflow_approval_mode: Literal["automatic", "manual"] = "automatic"
+    # HMAC key for approval seals. Required in staging/production and whenever both delivery
+    # flags are on. The key is not written to DynamoDB. Empty is unset.
+    approval_signing_key: SecretStr | None = None
+    approval_ttl_seconds: int = Field(default=86_400, ge=60, le=604_800)
+    approval_authorized_actors: Annotated[frozenset[str], NoDecode] = frozenset()
+
+    def approval_seal_required(self) -> bool:
+        """A missing key must stop the process before it can treat a table row as an approval."""
+        return self.app_env in ("staging", "production") or (
+            self.code_change_delivery_enabled and self.github_pr_create_enabled
+        )
 
     def manual_final_approval_required(self) -> bool:
         """Staging and production with delivery on: the FINAL gate is a person, even when
@@ -250,7 +262,9 @@ class Settings(BaseSettings):
     def _empty_is_unset(cls, value: object) -> object:
         return None if isinstance(value, str) and not value.strip() else value
 
-    @field_validator("jira_project_keys", "jira_story_issue_types", mode="before")
+    @field_validator(
+        "jira_project_keys", "jira_story_issue_types", "approval_authorized_actors", mode="before"
+    )
     @classmethod
     def _comma_separated(cls, value: object) -> object:
         return _split_set(value)

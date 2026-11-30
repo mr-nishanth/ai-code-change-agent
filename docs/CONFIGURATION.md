@@ -91,6 +91,9 @@ The Floci container itself is configured only with documented `FLOCI_*` variable
 | Variable | Default | Secret | Used by |
 |---|---|---|---|
 | WORKFLOW_APPROVAL_MODE | automatic | | worker (`automatic`: policy decides PLAN, and FINAL in development and test; `manual`: operator CLI). Not a bypass of the production FINAL gate: when `APP_ENV` is `staging` or `production` and both delivery flags are true, `manual_final_approval_required()` forces a person at FINAL. There is no environment variable for that override. Startup logs `manual_final_approval_required` when automatic mode cannot approve FINAL. See [architecture/HLD.md](architecture/HLD.md#61-approval-gates) |
+| APPROVAL_SIGNING_KEY | | [secret] | HMAC key, at least 32 bytes. Required when `APP_ENV` is `staging` or `production`, and when both delivery flags are true. The worker refuses to start without it in those cases. The key is not written to DynamoDB. `actor_verified` is still only attribution |
+| APPROVAL_TTL_SECONDS | 86400 | | Lifetime of a sealed approval, 60 to 604800 seconds. A later delivery of an expired seal fails closed |
+| APPROVAL_AUTHORIZED_ACTORS | | | Comma-separated extra actor names. `cli:<name>` and `policy:automatic` are already accepted. Any other actor is rejected when a signing key is configured |
 | DEPENDENCY_INDEX_URL | https://pypi.org/simple | | worker (the only index the resolver container may use; https, no credentials) |
 | DEPENDENCY_MAX_PACKAGES, DEPENDENCY_MAX_BYTES, DEPENDENCY_TIMEOUT_SECONDS | 60, 314572800, 600 | | worker (per bundle) |
 | DEPENDENCY_ALLOW_UNVERIFIED_INDEX | false | | worker (accept wheels whose sha256 the index does not publish; recorded as `unverified`; a mismatch always fails) |

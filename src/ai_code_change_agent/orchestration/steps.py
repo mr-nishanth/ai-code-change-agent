@@ -1033,6 +1033,7 @@ class CodeChangeSteps:
         publisher = self._d.publishers.get(repo.git_provider)
         if publisher is None:
             return await self._fail(a.id, "publisher_unavailable")
+        await self._d.changes.authorize_delivery(a.id, a.manifest_sha256)
         receipt = await publisher.publish(
             DeliveryRequest(
                 target=DeliveryTarget(

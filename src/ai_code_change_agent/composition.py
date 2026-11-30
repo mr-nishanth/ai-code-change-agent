@@ -22,6 +22,7 @@ from ai_code_change_agent.agents.coding.agent import CodingAgent
 from ai_code_change_agent.agents.coding.configuration import CodingAgentConfig
 from ai_code_change_agent.agents.coding.tools import build_reference_tool, build_search_tool
 from ai_code_change_agent.application.artifacts.service import ArtifactService
+from ai_code_change_agent.application.changes.opening import open_change_service
 from ai_code_change_agent.application.changes.service import CodeChangeService
 from ai_code_change_agent.application.costs.pricing import PriceTable
 from ai_code_change_agent.application.costs.report import CostQuery, totals
@@ -481,9 +482,7 @@ def build_cost_reporter(
 
 def build_change_service(settings: Settings, aws: AwsClients) -> CodeChangeService:
     table = app_table(settings, aws)
-    return CodeChangeService(
-        lambda: DynamoChangeUnitOfWork(table), max_repairs=settings.max_repair_attempts
-    )
+    return open_change_service(settings, lambda: DynamoChangeUnitOfWork(table))
 
 
 # ---- API ------------------------------------------------------------------------------------

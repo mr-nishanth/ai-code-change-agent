@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from langgraph.checkpoint.base import BaseCheckpointSaver
 
 from ai_code_change_agent.application.artifacts.ports import ArtifactStore
+from ai_code_change_agent.application.changes.opening import open_change_service
 from ai_code_change_agent.application.changes.service import CodeChangeService
 from ai_code_change_agent.application.costs.report import CostQuery
 from ai_code_change_agent.application.repositories.ports import RegistryUnitOfWork
@@ -38,7 +39,7 @@ def build_stores(s: Settings) -> StudioStores:
     aws = AwsClients(s)
     table = Table(aws.dynamodb, s.dynamodb_table_name)
     return StudioStores(
-        changes=CodeChangeService(lambda: DynamoChangeUnitOfWork(table)),
+        changes=open_change_service(s, lambda: DynamoChangeUnitOfWork(table)),
         registry=lambda: DynamoRegistryUnitOfWork(table),
         costs=DynamoUsageStore(table),
         artifacts=S3ArtifactStore(

@@ -36,6 +36,16 @@ class ChangeStore(Protocol):
 
     async def add_approval(self, approval: Approval) -> None: ...
     async def list_approvals(self, attempt_id: uuid.UUID) -> list[Approval]: ...
+    async def add_revocation(
+        self, attempt_id: uuid.UUID, approval_id: uuid.UUID, seal: str
+    ) -> None: ...
+    async def list_revocations(self, attempt_id: uuid.UUID) -> list[tuple[uuid.UUID, str]]: ...
+    async def claim_approval_use(
+        self, attempt_id: uuid.UUID, approval_id: uuid.UUID, manifest_sha256: str, seal: str
+    ) -> bool:
+        """True when this manifest is the first claim, or the same claim again. False when
+        another manifest already consumed the approval."""
+        ...
 
     # Studio (dev only, read-mostly) ------------------------------------------------------------
     async def list_recent_attempts(self, limit: int) -> list[AttemptListing]:

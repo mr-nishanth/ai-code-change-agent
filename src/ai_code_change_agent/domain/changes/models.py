@@ -8,8 +8,9 @@ Safety guarantees kept from the previous platform:
   makes every earlier approval for that gate invalid (it no longer matches);
 - the baseline commit is pinned once and never changes;
 - `actor_verified` is true only when STS GetCallerIdentity supplied `caller_identity`.
-  That records who ran the CLI. It does not authenticate the caller or stop a DynamoDB
-  writer from forging an approval item.
+  That records who ran the CLI. It does not authenticate the caller.
+- when an `ApprovalAuthority` is configured, a row counts only if its HMAC seal matches.
+  A table writer who does not hold the key cannot forge that seal.
 """
 
 import re
@@ -62,6 +63,9 @@ class Approval:
     decided_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     reason: str | None = None  # an operator's optional reason for a rejection (one line)
     caller_identity: str | None = None  # STS Arn, or unverified:<os user>; absent on old rows
+    repository_id: uuid.UUID | None = None  # bound into the seal; absent on unsigned rows
+    expires_at: datetime | None = None
+    seal: str | None = None  # HMAC-SHA256 hex; absent when no signing key is configured
 
     def __post_init__(self) -> None:
         if not SHA256.fullmatch(self.artifact_sha256):
@@ -78,6 +82,12 @@ class Approval:
             self.decision is not ApprovalDecision.REJECTED or not REASON.fullmatch(self.reason)
         ):
             raise ChangeValidationError("reason_invalid")
+        if self.seal is not None and not SHA256.fullmatch(self.seal):
+            raise ChangeValidationError("approval_seal_invalid")
+        if self.expires_at is not None and (
+            self.expires_at.tzinfo is None or self.expires_at.utcoffset() is None
+        ):
+            raise ChangeValidationError("approval_expiry_invalid")
 
 
 @dataclass(frozen=True)

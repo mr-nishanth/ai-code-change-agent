@@ -3,8 +3,9 @@
 
 Administration is CLI-only until operator SSO exists (ADR-P22). The actor is the OS user.
 When STS GetCallerIdentity succeeds, that Arn is stored and `actor_verified` is true. That is
-attribution, not authentication: anyone who can write the application's DynamoDB table (and its
-job queue) can still forge an approval. The CLI never
+attribution, not authentication. An accepted approval also needs an HMAC seal from
+`APPROVAL_SIGNING_KEY` whenever that key is required. A DynamoDB writer who does not hold the
+key cannot forge a seal the worker will accept. The CLI never
 prints credentials and never executes profile commands. It contacts a Git host only to verify a
 repository's identity read-only while registering it (when a provider client is configured).
 """

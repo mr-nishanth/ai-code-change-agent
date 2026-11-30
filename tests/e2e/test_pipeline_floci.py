@@ -202,6 +202,7 @@ def rig(resources: Resources, monkeypatch: pytest.MonkeyPatch) -> Iterator[Rig]:
         "ACCA_DYNAMODB_CHECKPOINT_TABLE_NAME": resources.checkpoint_table,
         "ACCA_SQS_JOB_QUEUE_NAME": resources.queue_name,
         "ACCA_S3_BUCKET_NAME": resources.bucket,
+        "APPROVAL_SIGNING_KEY": "e2e-approval-signing-key-32-bytes!",
     }.items():
         monkeypatch.setenv(name, value)
     get_settings.cache_clear()

@@ -21,6 +21,8 @@ SK_REQUEST = "REQUEST"
 SK_ATTEMPT = "ATT#"
 SK_ACTIVE = "ACTIVE#"
 SK_APPROVAL = "APR#"
+SK_APPROVAL_REVOKE = "APRX#"
+SK_APPROVAL_USE = "APRU#"
 SK_PARENT = "PARENT"
 SK_CHILD = "CHILD#"
 SK_REPOSITORY = "REPO"
@@ -149,6 +151,20 @@ def approval(request_id: Id, attempt_id: Id, decided_at: datetime, approval_id: 
 
 def approval_prefix(attempt_id: Id) -> str:
     return SK_APPROVAL + _id(attempt_id) + SEP
+
+
+def approval_revocation(request_id: Id, attempt_id: Id, approval_id: Id) -> Key:
+    sk = SK_APPROVAL_REVOKE + _join(_id(attempt_id), _id(approval_id))
+    return Key(request_pk(request_id), sk)
+
+
+def approval_revocation_prefix(attempt_id: Id) -> str:
+    return SK_APPROVAL_REVOKE + _id(attempt_id) + SEP
+
+
+def approval_use(request_id: Id, attempt_id: Id, approval_id: Id) -> Key:
+    sk = SK_APPROVAL_USE + _join(_id(attempt_id), _id(approval_id))
+    return Key(request_pk(request_id), sk)
 
 
 def parent(request_id: Id) -> Key:

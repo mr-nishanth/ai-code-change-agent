@@ -130,6 +130,7 @@ def settings_document(
         "github_app_private_key_path": str(key_path),
         "github_pr_create_enabled": True,
         "code_change_delivery_enabled": True,
+        "approval_signing_key": "e2e-approval-signing-key-32-bytes!",
         "workspace_root": str(root / "workspaces"),
         "artifact_root": str(root / "artifacts"),
         "workspace_image": image,
