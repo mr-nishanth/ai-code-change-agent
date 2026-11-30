@@ -6,9 +6,10 @@ import asyncio
 import contextlib
 import io
 import json
+import logging
 import sys
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -16,6 +17,9 @@ from typing import Any
 import pytest
 import structlog
 
+from ai_code_change_agent.application.costs.pricing import PriceTable
+from ai_code_change_agent.application.costs.report import CostRow
+from ai_code_change_agent.application.costs.service import CostReporter
 from ai_code_change_agent.application.multirepo.coordinator import MultiRepoBlockedError
 from ai_code_change_agent.cli import main as cli_main
 from ai_code_change_agent.cli import operations
@@ -359,6 +363,63 @@ def test_sigint_and_sigterm_stop_the_worker_and_a_second_signal_forces_it(
     asyncio.run(operations._worker(once=False))
     assert seen == {"stopped": True, "forced": True, "summary": True}
     assert armed == [operations.SHUTDOWN_DEADLINE_SECONDS]  # armed by the first signal only
+
+
+class _ExecutorCostQuery:
+    """Cost reads go through the loop's default executor, as the Dynamo usage store does."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def rows(
+        self,
+        *,
+        attempt_ids: Sequence[uuid.UUID] | None = None,
+        issue_keys: Sequence[str] | None = None,
+        session_id: uuid.UUID | None = None,
+    ) -> list[CostRow]:
+        del attempt_ids, issue_keys, session_id
+        self.calls += 1
+        await asyncio.get_running_loop().run_in_executor(None, lambda: None)
+        return []
+
+
+def test_the_session_cost_summary_runs_before_the_worker_executor_shuts_down(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Shutdown used to close the default executor, then query session cost on it.
+    That raised RuntimeError and was logged as session_cost_summary_failed."""
+    monkeypatch.setattr(operations, "get_settings", lambda: local())
+    query = _ExecutorCostQuery()
+    written: list[str] = []
+
+    async def status(_attempt: uuid.UUID) -> tuple[str, bool]:
+        return "COMPLETED", True
+
+    costs = CostReporter(
+        query,
+        PriceTable(),
+        provider="anthropic",
+        primary_model="claude-haiku",
+        session_id=uuid.uuid4(),
+        status_of=status,
+        write=written.append,
+    )
+
+    class Worker:
+        async def run(self, stop: asyncio.Event, _force: asyncio.Event) -> None:
+            stop.set()
+
+    @contextlib.asynccontextmanager
+    async def worker_app(_settings: Settings) -> AsyncIterator[Any]:
+        yield SimpleNamespace(worker=Worker(), costs=costs)
+
+    monkeypatch.setattr(operations, "worker_app", worker_app)
+    with caplog.at_level(logging.WARNING, logger="ai_code_change_agent.application.costs.service"):
+        asyncio.run(operations._worker(once=False))
+    assert query.calls == 1
+    assert written and "EXECUTION SESSION COST SUMMARY" in written[0]
+    assert "session_cost_summary_failed" not in caplog.text
 
 
 def test_a_third_signal_or_the_deadline_exits_the_process_at_once(
