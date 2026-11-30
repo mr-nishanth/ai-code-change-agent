@@ -15,7 +15,15 @@ Two providers, three modes:
 
 from typing import Any
 
+import anthropic
 from botocore.config import Config  # type: ignore[import-untyped]
+from botocore.exceptions import (  # type: ignore[import-untyped]
+    ClientError,
+    HTTPClientError,
+)
+from botocore.exceptions import (
+    ConnectionError as BotoConnectionError,
+)
 from langchain_anthropic import ChatAnthropic
 from langchain_aws import ChatBedrockConverse
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -29,6 +37,38 @@ from ai_code_change_agent.integrations.aws.clients import (
     LOCAL_SECRET_ACCESS_KEY,
     local_session,
 )
+
+# Bedrock Runtime errors AWS documents as retryable (throttling, 5xx, a model still loading).
+_BEDROCK_TRANSIENT_CODES = frozenset(
+    {
+        "ThrottlingException",
+        "ServiceUnavailableException",
+        "InternalServerException",
+        "ModelNotReadyException",
+        "ModelTimeoutException",
+    }
+)
+
+
+def is_transient_model_error(exc: BaseException) -> bool:
+    """A model provider failure that outlasted the client's own retries (`LLM_MAX_RETRIES`) and a
+    later run may clear: a timeout or connection failure, rate limiting, an overloaded or failing
+    provider (5xx). Matched by the SDK's exception types; an authentication, permission, request
+    or context-length error is never transient."""
+    if isinstance(
+        exc,
+        anthropic.APIConnectionError  # includes APITimeoutError
+        | anthropic.RateLimitError
+        | anthropic.InternalServerError  # every 5xx, including 529 overloaded
+        | anthropic.RequestTimeoutError,
+    ):
+        return True
+    if isinstance(exc, ClientError):
+        response = exc.response if isinstance(exc.response, dict) else {}
+        code = (response.get("Error") or {}).get("Code")
+        status = (response.get("ResponseMetadata") or {}).get("HTTPStatusCode")
+        return code in _BEDROCK_TRANSIENT_CODES or (isinstance(status, int) and status >= 500)
+    return isinstance(exc, BotoConnectionError | HTTPClientError)
 
 
 def build_chat_model(settings: Settings) -> BaseChatModel:

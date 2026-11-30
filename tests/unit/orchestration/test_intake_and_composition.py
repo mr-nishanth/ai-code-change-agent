@@ -30,6 +30,7 @@ from ai_code_change_agent.composition import (
 )
 from ai_code_change_agent.core.config import Settings
 from ai_code_change_agent.core.errors import ConfigurationError
+from ai_code_change_agent.domain.changes.errors import ImmutableAssignmentError
 from ai_code_change_agent.domain.changes.states import AttemptStatus
 from ai_code_change_agent.integrations.aws import AwsClients
 from ai_code_change_agent.integrations.github.publisher import GitHubAppPublisher
@@ -115,6 +116,47 @@ async def test_an_intake_re_run_resumes_its_attempt_without_reading_jira(
     await handler(job(payload))
     assert started == [first, first]
     assert (await changes.service().get_request(request.id)).current_attempt_id == first
+
+
+async def test_an_intake_retry_after_a_newer_profile_was_activated_resumes_its_attempt() -> None:
+    """B5: an operator activates a newer profile version while the attempt runs. Assigning it now
+    would be refused (`ImmutableAssignmentError`, the attempt keeps the profile it was pinned to),
+    so a retried intake job must resume the attempt it started instead of resolving again."""
+    reg, changes = await registry(), MemoryChanges()
+    request = changes.add_request()
+    started: list[uuid.UUID] = []
+
+    async def start(attempt_id: uuid.UUID) -> None:
+        started.append(attempt_id)
+
+    handler = IntakeHandler(
+        changes=changes.service(),
+        jira=FakeJira(),
+        resolver=RepositoryResolver(reg.uow, parsers=(GitHubReferenceParser(),)),
+        start=start,
+        repository_field_configured=False,
+    )
+    payload = {"code_change_request_id": str(request.id)}
+    await handler(job(payload))
+    (first,) = started
+    pinned = (await changes.service().get_attempt(first)).profile_version_id
+    svc = reg.service()
+    await svc.create_version("shop-service", python_profile(), actor="cli:t")
+    await svc.publish_version("shop-service", 2, actor="cli:t")
+    await svc.activate_version("shop-service", 2, actor="cli:t")
+    async with reg.uow() as uow:
+        (repo,) = await uow.store.list_repositories()
+    assert repo.active_profile_version_id not in (None, pinned)
+    with pytest.raises(ImmutableAssignmentError):  # what a re-resolving intake would hit
+        await changes.service().assign_repository(
+            request.id, repo.id, repo.active_profile_version_id
+        )
+
+    await handler(job(payload))  # the retried intake job
+    assert started == [first, first]
+    after = await changes.service().get_request(request.id)
+    assert after.current_attempt_id == first and after.profile_version_id == pinned
+    assert (await changes.service().get_attempt(first)).profile_version_id == pinned
 
 
 async def test_intake_refuses_bad_payloads_unknown_repos_and_moved_issues() -> None:
