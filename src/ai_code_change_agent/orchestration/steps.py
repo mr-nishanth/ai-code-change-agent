@@ -20,6 +20,10 @@ from pydantic import BaseModel, Field
 
 from ai_code_change_agent.agents.coding.configuration import MultiRepoBrief, StoryContext
 from ai_code_change_agent.agents.coding.schemas import ImplementationPlan, ImplementationReport
+from ai_code_change_agent.application.artifacts.errors import (
+    ArtifactNotFoundError,
+    ArtifactStorageError,
+)
 from ai_code_change_agent.application.artifacts.hashing import load_verified, store_model
 from ai_code_change_agent.application.artifacts.models import ArtifactKind, ArtifactScope
 from ai_code_change_agent.application.artifacts.ports import ScopedArtifacts
@@ -28,6 +32,7 @@ from ai_code_change_agent.application.delivery.manifest import DeliveryManifest
 from ai_code_change_agent.application.delivery.naming import branch_name, commit_message
 from ai_code_change_agent.application.delivery.pull_request import build_pull_request
 from ai_code_change_agent.application.dependencies.ports import DependencyBundle, DependencyPreparer
+from ai_code_change_agent.application.errors import ArtifactIntegrityError
 from ai_code_change_agent.application.git_providers.baseline import VerifiedBaseline
 from ai_code_change_agent.application.git_providers.delivery import (
     BaselineEntry,
@@ -240,8 +245,8 @@ _TRANSIENT = (  # failure codes of a temporary cause (the comment names an opera
     "outcome",
 )
 _NEW_STORY = (
-    "This attempt has ended and this Story starts no other (editing or moving it does not); "
-    "once the cause is resolved, file a new Story"
+    "This attempt has ended and this Story will not start another, even if it is edited or "
+    "moved; once the cause is resolved, file a new Story"
 )
 DELIVERY_UNKNOWN = "delivery_outcome_unknown"  # a dead job left the attempt in DELIVERING
 FAILURE_REPORT_UNSAVED = "failure_report_unsaved"
@@ -1033,7 +1038,8 @@ class CodeChangeSteps:
             f"Validation outcome: PASSED. Attempt {a.number} ({a.id}).\n"
             "Review and merge are human decisions."
         )
-        await self._report_once(a, request.jira_issue_key, text)
+        if await self._report_pending(a):
+            await self._report_once(a, request.jira_issue_key, text)
         a = await self._d.changes.transition(attempt_id, S.COMPLETED)
         return StepResult(a.status.value)
 
@@ -1051,7 +1057,17 @@ class CodeChangeSteps:
             try:
                 if await self._report_pending(a):
                     request = await self._d.changes.get_request(a.request_id)
-                    await self._report_once(a, request.jira_issue_key, await self._failure_text(a))
+                    try:
+                        text = await self._failure_text(a)
+                    except Exception as exc:
+                        if not _permanent_read_error(exc):
+                            raise  # a store outage: retried below
+                        # an artifact that will never read back (missing, corrupt): the Story
+                        # still hears of the outcome, in fewer words
+                        _log.warning("failure_detail_unreadable", attempt_id=str(a.id),
+                                     code=_code(exc))  # fmt: skip
+                        text = _minimal_failure_text(a, request.jira_issue_key)
+                    await self._report_once(a, request.jira_issue_key, text)
             except Exception as exc:
                 _log.warning("jira_report_failed", attempt_id=str(a.id), code=_code(exc))
                 raise FailureReportError from exc
@@ -1099,9 +1115,9 @@ class CodeChangeSteps:
             )
             reason = f"{doc.gate} policy rejected: " + "; ".join(doc.reasons)[:600]
             stage = f"automatic {doc.gate.lower()} policy gate"
-        # A failure reported here is final: temporary causes were retried by the job before the
-        # attempt ended, and nothing starts another attempt for this Story (its webhook guard is
-        # permanent, so editing or moving it creates nothing). Only a new Story starts again.
+        # A failure reported here is final for this attempt: nothing re-runs a terminal attempt,
+        # and nothing starts another one for this Story (its webhook guard is permanent, so
+        # editing or moving it creates nothing). Only a new Story starts again.
         # An operator's own words never make the cause look temporary.
         transient = not operator and any(word in reason for word in _TRANSIENT)
         advice = (
@@ -1181,9 +1197,8 @@ class CodeChangeSteps:
         it as settled here, either posted or permanently failed (PERMANENT_FAILURE: Jira refused it
         with 400/401/403/404 or similar, or the retries ran out). A pending retry (FAILED) stores
         nothing. Reporting never changes or re-runs the attempt. A multi-repository child reports
-        nothing here: its parent posts one aggregated comment."""
-        if not await self._report_pending(a):
-            return
+        nothing here: its parent posts one aggregated comment (callers check `_report_pending`
+        first)."""
         scope = self._scope(a)
         outcome = await self._d.reporter.report(issue_key, text, report_id=f"attempt-{a.id}")
         _log.info("jira_report", attempt_id=str(a.id), outcome=str(outcome))
@@ -1196,6 +1211,32 @@ class CodeChangeSteps:
                 ArtifactKind.JIRA_REPORT,
                 JiraReportDoc(status=a.status.value, outcome=str(outcome)),
             )
+
+
+def _permanent_read_error(exc: BaseException) -> bool:
+    """An artifact the failure text needs will never read back: missing, corrupt or not the
+    expected schema. A storage outage underneath (`load_verified` wraps it too) is transient."""
+    if isinstance(exc, ArtifactIntegrityError | ArtifactNotFoundError):
+        return not isinstance(exc.__cause__, ArtifactStorageError)
+    return False
+
+
+def _minimal_failure_text(a: CodeChangeAttempt, issue_key: str) -> str:
+    """The failure comment from the attempt record alone (its detail could not be read)."""
+    unknown = a.failure_code == DELIVERY_UNKNOWN
+    return (
+        f"AI Code Change Agent could not complete {issue_key}.\n"
+        f"Outcome: {a.status.value} (attempt {a.number}, {a.id}).\n"
+        f"Reason: {a.failure_code or a.status.value.lower()}\n"
+        "The detailed report could not be read; an operator must investigate.\n"
+        f"Retryable: no, fix the cause first. {_NEW_STORY}.\n"
+        + (
+            "A branch or draft pull request may exist for this attempt (its delivery outcome "
+            "is unknown); check the repository before filing a new Story."
+            if unknown
+            else "No pull request was created by this attempt."
+        )
+    )
 
 
 def _tree(baseline: VerifiedBaseline) -> TreeManifest:

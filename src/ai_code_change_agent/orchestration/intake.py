@@ -84,13 +84,14 @@ class IntakeHandler:
             raise JobFailedError("payload_invalid") from None
         request = await self._changes.get_request(request_id)
         if request.repository_id is not None and request.current_attempt_id is not None:
-            current = await self._changes.get_attempt(request.current_attempt_id)
-            if current.terminal:
-                # A re-run of this intake after its attempt ended (its failure report could not be
-                # stored, or the worker died before the job completed): finish that attempt's
-                # workflow, whose cleanup step reports it once. Never a second attempt.
-                await self._start(current.id)
-                return
+            # A re-run of this intake after it started its attempt (a retryable workflow error such
+            # as an unknown delivery outcome or an unsaved failure report, or a crashed worker):
+            # resume that attempt's workflow from its checkpoint. Jira is not read and the
+            # repository is not resolved again, and a second attempt never starts. With an expired
+            # checkpoint `start` runs the graph afresh; every step short-circuits on the attempt's
+            # persisted status, so an ended attempt only reaches cleanup (reported once).
+            await self._start(request.current_attempt_id)
+            return
         try:
             issue = await self._jira.get_issue(request.jira_issue_key)
         except JiraIssueNotFoundError:

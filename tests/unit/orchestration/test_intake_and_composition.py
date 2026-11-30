@@ -85,10 +85,13 @@ async def test_intake_resolves_assigns_and_starts_exactly_one_attempt() -> None:
     assert (await changes.service().get_request(request.id)).repository_id is not None
 
 
-async def test_an_intake_re_run_after_its_attempt_ended_finishes_that_attempt_only() -> None:
-    """A retried intake (its attempt's failure report could not be stored, or the worker died
-    before the job completed) resumes the ended attempt's workflow, whose cleanup reports it; it
-    never starts a second attempt for the Story."""
+@pytest.mark.parametrize("status", [AttemptStatus.DELIVERING, AttemptStatus.FAILED])
+async def test_an_intake_re_run_resumes_its_attempt_without_reading_jira(
+    status: AttemptStatus,
+) -> None:
+    """A retried intake (an unknown delivery outcome, an unsaved failure report, a crashed worker)
+    resumes the attempt it started, active or ended: Jira is not read, the repository is not
+    resolved again, and no second attempt starts for the Story."""
     reg, changes = await registry(), MemoryChanges()
     request = changes.add_request()
     started: list[uuid.UUID] = []
@@ -106,8 +109,9 @@ async def test_an_intake_re_run_after_its_attempt_ended_finishes_that_attempt_on
     payload = {"code_change_request_id": str(request.id)}
     await handler(job(payload))
     (first,) = started
-    changes.force(first, status=AttemptStatus.FAILED, failure_code="agent_error")  # it ended
+    changes.force(first, status=status)
     handler._jira = None  # type: ignore[assignment]  # the re-run reads nothing from Jira
+    handler._resolver = None  # type: ignore[assignment]  # and resolves nothing
     await handler(job(payload))
     assert started == [first, first]
     assert (await changes.service().get_request(request.id)).current_attempt_id == first
