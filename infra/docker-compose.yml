@@ -1,4 +1,5 @@
-# Local AWS emulator (Floci) for S2115 tests only. Never used by acca-api, the worker or the sandboxes.
+# Local AWS emulator (Floci): the DynamoDB, SQS and S3 endpoint for the API, the worker and the
+# tests. The execution sandboxes never reach it.
 # Standalone project, separate network and volume: start it with
 #   docker compose -f infra/docker-compose.yml up -d
 # Clients use http://127.0.0.1:4566 with dummy credentials (test/test, us-east-1) only.

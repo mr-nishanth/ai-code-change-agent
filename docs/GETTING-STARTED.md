@@ -32,7 +32,7 @@ mkdir -p -m 700 var/workspaces var/artifacts
 docker compose up -d --wait api                      # webhook intake on 127.0.0.1:8000 (joins the acca-floci network)
 ```
 
-DynamoDB starts empty: there is nothing to migrate ([ADR-015](decisions/ADR-015-dynamodb-sqs-s3-persistence.md)). Floci data lives in its own volume until `docker compose -f infra/docker-compose.yml down -v`. Do not add `--remove-orphans` to `docker compose` for this project while an older `acca-postgres` container must keep running.
+DynamoDB starts empty; the bootstrap creates the tables from `infra/floci/schema/` ([ADR-015](decisions/ADR-015-dynamodb-sqs-s3-persistence.md)). Floci data lives in its own volume until `docker compose -f infra/docker-compose.yml down -v`. Do not add `--remove-orphans` to `docker compose` for this project: it removes containers an older checkout left in the project.
 
 Only Python repositories are supported; the Python image is the only execution image.
 

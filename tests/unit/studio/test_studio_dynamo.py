@@ -1,4 +1,4 @@
-"""Studio endpoints without SQL (DYNAMODB-ACCESS-PATTERNS.md L3, L4, S1-S4) on the local Floci emulator.
+"""Studio endpoints on DynamoDB (DYNAMODB-DATA-MODEL.md 6, studio S1) on the local Floci emulator.
 
 Each test gets its own application table, checkpoint table and bucket (unique `s2116-<uuid>` names,
 deleted afterwards). The studio reads them through `studio.stores` built from test Settings (explicit

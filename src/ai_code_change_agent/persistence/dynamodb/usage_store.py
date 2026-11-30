@@ -1,4 +1,4 @@
-"""DynamoDB usage ledger and cost queries (DYNAMODB-ACCESS-PATTERNS.md 6, U1-U5).
+"""DynamoDB usage ledger and cost queries (docs/architecture/LLD.md section 6.6).
 
 `DynamoUsageStore` implements both the `UsageStore` port (`add`) and the `CostQuery` port (`rows`).
 

@@ -1,37 +1,36 @@
 # DynamoDB data model, job model and checkpointer
 
-Status: **approved by the owner** (2026-11-27). Branch `feature/dynamodb-aws-alignment`. DynamoDB starts
-empty: no data is migrated from PostgreSQL, there is no dual-write period, no backend flag and no
-PostgreSQL fallback. PostgreSQL leaves the runtime in one cut (ADR-015). Implementation audit:
-[S2116-IMPLEMENTATION-AUDIT.md](S2116-IMPLEMENTATION-AUDIT.md).
-Inputs: [DYNAMODB-ACCESS-PATTERNS.md](DYNAMODB-ACCESS-PATTERNS.md) (every access pattern,
-with file:line), live probes against Floci 2.5.0 on `127.0.0.1:4566` with dummy credentials (section 10),
+Status: **approved by the owner** (2026-11-27); describes the implemented design (ADR-015). Current
+architecture: [../architecture/HLD.md](../architecture/HLD.md), [../architecture/LLD.md](../architecture/LLD.md).
+Inputs: the code's access patterns, live probes against Floci 2.5.0 on `127.0.0.1:4566` with dummy credentials (section 10),
 and the Floci documentation at tag `2.5.0` (`github.com/floci-io/floci`, `docs/services/*.md`, cited as
 `file:line`). Nothing here touches real AWS, GitHub, Jira or a model.
 
-Owner requirements this design meets: DynamoDB is the only application database (no PostgreSQL, RDS,
-SQLAlchemy or Alembic at runtime); SQS with a DLQ delivers jobs and DynamoDB holds their durable
-state; S3 holds large artifacts; the local Docker sandbox stays; no Redis, no Kubernetes, no agent
-roles, no static repository allowlist; no one-to-one table conversion.
+Owner requirements this design meets: DynamoDB is the only application database; SQS with a DLQ
+delivers jobs and DynamoDB holds their durable state; S3 holds large artifacts; the local Docker sandbox
+stays; no extra datastore or cache, no agent roles, no static repository allowlist; no table per entity.
 
 ## 1. Resources
 
 | Resource | Name (setting) | Purpose |
 |---|---|---|
-| DynamoDB table | `acca-<env>-app`, locally `acca-local-app` (`ACCA_DYNAMODB_TABLE_NAME`); called `acca-app` below | All domain state, registry, usage ledger, job state, uniqueness guards, outbox |
-| DynamoDB table | `acca-<env>-checkpoints`, locally `acca-local-checkpoints` (`ACCA_DYNAMODB_CHECKPOINT_TABLE_NAME`); called `acca-checkpoints` below | LangGraph checkpoints, schema owned by `langgraph-checkpoint-aws` (`PK`/`SK` strings, TTL attribute `ttl`) |
-| SQS standard queue | `acca-<env>-jobs`; locally the existing S2115 queue `acca-local-jobs` (`ACCA_SQS_JOB_QUEUE_NAME`) | Job delivery: body `{"job_id": "<uuid>"}` only |
-| SQS standard queue | `acca-<env>-jobs-dlq`; locally the existing `acca-local-jobs-dlq` | Poison messages (`maxReceiveCount` 20) |
-| S3 bucket | `acca-<env>-artifacts`; locally the existing `acca-local-artifacts` (`ACCA_S3_BUCKET_NAME`) | Prefix `artifacts/` (attempt artifacts), prefix `checkpoints/` (checkpoint payloads over 350 KB) |
+| DynamoDB table | locally `acca-local-app` (`ACCA_DYNAMODB_TABLE_NAME`); called `acca-app` below | All domain state, registry, usage ledger, job state, uniqueness guards, outbox |
+| DynamoDB table | locally `acca-local-checkpoints` (`ACCA_DYNAMODB_CHECKPOINT_TABLE_NAME`); called `acca-checkpoints` below | LangGraph checkpoints, schema owned by `langgraph-checkpoint-aws` (`PK`/`SK` strings, TTL attribute `ttl`) |
+| SQS standard queue | locally `acca-local-jobs` (`ACCA_SQS_JOB_QUEUE_NAME`) | Job delivery: body `{"job_id": "<uuid>"}` only |
+| SQS standard queue | `<job queue name>-dlq`; locally `acca-local-jobs-dlq` | Poison messages (`maxReceiveCount` 20) |
+| S3 bucket | locally `acca-local-artifacts` (`ACCA_S3_BUCKET_NAME`) | Prefix `artifacts/` (attempt artifacts), prefix `checkpoints/` (checkpoint payloads over 350 KB) |
 
-Both tables are on-demand (`PAY_PER_REQUEST`). In AWS: point-in-time recovery, deletion protection and
-encryption at rest on both tables; bucket versioning off (artifacts are write-once by
-`If-None-Match: *`), Block Public Access on, SSE-S3 or SSE-KMS.
+Both tables are on-demand (`PAY_PER_REQUEST`) in the local schema (`infra/floci/schema/*.json`).
+
+**Required for production, not implemented in the repository** (there is no production IaC, so none of
+this exists yet and production names are set only through the settings above): deletion protection on
+both tables; point-in-time recovery on `acca-app` (optional on `acca-checkpoints`, section 13);
+encryption at rest; for the bucket, Block Public Access on, SSE-S3 or SSE-KMS, versioning off (artifacts
+are write-once by `If-None-Match: *`). See [AWS-DEPLOYMENT-READINESS.md](AWS-DEPLOYMENT-READINESS.md).
 
 ## 2. Why two tables (not one, not ten)
 
-- **Not one table per Postgres table.** The owner ruled out a one-to-one conversion, and it would also
-  be wrong: the change aggregate (request, attempts, approvals, parent, children) is read and written
+- **Not one table per entity.** The owner ruled it out, and it would also be wrong: the change aggregate (request, attempts, approvals, parent, children) is read and written
   together under one optimistic lock, which is cheapest and strongly consistent when it is one item
   collection.
 - **One application table** holds every entity the application owns. Transactions span entities
@@ -51,8 +50,8 @@ encryption at rest on both tables; bucket versioning off (artifacts are write-on
   (S), set only on items that belong in the index (sparse indexes). Attribute `entity` names the type.
 - UUIDs are lowercase canonical strings. Timestamps are UTC ISO-8601 with fixed microsecond width
   (`2026-11-27T09:29:17.162000Z`), so they sort as strings. `expires_at` is epoch seconds (N).
-- Mutable entities carry `row_version` (N), incremented by every write. It replaces `SELECT ... FOR
-  UPDATE` (section 5).
+- Mutable entities carry `row_version` (N), incremented by every write. It is the optimistic lock
+  (section 5).
 - JSON documents (profile `content`, parent `declaration`, audit `metadata`, job `payload`) are stored
   as **compact JSON strings**, not DynamoDB maps. A map would turn numbers into `Decimal` and could
   change the bytes behind `content_sha256`. Money (`cost_usd`) is a decimal string. Token counts are N.
@@ -70,10 +69,10 @@ encryption at rest on both tables; bucket versioning off (artifacts are write-on
 | Jira delivery | `DELIVERY#<delivery_id>` | `DELIVERY` | - | `DELIVERY#5b2c...-webhook-17`. Written once with final `processing_result`, `request_id`; TTL `expires_at` (`ACCA_JIRA_DELIVERY_RETENTION_DAYS`, default 30 days) |
 | Issue guard | `JIRAISSUE#<jira_issue_id>` | `GUARD` | - | `JIRAISSUE#10042` -> `request_id`. Unique Story |
 | Code change request | `REQ#<rid>` | `REQUEST` | GSI1 `ISSUEKEY#<jira_issue_key>` / `REQ#<created_at>#<rid>` | Status projection, assignment, `row_version`. `status`: RECEIVED until the first attempt, then that attempt's status; BLOCKED when no attempt will start from this intake (it refused the request, or its job ended DEAD by any path before any attempt, including a worker that died on the last attempt, `lease_expired_attempts_exhausted`; intake is never re-run, so this is terminal). See 8.5 |
-| Attempt | `REQ#<rid>` | `ATT#<aid>` | GSI2 `LIST#ATTEMPT` / `<created_at>#<aid>` | Same attributes as today, plus `request_id` |
+| Attempt | `REQ#<rid>` | `ATT#<aid>` | GSI2 `LIST#ATTEMPT` / `<created_at>#<aid>` | Attempt attributes, plus `request_id` |
 | Attempt pointer | `ATTEMPT#<aid>` | `PTR` | - | Immutable `request_id`, `number`. Cache forever in-process |
 | Agent thread index | `ATTEMPT#<aid>` | `THREAD#<thread_id>` | - | `THREAD#attempt:<aid>:planning:9f3a1c2e` (studio only) |
-| Active-attempt guard | `REQ#<rid>` | `ACTIVE#<repo>` | - | Exists while a non-terminal attempt exists for that repository (replaces the partial unique index) |
+| Active-attempt guard | `REQ#<rid>` | `ACTIVE#<repo>` | - | Exists while a non-terminal attempt exists for that repository (at most one live attempt per request and repository) |
 | Approval | `REQ#<rid>` | `APR#<aid>#<decided_at>#<approval_id>` | - | Append-only; optional `reason` (operator rejections only; absent = none, as on older items) |
 | Multi-repo parent | `REQ#<rid>` | `PARENT` | - | One per request by construction; `declaration_json`, report lifecycle fields, `row_version` |
 | Parent pointer | `PARENT#<pid>` | `PTR` | - | `request_id` |
@@ -83,7 +82,7 @@ encryption at rest on both tables; bucket versioning off (artifacts are write-on
 | Repository | `REPO#<repo>` | `REPO` | GSI2 `LIST#REPOSITORY` / `<repository_key>` | `row_version`, `last_profile_version` counter |
 | Alias / key (global namespace) | `ALIAS#<alias>` | `ALIAS` | - | `kind` KEY or ALIAS, `repository_id` |
 | Alias reverse copy | `REPO#<repo>` | `ALIAS#<alias>` | - | For `list_aliases` |
-| Locator guard | `LOCATOR#<canonical_locator>` | `GUARD` | - | `LOCATOR#github:octo/service-a` (format as stored today) |
+| Locator guard | `LOCATOR#<canonical_locator>` | `GUARD` | - | `LOCATOR#github:octo/service-a` (stored format) |
 | Provider identity guard | `PROVIDERREPO#<git_provider>#<provider_repository_id>` | `GUARD` | - | `PROVIDERREPO#github#812345678` |
 | Profile version | `REPO#<repo>` | `PV#<version:06d>` | - | `PV#000003`; `content_json`, `content_sha256`, `published_at` |
 | Profile version pointer | `PROFILEVERSION#<vid>` | `PTR` | - | `repository_id`, `version` |
@@ -101,21 +100,21 @@ encryption at rest on both tables; bucket versioning off (artifacts are write-on
 The change aggregate of one Story is a single item collection: `Query PK=REQ#<rid>` returns the request,
 its attempts, approvals, active guards, parent and children (tens of items, one page).
 
-## 5. Invariants: constraints and triggers mapped to conditions and transactions
+## 5. Invariants: conditions and transactions
 
-| PostgreSQL mechanism (removed) | DynamoDB mechanism |
+| Invariant | DynamoDB mechanism |
 |---|---|
-| `SELECT ... FOR UPDATE` (C2, C5, R3, R16, M9) | Optimistic lock: consistent read records `row_version`; the commit transaction conditions every item it depends on (`Update` with `row_version = :seen`, or `ConditionCheck`). On `TransactionCanceledException` with `ConditionalCheckFailed` or `TransactionConflict`, the service method is retried (bounded, jittered; section 5.1) |
-| Unique `delivery_id`, `jira_issue_id`, `dedupe_key`, call id, `provider_message_id`, `canonical_locator`, `(git_provider, provider_repository_id)`, aliases and keys | A guard item keyed by the unique value, written with `attribute_not_exists(PK)` in the same transaction as the entity |
-| Unique `(request_id, number)` | Numbers are allocated only in a transaction that conditions on the request's `row_version`; the attempt item is keyed by id |
-| Partial unique: one non-terminal attempt per `(request, repository)` | `ACTIVE#<repo>` guard: `Put` with `attribute_not_exists` on create, `Delete` in the transaction that makes the attempt terminal |
-| `attempt_guard` trigger: base commit immutable once set, terminal attempts immutable | Every attempt `Update` carries `NOT #status IN (:COMPLETED, :BLOCKED, :FAILED, :CANCELLED, :REJECTED) AND (attribute_not_exists(base_commit_sha) OR base_commit_sha = :new)` |
-| `registry_profile_version_guard`: drafts may only be published, published versions immutable, no deletes | The only `Update` on a PV item is `SET published_at` with `attribute_not_exists(published_at)`; content attributes appear in no update expression |
-| FK `repositories(id, active_profile_version_id)` -> a version of the same repository | `ConditionCheck` on the PV item (`repository_id = :repo AND attribute_exists(published_at)`) in the activation transaction |
-| Check `ACTIVE requires active_profile_version_id` | `attribute_exists(active_profile_version_id)` on the status update |
-| Append-only / never-delete triggers (approvals, audit, usage, attempts, parents, children, repositories) | No update or delete code path. The code deletes only the `ACTIVE#<repo>` guard (partition `REQ#<rid>`) and a superseded `CHILDATT#<aid>` link; production IAM allows `DeleteItem` only on partitions `REQ#*` and `CHILDATT#*` (condition `dynamodb:LeadingKeys`, which constrains the partition key only, so it cannot tell the guard from other items of the Story). `JOB#` items expire by TTL and the outbox is cleared by `UpdateItem`, so neither needs `DeleteItem`. Floci does not enforce IAM by default, so this is checked only in AWS |
-| Check constraints (status enums, hex formats, ranges) | Domain models and Pydantic already validate; the adapter re-validates enums on read |
-| Foreign keys (`ondelete=RESTRICT`) | Nothing is deleted, and writes are created by services that hold the parent |
+| Serialised read-modify-write of an aggregate | Optimistic lock: consistent read records `row_version`; the commit transaction conditions every item it depends on (`Update` with `row_version = :seen`, or `ConditionCheck`). On `TransactionCanceledException` with `ConditionalCheckFailed` or `TransactionConflict`, the service method is retried (bounded, jittered; section 5.1) |
+| Uniqueness of `delivery_id`, `jira_issue_id`, `dedupe_key`, call id, `provider_message_id`, `canonical_locator`, `(git_provider, provider_repository_id)`, aliases and keys | A guard item keyed by the unique value, written with `attribute_not_exists(PK)` in the same transaction as the entity |
+| One attempt number per `(request, number)` | Numbers are allocated only in a transaction that conditions on the request's `row_version`; the attempt item is keyed by id |
+| One non-terminal attempt per `(request, repository)` | `ACTIVE#<repo>` guard: `Put` with `attribute_not_exists` on create, `Delete` in the transaction that makes the attempt terminal |
+| Base commit immutable once set; terminal attempts immutable | Every attempt `Update` carries `NOT #status IN (:COMPLETED, :BLOCKED, :FAILED, :CANCELLED, :REJECTED) AND (attribute_not_exists(base_commit_sha) OR base_commit_sha = :new)` |
+| Profile versions: drafts may only be published, published versions immutable, no deletes | The only `Update` on a PV item is `SET published_at` with `attribute_not_exists(published_at)`; content attributes appear in no update expression |
+| The active profile version belongs to the same repository | `ConditionCheck` on the PV item (`repository_id = :repo AND attribute_exists(published_at)`) in the activation transaction |
+| ACTIVE requires an active profile version | `attribute_exists(active_profile_version_id)` on the status update |
+| Append-only / never-delete entities (approvals, audit, usage, attempts, parents, children, repositories) | No update or delete code path. The code deletes only the `ACTIVE#<repo>` guard (partition `REQ#<rid>`) and a superseded `CHILDATT#<aid>` link; production IAM allows `DeleteItem` only on partitions `REQ#*` and `CHILDATT#*` (condition `dynamodb:LeadingKeys`, which constrains the partition key only, so it cannot tell the guard from other items of the Story). `JOB#` items expire by TTL and the outbox is cleared by `UpdateItem`, so neither needs `DeleteItem`. Floci does not enforce IAM by default, so this is checked only in AWS |
+| Status enums, hex formats, ranges | Domain models and Pydantic already validate; the adapter re-validates enums on read |
+| Referential integrity | Nothing is deleted, and writes are created by services that hold the parent |
 
 ### 5.1 Unit of work
 
@@ -129,11 +128,11 @@ its attempts, approvals, active guards, parent and children (tens of items, one 
    at 42) with a `ClientRequestToken`, so an SDK retry of the same commit is idempotent (verified on
    Floci, section 10.1);
 4. map cancellation reasons by item index to the existing domain errors and codes
-   (`ChangeConflictError`, `ConflictError(<code>)`), never exposing driver text, as the SQL adapters do.
+   (`ChangeConflictError`, `ConflictError(<code>)`), never exposing driver text.
 
-New error `ConcurrentModificationError`, a subclass of the existing conflict errors, marks a lost
+The error `ConcurrentModificationError`, a subclass of the conflict errors, marks a lost
 optimistic race. `CodeChangeService` and `RepositoryRegistryService` retry the whole method up to
-5 times with jitter. This reproduces "wait for the row lock". Genuine conflicts (`alias_taken`,
+5 times with jitter. Genuine conflicts (`alias_taken`,
 `attempt_changed_concurrently` on a stale caller) are not retried.
 
 ## 6. Indexes
@@ -159,7 +158,7 @@ saver installs the matching S3 lifecycle rule for offloaded payloads). TTL delet
 (`dynamodb.md:151-155`). Correctness never depends on it.
 
 **Item size (400 KB).** Enforced by Floci (probe: a 410 KB item was rejected with
-`ValidationException: Item size has exceeded the maximum allowed size`). Measured maxima today: profile
+`ValidationException: Item size has exceeded the maximum allowed size`). Measured maxima: profile
 content 593 bytes, parent declaration 1,302 bytes. Bounded maxima: a declaration of 20 repositories is
 under 30 KB; usage rows are under 1 KB. The adapter refuses JSON documents over 300 KB with a domain
 error instead of a raw `ValidationException`. Checkpoints (1.2 MB measured) go to `acca-checkpoints`
@@ -178,12 +177,12 @@ application code.
 
 ## 8. Job model: DynamoDB state, SQS delivery, transactional outbox
 
-### 8.1 State machine (unchanged semantics)
+### 8.1 State machine
 
 `QUEUED -> RUNNING -> SUCCEEDED | QUEUED (retry with backoff) | DEAD`; `RUNNING` with an expired lease
 is claimable again while `attempts < max_attempts`, otherwise it becomes `DEAD`
-(`lease_expired_attempts_exhausted`). The `JobQueue` port (`application/jobs/queue.py:45-68`) and
-`Worker` (`application/jobs/worker.py`) keep their contracts. The adapter keeps an in-process map
+(`lease_expired_attempts_exhausted`). The `JobQueue` port (`application/jobs/queue.py:49-112`) and
+`Worker` (`application/jobs/worker.py`) define the contract. The adapter keeps an in-process map
 `job_id -> receipt handle`.
 
 ### 8.2 Flows
@@ -199,7 +198,7 @@ process) every `JOB_RELAY_SECONDS` (default 30 s; only a fallback, producers sen
 | Complete (J5) | Conditional SUCCEEDED, `expires_at` set | `DeleteMessage` |
 | Fail, retry (J6) | Conditional QUEUED, `available_at = now + retry` (le 900 s) | `ChangeMessageVisibility(retry)` on the same message: no new message, no outbox row |
 | Fail, dead | Conditional DEAD; the job moves to GSI3 `DEADHOOK` (due in 300 s: this worker's claim while it runs the hook at once) | `DeleteMessage` |
-| Worker crash | Lease expires | Visibility expires with the lease; the next receiver's conditional claim succeeds (`attempts + 1`), as today |
+| Worker crash | Lease expires | Visibility expires with the lease; the next receiver's conditional claim succeeds (`attempts + 1`) |
 | Lost or dead-lettered message for a live job | Sweep (every `JOB_SWEEP_SECONDS`, default 300 s, at least the relay interval) queries GSI3 `SWEEP` (non-terminal, sent) and, after one consistent `BatchGetItem` re-read, picks jobs whose `available_at` (QUEUED) or lease (RUNNING) passed by more than a grace period (default 300 s) and that were not re-sent within it | Re-send, `dispatched_at` = now. SUCCEEDED `REMOVE`s the GSI3 keys; DEAD moves them to `DEADHOOK` |
 | Shutdown (SIGINT/SIGTERM) | `release_lease`: conditional on RUNNING + owner, `lease_expires_at` = now and `attempts - 1`: always for a job claimed during the stop (never started); for a handler cancelled after the grace only while `shutdown_refunds` < 3 (counted), else the lease is released and the attempt counts | `ChangeMessageVisibility(0)`: the next receiver reclaims it at once |
 
@@ -213,19 +212,20 @@ process) every `JOB_RELAY_SECONDS` (default 30 s; only a fallback, producers sen
 
 ### 8.4 Duplicate safety
 
-1. **Dedupe** is a permanent guard item (`JOBKEY#`), so one job per key, as with today's unique index.
+1. **Dedupe** is a permanent guard item (`JOBKEY#`), so one job per key.
 2. **At-least-once delivery**: every receipt goes through the conditional claim, so a duplicate message,
    a relay re-send or a late redelivery after completion is a no-op followed by `DeleteMessage`.
 3. **Crash**: the lease, not the message, decides ownership. Handlers stay idempotent (they already
    are: `WorkflowRunner.start` resumes, the coordinator uses CAS, Jira reporting reconciles).
 4. **Poison**: `maxReceiveCount` 20 moves a message that keeps failing before any state change (bad body,
-   unknown job) to `acca-jobs-dlq`. The DLQ is alarmed, and DynamoDB still says what happened. Not-due
-   reschedules also count as receives, hence 20 and not `max_attempts`. Operators redrive with
-   `StartMessageMoveTask` (verified in S2115).
+   unknown job) to the DLQ; DynamoDB still says what happened. Not-due reschedules also count as
+   receives, hence 20 and not `max_attempts`. A DLQ depth alarm is required for production and is not
+   implemented. There is no automatic redrive; operators can redrive manually with
+   `StartMessageMoveTask` (the SQS DLQ redrive API); `ai-code-change jobs dlq` only peeks.
 5. **Standard, not FIFO**: FIFO's 5-minute deduplication window cannot replace permanent dedupe, and no
-   handler needs ordering. Claim order becomes best-effort instead of `ORDER BY available_at`.
+   handler needs ordering. Claim order is best-effort.
 6. **Limits**: `DelaySeconds` le 900 and visibility le 43,200 s (AWS). The 900 s backoff cap
-   (`worker.py:26`) fits exactly; `job_lease_seconds` le 3,600 (`core/config.py:186`). Settings must keep
+   (`application/jobs/worker.py:50`) fits exactly; `job_lease_seconds` le 3,600 (`core/config.py:227`). Settings must keep
    lease le 43,200 because Floci does not enforce it (section 10.2).
 
 ### 8.5 Dead jobs: every DEAD path runs the job kind's hook
@@ -253,12 +253,6 @@ An attempt that died in DELIVERING is reported as delivered when its latest deli
 pull request was created (REPORTING, then the report step); otherwise it becomes FAILED
 `delivery_outcome_unknown`, and its comment says a branch or draft pull request may exist.
 
-**Migration.** DEAD jobs written before this change carry no GSI3 keys and are never listed; their
-requests may still be RECEIVED and their attempts non-terminal. There is no automatic backfill. To
-find them, scan for `status = DEAD` job items without `GSI3PK` (a one-off, operator-run
-`aws dynamodb scan --filter-expression "#s = :dead AND attribute_not_exists(GSI3PK)"`); to have
-the worker run their hooks, set `GSI3PK = DEADHOOK` and `GSI3SK = <now>#<job id>` on each, and the
-next maintenance round runs and settles them (hooks are idempotent).
 
 A late worker (its lease was lost) cannot undo this: `complete`/`fail`/`heartbeat`/`release_lease`
 are conditional on RUNNING and its `lease_owner`, and terminal attempts never change.
@@ -307,7 +301,6 @@ attempt was started" while an attempt started meanwhile) is cancelled: FAILED_PE
 | Custom DynamoDB saver | About 1,000 lines (the library's `unified_repository.py` is 1,094) plus conformance work | Rejected: duplicates a maintained, conformance-tested library |
 | S3-only saver | No ordered listing, no pending writes; `aget_state` and resume need both | Rejected |
 | `AgentCoreMemorySaver` (same package) | Bedrock AgentCore Memory service | Rejected: ties checkpoints to a Bedrock service, which conflicts with the anthropic and Floci modes |
-| `ValkeySaver` (same package) | Redis-compatible | Forbidden (no Redis) |
 
 ### 9.2 DynamoDBSaver facts (source at tag 1.3.0)
 
@@ -349,8 +342,8 @@ attempt was started" while an attempt started meanwhile) is cancelled: FAILED_PE
 
 `DynamoDBSaver(table_name=<checkpoint table>, session=<app session>, boto_config=<app config>,
 consistent_read=True, s3_offload_config={"bucket_name": <bucket>, "endpoint_url": <local only>},
-ttl_seconds=ACCA_CHECKPOINT_TTL_DAYS * 86_400)` (default 30 days, 1..365; was 90 days), pinned `langgraph-checkpoint-aws==1.3.0` (exact: 15 releases since
-1.0.4). Add the conformance suite to the `floci` tests so an upgrade is gated.
+ttl_seconds=ACCA_CHECKPOINT_TTL_DAYS * 86_400)` (default 30 days, 1..365), pinned `langgraph-checkpoint-aws==1.3.0` (exact: 15 releases since
+1.0.4). The conformance suite runs in `tests/integration/floci/test_checkpointer_dynamo.py`, so an upgrade is gated.
 
 The saver takes no `serde` argument, so `use_checkpoint_serde` (`checkpointer.py`) replaces both
 `saver.serde` and `saver.serializer.serde` (the copy 1.3.0 takes at construction) with a
@@ -360,10 +353,10 @@ back as raw data, so a new type stored in graph state must be added to `CHECKPOI
 
 ## 10. Floci 2.5.0 verification
 
-Probes: `scratchpad/s2116/probes/{ddb_probe.py, sqs_s3_probe.py, bedrock_probe.py, graph_probe.py,
-test_conformance_floci.py}` (session scratchpad), boto3 1.44.11, `test`/`test` credentials,
+Probes: one-off scripts (not kept in the repository; the lasting checks are the tests in
+`tests/integration/floci/`), boto3 1.44.11, `test`/`test` credentials,
 `AWS_PROFILE` unset, config and credential files `/dev/null`, endpoint `http://127.0.0.1:4566`. All probe
-tables, queues and buckets (`s2116probe-*`) were deleted afterwards.
+tables, queues and buckets were deleted afterwards.
 
 ### 10.1 DynamoDB (`docs/services/dynamodb.md` at 2.5.0)
 
@@ -387,7 +380,7 @@ tables, queues and buckets (`s2116probe-*`) were deleted afterwards.
 |---|---|---|
 | `ChangeMessageVisibility` | Listed (`sqs.md:21-22`) | Extending hid the message; 0 made it visible at once; `ApproximateReceiveCount` 2 |
 | `DelaySeconds` | 0 to 900, others rejected (`sqs.md:106`) | Delayed 3 s as asked; 901 rejected |
-| Redrive | `RedrivePolicy` (`sqs.md:195`; verified in S2115) | Moved to the DLQ after `maxReceiveCount` 3 |
+| Redrive | `RedrivePolicy` (`sqs.md:195`) | Moved to the DLQ after `maxReceiveCount` 3 (probe queue; the job queue uses 20) |
 | Long polling | 0 to 20 s (`sqs.md:83-96`) | Used throughout |
 | S3 `If-None-Match: *` | Not documented (`s3.md` mentions only `If-Range`, line 210) | **Works**: second put -> `PreconditionFailed`, original body kept. User metadata and prefix listing work |
 
@@ -442,8 +435,8 @@ The stub cannot drive a Deep Agent, which needs tool calls.
 
 | Mode | Settings | Path | Where allowed |
 |---|---|---|---|
-| `anthropic` | `LLM_PROVIDER=anthropic` | `ChatAnthropic` (unchanged) | development, test (Settings already refuse it in staging/production, `core/config.py:311-313`) |
-| bedrock via Floci | `LLM_PROVIDER=bedrock`, `ACCA_BEDROCK_ENDPOINT_URL=http://127.0.0.1:4566` from the host or `http://acca-floci:4566` from a container on the `acca-floci` network (new; development/test only; loopback or a single-label Docker hostname only) | `ChatBedrockConverse(endpoint_url=...)` -> Floci `proxy` -> OpenAI-compatible upstream | local |
+| `anthropic` | `LLM_PROVIDER=anthropic` | `ChatAnthropic` | development, test (Settings refuse it in staging/production, `core/config.py:384-387`) |
+| bedrock via Floci | `LLM_PROVIDER=bedrock`, `ACCA_BEDROCK_ENDPOINT_URL=http://127.0.0.1:4566` from the host or `http://acca-floci:4566` from a container on the `acca-floci` network (development/test only; loopback or a single-label Docker hostname only) | `ChatBedrockConverse(endpoint_url=...)` -> Floci `proxy` -> OpenAI-compatible upstream | local |
 | real Bedrock | `LLM_PROVIDER=bedrock`, no endpoint override | `ChatBedrockConverse` -> AWS Bedrock Runtime | staging, production |
 
 Upstream for the Floci proxy, without LiteLLM: Anthropic's OpenAI SDK compatibility endpoint
@@ -460,16 +453,18 @@ Cost ledger in the Floci mode: usage comes back as input/output only, with no ca
 priced by the Bedrock model id. Record `provider = "bedrock-floci"` so these rows are not mistaken
 for real Bedrock spend.
 
-## 12. What moves to S3 (and what does not)
+## 12. Where data lives
 
-| Data | Today | After |
+| Data | Where | Evidence |
 |---|---|---|
-| Attempt artifacts (plans, manifests, implementation reports, delivery results, cross-repo contracts) | `LocalFilesystemArtifactStore` under `ARTIFACT_ROOT` (`execution/artifacts.py:103-241`), behind `ArtifactStore` (`application/artifacts/ports.py:14-39`) | `S3ArtifactStore`: `artifacts/<request_id>/<attempt_id>/<artifact_id>.blob` plus `.meta.json`; `put` with `IfNoneMatch="*"` (never overwrites; verified on Floci); `get` re-hashes; `list` by prefix; size limits unchanged |
-| LangGraph checkpoint payloads 350 KB or larger | `langgraph.checkpoint_blobs` (up to 1.2 MB) | `checkpoints/` prefix through `DynamoDBSaver` S3 offload |
-| Dependency bundles (`ARTIFACT_ROOT/dependency-bundles`, `composition.py:266-270`) | Local | **Stay local**: they are bind-mounted into sandboxes |
-| Workspaces (`WORKSPACE_ROOT`) | Local | **Stay local** (Docker sandbox) |
-| JSON documents in domain items (declaration, profile content, audit metadata) | JSONB | DynamoDB string attributes (all far below 400 KB) |
-| Studio PR link (`studio/history.py:148-166` reads the artifact folder) | Filesystem | Through the `ArtifactStore` port |
+| Attempt artifacts (plans, changesets, manifests, reports, delivery results, cross-repo contracts) | S3 through `S3ArtifactStore`: `artifacts/<request_id>/<attempt_id>/<artifact_id>.blob` plus `.meta.json`; `put` with `IfNoneMatch="*"` (never overwrites); `get` re-hashes; `list` by prefix | `execution/s3_artifacts.py`; `composition.py:279-289` |
+| LangGraph checkpoint payloads of 350 KB or more | S3 prefix `checkpoints/` through the `DynamoDBSaver` offload | `orchestration/langgraph/checkpointer.py` |
+| Dependency bundles | Local disk, `<ARTIFACT_ROOT>/dependency-bundles`, bind-mounted read-only into sandboxes | `composition.py:316-320` |
+| Workspaces | Local disk, `WORKSPACE_ROOT` (Docker sandbox) | `execution/docker/runtime.py` |
+| JSON documents in domain items (declaration, profile content, audit metadata) | DynamoDB string attributes (all far below 400 KB) | section 3 |
+| Studio PR link (development only) | Read through the `ArtifactStore` port (`S3ArtifactStore`) | `studio/stores.py`, `studio/history.py:159` |
+
+Paths in the evidence column are under `src/ai_code_change_agent/` except `studio/`.
 
 ## 13. Cost
 
@@ -489,7 +484,7 @@ tens of writes spread over minutes to hours; idle most of the day), so paying pe
 for provisioned capacity by the hour. Provisioned capacity with auto-scaling pays off only for steady,
 predictable traffic: compare `RRU/month * price_rru + WRU/month * price_wru` (on-demand) with
 `(RCU + WCU provisioned at the auto-scaling target utilisation) * hours * hourly price`; revisit for the
-production milestone once Task 18's per-Story unit counts and real Story volume are known.
+production milestone once per-Story unit counts and real Story volume are known.
 
 **Table class: `STANDARD` for both tables** (`TableClass` in `infra/floci/schema/*.json`). Both tables
 are request-dominated (the checkpoint table is written on every graph step; the app table is read and
@@ -498,8 +493,8 @@ request price, so it pays off only when storage is the larger part of a table's 
 read data); the app table's ledger and audit history could reach that after years, the checkpoint table
 never will with a 30-day TTL. The class can be switched with `UpdateTable` (AWS limits how often).
 
-**Point-in-time recovery and deletion protection** are production choices, not enabled locally.
-Deletion protection has no charge and should be on for both production tables. Point-in-time recovery is
+**Point-in-time recovery and deletion protection** are required for production and not implemented
+(no production IaC); they are not enabled locally. Deletion protection has no charge and should be on for both production tables. Point-in-time recovery is
 charged per GB-month of table size: worth it for `acca-app` (the only copy of requests, registry,
 ledger and audit history), optional for `acca-checkpoints` (30-day TTL; re-creatable only for finished attempts: an attempt paused at an approval gate cannot resume without its checkpoint and fails with `checkpoint_expired`).
 
@@ -542,8 +537,8 @@ the response bytes). The relay and the sweep re-read their hits with one `BatchG
 30 s) runs 2,880 GSI3 Queries a day; on the sweep cadence (`JOB_SWEEP_SECONDS`, default 300 s) the
 sweep, the dead-job hook check (`DEADHOOK`) and the Jira report retry check (`REPORTDUE`) run 288
 each. An empty eventually consistent Query is charged the 0.5 RRU minimum, so about
-(2,880 + 3 x 288) x 0.5 = 1,872 RRU per worker per day (running the two new checks on every relay
-tick would have cost about 4,464; before them: 1,584; before the S2116 tuning: 22,320). A due
+(2,880 + 3 x 288) x 0.5 = 1,872 RRU per worker per day (running the two checks on every relay
+tick would cost about 4,464). A due
 report adds one strongly consistent `GetItem` of its small state item and of its text item per
 POST round; claims and finishes rewrite only the state item (well under 1 KB). Each sweep also reads every live job (1 RRU each,
 consistent). The relay is only a fallback: worker-side producers send right after commit, so a lower

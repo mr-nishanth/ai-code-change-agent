@@ -1,5 +1,7 @@
 # Architecture
 
+Summary. The authoritative current architecture is [architecture/HLD.md](architecture/HLD.md) and [architecture/LLD.md](architecture/LLD.md) ([index](architecture/README.md)).
+
 **1 LangGraph workflow + 1 Deep Agent + 1 independent Python validation engine**, in one deployable Python application with two processes:
 
 - **API** (FastAPI): Jira webhook intake and health checks. It never runs agents.
@@ -45,11 +47,11 @@ sequenceDiagram
     W->>G: start(attempt)
     G->>GH: installation token (fresh, read-only) + pin default branch to one commit
     G->>A: planning phase (read-only sandbox) -> plan
-    G-->>G: interrupt: PLAN gate (operator approves plan hash via CLI)
+    G-->>G: PLAN gate on the plan hash (default automatic policy; manual: interrupt, operator approves via CLI)
     G->>A: implementation phase (writable sandbox, no network)
     G->>V: changeset -> fresh workspace -> profile commands -> decision
     V-->>G: PASSED (manifest) / FAILED (bounded repair or fail)
-    G-->>G: interrupt: FINAL gate (operator approves manifest hash)
+    G-->>G: FINAL gate on the manifest hash (default automatic policy; manual: interrupt, operator approves via CLI)
     G->>GH: re-verify installation + registry, create-only branch/commit, draft PR, re-read
     G->>J: one outcome comment per attempt, success or failure (only if JIRA_REPORTING_ENABLED)
 ```
@@ -82,7 +84,7 @@ sequenceDiagram
 - An attempt waiting at an approval gate can become `FAILED` only with `checkpoint_expired`: its LangGraph checkpoint expired (`ACCA_CHECKPOINT_TTL_DAYS`) before the approval, so it cannot resume.
 - Terminal states: `COMPLETED`, `BLOCKED`, `FAILED`, `CANCELLED`, `REJECTED`.
 - Every transition goes through the domain (`CodeChangeAttempt.transition`).
-- Conditional writes and transactions in the DynamoDB adapters keep (as database triggers did before ADR-015):
+- Conditional writes and transactions in the DynamoDB adapters keep:
   - the pinned base commit immutable;
   - approvals append-only;
   - attempts undeletable;
@@ -93,7 +95,7 @@ sequenceDiagram
 - **The DynamoDB application table** (`ACCA_DYNAMODB_TABLE_NAME`) is the source of truth for decisions and status ([DYNAMODB-DATA-MODEL.md](aws/DYNAMODB-DATA-MODEL.md)). Reads that decide are strongly consistent.
 - **LangGraph checkpoints** live in the checkpoint table (`ACCA_DYNAMODB_CHECKPOINT_TABLE_NAME`, `DynamoDBSaver`, consistent reads); payloads over 358,400 bytes are offloaded to `s3://<bucket>/checkpoints/`. Thread id: `attempt:<id>`.
 - **Jobs:** state in DynamoDB, delivery through SQS (standard queue + DLQ, at least once); the conditional claim decides ownership.
-- **The Deep Agent's runs** checkpoint under their own thread ids (`attempt:<id>:planning`, `attempt:<id>:implementation:<n>`). They do not share the parent's checkpoint.
+- **The Deep Agent's runs** checkpoint under their own thread ids (`attempt:<id>:planning:<8 hex>`, `attempt:<id>:implementation:<repair count>:<8 hex>`, a fresh thread per phase run) in the same checkpoint table. They do not share the parent's checkpoint.
 - **Artifacts** (plan, changeset, implementation report, validation report, manifest, delivery result) are write-once S3 objects under `artifacts/<request>/<attempt>/`, re-hashed on read and redacted. Workspaces and dependency bundles stay on local disk.
 
 ## Why the agent cannot validate itself
@@ -106,15 +108,15 @@ The engine never reads the agent's report. It works from three things:
 
 It rebuilds a fresh workspace from the pinned baseline, applies the changeset, proves the tree equals baseline plus changes, and runs the profile's commands in a new network-less container.
 
-## Future worker deployment
+## Future worker deployment (proposed, not implemented)
 
-The worker controls a container runtime, so it is privileged control plane. Options for production:
+Today the worker is a host process using the local Docker daemon, and the repository has no production infrastructure as code (`infra/terraform/local` is validate-only against Floci). The worker controls a container runtime, so it is privileged control plane. Options considered for production:
 
 1. A dedicated host or VM worker, with the Docker daemon not shared with anything else.
 2. A remote sandbox service, e.g. a microVM or Kubernetes sandbox backend, behind the same `SandboxStarter` protocol, so the worker needs no local daemon.
 3. A rootless Docker or Podman daemon per worker host.
 
-Do not mount the Docker socket into a general-purpose container, and never into a sandbox. The one documented exception is the local, test-only Floci AWS emulator ([ADR-014](decisions/ADR-014-floci-local-aws-emulator.md)).
+Do not mount the Docker socket into a general-purpose container, and never into a sandbox. The one documented exception is the local-only (development and test) Floci AWS emulator ([ADR-014](decisions/ADR-014-floci-local-aws-emulator.md)).
 
 ## Multi-repository Stories and research
 

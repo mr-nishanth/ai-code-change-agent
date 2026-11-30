@@ -24,10 +24,11 @@ Turns a Jira Story into **draft pull requests**, for one repository or several. 
 
 | Doc | What |
 |---|---|
+| [docs/architecture/README.md](docs/architecture/README.md) · [docs/architecture/HLD.md](docs/architecture/HLD.md) · [docs/architecture/LLD.md](docs/architecture/LLD.md) | **Authoritative current architecture** (high-level and low-level design, diagrams) |
 | [docs/PROJECT-FLOW.md](docs/PROJECT-FLOW.md) | How the whole flow works, Story to PR |
 | [docs/GETTING-STARTED.md](docs/GETTING-STARTED.md) | Setup and run guide |
 | [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | Every environment variable |
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [docs/ARCHITECTURE-DECISIONS.md](docs/ARCHITECTURE-DECISIONS.md) | Architecture and ADRs |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [docs/ARCHITECTURE-DECISIONS.md](docs/ARCHITECTURE-DECISIONS.md) | Architecture summary and decisions (ADRs) |
 | [docs/SECURITY.md](docs/SECURITY.md) | Security model |
 | [docs/AUTOMATED-PIPELINE.md](docs/AUTOMATED-PIPELINE.md) | Automatic gates, retries, onboarding |
 | [docs/MULTI-REPOSITORY.md](docs/MULTI-REPOSITORY.md) | Stories across several repositories |
@@ -87,4 +88,4 @@ docker volume ls --filter label=floci=true                # remove leftovers wit
 ```
 
 - Never export `AWS_ENDPOINT_URL` in the shell that runs the worker: the DynamoDB, SQS, S3 and Floci-mode Bedrock clients ignore it, but the real-Bedrock client (`LLM_PROVIDER=bedrock` without `ACCA_BEDROCK_ENDPOINT_URL`) uses the standard AWS chain and would follow it.
-- Never run `docker compose ... --remove-orphans` on project `ai-code-change-agent`: an `acca-postgres` container left by an older checkout counts as an orphan and would be removed.
+- Never run `docker compose ... --remove-orphans` on project `ai-code-change-agent`: containers left in that project by an older checkout count as orphans and would be removed.

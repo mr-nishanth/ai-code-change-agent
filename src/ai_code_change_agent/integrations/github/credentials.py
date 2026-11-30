@@ -1,6 +1,6 @@
 """GitHub App credentials.
 
-The private key is read once from the file named by APP_GITHUB_PRIVATE_KEY_PATH (never from an
+The private key is read once from the file named by GITHUB_APP_PRIVATE_KEY_PATH (never from an
 environment value, a Story, the registry or a model), validated, and kept as a key object inside
 this package. Errors carry fixed codes only: never the path, the file content or a parser message.
 """
