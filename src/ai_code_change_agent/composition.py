@@ -87,6 +87,7 @@ from ai_code_change_agent.orchestration.langgraph.graph import build_graph
 from ai_code_change_agent.orchestration.langgraph.runner import WorkflowRunner
 from ai_code_change_agent.orchestration.steps import CodeChangeSteps, StepDependencies
 from ai_code_change_agent.persistence.dynamodb import PersistenceError, RetryPolicy, Table
+from ai_code_change_agent.persistence.dynamodb.campaign_store import DynamoCampaignLedger
 from ai_code_change_agent.persistence.dynamodb.change_store import DynamoChangeUnitOfWork
 from ai_code_change_agent.persistence.dynamodb.jira_report_store import DynamoJiraReportStore
 from ai_code_change_agent.persistence.dynamodb.job_queue import DynamoSqsJobQueue
@@ -151,6 +152,14 @@ def build_job_queue(settings: Settings, aws: AwsClients) -> DynamoSqsJobQueue:
 
 def build_usage_store(settings: Settings, aws: AwsClients) -> DynamoUsageStore:
     return DynamoUsageStore(app_table(settings, aws))
+
+
+def build_campaign_ledger(settings: Settings, aws: AwsClients) -> DynamoCampaignLedger:
+    return DynamoCampaignLedger(
+        app_table(settings, aws),
+        campaign_id=settings.llm_campaign_id,
+        ceiling_usd=settings.llm_campaign_budget_usd,
+    )
 
 
 # ---- Jira -----------------------------------------------------------------------------------
@@ -541,6 +550,9 @@ async def worker_app(settings: Settings, aws: AwsClients | None = None) -> Async
         model=settings.llm_model or "-",
         session_id=costs.session_id,
         phase_budget_usd=Decimal(str(settings.llm_max_cost_per_phase_usd)),
+        campaign=build_campaign_ledger(settings, clients),
+        max_input_tokens=settings.llm_context_tokens,
+        max_output_tokens=settings.llm_max_output_tokens,
     )
     try:
         await require_tables(settings, clients)

@@ -200,7 +200,11 @@ class CodingAgent:
             raise  # raised by our own middleware (e.g. structured-output retries exhausted)
         except Exception as exc:  # the SDK, the model provider or a recursion limit
             guard = getattr(exc, "code", None)
-            if guard in ("agent_cost_budget_exceeded",):
+            if guard in (
+                "agent_cost_budget_exceeded",
+                "campaign_budget_exceeded",
+                "campaign_accounting_unavailable",
+            ):
                 raise AgentRunError(guard) from exc
             if type(exc).__name__ == "ModelCallLimitExceededError":
                 raise AgentRunError("agent_model_call_limit") from exc

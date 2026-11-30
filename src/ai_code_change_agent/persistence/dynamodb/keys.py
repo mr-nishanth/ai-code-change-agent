@@ -21,8 +21,6 @@ SK_REQUEST = "REQUEST"
 SK_ATTEMPT = "ATT#"
 SK_ACTIVE = "ACTIVE#"
 SK_APPROVAL = "APR#"
-SK_APPROVAL_REVOKE = "APRX#"
-SK_APPROVAL_USE = "APRU#"
 SK_PARENT = "PARENT"
 SK_CHILD = "CHILD#"
 SK_REPOSITORY = "REPO"
@@ -153,18 +151,23 @@ def approval_prefix(attempt_id: Id) -> str:
     return SK_APPROVAL + _id(attempt_id) + SEP
 
 
-def approval_revocation(request_id: Id, attempt_id: Id, approval_id: Id) -> Key:
-    sk = SK_APPROVAL_REVOKE + _join(_id(attempt_id), _id(approval_id))
-    return Key(request_pk(request_id), sk)
+def approval_revocation_pk(attempt_id: Id) -> str:
+    """Own partition. Worker DeleteItem is limited to REQ#* and CHILDATT#*, so this row is
+    outside that allow list. See persistence/dynamodb/access_policy.py."""
+    return _join("APRX", _id(attempt_id))
 
 
-def approval_revocation_prefix(attempt_id: Id) -> str:
-    return SK_APPROVAL_REVOKE + _id(attempt_id) + SEP
+def approval_revocation(attempt_id: Id, approval_id: Id) -> Key:
+    return Key(approval_revocation_pk(attempt_id), _id(approval_id))
 
 
-def approval_use(request_id: Id, attempt_id: Id, approval_id: Id) -> Key:
-    sk = SK_APPROVAL_USE + _join(_id(attempt_id), _id(approval_id))
-    return Key(request_pk(request_id), sk)
+def approval_use_pk(attempt_id: Id) -> str:
+    """Consumption record. Same DeleteItem boundary as a revocation."""
+    return _join("APRU", _id(attempt_id))
+
+
+def approval_use(attempt_id: Id, approval_id: Id) -> Key:
+    return Key(approval_use_pk(attempt_id), _id(approval_id))
 
 
 def parent(request_id: Id) -> Key:
@@ -290,6 +293,18 @@ def llm_call_guard(call_id: str) -> Key:
 
 def provider_message_guard(provider_message_id: str) -> Key:
     return Key(_join("LLMMSG", _last(provider_message_id)), SK_GUARD)
+
+
+def campaign_pk(campaign_id: str) -> str:
+    return _join("CAMP", _inner(campaign_id))
+
+
+def campaign_spent(campaign_id: str) -> Key:
+    return Key(campaign_pk(campaign_id), "SPENT")
+
+
+def campaign_hold(campaign_id: str, call_id: str) -> Key:
+    return Key(campaign_pk(campaign_id), "HOLD#" + _inner(call_id))
 
 
 # Jobs and the outbox

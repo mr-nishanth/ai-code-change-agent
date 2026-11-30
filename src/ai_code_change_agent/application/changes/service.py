@@ -301,16 +301,16 @@ class CodeChangeService:
     async def _accepted(self, uow: ChangeUnitOfWork, attempt: CodeChangeAttempt) -> list[Approval]:
         """Approvals the workflow may act on. With no authority, every stored row counts
         (development and test without a signing key). With an authority, a row counts only
-        when the seal, actor, repository, and expiry match and no authentic revocation exists."""
+        when the seal, actor, repository, and expiry match and no revocation row exists.
+        A revocation row counts even when its seal was overwritten."""
         rows = await uow.store.list_approvals(attempt.id)
         if self._authority is None:
             return rows
-        revoked: set[uuid.UUID] = set()
-        for approval_id, seal in await uow.store.list_revocations(attempt.id):
-            if self._authority.revocation_authentic(
-                attempt.id, approval_id, attempt.repository_id, seal
-            ):
-                revoked.add(approval_id)
+        # Deleting the row needs DeleteItem on APRX#. The worker policy denies that.
+        # An unrestricted principal (account root, including default Floci) still can.
+        revoked = {
+            approval_id for approval_id, _seal in await uow.store.list_revocations(attempt.id)
+        }
         moment = self._authority.now()
         return [
             row

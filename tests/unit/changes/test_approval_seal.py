@@ -1,6 +1,7 @@
 """H2: a DynamoDB writer cannot forge an approval the worker will accept."""
 
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -43,7 +44,7 @@ async def waiting(mem: MemoryChanges, svc: object) -> uuid.UUID:
         plan_sha256=OTHER,
         base_commit_sha="c" * 40,
     )
-    return attempt.id
+    return uuid.UUID(str(attempt.id))
 
 
 def test_a_changed_payload_an_expired_seal_and_the_wrong_repository_do_not_verify() -> None:
@@ -88,6 +89,14 @@ def test_a_changed_payload_an_expired_seal_and_the_wrong_repository_do_not_verif
         seal=sealed.seal,
     )
     assert auth.authentic(copied, repo, now=sealed.decided_at) is False
+    assert auth.authentic(replace(sealed, actor="cli:other"), repo, now=sealed.decided_at) is False
+    assert (
+        auth.authentic(replace(sealed, gate=ApprovalGate.PLAN), repo, now=sealed.decided_at)
+        is False
+    )
+    assert auth.authentic(replace(sealed, seal="00" * 32), repo, now=sealed.decided_at) is False
+    other = ApprovalAuthority(b"b" * 32, ttl=timedelta(hours=1))
+    assert other.authentic(sealed, repo, now=sealed.decided_at) is False
 
 
 @pytest.mark.asyncio
@@ -134,6 +143,12 @@ async def test_revocation_expiry_and_a_disallowed_actor_fail_closed() -> None:
     with pytest.raises(ApprovalRequiredError):
         await svc.transition(attempt_id, S.DELIVERING)
     assert await svc.approvals(attempt_id) == []
+    mem.state.revocations[(attempt_id, good.id)] = "00" * 32
+    with pytest.raises(ApprovalRequiredError):
+        await svc.transition(attempt_id, S.DELIVERING)
+    del mem.state.revocations[(attempt_id, good.id)]
+    # DeleteItem of the revocation row restores the seal. The worker policy denies that delete.
+    assert await svc.approvals(attempt_id) != []
 
 
 @pytest.mark.asyncio
@@ -172,3 +187,38 @@ def test_staging_and_delivery_refuse_to_start_without_a_signing_key(
     )
     with pytest.raises(ConfigurationError, match="APPROVAL_SIGNING_KEY"):
         open_change_service(local, lambda: None)  # type: ignore[arg-type, return-value]
+    production = Settings(
+        _env_file=None,
+        app_env="production",
+        llm_provider="bedrock",
+        jira_webhook_secret="x",
+        jira_project_keys="SHOP",
+    )
+    with pytest.raises(ConfigurationError, match="APPROVAL_SIGNING_KEY"):
+        open_change_service(production, lambda: None)  # type: ignore[arg-type, return-value]
+    development = Settings(
+        _env_file=None,
+        app_env="development",
+        ACCA_AWS_ENDPOINT_URL="http://127.0.0.1:4566",
+    )
+    open_change_service(development, lambda: None)  # type: ignore[arg-type, return-value]
+    short = Settings(
+        _env_file=None,
+        app_env="development",
+        ACCA_AWS_ENDPOINT_URL="http://127.0.0.1:4566",
+        code_change_delivery_enabled=True,
+        github_pr_create_enabled=True,
+        github_app_id=1,
+        github_app_installation_id=2,
+        github_app_private_key_path="/opt/github-app.pem",
+        approval_signing_key="short-key",
+    )
+    with pytest.raises(ConfigurationError, match="at least 32 bytes"):
+        open_change_service(short, lambda: None)  # type: ignore[arg-type, return-value]
+    blank = Settings(
+        _env_file=None,
+        app_env="development",
+        ACCA_AWS_ENDPOINT_URL="http://127.0.0.1:4566",
+        approval_signing_key="   ",
+    )
+    assert blank.approval_signing_key is None
