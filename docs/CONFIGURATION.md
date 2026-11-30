@@ -155,5 +155,7 @@ Agent harness (from the Deep Agents docs review):
 | REFERENCE_SEARCH_MAX_HITS | 8 | Hits returned per search (1-20) |
 | DEEP_AGENT_MAX_MODEL_CALLS | 80 | Hard cap on model calls per agent phase run, for any model |
 | LLM_MAX_COST_PER_PHASE_USD | 2.0 | The phase run stops before its next model call once this is spent. Bedrock ids use the matching Claude list price for this guard |
+| LLM_CAMPAIGN_BUDGET_USD | 1.00 | Shared ceiling across jobs in `LLM_CAMPAIGN_ID`. Reserved at the worst-case price of the next call, then replaced by the priced cost. Missing usage keeps the reservation. A store failure refuses the call |
+| LLM_CAMPAIGN_ID | s2131 | DynamoDB counter id (`CAMP#<id>`). A new id starts a new counter and does not raise the ceiling |
 
 The model is never hard-coded: `LLM_MODEL` can be any Claude model on Anthropic (Haiku 5.5, Sonnet 5.5 and Opus 5.5 are priced) or any Bedrock model or inference-profile id.

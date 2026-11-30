@@ -74,6 +74,8 @@ are write-once by `If-None-Match: *`). See [AWS-DEPLOYMENT-READINESS.md](AWS-DEP
 | Agent thread index | `ATTEMPT#<aid>` | `THREAD#<thread_id>` | - | `THREAD#attempt:<aid>:planning:9f3a1c2e` (studio only) |
 | Active-attempt guard | `REQ#<rid>` | `ACTIVE#<repo>` | - | Exists while a non-terminal attempt exists for that repository (at most one live attempt per request and repository) |
 | Approval | `REQ#<rid>` | `APR#<aid>#<decided_at>#<approval_id>` | - | Append-only; optional `reason` (operator rejections only; absent = none, as on older items) |
+| Approval revocation | `APRX#<aid>` | `<approval_id>` | - | Create-only. Own partition so worker `DeleteItem` on `REQ#*` cannot remove it. A damaged seal still revokes |
+| Approval consumption | `APRU#<aid>` | `<approval_id>` | - | Create-only claim of one manifest. Same `DeleteItem` boundary as a revocation |
 | Multi-repo parent | `REQ#<rid>` | `PARENT` | - | One per request by construction; `declaration_json`, report lifecycle fields, `row_version` |
 | Parent pointer | `PARENT#<pid>` | `PTR` | - | `request_id` |
 | Multi-repo child | `REQ#<rid>` | `CHILD#<cid>` | - | `position`, `repository_id`, `depends_on` (string set or JSON list), status, ... |
@@ -112,7 +114,7 @@ its attempts, approvals, active guards, parent and children (tens of items, one 
 | Profile versions: drafts may only be published, published versions immutable, no deletes | The only `Update` on a PV item is `SET published_at` with `attribute_not_exists(published_at)`; content attributes appear in no update expression |
 | The active profile version belongs to the same repository | `ConditionCheck` on the PV item (`repository_id = :repo AND attribute_exists(published_at)`) in the activation transaction |
 | ACTIVE requires an active profile version | `attribute_exists(active_profile_version_id)` on the status update |
-| Append-only / never-delete entities (approvals, audit, usage, attempts, parents, children, repositories) | No update or delete code path. The code deletes only the `ACTIVE#<repo>` guard (partition `REQ#<rid>`) and a superseded `CHILDATT#<aid>` link; production IAM allows `DeleteItem` only on partitions `REQ#*` and `CHILDATT#*` (condition `dynamodb:LeadingKeys`, which constrains the partition key only, so it cannot tell the guard from other items of the Story). `JOB#` items expire by TTL and the outbox is cleared by `UpdateItem`, so neither needs `DeleteItem`. Floci does not enforce IAM by default, so this is checked only in AWS |
+| Append-only / never-delete entities (approvals, audit, usage, attempts, parents, children, repositories) | No update or delete code path. The code deletes only the `ACTIVE#<repo>` guard (partition `REQ#<rid>`) and a superseded `CHILDATT#<aid>` link; production IAM allows `DeleteItem` only on partitions `REQ#*` and `CHILDATT#*` and denies it on `APRX#*` and `APRU#*` (`access_policy.py`). `LeadingKeys` constrains only the partition key, so `REQ#*` still cannot tell the guard from other items of the Story. Revocation and consumption are not on `REQ#`. `JOB#` items expire by TTL and the outbox is cleared by `UpdateItem`, so neither needs `DeleteItem`. Floci does not enforce IAM by default, so this is checked only in AWS |
 | Status enums, hex formats, ranges | Domain models and Pydantic already validate; the adapter re-validates enums on read |
 | Referential integrity | Nothing is deleted, and writes are created by services that hold the parent |
 

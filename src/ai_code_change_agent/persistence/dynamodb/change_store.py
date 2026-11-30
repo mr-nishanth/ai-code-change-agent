@@ -413,7 +413,7 @@ class DynamoChangeStore:
         request_id = await self._request_id(attempt_id)
         if request_id is None:
             raise ChangeNotFoundError("attempt_not_found")
-        key = keys.approval_revocation(request_id, attempt_id, approval_id)
+        key = keys.approval_revocation(attempt_id, approval_id)
         self._u.create(
             {
                 **key.as_dict(),
@@ -426,18 +426,16 @@ class DynamoChangeStore:
         )
 
     async def list_revocations(self, attempt_id: uuid.UUID) -> list[tuple[uuid.UUID, str]]:
-        request_id = await self._request_id(attempt_id)
-        if request_id is None:
-            return []
-        rows = await self._u.query(
-            keys.request_pk(request_id), keys.approval_revocation_prefix(attempt_id)
-        )
+        rows = await self._u.query(keys.approval_revocation_pk(attempt_id))
         found: list[tuple[uuid.UUID, str]] = []
         for row in rows:
             approval_id = row.get("approval_id")
+            if not isinstance(approval_id, str):
+                continue
             seal = row.get("seal")
-            if isinstance(approval_id, str) and isinstance(seal, str):
-                found.append((decode_uuid(approval_id, "approval_id"), seal))
+            # A damaged seal still counts. Dropping the row would let a PutItem clear it.
+            text = seal if isinstance(seal, str) else ""
+            found.append((decode_uuid(approval_id, "approval_id"), text))
         return found
 
     async def claim_approval_use(
@@ -446,7 +444,7 @@ class DynamoChangeStore:
         request_id = await self._request_id(attempt_id)
         if request_id is None:
             return False
-        key = keys.approval_use(request_id, attempt_id, approval_id)
+        key = keys.approval_use(attempt_id, approval_id)
         existing = await self._u.get(key, depend=True)
         if existing is not None:
             return (
