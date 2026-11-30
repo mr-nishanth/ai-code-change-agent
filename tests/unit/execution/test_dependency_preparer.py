@@ -649,3 +649,61 @@ async def test_timeout_and_cancel_remove_container(tmp_path: Path) -> None:
         await task
     cancelled_name = cancel_docker.calls[0][cancel_docker.calls[0].index("--name") + 1]
     assert ["docker", "rm", "-f", cancelled_name] in cancel_docker.reap_calls
+
+
+async def test_cancel_during_install_removes_the_installer_and_publishes_nothing(
+    tmp_path: Path,
+) -> None:
+    class InstallCancel(FakeDocker):
+        def __init__(self) -> None:
+            super().__init__()
+            self.started = asyncio.Event()
+
+        async def run(
+            self, argv: Sequence[str], *, deadline: float, max_output: int
+        ) -> ProcessResult:
+            argv_list = list(argv)
+            if "install" in argv_list:
+                self.calls.append(argv_list)
+                self.started.set()
+                await asyncio.sleep(60)
+            return await super().run(argv, deadline=deadline, max_output=max_output)
+
+    docker = InstallCancel()
+    task = asyncio.create_task(preparer(tmp_path, docker).prepare(req("flask==3.1.0")))
+    await docker.started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    install = next(argv for argv in docker.calls if "install" in argv)
+    assert install[install.index("--network") + 1] == "none"
+    name = install[install.index("--name") + 1]
+    assert name.startswith("aica-installer-")
+    assert ["docker", "rm", "-f", name] in docker.reap_calls
+    published = [p for p in (tmp_path / "deps").iterdir() if not p.name.startswith(".")]
+    assert published == []
+
+
+async def test_install_disk_full_publishes_nothing_and_a_later_prepare_works(
+    tmp_path: Path,
+) -> None:
+    class DiskFull(FakeDocker):
+        def __init__(self) -> None:
+            super().__init__()
+            self.block = True
+
+        async def run(
+            self, argv: Sequence[str], *, deadline: float, max_output: int
+        ) -> ProcessResult:
+            if self.block and "install" in list(argv):
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return await super().run(argv, deadline=deadline, max_output=max_output)
+
+    docker = DiskFull()
+    with pytest.raises(DependencyPolicyError, match="dependency_preparation_failed"):
+        await preparer(tmp_path, docker).prepare(req("flask==3.1.0"))
+    published = [p for p in (tmp_path / "deps").iterdir() if not p.name.startswith(".")]
+    assert published == []
+    docker.block = False
+    bundle = await preparer(tmp_path, docker).prepare(req("flask==3.1.0"))
+    assert bundle is not None and bundle.packages

@@ -153,7 +153,14 @@ class CodingAgent:
         middleware: list[AgentMiddleware[Any, Any, Any]] = [
             trim_old_tool_outputs,
             BoundStructuredOutputRetries(),
-            ModelCallLimitMiddleware(run_limit=self._config.max_model_calls, exit_behavior="error"),
+            # `run_limit` is not checkpointed (the SDK marks it untracked). `thread_limit`
+            # is the same cap and is stored with the thread, so a restarted worker cannot
+            # spend another full cap on the same planning or implementation thread.
+            ModelCallLimitMiddleware(
+                run_limit=self._config.max_model_calls,
+                thread_limit=self._config.max_model_calls,
+                exit_behavior="error",
+            ),
         ]
         if not planning:
             middleware.append(TodoListMiddleware())

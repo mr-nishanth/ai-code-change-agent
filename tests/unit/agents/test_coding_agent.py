@@ -1,5 +1,6 @@
 """The coding agent: phase/sandbox pairing, structured output and error mapping (scripted model)."""
 
+import asyncio
 import gc
 import re
 import uuid
@@ -35,6 +36,7 @@ from ai_code_change_agent.application.costs.pricing import PriceTable, TokenUsag
 from ai_code_change_agent.application.costs.report import totals
 from ai_code_change_agent.application.costs.usage import BudgetGuard, UsageTracker
 from ai_code_change_agent.execution.docker.sandbox import DockerSandbox, SandboxLimits
+from ai_code_change_agent.orchestration.transient import transient_cause
 from tests.support.models import ScriptedChatModel, anthropic_over_fake_http, call
 from tests.support.workflow import PLAN
 from tests.unit.costs.test_costs import MemoryStore
@@ -422,6 +424,9 @@ def model_calls(model: ScriptedChatModel) -> int:
     ("status", "error_type", "code", "requests"),
     [
         (429, "rate_limit_error", "agent_error_anthropicratelimiterror", 3),
+        (500, "api_error", "agent_error_anthropicapierror", 3),
+        (502, "api_error", "agent_error_anthropicapierror", 3),
+        (503, "api_error", "agent_error_anthropicapierror", 3),
         (401, "authentication_error", "agent_error_anthropicauthenticationerror", 1),
         (403, "permission_error", "agent_error_anthropicpermissiondeniederror", 1),
     ],
@@ -435,7 +440,10 @@ async def test_provider_http_failures_end_the_run_with_a_fixed_non_secret_code(
     requests: int,
 ) -> None:
     body = {"type": "error", "error": {"type": error_type, "message": "invalid x-api-key"}}
-    received = anthropic_over_fake_http(monkeypatch, lambda _: httpx2.Response(status, json=body))
+    received = anthropic_over_fake_http(
+        monkeypatch,
+        lambda _: httpx2.Response(status, json=body, headers={"retry-after": "120"}),
+    )
     store, tracker, thread = ledger()
     with pytest.raises(AgentRunError) as err:
         await CodingAgent(anthropic_model(), callbacks=tracker.handlers).plan(
@@ -443,6 +451,10 @@ async def test_provider_http_failures_end_the_run_with_a_fixed_non_secret_code(
         )
     assert err.value.code == code and str(err.value) == code
     assert SECRET_KEY not in code and "x-api-key" not in code
+    if status in {429, 500, 502, 503}:
+        assert transient_cause(err.value) is not None
+    else:
+        assert transient_cause(err.value) is None
     # rate limits: LLM_MAX_RETRIES (2) retries inside the SDK, then stop; auth: never retried,
     # and the agent does not start another model call after the provider gave up
     assert len(received) == requests
@@ -472,6 +484,84 @@ async def test_a_malformed_provider_response_is_a_typed_failure(
     assert len(received) == 1  # a 200 is not retried
     assert [r.succeeded for r in store.records] == [False]
     assert store.records[0].cost_usd is None
+
+
+async def test_a_provider_timeout_is_retried_then_transient(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A hung provider is not an infinite loop and is not recorded as a successful spend."""
+
+    def timeout(_request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ReadTimeout("provider timed out")
+
+    received = anthropic_over_fake_http(monkeypatch, timeout)
+    store, tracker, thread = ledger()
+    with pytest.raises(AgentRunError) as err:
+        await CodingAgent(anthropic_model(), callbacks=tracker.handlers).plan(
+            STORY, sandbox(tmp_path, False), thread_id=thread
+        )
+    assert len(received) == 3  # first try plus LLM_MAX_RETRIES, then stop
+    assert transient_cause(err.value) is not None
+    assert SECRET_KEY not in err.value.code
+    (failed,) = store.records
+    assert not failed.succeeded and failed.cost_usd is None
+
+
+async def test_cancelling_planning_keeps_the_call_count_for_the_same_thread(
+    tmp_path: Path,
+) -> None:
+    """A kill during planning must not replay the completed model call or reset its cap.
+
+    The first call returns before the tool blocks. Cancel lands in that tool. Resume uses the
+    same checkpointer and thread, so the cap still counts the call that already finished.
+    """
+    from langgraph.checkpoint.memory import MemorySaver
+
+    from ai_code_change_agent.agents.coding.configuration import CodingAgentConfig
+
+    started = asyncio.Event()
+    hits = {"n": 0}
+
+    @tool
+    async def note(text: str) -> str:
+        """Record one planning note."""
+        hits["n"] += 1
+        if hits["n"] == 1:
+            started.set()
+            await asyncio.sleep(30)
+        return "noted"
+
+    plan_args = PLAN.model_dump()
+    model = ScriptedChatModel(
+        script=[
+            call("note", {"text": "look"}, 1),
+            call("note", {"text": "again"}, 2),
+            call("ImplementationPlan", plan_args, 3),
+        ]
+    )
+    saver = MemorySaver()
+    thread = f"attempt:{uuid.uuid4()}:planning"
+    agent = CodingAgent(model, CodingAgentConfig(max_model_calls=2), tools=lambda _thread: [note])
+    task = asyncio.create_task(
+        agent.plan(STORY, sandbox(tmp_path, False), thread_id=thread, checkpointer=saver)
+    )
+    await asyncio.wait_for(started.wait(), 10)
+    prompts_before = [list(prompt) for prompt in model.seen if prompt]
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert hits["n"] == 1 and len(prompts_before) == 1
+    with pytest.raises(AgentRunError, match=r"^agent_model_call_limit$"):
+        await agent.plan(STORY, sandbox(tmp_path, False), thread_id=thread, checkpointer=saver)
+    assert model.script and model.script[0].tool_calls[0]["name"] == "ImplementationPlan"
+    followups = [prompt for prompt in model.seen if prompt]
+    assert len(followups) > len(prompts_before)
+    assert followups[0] == prompts_before[0]  # the paid call was not issued again
+    other = f"attempt:{uuid.uuid4()}:planning"  # a new attempt is a new thread and a new cap
+    finished = await agent.plan(
+        STORY, sandbox(tmp_path, False), thread_id=other, checkpointer=saver
+    )
+    assert finished.summary == PLAN.summary
 
 
 async def test_a_tool_that_raises_fails_the_run_with_a_fixed_code_and_no_internals(
