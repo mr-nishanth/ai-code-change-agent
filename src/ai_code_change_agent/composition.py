@@ -324,9 +324,10 @@ async def _reap_dependency_orphans(preparer: DockerDependencyPreparer) -> None:
     """Best-effort startup cleanup of containers/temp dirs left by a dead worker."""
     with contextlib.suppress(OSError, DependencyPolicyError, TimeoutError):
         await asyncio.wait_for(preparer.reap_orphans(), timeout=5.0)
-    if isinstance(preparer._egress, ResolverEgress):
+    egress = preparer.egress
+    if isinstance(egress, ResolverEgress):
         with contextlib.suppress(OSError, DependencyPolicyError, TimeoutError):
-            await asyncio.wait_for(preparer._egress.reap_orphans(), timeout=5.0)
+            await asyncio.wait_for(egress.reap_orphans(), timeout=5.0)
     with contextlib.suppress(OSError):
         await asyncio.to_thread(preparer.sweep_stale)
 

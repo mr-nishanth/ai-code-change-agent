@@ -254,6 +254,11 @@ class DockerDependencyPreparer:
                 if tmp.exists():
                     await asyncio.to_thread(_remove, tmp)
 
+    @property
+    def egress(self) -> ResolverEgressPort:
+        """The resolver egress this preparer routes through (startup orphan cleanup)."""
+        return self._egress
+
     def sweep_stale(self) -> None:
         self._sweep_stale()
 
