@@ -106,6 +106,17 @@ async def _worker(once: bool) -> None:
     # the API configures this in main.py; the worker is its own process and must do it too
     configure_logging(settings.log_level, json_output=settings.log_json)  # redacts secret keys
     async with worker_app(settings) as app:
+        summarised = False
+
+        async def summarise() -> None:
+            # Ledger queries use the loop's default executor. Once, and before that executor
+            # is shut down: a later call raises "cannot schedule new futures after shutdown".
+            nonlocal summarised
+            if summarised:
+                return
+            summarised = True
+            await app.costs.print_session_summary()
+
         try:
             if once:
                 await app.worker.run_once()
@@ -120,10 +131,13 @@ async def _worker(once: bool) -> None:
                     loop.add_signal_handler(sig, signals.received, sig)
             try:
                 await app.worker.run(stop, force)
-            finally:  # queued blocking calls are dropped; running ones are bounded by the deadline
-                executor.shutdown(wait=False, cancel_futures=True)
+            finally:
+                try:
+                    await summarise()
+                finally:  # drop queued blocking calls; running ones stay bounded by the deadline
+                    executor.shutdown(wait=False, cancel_futures=True)
         finally:
-            await app.costs.print_session_summary()  # recomputed from the persisted ledger
+            await summarise()  # --once, or a failure before the executor exists
 
 
 # After the first signal the process exits within this long whatever still runs: one SQS long poll
