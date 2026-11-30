@@ -44,6 +44,7 @@ from ai_code_change_agent.application.workspaces.models import BaselineFile
 from ai_code_change_agent.application.workspaces.paths import validate_relative_path
 from ai_code_change_agent.integrations.github.authentication import (
     HEADERS,
+    UNEXPECTED_RESPONSE,
     GitHubAppAuth,
     GitHubAuthError,
     rate_limited,
@@ -162,7 +163,7 @@ class GitHubBaselineReader:
             if response.status_code == 404:
                 raise BaselineError("default_branch_missing")
             if response.status_code != 200:
-                raise BaselineError("provider_unavailable")
+                raise BaselineError(UNEXPECTED_RESPONSE)
             body = _json(response)
             obj = body.get("object") if isinstance(body, dict) else None
             sha = obj.get("sha") if isinstance(obj, dict) else None
@@ -221,7 +222,7 @@ class GitHubBaselineReader:
         if response.status_code in (403, 404):
             raise BaselineError("repository_inaccessible")
         if response.status_code != 200:
-            raise BaselineError("provider_unavailable")
+            raise BaselineError(UNEXPECTED_RESPONSE)
         body = _json(response)
         if not isinstance(body, dict) or str(body.get("id")) != repository.provider_repository_id:
             raise BaselineError("target_identity_invalid")
@@ -240,7 +241,7 @@ class GitHubBaselineReader:
         if response.status_code in (404, 422):
             raise BaselineError("base_commit_missing")
         if response.status_code != 200:
-            raise BaselineError("provider_unavailable")
+            raise BaselineError(UNEXPECTED_RESPONSE)
         body = _json(response)
         tree = (body.get("tree") or {}).get("sha") if isinstance(body, dict) else None
         if body.get("sha") != sha or not isinstance(tree, str) or not _SHA1.fullmatch(tree):
@@ -258,7 +259,7 @@ class GitHubBaselineReader:
             raise BaselineError(
                 "baseline_incomplete"
                 if response.status_code in (404, 409, 422)
-                else "provider_unavailable"
+                else UNEXPECTED_RESPONSE
             )
         body = _json(response)
         if (

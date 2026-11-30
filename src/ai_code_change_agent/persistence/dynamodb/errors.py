@@ -137,14 +137,14 @@ def terminal_error(classified: Classified) -> PersistenceError | ConcurrentModif
     if classified.kind is _Kind.CONFLICT:
         return ConcurrentModificationError()
     transient = classified.kind is _Kind.THROTTLE or classified.code in SERVER_CODES
-    return PersistenceError(classified.code, transient=transient)
+    return PersistenceError(classified.code, transient=transient, aws_code=classified.code)
 
 
 def transport_error(exc: BotoCoreError) -> PersistenceError:
     """Connection, timeout and parameter errors raised by botocore itself. Connection failures and
     timeouts are transient; parameter and other client-side errors are not."""
     transient = isinstance(exc, BotoConnectionError | HTTPClientError)
-    return PersistenceError(type(exc).__name__, transient=transient)
+    return PersistenceError(type(exc).__name__, transient=transient, aws_code=type(exc).__name__)
 
 
 def _system_random() -> float:

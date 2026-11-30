@@ -226,7 +226,9 @@ class JiraReportDoc(BaseModel):
 
 
 # Codes of transient infrastructure failures (Git host or network), never code defects.
-INFRA_CODES = frozenset({"provider_unavailable", "rate_limited", "provider_timeout"})
+INFRA_CODES = frozenset(
+    {"provider_unavailable", "rate_limited", "provider_rate_limited", "provider_timeout"}
+)
 # Validation could not run the checks at all (Docker gone, a container that never started, the
 # sandbox or workspace runtime failing): retryable, and never spent on a repair run. A command
 # timeout is deliberately absent: it is the profile's per-command budget, most often exceeded by the
@@ -249,6 +251,13 @@ _TRANSIENT = (  # failure codes of a temporary cause (the comment names an opera
 _NEW_STORY = (
     "This attempt has ended and this Story will not start another, even if it is edited or "
     "moved; once the cause is resolved, file a new Story"
+)
+_FIX_FIRST = "no, fix the cause first. " + _NEW_STORY
+# A dead job ended the attempt (dead_jobs.DEAD_JOB_CODE): its automatic retries ran out.
+JOB_ATTEMPTS_EXHAUSTED = "job_attempts_exhausted"
+_EXHAUSTED_ADVICE = (
+    "not automatically; its automatic retries were exhausted on a temporary cause. An operator "
+    "should check the services it depends on (GitHub, Jira, the model provider, AWS). " + _NEW_STORY
 )
 DELIVERY_UNKNOWN = "delivery_outcome_unknown"  # a dead job left the attempt in DELIVERING
 FAILURE_REPORT_UNSAVED = "failure_report_unsaved"
@@ -429,7 +438,7 @@ def _transient_code(exc: BaseException, cause: BaseException) -> str:
     """The job's failure code for a temporary step failure: the error's fixed code, or for a
     DynamoDB error (which has none) its AWS error code, e.g. `persistence:ThrottlingException`."""
     if isinstance(cause, PersistenceError) and not isinstance(getattr(exc, "code", None), str):
-        return f"persistence:{str(cause)[:48]}"
+        return f"persistence:{(cause.aws_code or 'unknown')[:48]}"
     return _code(exc)
 
 
@@ -458,6 +467,9 @@ class CodeChangeSteps:
         temporary infrastructure failure, as `TransientStepError`; anything else fails the
         attempt with the error's fixed code, as before."""
         if isinstance(exc, JobRetryableError):
+            # Deliberate: a step that raises a retryable error (an unknown delivery outcome, or
+            # one of these) asks for a job retry, never for a FAILED attempt; a new retryable
+            # error raised inside a step is retried too, so raise it only for a temporary cause.
             raise exc
         cause = transient_cause(exc)
         if cause is None:
@@ -1168,10 +1180,12 @@ class CodeChangeSteps:
         advice = (
             "no, an operator rejected this attempt"
             if operator
+            else _EXHAUSTED_ADVICE
+            if a.failure_code == JOB_ATTEMPTS_EXHAUSTED
             else "not automatically; an operator must investigate the temporary cause. "
             + _NEW_STORY
             if transient
-            else "no, fix the cause first. " + _NEW_STORY
+            else _FIX_FIRST
         )
         request = await self._d.changes.get_request(a.request_id)
         return (
@@ -1269,12 +1283,13 @@ def _permanent_read_error(exc: BaseException) -> bool:
 def _minimal_failure_text(a: CodeChangeAttempt, issue_key: str) -> str:
     """The failure comment from the attempt record alone (its detail could not be read)."""
     unknown = a.failure_code == DELIVERY_UNKNOWN
+    advice = _EXHAUSTED_ADVICE if a.failure_code == JOB_ATTEMPTS_EXHAUSTED else _FIX_FIRST
     return (
         f"AI Code Change Agent could not complete {issue_key}.\n"
         f"Outcome: {a.status.value} (attempt {a.number}, {a.id}).\n"
         f"Reason: {a.failure_code or a.status.value.lower()}\n"
         "The detailed report could not be read; an operator must investigate.\n"
-        f"Retryable: no, fix the cause first. {_NEW_STORY}.\n"
+        f"Retryable: {advice}.\n"
         + (
             "A branch or draft pull request may exist for this attempt (its delivery outcome "
             "is unknown); check the repository before filing a new Story."

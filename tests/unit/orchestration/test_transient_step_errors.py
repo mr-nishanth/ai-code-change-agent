@@ -4,6 +4,7 @@ attempt at once. When the job's attempts run out the dead-job hook ends the atte
 
 import uuid
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -37,25 +38,21 @@ from ai_code_change_agent.application.jira.errors import (
 )
 from ai_code_change_agent.application.jobs.queue import Job
 from ai_code_change_agent.application.workspaces.errors import BaselineError
+from ai_code_change_agent.domain.changes.models import CodeChangeAttempt
 from ai_code_change_agent.domain.changes.states import AttemptStatus
 from ai_code_change_agent.domain.webhooks.models import PersistenceError
 from ai_code_change_agent.execution.s3_artifacts import S3StorageError, _mapped
 from ai_code_change_agent.integrations.aws.s3 import _unavailable
 from ai_code_change_agent.orchestration.dead_jobs import DEAD_JOB_CODE
-from ai_code_change_agent.orchestration.steps import TransientStepError
+from ai_code_change_agent.orchestration.steps import TransientStepError, _minimal_failure_text
 from ai_code_change_agent.orchestration.transient import transient_cause
 from ai_code_change_agent.persistence.dynamodb.errors import (
     classify,
     terminal_error,
     transport_error,
 )
+from tests.support.retry_queue import KIND, RetryQueue, recovery_for, worker_for
 from tests.support.workflow import RecordingPublisher, Rig, make_rig
-from tests.unit.orchestration.test_delivery_and_report_retry import (
-    KIND,
-    RetryQueue,
-    recovery_for,
-    worker_for,
-)
 
 S = AttemptStatus
 _REQUEST = httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
@@ -159,6 +156,8 @@ PERMANENT: dict[str, Callable[[], BaseException]] = {
     "agent_output_invalid": lambda: AgentRunError("agent_output_invalid"),
     "github_baseline_mismatch": lambda: BaselineError("baseline_mismatch"),
     "github_auth": lambda: DeliveryError("installation_auth_failed"),
+    "github_unexpected_status": lambda: DeliveryError("provider_response_unexpected"),
+    "github_baseline_unexpected_status": lambda: BaselineError("provider_response_unexpected"),
 }
 
 
@@ -366,3 +365,45 @@ async def test_a_transient_failure_on_every_try_ends_failed_by_the_dead_hook(
     assert queue.settled == [False] and queue.completed == []
     ((_, text),) = rig.reporter.reports  # reported once, by the dead-job hook
     assert "Reason: job_attempts_exhausted" in text and "No pull request" in text
+    assert "automatic retries were exhausted on a temporary cause" in text
+    assert "check the services" in text and "file a new Story" in text
+    assert "fix the cause first" not in text
+
+
+async def test_an_unexpected_github_status_fails_the_attempt_at_once_with_its_code(
+    tmp_path: Path,
+) -> None:
+    """A definite answer such as a non-rate-limit 403 on a read is not an outage: no retry."""
+    rig = await rig_for(tmp_path)
+    rig.publisher.code = "provider_response_unexpected"  # type: ignore[attr-defined]
+    await rig.runner.start(rig.attempt_id)  # no TransientStepError: the attempt ended
+    after = await status(rig)
+    assert after.status is S.FAILED and after.failure_code == "provider_response_unexpected"
+    assert len(rig.publisher.requests) == 1 and len(rig.reporter.reports) == 1
+
+
+def test_the_minimal_report_of_an_exhausted_attempt_names_a_temporary_cause() -> None:
+    attempt = CodeChangeAttempt(
+        id=uuid.uuid4(), request_id=uuid.uuid4(), number=1, repository_id=uuid.uuid4(),
+        profile_version_id=uuid.uuid4(), status=S.FAILED, failure_code=DEAD_JOB_CODE,
+    )  # fmt: skip
+    text = _minimal_failure_text(attempt, "SHOP-1")
+    assert "automatic retries were exhausted" in text and "fix the cause first" not in text
+    failed = _minimal_failure_text(replace(attempt, failure_code="valueerror"), "SHOP-1")
+    assert "fix the cause first" in failed
+
+
+async def test_validation_retries_a_rate_limited_baseline_fetch_in_step(tmp_path: Path) -> None:
+    """GitHub reports a rate limit as provider_rate_limited: validation's in-step baseline retry
+    waits it out instead of failing or spending a job retry."""
+    rig = await rig_for(tmp_path)
+    rig.deps.infra_retry_delays = (0.0, 0.0)
+    real = rig.deps.engine.validate
+
+    async def validate(data: Any) -> Any:
+        fail_once(rig.deps.baselines, "baseline_for", BaselineError("provider_rate_limited"))
+        return await real(data)
+
+    rig.deps.engine.validate = validate  # type: ignore[method-assign]
+    await rig.runner.start(rig.attempt_id)  # one run: no job retry needed
+    assert (await status(rig)).status is S.COMPLETED

@@ -32,9 +32,9 @@ from ai_code_change_agent.application.multirepo.models import ChildStatus
 from ai_code_change_agent.core.logging import get_logger
 from ai_code_change_agent.domain.changes.errors import InvalidTransitionError
 from ai_code_change_agent.domain.changes.states import AttemptStatus
-from ai_code_change_agent.orchestration.steps import DELIVERY_UNKNOWN
+from ai_code_change_agent.orchestration.steps import DELIVERY_UNKNOWN, JOB_ATTEMPTS_EXHAUSTED
 
-DEAD_JOB_CODE = "job_attempts_exhausted"
+DEAD_JOB_CODE = JOB_ATTEMPTS_EXHAUSTED
 Launch = Callable[[uuid.UUID], Awaitable[Any]]
 _log = get_logger("dead_jobs")
 
