@@ -36,6 +36,10 @@ from tests.support.jira_reports import MemoryReportStore
 from tests.support.workflow import make_rig
 
 S = AttemptStatus
+# what a single-repository failure comment advises: a failure reaching Jira is final for the
+# attempt, and nothing but a new Story starts another
+TRANSIENT_ADVICE = "Retryable: not automatically; an operator must investigate the temporary cause"
+FINAL_ADVICE = "Retryable: no, fix the cause first"
 
 
 def plan_with(**over: Any) -> ImplementationPlan:
@@ -268,10 +272,9 @@ async def test_a_dependency_failure_fails_the_attempt_without_a_pr(
     assert ArtifactKind.DELIVERY_MANIFEST not in attempt_kinds
     ((_, text),) = rig.reporter.reports
     assert code in text and "No pull request was created" in text
-    expected_retryable = (
-        "Retryable: yes" if ("timeout" in code or "unavailable" in code) else "Retryable: no"
-    )
-    assert expected_retryable in text
+    transient = "timeout" in code or "unavailable" in code
+    assert (TRANSIENT_ADVICE if transient else FINAL_ADVICE) in text
+    assert "Retryable: yes" not in text and "file a new Story" in text
 
 
 async def test_implement_with_dependency_lock_and_empty_bundle_fails_with_bundle_changed(
@@ -580,7 +583,8 @@ async def test_no_validation_failure_mode_reaches_the_publisher(tmp_path: Path, 
     repaired = code in _REPAIRED
     assert len(rig.agent.feedback) == (2 if repaired else 1)  # implement runs (1 = no repair)
     assert att.repair_count == int(repaired)
-    assert ("Retryable: yes" if code in _RETRYABLE else "Retryable: no") in text
+    assert (TRANSIENT_ADVICE if code in _RETRYABLE else FINAL_ADVICE) in text
+    assert "Retryable: yes" not in text
 
 
 async def test_an_infrastructure_failure_wins_over_a_co_occurring_command_failure(
@@ -608,7 +612,7 @@ async def test_an_infrastructure_failure_wins_over_a_co_occurring_command_failur
     assert att.repair_count == 0 and len(rig.agent.feedback) == 1  # no repair run
     assert rig.publisher.requests == []
     ((_, text),) = rig.reporter.reports
-    assert "Retryable: yes" in text
+    assert TRANSIENT_ADVICE in text and "Retryable: yes" not in text
 
 
 async def test_the_story_frame_is_labelled_with_the_validated_request_key(tmp_path: Path) -> None:

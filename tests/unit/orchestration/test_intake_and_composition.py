@@ -30,6 +30,7 @@ from ai_code_change_agent.composition import (
 )
 from ai_code_change_agent.core.config import Settings
 from ai_code_change_agent.core.errors import ConfigurationError
+from ai_code_change_agent.domain.changes.states import AttemptStatus
 from ai_code_change_agent.integrations.aws import AwsClients
 from ai_code_change_agent.integrations.github.publisher import GitHubAppPublisher
 from ai_code_change_agent.integrations.github.references import GitHubReferenceParser
@@ -82,6 +83,34 @@ async def test_intake_resolves_assigns_and_starts_exactly_one_attempt() -> None:
     await handler(job(payload))  # a redelivered job: same attempt, started again (idempotent)
     assert len(set(started)) == 1
     assert (await changes.service().get_request(request.id)).repository_id is not None
+
+
+async def test_an_intake_re_run_after_its_attempt_ended_finishes_that_attempt_only() -> None:
+    """A retried intake (its attempt's failure report could not be stored, or the worker died
+    before the job completed) resumes the ended attempt's workflow, whose cleanup reports it; it
+    never starts a second attempt for the Story."""
+    reg, changes = await registry(), MemoryChanges()
+    request = changes.add_request()
+    started: list[uuid.UUID] = []
+
+    async def start(attempt_id: uuid.UUID) -> None:
+        started.append(attempt_id)
+
+    handler = IntakeHandler(
+        changes=changes.service(),
+        jira=FakeJira(),
+        resolver=RepositoryResolver(reg.uow, parsers=(GitHubReferenceParser(),)),
+        start=start,
+        repository_field_configured=False,
+    )
+    payload = {"code_change_request_id": str(request.id)}
+    await handler(job(payload))
+    (first,) = started
+    changes.force(first, status=AttemptStatus.FAILED, failure_code="agent_error")  # it ended
+    handler._jira = None  # type: ignore[assignment]  # the re-run reads nothing from Jira
+    await handler(job(payload))
+    assert started == [first, first]
+    assert (await changes.service().get_request(request.id)).current_attempt_id == first
 
 
 async def test_intake_refuses_bad_payloads_unknown_repos_and_moved_issues() -> None:

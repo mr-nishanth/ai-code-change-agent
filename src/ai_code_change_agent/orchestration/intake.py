@@ -83,6 +83,14 @@ class IntakeHandler:
         except (KeyError, ValueError):
             raise JobFailedError("payload_invalid") from None
         request = await self._changes.get_request(request_id)
+        if request.repository_id is not None and request.current_attempt_id is not None:
+            current = await self._changes.get_attempt(request.current_attempt_id)
+            if current.terminal:
+                # A re-run of this intake after its attempt ended (its failure report could not be
+                # stored, or the worker died before the job completed): finish that attempt's
+                # workflow, whose cleanup step reports it once. Never a second attempt.
+                await self._start(current.id)
+                return
         try:
             issue = await self._jira.get_issue(request.jira_issue_key)
         except JiraIssueNotFoundError:
