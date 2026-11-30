@@ -29,10 +29,13 @@ _log = get_logger("resolver_network")
 DEFAULT_RESOLVER_NETWORK = "aica-dep-resolver"
 PROXY_SCRIPT = Path(__file__).with_name("egress_proxy.py")
 _PORT = 3128
-_HOST = socket.gethostname()
+OWNER_HOST = socket.gethostname()
+_HOST = OWNER_HOST
 
 
-def _pid_alive(pid: int) -> bool:
+def pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -40,6 +43,9 @@ def _pid_alive(pid: int) -> bool:
     except PermissionError:  # exists, owned by someone else
         return True
     return True
+
+
+_pid_alive = pid_alive
 
 
 @dataclass(frozen=True)
@@ -125,7 +131,7 @@ class ResolverEgress:
             if len(parts) != 2 or not parts[1].isdigit() or not parts[0].startswith("aica-egress-"):
                 continue
             pid = int(parts[1])
-            if pid == os.getpid() or _pid_alive(pid):
+            if pid <= 0 or pid == os.getpid() or pid_alive(pid):
                 continue
             if (await self._docker_run("rm", "-f", parts[0]))[0] == 0:
                 removed.append(parts[0])

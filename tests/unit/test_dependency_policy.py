@@ -46,6 +46,9 @@ def test_valid_requests_are_normalised(raw: str, expected: str) -> None:
         "pkg==latest",
         "pkg --index-url https://evil.invalid",
         "-r other.txt",
+        "pkg.tar.xz",
+        "pkg.tar.zst",
+        "pkg.egg",
         "a" * 201,
     ],
 )
@@ -145,12 +148,23 @@ def test_parse_manifest_requirement_supports_extras_markers_and_hashes() -> None
         "./local/pkg",
         "pkg.whl",
         "pkg.tar.gz",
+        "pkg.tar.xz",
+        "pkg.tar.zst",
+        "pkg.egg",
         "a" * 513,
     ],
 )
 def test_parse_manifest_requirement_rejects_unsafe_inputs(raw: str) -> None:
     with pytest.raises(DependencyPolicyError, match="dependency_manifest_invalid"):
         parse_manifest_requirement(raw)
+
+
+@pytest.mark.parametrize("raw", ["pkg.tar.xz", "pkg.tar.zst", "pkg.egg"])
+def test_parse_manifest_requirement_rejects_archives_with_detail(raw: str) -> None:
+    with pytest.raises(DependencyPolicyError) as err:
+        parse_manifest_requirement(raw)
+    assert err.value.code == "dependency_manifest_invalid"
+    assert err.value.detail == "url_or_archive_requirement_refused"
 
 
 def test_default_target_environment_maps_architecture(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -193,6 +207,8 @@ def test_validate_python_requirement() -> None:
         (("==1.0",), ("!=1.0",), False),
         ((">=1.0", "<=1.0"), ("!=1.0",), False),
         (("==1.0.*",), ("!=1.0.*",), False),
+        (("==1.2.*",), ("!=1.*",), False),
+        (("==1.2.*",), ("!=2.*",), True),
         (("===foo",), ("===bar",), False),
     ],
 )

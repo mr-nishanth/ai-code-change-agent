@@ -50,6 +50,8 @@ class Runner:
                 exit_code=0, stdout=b"sha256:" + b"1" * 64, stderr=b"", truncated=False,
                 timed_out=False,
             )  # fmt: skip
+        if argv[1] in {"ps", "rm"}:
+            return ok
         self.calls += 1
         m = mounts(argv)
         if "download" in argv:

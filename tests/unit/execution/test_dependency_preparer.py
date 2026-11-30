@@ -1,8 +1,11 @@
 """Trusted dependency preparation with a fake Docker: wheels only, hash-locked, offline install,
 immutable cached bundles, fail closed."""
 
+import asyncio
+import errno
 import hashlib
 import json
+import os
 import stat
 from collections.abc import Sequence
 from pathlib import Path
@@ -14,8 +17,10 @@ from ai_code_change_agent.domain.dependencies.policy import (
     DependencyRequest,
     validate_requests,
 )
+from ai_code_change_agent.execution.docker import dependencies as deps_mod
 from ai_code_change_agent.execution.docker.dependencies import DockerDependencyPreparer
 from ai_code_change_agent.execution.docker.process import ProcessResult
+from ai_code_change_agent.execution.docker.resolver_network import OWNER_HOST
 from tests.support.dependency_fakes import TEST_NETWORK, TEST_PROXY, PublishedVerifier, StaticEgress
 
 IMAGE = "ai-code-change-agent/execution-python:0.2.0"
@@ -37,6 +42,7 @@ class FakeDocker:
         self.files = files if files is not None else {"flask-3.1.0-py3-none-any.whl": b"FLASK"}
         self.fail = fail
         self.calls: list[list[str]] = []
+        self.reap_calls: list[list[str]] = []
         self.image_id = b"sha256:" + b"1" * 64 + b"\n"
 
     async def run(self, argv: Sequence[str], *, deadline: float, max_output: int) -> ProcessResult:
@@ -44,6 +50,11 @@ class FakeDocker:
         if argv[1:3] == ["image", "inspect"]:
             return ProcessResult(
                 exit_code=0, stdout=self.image_id, stderr=b"", truncated=False, timed_out=False
+            )
+        if argv[1] in {"ps", "rm"}:
+            self.reap_calls.append(argv)
+            return ProcessResult(
+                exit_code=0, stdout=b"", stderr=b"", truncated=False, timed_out=False
             )
         self.calls.append(argv)
         m = mounts(argv)
@@ -297,6 +308,10 @@ async def test_installed_size_is_bounded(tmp_path: Path) -> None:
             "dependency_python_unsupported",
         ),
         (b"network unreachable", "dependency_preparation_failed"),
+        (
+            b"ERROR: Could not install packages due to an OSError: [Errno 28] No space left on device",
+            "dependency_preparation_failed",
+        ),
     ],
 )
 async def test_resolver_failures_fail_closed(tmp_path: Path, output: bytes, code: str) -> None:
@@ -369,3 +384,268 @@ async def test_invalid_requirement_stderr_is_classified(tmp_path: Path) -> None:
     docker = FakeDocker(fail=b"ERROR: Invalid requirement: 'bad=='")
     with pytest.raises(DependencyPolicyError, match="dependency_request_invalid"):
         await preparer(tmp_path, docker).prepare(req("x"))
+
+
+@pytest.mark.parametrize(
+    "point",
+    [
+        "requirements_in",
+        "requirements_lock",
+        "lock_json",
+        "tree_digest",
+        "freeze",
+        "rename",
+        "root_mkdir",
+    ],
+)
+async def test_oserror_enospc_during_build_maps_to_preparation_failed_and_cleans_tmp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, point: str
+) -> None:
+    err = OSError(errno.ENOSPC, "No space left on device")
+    real_write_text = Path.write_text
+    real_rename = Path.rename
+    real_mkdir = Path.mkdir
+
+    if point in {"requirements_in", "requirements_lock", "lock_json"}:
+        target_name = {
+            "requirements_in": "requirements.in",
+            "requirements_lock": "requirements.lock",
+            "lock_json": "lock.json",
+        }[point]
+
+        def failing_write_text(self: Path, data: str, *args: object, **kwargs: object) -> int:
+            if self.name == target_name:
+                raise err
+            return real_write_text(self, data, *args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(Path, "write_text", failing_write_text)
+    elif point == "tree_digest":
+
+        def failing_tree_digest(root: Path) -> tuple[str, int]:
+            raise err
+
+        monkeypatch.setattr(deps_mod, "_tree_digest", failing_tree_digest)
+    elif point == "freeze":
+
+        def failing_freeze(root: Path) -> None:
+            raise err
+
+        monkeypatch.setattr(deps_mod, "_freeze", failing_freeze)
+    elif point == "rename":
+
+        def failing_rename(self: Path, target: Path) -> Path:
+            if self.name.startswith(".tmp-"):
+                raise err
+            return real_rename(self, target)
+
+        monkeypatch.setattr(Path, "rename", failing_rename)
+    elif point == "root_mkdir":
+
+        def failing_mkdir(
+            self: Path, mode: int = 0o777, parents: bool = False, exist_ok: bool = False
+        ) -> None:
+            if self == tmp_path / "deps":
+                raise err
+            real_mkdir(self, mode=mode, parents=parents, exist_ok=exist_ok)
+
+        monkeypatch.setattr(Path, "mkdir", failing_mkdir)
+
+    with pytest.raises(DependencyPolicyError) as raised:
+        await preparer(tmp_path, FakeDocker()).prepare(req("flask==3.1.0"))
+    assert raised.value.code == "dependency_preparation_failed"
+    assert raised.value.detail == "No space left on device"
+    deps_dir = tmp_path / "deps"
+    if deps_dir.exists():
+        assert list(deps_dir.iterdir()) == []
+
+
+async def test_rename_race_with_published_bundle_still_reuses_winner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prep = preparer(tmp_path, FakeDocker())
+    winner = await prep.prepare(req("flask==3.1.0"))
+    assert winner is not None
+
+    # Force a rebuild by making final appear absent on the initial is_dir check, then fail rename
+    # with ENOTEMPTY while the valid published bundle exists at final.
+    final = tmp_path / "deps" / winner.key
+    real_is_dir = Path.is_dir
+    real_rename = Path.rename
+    seen_initial_check = False
+
+    def raced_is_dir(self: Path) -> bool:
+        nonlocal seen_initial_check
+        if self == final and not seen_initial_check:
+            seen_initial_check = True
+            return False
+        return real_is_dir(self)
+
+    def raced_rename(self: Path, target: Path) -> Path:
+        if self.name.startswith(".tmp-") and target == final:
+            raise OSError(errno.ENOTEMPTY, "Directory not empty")
+        return real_rename(self, target)
+
+    monkeypatch.setattr(Path, "is_dir", raced_is_dir)
+    monkeypatch.setattr(Path, "rename", raced_rename)
+
+    reused = await prep.prepare(req("flask==3.1.0"))
+    assert reused == winner
+    assert [p for p in (tmp_path / "deps").iterdir() if p.name.startswith(".tmp-")] == []
+
+
+async def test_unreadable_cached_wheel_during_verify_triggers_rebuild(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prep = preparer(tmp_path, FakeDocker())
+    bundle = await prep.prepare(req("flask==3.1.0"))
+    assert bundle is not None
+
+    real_sha256 = deps_mod._sha256
+    failed_once = False
+
+    def flaky_sha256(path: Path) -> str:
+        nonlocal failed_once
+        if not failed_once and path.name.endswith(".whl") and ".tmp-" not in str(path):
+            failed_once = True
+            raise OSError(errno.EIO, "I/O error")
+        return real_sha256(path)
+
+    monkeypatch.setattr(deps_mod, "_sha256", flaky_sha256)
+    rebuilt = await prep.prepare(req("flask==3.1.0"))
+    assert rebuilt is not None and rebuilt.key == bundle.key
+    assert [p for p in (tmp_path / "deps").iterdir() if p.name.startswith(".corrupt-")]
+
+
+def _labels(argv: Sequence[str]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for i, arg in enumerate(argv):
+        if arg == "--label":
+            k, v = argv[i + 1].split("=", 1)
+            out[k] = v
+    return out
+
+
+async def test_resolver_and_installer_containers_carry_owner_labels(tmp_path: Path) -> None:
+    docker = FakeDocker()
+    await preparer(tmp_path, docker).prepare(req("flask==3.1.0"))
+    resolver, installer = docker.calls
+    assert _labels(resolver) == {
+        "aica.managed": "true",
+        "aica.role": "resolver",
+        "aica.owner.host": OWNER_HOST,
+        "aica.owner.pid": str(os.getpid()),
+    }
+    assert _labels(installer) == {
+        "aica.managed": "true",
+        "aica.role": "installer",
+        "aica.owner.host": OWNER_HOST,
+        "aica.owner.pid": str(os.getpid()),
+    }
+
+
+async def test_only_resolver_and_installer_orphans_of_dead_local_workers_are_reaped(
+    tmp_path: Path,
+) -> None:
+    dead = 2**22 + 12345
+
+    class PsFakeDocker(FakeDocker):
+        def __init__(
+            self, listing: str, *, ps_exit_code: int = 0, ps_oserror: bool = False
+        ) -> None:
+            super().__init__()
+            self.listing = listing
+            self.ps_exit_code = ps_exit_code
+            self.ps_oserror = ps_oserror
+
+        async def run(
+            self, argv: Sequence[str], *, deadline: float, max_output: int
+        ) -> ProcessResult:
+            argv_list = list(argv)
+            if argv_list[1] == "ps":
+                self.reap_calls.append(argv_list)
+                if self.ps_oserror:
+                    raise OSError("docker missing")
+                return ProcessResult(
+                    exit_code=self.ps_exit_code,
+                    stdout=self.listing.encode(),
+                    stderr=b"",
+                    truncated=False,
+                    timed_out=False,
+                )
+            return await super().run(argv, deadline=deadline, max_output=max_output)
+
+    listing = (
+        f"aica-resolver-dead resolver {dead}\n"
+        f"aica-installer-dead installer {dead}\n"
+        f"aica-resolver-live resolver {os.getppid()}\n"
+        f"aica-installer-mine installer {os.getpid()}\n"
+        f"aica-egress-dead egress {dead}\n"
+        f"other-container resolver {dead}\n"
+        f"aica-resolver-bad resolver x\n"
+        f"aica-resolver-zero resolver 0\n"
+        f"malformed-line\n"
+    )
+    docker = PsFakeDocker(listing)
+    prep = preparer(tmp_path, docker)
+    removed = await prep.reap_orphans()
+    assert set(removed) == {"aica-resolver-dead", "aica-installer-dead"}
+    ps_cmd = docker.reap_calls[0]
+    assert "label=aica.managed=true" in ps_cmd
+    assert f"label=aica.owner.host={OWNER_HOST}" in ps_cmd
+    rm_cmds = [c for c in docker.reap_calls if c[1] == "rm"]
+    assert rm_cmds == [
+        ["docker", "rm", "-f", "aica-resolver-dead"],
+        ["docker", "rm", "-f", "aica-installer-dead"],
+    ]
+
+    # Non-zero exit and OSError from docker ps degrade gracefully without failing preparation.
+    assert await preparer(tmp_path, PsFakeDocker(listing, ps_exit_code=1)).reap_orphans() == []
+    assert await preparer(tmp_path, PsFakeDocker(listing, ps_oserror=True)).reap_orphans() == []
+    bundle = await preparer(tmp_path, PsFakeDocker(listing, ps_exit_code=1)).prepare(
+        req("flask==3.1.0")
+    )
+    assert bundle is not None
+
+
+async def test_timeout_and_cancel_remove_container(tmp_path: Path) -> None:
+    class TimeoutDocker(FakeDocker):
+        async def run(
+            self, argv: Sequence[str], *, deadline: float, max_output: int
+        ) -> ProcessResult:
+            argv_list = list(argv)
+            if "download" in argv_list:
+                self.calls.append(argv_list)
+                return ProcessResult(
+                    exit_code=-9, stdout=b"", stderr=b"", truncated=False, timed_out=True
+                )
+            return await super().run(argv, deadline=deadline, max_output=max_output)
+
+    timeout_docker = TimeoutDocker()
+    with pytest.raises(DependencyPolicyError, match="dependency_preparation_timeout"):
+        await preparer(tmp_path, timeout_docker).prepare(req("flask==3.1.0"))
+    resolver_name = timeout_docker.calls[0][timeout_docker.calls[0].index("--name") + 1]
+    assert ["docker", "rm", "-f", resolver_name] in timeout_docker.reap_calls
+
+    class CancelDocker(FakeDocker):
+        def __init__(self) -> None:
+            super().__init__()
+            self.started = asyncio.Event()
+
+        async def run(
+            self, argv: Sequence[str], *, deadline: float, max_output: int
+        ) -> ProcessResult:
+            argv_list = list(argv)
+            if "download" in argv_list:
+                self.calls.append(argv_list)
+                self.started.set()
+                await asyncio.sleep(60)
+            return await super().run(argv, deadline=deadline, max_output=max_output)
+
+    cancel_docker = CancelDocker()
+    task = asyncio.create_task(preparer(tmp_path, cancel_docker).prepare(req("flask==3.1.0")))
+    await cancel_docker.started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    cancelled_name = cancel_docker.calls[0][cancel_docker.calls[0].index("--name") + 1]
+    assert ["docker", "rm", "-f", cancelled_name] in cancel_docker.reap_calls
