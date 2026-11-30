@@ -21,6 +21,8 @@ class _State:
         self.requests: dict[uuid.UUID, CodeChangeRequest] = {}
         self.attempts: dict[uuid.UUID, CodeChangeAttempt] = {}
         self.approvals: list[Approval] = []
+        self.revocations: dict[tuple[uuid.UUID, uuid.UUID], str] = {}
+        self.uses: dict[tuple[uuid.UUID, uuid.UUID], tuple[str, str]] = {}
         self.created: dict[uuid.UUID, datetime] = {}
         self.threads: dict[uuid.UUID, list[str]] = {}
 
@@ -62,6 +64,28 @@ class MemoryChangeStore:
 
     async def list_approvals(self, attempt_id: uuid.UUID) -> list[Approval]:
         return [a for a in self.s.approvals if a.attempt_id == attempt_id]
+
+    async def add_revocation(
+        self, attempt_id: uuid.UUID, approval_id: uuid.UUID, seal: str
+    ) -> None:
+        self.s.revocations[(attempt_id, approval_id)] = seal
+
+    async def list_revocations(self, attempt_id: uuid.UUID) -> list[tuple[uuid.UUID, str]]:
+        return [
+            (approval_id, seal)
+            for (stored_attempt, approval_id), seal in self.s.revocations.items()
+            if stored_attempt == attempt_id
+        ]
+
+    async def claim_approval_use(
+        self, attempt_id: uuid.UUID, approval_id: uuid.UUID, manifest_sha256: str, seal: str
+    ) -> bool:
+        key = (attempt_id, approval_id)
+        current = self.s.uses.get(key)
+        if current is None:
+            self.s.uses[key] = (manifest_sha256, seal)
+            return True
+        return current == (manifest_sha256, seal)
 
     async def get_attempt_listing(self, attempt_id: uuid.UUID) -> AttemptListing | None:
         attempt = self.s.attempts.get(attempt_id)

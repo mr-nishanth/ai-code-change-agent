@@ -24,7 +24,7 @@ def test_redacts_sensitive_keys() -> None:
 @pytest.mark.parametrize(
     "key",
     ["app_secret", "api_token", "PASSWORD", "passwd", "Authorization", "x_signature", "api_key",
-     "api-key", "apikey", "aws_credentials"],
+     "api-key", "apikey", "aws_credentials", "approval_signing_key"],
 )  # fmt: skip
 def test_every_sensitive_key_family_is_redacted(key: str) -> None:
     assert redact_sensitive(None, "info", {key: "v"})[key] == REDACTED

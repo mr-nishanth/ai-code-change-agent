@@ -8,7 +8,7 @@ from typing import Any
 import structlog
 
 _SENSITIVE = re.compile(
-    r"(secret|token|password|passwd|authorization|signature|api[_-]?key|credential)",
+    r"(secret|token|password|passwd|authorization|signature|api[_-]?key|signing[_-]?key|credential)",
     re.IGNORECASE,
 )
 REDACTED = "[REDACTED]"

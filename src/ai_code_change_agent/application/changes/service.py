@@ -13,9 +13,12 @@ from dataclasses import replace
 
 from ai_code_change_agent.application.changes.ports import AttemptListing, ChangeUnitOfWork
 from ai_code_change_agent.application.retry import Sleep, retry_concurrent
+from ai_code_change_agent.domain.changes.approval_seal import ApprovalAuthority
 from ai_code_change_agent.domain.changes.errors import (
     ActiveAttemptError,
+    ApprovalRequiredError,
     ChangeNotFoundError,
+    ChangeValidationError,
     ImmutableAssignmentError,
 )
 from ai_code_change_agent.domain.changes.models import (
@@ -33,11 +36,17 @@ S = AttemptStatus
 
 class CodeChangeService:
     def __init__(
-        self, uow: UowFactory, *, max_repairs: int = 1, sleep: Sleep = asyncio.sleep
+        self,
+        uow: UowFactory,
+        *,
+        max_repairs: int = 1,
+        sleep: Sleep = asyncio.sleep,
+        authority: ApprovalAuthority | None = None,
     ) -> None:
         self._uow = uow
         self._max_repairs = max_repairs
         self._sleep = sleep
+        self._authority = authority
 
     async def get_request(self, request_id: uuid.UUID) -> CodeChangeRequest:
         async with self._uow() as uow:
@@ -55,7 +64,10 @@ class CodeChangeService:
 
     async def approvals(self, attempt_id: uuid.UUID) -> list[Approval]:
         async with self._uow() as uow:
-            return await uow.store.list_approvals(attempt_id)
+            attempt = await uow.store.get_attempt(attempt_id)
+            if attempt is None:
+                return []
+            return await self._accepted(uow, attempt)
 
     async def recent_attempts(self, limit: int) -> list[AttemptListing]:
         """Newest first, at most `limit` (studio listing, eventually consistent)."""
@@ -193,7 +205,7 @@ class CodeChangeService:
             current = await uow.store.lock_attempt(attempt_id)
             if current is None:
                 raise ChangeNotFoundError("attempt_not_found")
-            approvals = await uow.store.list_approvals(attempt_id)
+            approvals = await self._accepted(uow, current)
             updated = change(current, approvals)
             await uow.store.update_attempt(updated, expected_version=current.row_version)
             req = await uow.store.lock_request(updated.request_id)
@@ -271,6 +283,10 @@ class CodeChangeService:
                 caller_identity=caller_identity,
                 actor_verified=actor_verified,
             )
+            if self._authority is not None:
+                if not self._authority.actor_allowed(actor):
+                    raise ChangeValidationError("actor_not_authorised")
+                approval = self._authority.seal(approval, attempt.repository_id)
             await uow.store.add_approval(approval)
             if decision is ApprovalDecision.REJECTED:
                 rejected = attempt.transition(S.REJECTED)
@@ -281,3 +297,69 @@ class CodeChangeService:
                 attempt = rejected
             await uow.commit()
             return approval, attempt
+
+    async def _accepted(self, uow: ChangeUnitOfWork, attempt: CodeChangeAttempt) -> list[Approval]:
+        """Approvals the workflow may act on. With no authority, every stored row counts
+        (development and test without a signing key). With an authority, a row counts only
+        when the seal, actor, repository, and expiry match and no authentic revocation exists."""
+        rows = await uow.store.list_approvals(attempt.id)
+        if self._authority is None:
+            return rows
+        revoked: set[uuid.UUID] = set()
+        for approval_id, seal in await uow.store.list_revocations(attempt.id):
+            if self._authority.revocation_authentic(
+                attempt.id, approval_id, attempt.repository_id, seal
+            ):
+                revoked.add(approval_id)
+        moment = self._authority.now()
+        return [
+            row
+            for row in rows
+            if row.id not in revoked
+            and self._authority.authentic(row, attempt.repository_id, now=moment)
+        ]
+
+    @retry_concurrent
+    async def revoke(self, attempt_id: uuid.UUID, approval_id: uuid.UUID) -> None:
+        """Record a signed revocation. A later delivery of that approval fails closed."""
+        if self._authority is None:
+            raise ChangeValidationError("approval_authority_unavailable")
+        async with self._uow() as uow:
+            attempt = await uow.store.lock_attempt(attempt_id)
+            if attempt is None:
+                raise ChangeNotFoundError("attempt_not_found")
+            rows = await uow.store.list_approvals(attempt_id)
+            match = next((row for row in rows if row.id == approval_id), None)
+            if match is None or not self._authority.authentic(
+                match, attempt.repository_id, now=self._authority.now()
+            ):
+                raise ChangeValidationError("approval_not_authentic")
+            seal = self._authority.revocation_seal(attempt.id, approval_id, attempt.repository_id)
+            await uow.store.add_revocation(attempt.id, approval_id, seal)
+            await uow.commit()
+
+    @retry_concurrent
+    async def authorize_delivery(self, attempt_id: uuid.UUID, manifest_sha256: str) -> None:
+        """Last check before a pull request is created. Missing, forged, expired, revoked,
+        or already-used-for-another-manifest approvals fail closed. The same manifest may
+        be claimed again so a retry of one delivery is not a second delivery."""
+        if self._authority is None:
+            return
+        async with self._uow() as uow:
+            attempt = await uow.store.lock_attempt(attempt_id)
+            if attempt is None:
+                raise ChangeNotFoundError("attempt_not_found")
+            approval = attempt.valid_approval(
+                ApprovalGate.FINAL, await self._accepted(uow, attempt)
+            )
+            if approval is None or approval.artifact_sha256 != manifest_sha256:
+                raise ApprovalRequiredError("final_approval_required")
+            seal = self._authority.use_seal(
+                attempt.id, approval.id, attempt.repository_id, manifest_sha256
+            )
+            claimed = await uow.store.claim_approval_use(
+                attempt.id, approval.id, manifest_sha256, seal
+            )
+            if not claimed:
+                raise ApprovalRequiredError("approval_replayed")
+            await uow.commit()

@@ -9,7 +9,7 @@ No SQL database is involved."""
 import json
 
 from ai_code_change_agent.application.artifacts.service import ArtifactService
-from ai_code_change_agent.application.changes.service import CodeChangeService
+from ai_code_change_agent.application.changes.opening import open_change_service
 from ai_code_change_agent.application.git_providers.ports import GitProviderRegistry
 from ai_code_change_agent.application.jira.reports import DurableJiraReporter
 from ai_code_change_agent.application.multirepo.coordinator import Coordinator
@@ -36,9 +36,7 @@ class CliStores:
         self.settings = settings
         self.aws = aws or AwsClients(settings)
         self.table = Table(self.aws.dynamodb, settings.dynamodb_table_name)
-        self.changes = CodeChangeService(
-            lambda: DynamoChangeUnitOfWork(self.table), max_repairs=settings.max_repair_attempts
-        )
+        self.changes = open_change_service(settings, lambda: DynamoChangeUnitOfWork(self.table))
         self.usage = DynamoUsageStore(self.table)
 
     def registry_uow(self) -> DynamoRegistryUnitOfWork:

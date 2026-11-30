@@ -148,6 +148,11 @@ def _approval(item: Item) -> Approval:
         decided_at=decode_timestamp(item.get("decided_at"), "decided_at"),
         reason=_opt_str(item, "reason"),  # absent on approvals and on older rejections
         caller_identity=_opt_str(item, "caller_identity"),  # absent on rows written before it
+        repository_id=_opt_uuid(item, "repository_id"),
+        expires_at=(
+            decode_timestamp(item["expires_at"], "expires_at") if "expires_at" in item else None
+        ),
+        seal=_opt_str(item, "seal"),
     )
 
 
@@ -388,6 +393,10 @@ class DynamoChangeStore:
         }
         _set_optional(item, "reason", approval.reason)
         _set_optional(item, "caller_identity", approval.caller_identity)
+        _set_optional(item, "repository_id", approval.repository_id)
+        _set_optional(item, "seal", approval.seal)
+        if approval.expires_at is not None:
+            item["expires_at"] = encode_timestamp(approval.expires_at)
         self._u.create(item, on_exists=ChangeConflictError("approval_exists"))
 
     async def list_approvals(self, attempt_id: uuid.UUID) -> list[Approval]:
@@ -397,6 +406,64 @@ class DynamoChangeStore:
             return []
         rows = await self._u.query(keys.request_pk(request_id), keys.approval_prefix(attempt_id))
         return [_approval(row) for row in rows]
+
+    async def add_revocation(
+        self, attempt_id: uuid.UUID, approval_id: uuid.UUID, seal: str
+    ) -> None:
+        request_id = await self._request_id(attempt_id)
+        if request_id is None:
+            raise ChangeNotFoundError("attempt_not_found")
+        key = keys.approval_revocation(request_id, attempt_id, approval_id)
+        self._u.create(
+            {
+                **key.as_dict(),
+                "entity": "approval_revocation",
+                "attempt_id": str(attempt_id),
+                "approval_id": str(approval_id),
+                "seal": seal,
+            },
+            on_exists=ChangeConflictError("revocation_exists"),
+        )
+
+    async def list_revocations(self, attempt_id: uuid.UUID) -> list[tuple[uuid.UUID, str]]:
+        request_id = await self._request_id(attempt_id)
+        if request_id is None:
+            return []
+        rows = await self._u.query(
+            keys.request_pk(request_id), keys.approval_revocation_prefix(attempt_id)
+        )
+        found: list[tuple[uuid.UUID, str]] = []
+        for row in rows:
+            approval_id = row.get("approval_id")
+            seal = row.get("seal")
+            if isinstance(approval_id, str) and isinstance(seal, str):
+                found.append((decode_uuid(approval_id, "approval_id"), seal))
+        return found
+
+    async def claim_approval_use(
+        self, attempt_id: uuid.UUID, approval_id: uuid.UUID, manifest_sha256: str, seal: str
+    ) -> bool:
+        request_id = await self._request_id(attempt_id)
+        if request_id is None:
+            return False
+        key = keys.approval_use(request_id, attempt_id, approval_id)
+        existing = await self._u.get(key, depend=True)
+        if existing is not None:
+            return (
+                existing.get("manifest_sha256") == manifest_sha256 and existing.get("seal") == seal
+            )
+        self._u.create(
+            {
+                **key.as_dict(),
+                "entity": "approval_use",
+                "attempt_id": str(attempt_id),
+                "approval_id": str(approval_id),
+                "manifest_sha256": manifest_sha256,
+                "seal": seal,
+            },
+            on_exists=ChangeConflictError("approval_use_exists"),
+        )
+        return True
 
     # Studio: S1, S3, L3 ------------------------------------------------------------------
     async def list_recent_attempts(self, limit: int) -> list[AttemptListing]:
