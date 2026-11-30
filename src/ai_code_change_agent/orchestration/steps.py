@@ -280,7 +280,7 @@ class StepDependencies:
     max_changed_file_bytes: int = 1024 * 1024
     dependencies: DependencyPreparer | None = None
     approval_mode: str = "manual"  # composition passes WORKFLOW_APPROVAL_MODE (default automatic)
-    max_dependency_packages: int = 30
+    max_dependency_packages: int = 60
     dependency_index_url: str = "https://pypi.org/simple"  # the only index a manifest may name
     multirepo: Any = None  # Coordinator: child context and parent-level Jira reporting
     infra_retry_delays: tuple[float, ...] = (2.0, 8.0)  # transient Git host failures

@@ -5,6 +5,7 @@ Storage is DynamoDB (application table and checkpoint table), SQS (the job queue
 only the webhook repository and its readiness probe on DynamoDB; it never creates an SQS or S3
 client."""
 
+import asyncio
 import contextlib
 import sys
 import uuid
@@ -45,6 +46,7 @@ from ai_code_change_agent.core.config import Settings
 from ai_code_change_agent.core.errors import ConfigurationError
 from ai_code_change_agent.core.logging import get_logger
 from ai_code_change_agent.core.tracing import configure_tracing, flush_traces
+from ai_code_change_agent.domain.dependencies.policy import DependencyPolicyError
 from ai_code_change_agent.domain.repositories.command_policy import CommandPolicy
 from ai_code_change_agent.domain.webhooks.policy import ScopePolicy
 from ai_code_change_agent.execution.docker.dependencies import DockerDependencyPreparer
@@ -318,6 +320,18 @@ def dependency_root(settings: Settings) -> Path:
     return Path(settings.artifact_root) / "dependency-bundles"
 
 
+async def _reap_dependency_orphans(preparer: DockerDependencyPreparer) -> None:
+    """Best-effort startup cleanup of containers/temp dirs left by a dead worker."""
+    with contextlib.suppress(OSError, DependencyPolicyError, TimeoutError):
+        await asyncio.wait_for(preparer.reap_orphans(), timeout=5.0)
+    egress = preparer.egress
+    if isinstance(egress, ResolverEgress):
+        with contextlib.suppress(OSError, DependencyPolicyError, TimeoutError):
+            await asyncio.wait_for(egress.reap_orphans(), timeout=5.0)
+    with contextlib.suppress(OSError):
+        await asyncio.to_thread(preparer.sweep_stale)
+
+
 def build_dependency_preparer(settings: Settings) -> DockerDependencyPreparer:
     runner = SubprocessRunner()
     return DockerDependencyPreparer(
@@ -556,6 +570,8 @@ async def worker_app(settings: Settings, aws: AwsClients | None = None) -> Async
             resolver=resolver,
             reporter=reporter,
         )
+        preparer = build_dependency_preparer(settings)
+        await _reap_dependency_orphans(preparer)
         deps = StepDependencies(
             changes=changes,
             registry_uow=registry,
@@ -584,7 +600,7 @@ async def worker_app(settings: Settings, aws: AwsClients | None = None) -> Async
             pr_create_enabled=settings.github_pr_create_enabled,
             max_repairs=settings.max_repair_attempts,
             agent_checkpointer=saver,
-            dependencies=build_dependency_preparer(settings),
+            dependencies=preparer,
             approval_mode=settings.workflow_approval_mode,
             max_dependency_packages=settings.dependency_max_packages,
             dependency_index_url=settings.dependency_index_url,
