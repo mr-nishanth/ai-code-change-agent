@@ -1,9 +1,10 @@
 """Operator CLI: `ai-code-change repositories ...`, `ai-code-change changes ...`,
 `ai-code-change worker`.
 
-Administration is CLI-only until operator SSO exists (ADR-P22). Actor attribution is the OS user
-and is therefore **unauthenticated**: anyone with access to the application's DynamoDB table (and
-its job queue) can run this. The CLI never
+Administration is CLI-only until operator SSO exists (ADR-P22). The actor is the OS user.
+When STS GetCallerIdentity succeeds, that Arn is stored and `actor_verified` is true. That is
+attribution, not authentication: anyone who can write the application's DynamoDB table (and its
+job queue) can still forge an approval. The CLI never
 prints credentials and never executes profile commands. It contacts a Git host only to verify a
 repository's identity read-only while registering it (when a provider client is configured).
 """
@@ -436,7 +437,12 @@ def main(
     if args.area in ("worker", "changes", "costs", "reports", "jobs"):
         try:
             return operations.run(args, out)
-        except (ChangeError, ConfigurationError, MultiRepoBlockedError) as exc:
+        except (
+            ChangeError,
+            ConfigurationError,
+            MultiRepoBlockedError,
+            operations.ApproverIdentityError,
+        ) as exc:
             err_out.write(f"error: {exc}\n")
             return 1
         except PersistenceError as exc:  # the message is a fixed or AWS error code only

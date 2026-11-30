@@ -252,6 +252,8 @@ class CodeChangeService:
         actor: str,
         *,
         reason: str | None = None,
+        caller_identity: str | None = None,
+        actor_verified: bool = False,
     ) -> tuple[Approval, CodeChangeAttempt]:
         """Record an operator decision bound to the exact artifact hash. A rejection ends the
         attempt (REJECTED); an approval leaves the transition to the workflow, which re-checks
@@ -260,7 +262,15 @@ class CodeChangeService:
             attempt = await uow.store.lock_attempt(attempt_id)
             if attempt is None:
                 raise ChangeNotFoundError("attempt_not_found")
-            approval = attempt.decide(gate, artifact_sha256, decision, actor, reason=reason)
+            approval = attempt.decide(
+                gate,
+                artifact_sha256,
+                decision,
+                actor,
+                reason=reason,
+                caller_identity=caller_identity,
+                actor_verified=actor_verified,
+            )
             await uow.store.add_approval(approval)
             if decision is ApprovalDecision.REJECTED:
                 rejected = attempt.transition(S.REJECTED)

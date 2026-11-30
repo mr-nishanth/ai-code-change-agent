@@ -128,6 +128,31 @@ def test_deployed_clients_use_real_aws_and_ignore_ambient_endpoints(
     assert aws.sqs.meta.endpoint_url == "https://sqs.us-east-1.amazonaws.com"
 
 
+def test_sts_uses_the_configured_endpoint_and_only_an_arn_is_a_caller() -> None:
+    from ai_code_change_agent.integrations.aws.identity import CallerIdentityError, caller_arn
+
+    aws = AwsClients(local_settings())
+    assert aws.sts.meta.endpoint_url == LOCAL
+
+    class Ok:
+        def get_caller_identity(self) -> dict[str, str]:
+            return {"Arn": "arn:aws:iam::123456789012:user/ops"}
+
+    assert caller_arn(Ok()) == "arn:aws:iam::123456789012:user/ops"
+
+    class Bad:
+        def get_caller_identity(self) -> dict[str, str]:
+            return {"Arn": "not-an-arn"}
+
+    class Down:
+        def get_caller_identity(self) -> dict[str, str]:
+            raise ConnectionError("down")
+
+    for client in (Bad(), Down()):
+        with pytest.raises(CallerIdentityError):
+            caller_arn(client)
+
+
 def test_queue_url_is_looked_up_once_by_name() -> None:
     aws = AwsClients(local_settings(ACCA_SQS_JOB_QUEUE_NAME="s2116-jobs"))
     url = "http://127.0.0.1:4566/000000000000/s2116-jobs"

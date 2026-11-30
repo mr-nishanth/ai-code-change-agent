@@ -1,8 +1,11 @@
 """Operator commands for the workflow: run the worker, inspect an attempt, record approvals.
 
-Approvals are bound to the exact artifact hash shown by `changes show`; the actor is the OS user
-and is recorded as unverified until operator SSO exists. A decision only wakes the workflow (a
-resume job); the workflow re-reads and re-checks the approval itself."""
+Approvals are bound to the exact artifact hash shown by `changes show`. The actor is the OS user.
+`caller_identity` is the STS GetCallerIdentity Arn when that call succeeds (`actor_verified`);
+in development and test a failed call is stored as `unverified:<user>` and the decision still
+proceeds. Elsewhere a failed call refuses the decision. This names the caller. It does not
+authenticate them, and a DynamoDB writer can still forge an approval item. A decision only wakes
+the workflow (a resume job); the workflow re-reads and re-checks the approval itself."""
 
 import argparse
 import asyncio
@@ -16,13 +19,13 @@ import signal
 import sys
 import threading
 import uuid
-from typing import TextIO
+from typing import Any, TextIO
 
 from ai_code_change_agent.application.artifacts.redaction import find_secrets
 from ai_code_change_agent.application.jira.reports import ReportRecord, ReportState
 from ai_code_change_agent.cli.stores import CliStores
 from ai_code_change_agent.composition import build_cost_reporter, worker_app
-from ai_code_change_agent.core.config import get_settings
+from ai_code_change_agent.core.config import Settings, get_settings
 from ai_code_change_agent.core.logging import configure_logging, get_logger
 from ai_code_change_agent.domain.changes.models import (
     REASON,
@@ -30,6 +33,7 @@ from ai_code_change_agent.domain.changes.models import (
     ApprovalDecision,
     ApprovalGate,
 )
+from ai_code_change_agent.integrations.aws.identity import CallerIdentityError, caller_arn
 from ai_code_change_agent.orchestration.intake import RESUME
 from ai_code_change_agent.persistence.dynamodb.job_queue import job_id_of_message as dlq_job_id
 from ai_code_change_agent.persistence.dynamodb.keys import job as job_key
@@ -99,6 +103,24 @@ def _reason(text: str) -> str:
 def _actor() -> str:
     name = re.sub(r"[^A-Za-z0-9_.@-]", "_", getpass.getuser())[:64] or "unknown"
     return f"cli:{name}"
+
+
+class ApproverIdentityError(Exception):
+    """STS could not name the operator, and this environment will not record an unverified one."""
+
+
+def _approver(settings: Settings, sts: Any) -> tuple[str, str, bool]:
+    """(actor, caller_identity, actor_verified). development and test continue when STS is down."""
+    actor = _actor()
+    try:
+        return actor, caller_arn(sts), True
+    except CallerIdentityError:
+        if settings.app_env not in ("development", "test"):
+            raise ApproverIdentityError(
+                "STS GetCallerIdentity failed; refusing to record an approval "
+                "when APP_ENV is not development or test"
+            ) from None
+        return actor, f"unverified:{actor.removeprefix('cli:')}", False
 
 
 async def _worker(once: bool) -> None:
@@ -215,16 +237,19 @@ async def _changes(args: argparse.Namespace, out: TextIO) -> None:
             "approvals": [
                 {"gate": a.gate.value, "decision": a.decision.value,
                  "sha256": a.artifact_sha256,
-                 "actor": a.actor, "actor_verified": a.actor_verified, "reason": a.reason}
+                 "actor": a.actor, "actor_verified": a.actor_verified,
+                 "caller_identity": a.caller_identity, "reason": a.reason}
                 for a in approvals
             ],
         }  # fmt: skip
         out.write(json.dumps(data, indent=2) + "\n")
         return
     decision = ApprovalDecision.APPROVED if args.command == "approve" else ApprovalDecision.REJECTED
+    actor, caller_identity, verified = _approver(stores.settings, stores.aws.sts)
     approval, attempt = await service.decide(
-        args.attempt, ApprovalGate(args.gate), args.sha256, decision, _actor(),
+        args.attempt, ApprovalGate(args.gate), args.sha256, decision, actor,
         reason=getattr(args, "reason", None),
+        caller_identity=caller_identity, actor_verified=verified,
     )  # fmt: skip
     # the workflow re-reads and re-checks the approval itself; this only wakes it
     await stores.job_queue().enqueue(

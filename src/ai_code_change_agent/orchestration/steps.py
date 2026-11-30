@@ -336,6 +336,8 @@ class StepDependencies:
     max_changed_file_bytes: int = 1024 * 1024
     dependencies: DependencyPreparer | None = None
     approval_mode: str = "manual"  # composition passes WORKFLOW_APPROVAL_MODE (default automatic)
+    # Staging/production with delivery on: FINAL ignores policy:automatic. Plan gate unchanged.
+    manual_final_approval: bool = False
     max_dependency_packages: int = 60
     dependency_index_url: str = "https://pypi.org/simple"  # the only index a manifest may name
     multirepo: Any = None  # Coordinator: child context and parent-level Jira reporting
@@ -656,14 +658,30 @@ class CodeChangeSteps:
         a = await self._attempt(attempt_id)
         if a.status is S.REJECTED:
             return GateState.REJECTED
-        if a.valid_approval(ApprovalGate(gate), await self._d.changes.approvals(attempt_id)):
+        approval = a.valid_approval(ApprovalGate(gate), await self._d.changes.approvals(attempt_id))
+        if approval is not None and not self._automatic_final_blocked(gate, approval.actor):
             return GateState.APPROVED
         if a.status in TERMINAL:
             return GateState.REJECTED
         waiting = S.AWAITING_PLAN_APPROVAL if gate == "PLAN" else S.AWAITING_FINAL_APPROVAL
-        if self._d.approval_mode == "automatic" and a.status is waiting:
+        if (
+            self._d.approval_mode == "automatic"
+            and a.status is waiting
+            and not (gate == "FINAL" and self._d.manual_final_approval)
+        ):
             return await self._decide_automatically(a, ApprovalGate(gate))
         return GateState.PENDING
+
+    def _automatic_final_blocked(self, gate: str, actor: str) -> bool:
+        """A policy:automatic FINAL decision does not open a pull request when delivery
+        outside development/test requires a person."""
+        return gate == "FINAL" and self._d.manual_final_approval and actor == AUTOMATIC_ACTOR
+
+    async def _final_publish_blocked(self, a: CodeChangeAttempt) -> bool:
+        if not self._d.manual_final_approval:
+            return False
+        approval = a.valid_approval(ApprovalGate.FINAL, await self._d.changes.approvals(a.id))
+        return approval is None or approval.actor == AUTOMATIC_ACTOR
 
     async def _decide_automatically(self, a: CodeChangeAttempt, gate: ApprovalGate) -> GateState:
         """Deterministic policy instead of a person: the decision is recorded exactly like an
@@ -962,9 +980,13 @@ class CodeChangeSteps:
         if a.status is S.AWAITING_FINAL_APPROVAL:
             if not (self._d.delivery_enabled and self._d.pr_create_enabled):
                 return StepResult("DELIVERY_DISABLED")  # stays approved and waiting
+            if await self._final_publish_blocked(a):
+                return StepResult(a.status.value)  # no GitHub write until a person approves
             a = await self._d.changes.transition(attempt_id, S.DELIVERING)  # re-checks approval
         if a.status is not S.DELIVERING:
             return StepResult(a.status.value)
+        if await self._final_publish_blocked(a):
+            return await self._fail(attempt_id, "manual_final_approval_required")
         try:
             return await self._publish(a)
         except DeliveryOutcomeUnknownError:

@@ -24,6 +24,7 @@ from ai_code_change_agent.composition import (
     build_registry_service,
     build_repository_resolver,
     build_usage_store,
+    note_manual_final_approval,
     registry_uow_factory,
     require_tables,
     worker_app,
@@ -247,3 +248,45 @@ def test_composition_main_and_cli_have_no_sql_left() -> None:
         text = (ROOT / "src" / "ai_code_change_agent" / path).read_text()
         for word in ("sqlalchemy", "DATABASE_URL", "database_url", "create_engine"):
             assert word not in text, (path, word)
+
+
+def test_startup_warns_when_automatic_mode_cannot_approve_final(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("ACCA_AWS_ENDPOINT_URL", raising=False)
+    events: list[str] = []
+
+    class Log:
+        def warning(self, event: str, **_kw: object) -> None:
+            events.append(event)
+
+    monkeypatch.setattr(composition, "_log", Log())
+    forced = Settings(
+        _env_file=None,
+        app_env="production",
+        llm_provider="bedrock",
+        jira_webhook_secret="x",
+        jira_project_keys="SHOP",
+        workflow_approval_mode="automatic",
+        code_change_delivery_enabled=True,
+        github_pr_create_enabled=True,
+        github_app_id=1,
+        github_app_installation_id=2,
+        github_app_private_key_path="/opt/github-app.pem",
+    )
+    note_manual_final_approval(forced)
+    assert events == ["manual_final_approval_required"]
+    events.clear()
+    local = Settings(
+        _env_file=None,
+        app_env="test",
+        ACCA_AWS_ENDPOINT_URL="http://127.0.0.1:4566",
+        workflow_approval_mode="automatic",
+        code_change_delivery_enabled=True,
+        github_pr_create_enabled=True,
+        github_app_id=1,
+        github_app_installation_id=2,
+        github_app_private_key_path="/opt/github-app.pem",
+    )
+    note_manual_final_approval(local)
+    assert events == []
