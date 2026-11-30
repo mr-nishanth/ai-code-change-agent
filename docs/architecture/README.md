@@ -1,6 +1,6 @@
 # Architecture documentation
 
-Current-state architecture of the AI Code Change Agent, last verified against commit `1a6e4a9` (main). The code is the source of truth; these documents describe only what is implemented on `main`. Statements the repository cannot prove are marked **UNVERIFIED**; items not implemented are listed as deferred.
+Current-state architecture of the AI Code Change Agent, last re-checked against commit `cf07578`. The code is the source of truth. Statements the repository cannot prove are marked **UNVERIFIED**; items not implemented are listed as deferred.
 
 | Document | Audience | Covers |
 |---|---|---|
@@ -39,4 +39,4 @@ Do **not** use the skill's `share.py` or any public gallery: these are internal 
 
 ## Last verified
 
-Commit `1a6e4a9`. When the code changes, re-check the cited `path:line` references in LLD.md and update this line.
+Commit `cf07578`. When the code changes, re-check the cited symbols in LLD.md and update this line. The end-to-end workflow HTML lede matches the FINAL override. Its PNG was not re-rendered in this change; follow HLD section 6.1 if the image caption disagrees.

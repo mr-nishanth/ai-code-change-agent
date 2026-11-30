@@ -8,7 +8,7 @@ Rules for any coding agent working in this repository. Product: **AI Code Change
   - **planning:** read-only sandbox, structured plan;
   - **implementation:** writable sandbox.
 
-  Two gates bind to exact hashes (plan, then manifest). By default (`WORKFLOW_APPROVAL_MODE=automatic`) deterministic policy decides them (actor `policy:automatic`); `manual` restores operator approval. Changing an artifact invalidates its approval. See docs/AUTOMATED-PIPELINE.md.
+  Two gates bind to exact hashes (plan, then manifest). By default (`WORKFLOW_APPROVAL_MODE=automatic`) deterministic policy decides them (actor `policy:automatic`); `manual` restores operator approval. Changing an artifact invalidates its approval. When `APP_ENV` is `staging` or `production` and both `CODE_CHANGE_DELIVERY_ENABLED` and `GITHUB_PR_CREATE_ENABLED` are true, the FINAL gate stays manual: `policy:automatic` cannot publish. The PLAN gate, and development and test, are unchanged. See docs/AUTOMATED-PIPELINE.md and docs/SECURITY.md.
 - The validation engine decides PR eligibility. The agent's report is never authoritative.
 - Multi-repository Stories: a deterministic coordinator (`application/multirepo`) runs one isolated child attempt per repository of the same workflow; no extra agents (ADR-013).
 - Cost guards are mandatory for every model: model-call cap, phase USD budget, bounded structured-output retries. Do not remove them.

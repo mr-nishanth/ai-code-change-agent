@@ -27,7 +27,7 @@ deep-agent-ui (Vite + React, @langchain/react useStream)  ──SSE──▶  la
   - The workspace is found again after a server restart, because `langgraph dev` keeps threads on disk.
 - **No subagents:** the subagent panel stays empty, because this project has one Deep Agent and the `task` tool is disabled. The card UI (`useMessages` / `useToolCalls` scoped to a subagent) renders any graph that does delegate.
 - **Todos:** these come from `TodoListMiddleware`, which only the implementation phase has.
-- **Cost:** computed from provider-reported `usage_metadata` and priced by the project's single price table through `POST /studio/cost`. This is LLM API cost only. Studio runs are **not** written to the worker's `llm_usage_records` ledger.
+- **Cost:** computed from provider-reported `usage_metadata` and priced by the project's single price table through `POST /studio/cost`. This is LLM API cost only. Studio runs are **not** written to the worker's DynamoDB usage ledger.
 - **Scope:** the studio is not part of the Jira → draft-PR pipeline. It has no Jira or GitHub access. It reads (never writes) the pipeline's DynamoDB tables and S3 bucket through the application's ports (`studio/stores.py`); it runs no SQL.
 
 ## History

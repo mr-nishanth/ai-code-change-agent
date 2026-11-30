@@ -39,9 +39,9 @@ Configure one Jira webhook that sends Story creation events to the API.
 1. `docker compose up -d --wait api`.
 2. Expose `127.0.0.1:8000` with a tunnel and set the Jira webhook URL to `https://<tunnel>/webhooks/jira`.
 3. Create a Story in `KAN`.
-4. Expect one row in `jira_deliveries` and `code_change_requests`, and a `code_change.intake` job in `jobs`.
+4. Expect, in the DynamoDB application table, one delivery record, one request item, and a `code_change.intake` job. There are no SQL tables named `jira_deliveries`, `code_change_requests` or `jobs`.
 
-**Not yet verified with real Jira:** no real Jira delivery has reached either project. Webhook intake has been verified with unit tests, DynamoDB integration tests on Floci and a local HTTP check (an unsigned request is rejected with 401).
+**Webhook delivery from real Jira** has not been recorded by this procedure. Webhook intake has been verified with unit tests, DynamoDB integration tests on Floci and a local HTTP check (an unsigned request is rejected with 401). Outcome comments, which use the REST token and not the webhook, are a separate check in the next section.
 
 ## Reporting (optional)
 

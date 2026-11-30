@@ -67,7 +67,7 @@ a sandbox whose attempt is still running.
 
 **Orphan dependency containers.** Resolver, installer and egress-proxy containers of a dead worker are removed automatically: at worker startup and before each dependency build, a worker removes those on its own host whose `aica.owner.pid` no longer exists. Containers of live workers and of other hosts are never touched.
 
-A DEAD job no longer leaves its attempt running in the database: its on_dead hook marks the attempt
+A DEAD job no longer leaves its attempt running in DynamoDB: its on_dead hook marks the attempt
 FAILED (`job_attempts_exhausted`), so such a sandbox belongs to a FAILED attempt.
 
 Heavy Docker or Floci tests run only when `docker ps --filter label=aica.role=agent-sandbox` is empty.

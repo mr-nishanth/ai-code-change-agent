@@ -1,6 +1,6 @@
 # ADR-012: LLM usage and cost ledger
 
-Status: accepted (2026-11-25)
+Status: accepted (2026-11-25). Storage amended by [ADR-015](ADR-015-dynamodb-sqs-s3-persistence.md): each call is a DynamoDB item in the application table (`persistence/dynamodb/usage_store.py`), not a relational row. The name `llm_usage_records` below is the original decision and is not a current table.
 
 ## Context
 
@@ -10,10 +10,10 @@ The owner needs the actual Anthropic API cost of each Jira task, of each attempt
 
 - **Capture:** a LangChain callback handler is attached to every coding-agent phase run, through a factory injected into `CodingAgent`. It reads the provider-reported usage of every chat-model call.
 - **Pricing:** one versioned price table (`application/costs/pricing.py`, overridable with `LLM_PRICING_FILE`).
-- **Storage:** each call becomes one append-only row in `llm_usage_records`.
+- **Storage (original wording, superseded by ADR-015):** each call becomes one append-only record. The original name was `llm_usage_records`. Current storage is DynamoDB usage items. There is no SQL table.
   - The call id and the provider message id are unique, so a replay is not counted twice.
-  - Missing usage is stored as NULL and reported as unknown, never as zero.
-- **Reports:** the worker prints task reports and a session summary, computed from the database.
+  - Missing usage is stored without a token count and reported as unknown, never as zero.
+- **Reports:** the worker prints task reports and a session summary, recomputed from those DynamoDB items. The CLI worker prints the session summary before it shuts down its executor (`cli/operations.py`).
 - **Scope:**
   - No new agent, service, queue or model router.
   - The agent package stays free of persistence imports: it only receives callbacks.
