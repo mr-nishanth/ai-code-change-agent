@@ -31,7 +31,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from botocore.config import Config  # type: ignore[import-untyped]
-from botocore.exceptions import ClientError  # type: ignore[import-untyped]
+from botocore.exceptions import BotoCoreError, ClientError  # type: ignore[import-untyped]
 from pydantic import ValidationError
 
 from ai_code_change_agent.core.config import Settings
@@ -153,6 +153,9 @@ def lambda_environment(settings: Settings) -> dict[str, str]:
         raise DeployError(msg)
     return {
         "APP_ENV": "development",
+        # Mirrors the Terraform root. The handler never calls a model; development accepts
+        # bedrock without BEDROCK_REGION or a model id.
+        "LLM_PROVIDER": "bedrock",
         "LOG_LEVEL": settings.log_level,
         "LOG_JSON": "true" if settings.log_json else "false",
         "ACCA_AWS_ENDPOINT_URL": LAMBDA_AWS_ENDPOINT,
@@ -169,8 +172,9 @@ def lambda_environment(settings: Settings) -> dict[str, str]:
 def role_policy(settings: Settings, function_name: str) -> str:
     """The Terraform policy document, rendered for the Floci table and the function's log group."""
     table = settings.dynamodb_table_name
-    table_arn = f"arn:aws:dynamodb:{settings.aws_region}:{ACCOUNT_ID}:table/{table}"
-    log_group_arn = f"arn:aws:logs:{REGION}:{ACCOUNT_ID}:log-group:/aws/lambda/{function_name}"
+    region = settings.aws_region
+    table_arn = f"arn:aws:dynamodb:{region}:{ACCOUNT_ID}:table/{table}"
+    log_group_arn = f"arn:aws:logs:{region}:{ACCOUNT_ID}:log-group:/aws/lambda/{function_name}"
     return Template(POLICY_TEMPLATE.read_text()).substitute(
         table_arn=table_arn, log_group_arn=log_group_arn
     )
@@ -245,6 +249,16 @@ def _ensure_function(
     return str(lam.get_function_configuration(FunctionName=name)["FunctionArn"])
 
 
+def _remove_stale_integrations(v2: Any, api_id: str, keep: str) -> None:
+    """Delete this API's integrations other than keep that no route targets any more (left by a
+    function that was recreated under a new ARN)."""
+    targeted = {str(r.get("Target", "")) for r in v2.get_routes(ApiId=api_id).get("Items", [])}
+    for item in v2.get_integrations(ApiId=api_id).get("Items", []):
+        integration_id = str(item["IntegrationId"])
+        if integration_id != keep and f"integrations/{integration_id}" not in targeted:
+            v2.delete_integration(ApiId=api_id, IntegrationId=integration_id)
+
+
 def find_api_ids(clients: FlociClients, name: str) -> list[str]:
     """Ids of the HTTP APIs called name."""
     ids: list[str] = []
@@ -291,6 +305,7 @@ def _ensure_api(clients: FlociClients, name: str, function_arn: str, function: s
         v2.update_route(ApiId=api_id, RouteId=routes[0]["RouteId"], Target=target)
     else:
         v2.create_route(ApiId=api_id, RouteKey=ROUTE_KEY, Target=target)
+    _remove_stale_integrations(v2, api_id, keep=integration_id)
 
     stages = [s for s in v2.get_stages(ApiId=api_id).get("Items", []) if s["StageName"] == STAGE]
     if stages:
@@ -396,6 +411,9 @@ def main(argv: list[str] | None = None) -> int:
         deployment = deploy(settings, package.path.read_bytes(), architecture, Names(), endpoint)
     except (DeployError, PackageError, ClientError) as exc:
         print(f"deploy failed: {exc}", file=sys.stderr)
+        return 1
+    except BotoCoreError as exc:  # Floci unreachable, timeouts: no traceback
+        print(f"deploy failed: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1
     print(f"function ARN: {deployment.function_arn} ({architecture})")
     print(f"HTTP API id: {deployment.api_id}")

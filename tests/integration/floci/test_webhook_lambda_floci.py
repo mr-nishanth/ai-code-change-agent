@@ -25,6 +25,7 @@ from scripts.deploy_webhook_lambda_floci import (
 )
 
 from ai_code_change_agent.core.config import Settings
+from ai_code_change_agent.integrations.aws import AwsClients
 from ai_code_change_agent.persistence.dynamodb import Table
 from ai_code_change_agent.persistence.dynamodb.table import deserialize_item
 from tests.support import jira
@@ -49,10 +50,12 @@ def runtime_image(docker_ready: None) -> None:
         pytest.skip(f"{LAMBDA_PYTHON_IMAGE} is not cached locally; Floci would have to pull it")
 
 
-def _items(table: Table) -> list[dict[str, Any]]:
+def _items(settings: Settings) -> list[dict[str, Any]]:
+    """Every item of the test table, through a client built from the deploy settings."""
+    dynamodb = AwsClients(settings).dynamodb
     found: list[dict[str, Any]] = []
-    for page in table._client.get_paginator("scan").paginate(
-        TableName=table.name, ConsistentRead=True
+    for page in dynamodb.get_paginator("scan").paginate(
+        TableName=settings.dynamodb_table_name, ConsistentRead=True
     ):
         found.extend(deserialize_item(raw) or {} for raw in page["Items"])
     return found
@@ -95,7 +98,7 @@ def test_signed_delivery_through_the_floci_http_api(
         assert accepted.status_code == 200, accepted.text
         assert accepted.json() == {"status": "accepted", "deliveryId": delivery_id}
 
-        items = _items(app_table)
+        items = _items(settings)
         assert {str(i["PK"]).split("#")[0] for i in items} == INTAKE_PARTITIONS
         by_pk = {str(i["PK"]).split("#")[0]: i for i in items}
         assert by_pk["DELIVERY"]["processing_result"] == "ACCEPTED"
@@ -113,12 +116,12 @@ def test_signed_delivery_through_the_floci_http_api(
         )
         assert duplicate.status_code == 200, duplicate.text
         assert duplicate.json() == {"status": "duplicate", "deliveryId": delivery_id}
-        assert len(_items(app_table)) == len(items)
+        assert len(_items(settings)) == len(items)
 
         forged = _post(deployment.path_url, body, f"delivery-{uuid.uuid4()}", signature="sha256=00")
         assert forged.status_code == 401, forged.text
         assert forged.json()["error"]["code"] == "unauthorized"
-        assert len(_items(app_table)) == len(items)
+        assert len(_items(settings)) == len(items)
     finally:
         delete(names, FLOCI_ENDPOINT)
 

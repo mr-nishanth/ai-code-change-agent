@@ -23,6 +23,7 @@ import uuid
 from pathlib import Path
 
 import httpx
+from botocore.exceptions import BotoCoreError, ClientError  # type: ignore[import-untyped]
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:  # run as a file: make the scripts package importable
@@ -74,7 +75,9 @@ def signature(body: bytes, secret: str) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="POST one signed synthetic Jira delivery.")
     parser.add_argument("--url", help="webhook URL (default: the local Floci invoke URL)")
-    parser.add_argument("--project", help="Jira project key (default: first JIRA_PROJECT_KEYS)")
+    parser.add_argument(
+        "--project", help="Jira project key (default: alphabetically first of JIRA_PROJECT_KEYS)"
+    )
     parser.add_argument("--issue-key", help="issue key (default: <project>-<random number>)")
     parser.add_argument("--issue-id", help="numeric issue id (default: random)")
     parser.add_argument("--issue-type", default="Story")
@@ -89,8 +92,11 @@ def main(argv: list[str] | None = None) -> int:
         if not project:
             raise DeployError("pass --project or set JIRA_PROJECT_KEYS")
         url = args.url or local_url()
-    except DeployError as exc:
+    except (DeployError, ClientError) as exc:
         print(f"send failed: {exc}", file=sys.stderr)
+        return 1
+    except BotoCoreError as exc:  # Floci unreachable, timeouts: no traceback
+        print(f"send failed: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1
     number = 900_000 + secrets.randbelow(100_000)
     issue_key = args.issue_key or f"{project}-{number}"
