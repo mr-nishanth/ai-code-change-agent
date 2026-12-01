@@ -87,6 +87,11 @@ class FakeGitHub:
         self.archive_mutator: Callable[[bytes], bytes] | None = None  # tamper with the tar
         self.downloads: list[httpx.Request] = []
         self.foreign_requests: list[httpx.Request] = []
+        # `github verify`: the token owner, its expiry header and extra listed repositories
+        self.login = "acme-bot"
+        self.token_expiry: str | None = None
+        self.other_repositories: list[dict[str, Any]] = []
+        self.page_size: int | None = None  # force pagination of GET /user/repos
 
     # ----- transport ---------------------------------------------------------------------
     def transport(self) -> httpx.MockTransport:
@@ -146,6 +151,15 @@ class FakeGitHub:
         forbidden = httpx.Response(
             403, json={"message": "Resource not accessible by personal access token"}
         )
+        if path == "/user" and m == "GET":
+            headers = {"github-authentication-token-expiration": self.token_expiry}
+            return httpx.Response(
+                200,
+                json={"login": self.login, "type": "User"},
+                headers={k: v for k, v in headers.items() if v},
+            )
+        if path == "/user/repos" and m == "GET":
+            return self._user_repos(request)
         by_id = re.fullmatch(r"/repositories/(\d+)", path)
         if by_id and m == "GET":
             if int(by_id.group(1)) != self.repo_id or self.repo_id not in self.accessible:
@@ -190,6 +204,20 @@ class FakeGitHub:
             if hit and method == m:
                 return fn(request, data, *hit.groups())
         return httpx.Response(405, json={"message": "not supported by the fake"})
+
+    def _user_repos(self, request: httpx.Request) -> httpx.Response:
+        own = {"full_name": f"{self.owner}/{self.name}", "private": True,
+               "default_branch": self.default_branch,
+               "permissions": {"admin": True, "push": True, "pull": True}}  # fmt: skip
+        listed = ([own] if self.repo_id in self.accessible else []) + self.other_repositories
+        size = self.page_size or int(request.url.params.get("per_page", "30"))
+        page = int(request.url.params.get("page", "1"))
+        chunk = listed[(page - 1) * size : page * size]
+        headers = {}
+        if page * size < len(listed):
+            nxt = request.url.copy_merge_params({"page": str(page + 1)})
+            headers["link"] = f'<{nxt}>; rel="next"'
+        return httpx.Response(200, json=chunk, headers=headers)
 
     # ----- repository and git database ---------------------------------------------------
     def _repo(self, *_: Any) -> httpx.Response:

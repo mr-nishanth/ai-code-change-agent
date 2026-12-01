@@ -50,7 +50,8 @@ Least privilege compared with the App: a PAT cannot be down-scoped per call, so 
 
 ```bash
 uv run python -c "from ai_code_change_agent.core.config import Settings; print(Settings().github_configured)"
+uv run ai-code-change github verify            # read-only: owner, expiry, accessible repositories, registry access
 uv run ai-code-change repositories register --from-provider <owner>/<repo>
 ```
 
-The second command is a read-only identity lookup plus a local DISABLED registry row with the standard profile and the access reference `secret:github-pat` (a name, never the token); add `--project <KEY> --enable` to make it usable. Repositories registered under the App keep their old `app-installation:<id>` access reference: it is an opaque label that the baseline reader and the publisher do not use, so they keep working.
+`github verify` issues GET requests only and never prints the token. It exits 0 when the token is valid and 1 with a fixed code (`github_token_invalid`, `github_access_forbidden`, `provider_*`) otherwise; the registry section is skipped with a message when DynamoDB is not reachable. GitHub lists every public repository a fine-grained token can read, and its `permissions` object is the user's role, so neither proves the token's repository selection or write grants. The `register` command is a read-only identity lookup plus a local DISABLED registry row with the standard profile and the access reference `secret:github-pat` (a name, never the token); add `--project <KEY> --enable` to make it usable. Repositories registered under the App keep their old `app-installation:<id>` access reference: it is an opaque label that the baseline reader and the publisher do not use, so they keep working.

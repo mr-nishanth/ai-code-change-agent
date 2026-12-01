@@ -1,5 +1,5 @@
 """Operator CLI: `ai-code-change repositories ...`, `ai-code-change changes ...`,
-`ai-code-change worker`, `ai-code-change acceptance local`.
+`ai-code-change worker`, `ai-code-change acceptance local`, `ai-code-change github verify`.
 
 Administration is CLI-only until operator SSO exists (ADR-P22). The actor is the OS user.
 When STS GetCallerIdentity succeeds, that Arn is stored and `actor_verified` is true. That is
@@ -31,6 +31,7 @@ from ai_code_change_agent.application.repositories.validation import (
 )
 from ai_code_change_agent.cli import operations
 from ai_code_change_agent.cli.acceptance import add_acceptance_parser, run_acceptance
+from ai_code_change_agent.cli.github import add_github_parser, run_github
 from ai_code_change_agent.core.errors import ConfigurationError
 from ai_code_change_agent.domain.changes.errors import ChangeError
 from ai_code_change_agent.domain.repositories.catalog import CAPABILITIES, VALIDATION_POLICIES
@@ -75,6 +76,7 @@ def build_parser() -> argparse.ArgumentParser:
     top = parser.add_subparsers(dest="area", required=True)
     operations.add_parsers(top)
     add_acceptance_parser(top)
+    add_github_parser(top)
     repo = top.add_parser(
         "repositories",
         help="manage the repository registry",
@@ -428,6 +430,8 @@ def main(
         return int(exc.code) if isinstance(exc.code, int) else 2
     if args.area == "acceptance":
         return run_acceptance(args, out, err_out)
+    if args.area == "github":
+        return run_github(args, out, err_out)
     if args.area in ("worker", "changes", "costs", "reports", "jobs"):
         try:
             return operations.run(args, out)
