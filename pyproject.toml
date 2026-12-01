@@ -57,7 +57,14 @@ select = ["E", "F", "I", "N", "W", "UP", "B", "S", "ASYNC", "C4", "SIM", "RUF"]
 python_version = "3.12"
 strict = true
 plugins = ["pydantic.mypy"]
-files = ["src", "tests"]
+# scripts/verify_research_agent.py is a live check outside the gate; the env scripts are checked
+files = [
+    "src",
+    "tests",
+    "scripts/env_contract.py",
+    "scripts/check_env_keys.py",
+    "scripts/sync_env_comments.py",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -7,31 +7,66 @@ Without --apply it is a dry run: it prints only key names and what would happen 
 With --apply it first copies the file to <file>.bak (refused when that exists, unless
 --overwrite-backup), then rewrites the file in .env.example order, by section: every key Settings
 reads gets its comment block from .env.example above its original line(s), copied byte for byte
-(values are never parsed or re-quoted). Keys Settings does not read are dropped and listed by
-name; the file's own comment lines are not carried over (the backup keeps them). Missing
-required keys are listed by name. Lines that are not KEY=value stop --apply (exit status 2).
+(values are never parsed or re-quoted; line endings are kept as written). Keys Settings does not
+read are dropped and listed by name; the file's own comment lines are not carried over (the
+backup keeps them). Missing required keys are listed by name. Lines that are not KEY=value
+(including those after a quoted value that is never closed) stop --apply (exit status 2).
 """
 
 import argparse
 import shutil
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from env_contract import (
-    DEFAULT_EXAMPLE,
-    DotenvFile,
-    Entry,
-    Section,
-    read_dotenv,
-    read_example,
-    required_keys,
-    settings_keys,
+if TYPE_CHECKING:  # mypy checks scripts/ as top-level modules
+    from env_contract import (
+        DEFAULT_EXAMPLE,
+        DotenvFile,
+        Entry,
+        Section,
+        read_dotenv,
+        read_example,
+        required_keys,
+        settings_keys,
+        write_text,
+    )
+else:  # python -m scripts.<name> (package) or python scripts/<name>.py (sibling module)
+    try:
+        from .env_contract import (
+            DEFAULT_EXAMPLE,
+            DotenvFile,
+            Entry,
+            Section,
+            read_dotenv,
+            read_example,
+            required_keys,
+            settings_keys,
+            write_text,
+        )
+    except ImportError:
+        from env_contract import (
+            DEFAULT_EXAMPLE,
+            DotenvFile,
+            Entry,
+            Section,
+            read_dotenv,
+            read_example,
+            required_keys,
+            settings_keys,
+            write_text,
+        )
+
+DESCRIPTION = (
+    "Put the .env.example comment block above every key of a dotenv file; never prints a value."
 )
 
 
 def render(target: DotenvFile, sections: list[Section], contract: frozenset[str]) -> str:
     """The rewritten file: known keys in example order under their comment blocks; a known key
-    that .env.example does not document goes last, as it is."""
+    that .env.example does not document goes last, as it is. Inserted lines use the file's line
+    ending (CRLF when its first entry ends with CRLF)."""
+    nl = "\r\n" if target.entries and target.entries[0].text.endswith("\r\n") else "\n"
     by_key: dict[str, list[Entry]] = {}
     for entry in target.entries:
         if entry.key.upper() in contract:
@@ -41,34 +76,37 @@ def render(target: DotenvFile, sections: list[Section], contract: frozenset[str]
         keys = [key for key in section.blocks if key in by_key]
         if not keys:
             continue
-        chunk = [section.header + "\n"] if section.header else []
+        chunk = [section.header + nl] if section.header else []
         for key in keys:
             block = section.blocks[key]
-            chunk.append("".join(line + "\n" for line in block))
-            chunk.extend(_line(entry.text) for entry in by_key.pop(key))
-            chunk.append("\n")
+            chunk.append("".join(line + nl for line in block))
+            chunk.extend(_line(entry.text, nl) for entry in by_key.pop(key))
+            chunk.append(nl)
         parts.append("".join(chunk))
-    rest = [_line(entry.text) for entries in by_key.values() for entry in entries]
+    rest = [_line(entry.text, nl) for entries in by_key.values() for entry in entries]
     if rest:
         parts.append("".join(rest))
-    return "\n".join(parts).rstrip("\n") + "\n"
+    text = nl.join(parts)
+    while text.endswith(nl + nl):
+        text = text[: -len(nl)]
+    return text
 
 
-def _line(text: str) -> str:
-    return text if text.endswith("\n") else text + "\n"
+def _line(text: str, nl: str) -> str:
+    return text if text.endswith("\n") else text + nl
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=DESCRIPTION)
     parser.add_argument("dotenv", type=Path, help="the dotenv file to rewrite")
     parser.add_argument("--example", type=Path, default=DEFAULT_EXAMPLE)
     parser.add_argument("--apply", action="store_true", help="rewrite the file (default: dry run)")
     parser.add_argument("--overwrite-backup", action="store_true")
     args = parser.parse_args(argv)
 
-    target = read_dotenv(args.dotenv)
-    sections = read_example(args.example)
     contract = settings_keys()
+    target = read_dotenv(args.dotenv, contract)
+    sections = read_example(args.example)
     documented = {key for section in sections for key in section.blocks}
     seen: set[str] = set()
     for entry in target.entries:
@@ -101,7 +139,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"refused: {backup} exists (use --overwrite-backup)", file=sys.stderr)
         return 1
     shutil.copy2(args.dotenv, backup)
-    args.dotenv.write_text(render(target, sections, contract), encoding="utf-8")
+    write_text(args.dotenv, render(target, sections, contract))
     print(f"written; the previous file is {backup}")
     return 0
 

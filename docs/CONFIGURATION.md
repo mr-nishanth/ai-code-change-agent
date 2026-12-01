@@ -5,7 +5,7 @@ Settings are defined in `src/ai_code_change_agent/core/config.py` (Pydantic Sett
 [`.env.example`](../.env.example) and this page list exactly the same variables, grouped the same way. In `.env.example` every key has a comment saying what it does and one metadata line: who reads it, its default, whether it is a secret, and whether it is required. `tests/unit/test_settings_docs.py` fails when Settings, `.env.example` and the tables below disagree on the set of variables, on which are secrets, or on which are required.
 
 - **Read by:** `worker` (`uv run ai-code-change worker`), `Lambda` (the Jira webhook intake handler, `ingress/lambda_handler.py`), `CLI` (the other `ai-code-change` commands), `all` (all three). Every process builds the whole `Settings` at start-up, so every process validates every variable (including the staging and production rules below), even one it never uses.
-- **Required:** a bold **Required** in the Purpose column means the local worker refuses to start without it; other conditions are spelled out as `Required: <condition>`.
+- **Required:** a bold **Required** in the Purpose column means the local worker refuses to start without it; other conditions are spelled out as `Required: <condition>`. `check_env_keys.py --deployed` skips the keys whose marker is conditional (`Required: yes (development/test ...)`, that is `ACCA_AWS_ENDPOINT_URL`).
 - **Secrets** are `SecretStr` and never logged. The GitHub App private key is referenced by absolute path only.
 - **Empty is unset** for optional strings and secrets.
 - **Fail-fast rules:**
@@ -20,11 +20,12 @@ Two scripts check a local dotenv file against this contract. Both read **key nam
 
 ```bash
 uv run python scripts/check_env_keys.py .env              # unknown/obsolete keys, missing required keys
+uv run python scripts/check_env_keys.py staging.env --deployed  # skips keys required only in development/test
 uv run python scripts/sync_env_comments.py .env           # dry run: key names and what would happen
 uv run python scripts/sync_env_comments.py .env --apply   # writes .env.bak first, then rewrites .env
 ```
 
-`sync_env_comments.py --apply` refuses to run when `.env.bak` exists (add `--overwrite-backup`). It rewrites the file in `.env.example` order with each key's comment block above it, copies every value byte for byte, drops keys Settings does not read (listing their names) and does not carry over the file's own comments (the backup keeps them).
+`sync_env_comments.py --apply` refuses to run when `.env.bak` exists (add `--overwrite-backup`). It rewrites the file in `.env.example` order with each key's comment block above it, copies every value and line ending byte for byte (lines are split on `\n` only, as python-dotenv does), drops keys Settings does not read (listing their names) and does not carry over the file's own comments (the backup keeps them). A quoted value that is never closed makes the following lines unreadable (reported by line number only) up to the next line that assigns a Settings key; both scripts then exit with status 2 and `--apply` writes nothing.
 
 
 ## Common (all processes)

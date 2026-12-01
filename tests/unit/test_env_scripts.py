@@ -31,6 +31,11 @@ JIRA_API_TOKEN=
 # Jira site.
 # Read by: worker | Default: (none) | Secret: no | Required: yes
 JIRA_BASE_URL=https://your-site.atlassian.net
+
+# ---- AWS ----
+# The local Floci endpoint.
+# Read by: all | Default: (none) | Secret: no | Required: yes (development/test only)
+ACCA_AWS_ENDPOINT_URL=http://127.0.0.1:4566
 """
 
 # Values a careless implementation would print or mangle: quotes, spaces, '#' and '=' inside.
@@ -44,9 +49,13 @@ TARGET = (
 )
 
 
-def run(script: Path, *args: str) -> subprocess.CompletedProcess[str]:
+ENDPOINT_LINE = "ACCA_AWS_ENDPOINT_URL=http://127.0.0.1:4566\n"
+
+
+def run(script: Path | str, *args: str) -> subprocess.CompletedProcess[str]:
+    command = ["-m", script] if isinstance(script, str) else [str(script)]
     return subprocess.run(  # noqa: S603 - fixed interpreter and script paths
-        [sys.executable, str(script), *args],
+        [sys.executable, *command, *args],
         capture_output=True,
         text=True,
         check=False,
@@ -54,11 +63,11 @@ def run(script: Path, *args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def files(tmp_path: Path, target: str = TARGET) -> tuple[Path, Path]:
+def files(tmp_path: Path, target: str | bytes = TARGET) -> tuple[Path, Path]:
     example = tmp_path / "example.env"
     example.write_text(EXAMPLE)
     env = tmp_path / "local.env"
-    env.write_bytes(target.encode())
+    env.write_bytes(target if isinstance(target, bytes) else target.encode())
     return example, env
 
 
@@ -78,10 +87,66 @@ def test_check_reports_unknown_and_missing_required_keys_by_name(tmp_path: Path)
 
 
 def test_check_passes_a_complete_file(tmp_path: Path) -> None:
-    example, env = files(tmp_path, TOKEN_LINE + MULTILINE)
+    example, env = files(tmp_path, TOKEN_LINE + MULTILINE + ENDPOINT_LINE)
     result = run(CHECK, str(env), "--example", str(example))
     assert result.returncode == 0, result.stdout
     assert_no_values(result)
+
+
+def test_check_labels_the_local_worker_requirements(tmp_path: Path) -> None:
+    example, env = files(tmp_path, TOKEN_LINE + MULTILINE)
+    result = run(CHECK, str(env), "--example", str(example))
+    assert result.returncode == 1
+    assert "missing keys the local development worker requires:" in result.stdout
+    assert "ACCA_AWS_ENDPOINT_URL" in result.stdout
+    assert_no_values(result)
+
+
+def test_check_deployed_skips_conditionally_required_keys(tmp_path: Path) -> None:
+    example, env = files(tmp_path, TOKEN_LINE + MULTILINE)
+    result = run(CHECK, str(env), "--example", str(example), "--deployed")
+    assert result.returncode == 0, result.stdout
+    assert "ACCA_AWS_ENDPOINT_URL" not in result.stdout
+    example, env = files(tmp_path, TOKEN_LINE)
+    missing = run(CHECK, str(env), "--example", str(example), "--deployed")
+    assert missing.returncode == 1
+    assert "JIRA_BASE_URL" in missing.stdout  # unconditionally required, still reported
+    assert "ACCA_AWS_ENDPOINT_URL" not in missing.stdout
+    assert_no_values(missing)
+
+
+def test_an_unclosed_quote_never_turns_value_lines_into_key_names(tmp_path: Path) -> None:
+    broken = 'JIRA_API_TOKEN="SENTINEL-open\nabcDEF0123=\nSENTINEL-more\nLOG_LEVEL=INFO\n'
+    example, env = files(tmp_path, broken)
+    checked = run(CHECK, str(env), "--example", str(example))
+    assert checked.returncode == 2
+    assert "abcDEF0123" not in checked.stdout + checked.stderr
+    assert "line 2" in checked.stdout and "line 3" in checked.stdout
+    assert "line 4" not in checked.stdout  # LOG_LEVEL is a contract key: reading resumes
+    assert_no_values(checked)
+    synced = run(SYNC, str(env), "--example", str(example), "--apply")
+    assert synced.returncode == 2
+    assert "abcDEF0123" not in synced.stdout + synced.stderr
+    assert env.read_bytes() == broken.encode()
+    assert_no_values(synced)
+
+
+def test_the_scripts_also_run_as_modules_and_under_oo(tmp_path: Path) -> None:
+    example, env = files(tmp_path, TOKEN_LINE + MULTILINE + ENDPOINT_LINE)
+    as_module = run("scripts.check_env_keys", str(env), "--example", str(example))
+    assert as_module.returncode == 0, as_module.stdout + as_module.stderr
+    dry = run("scripts.sync_env_comments", str(env), "--example", str(example))
+    assert dry.returncode == 0, dry.stderr
+    for script in (CHECK, SYNC):
+        helped = subprocess.run(  # noqa: S603 - fixed interpreter and script paths
+            [sys.executable, "-OO", str(script), "--help"],
+            capture_output=True,
+            text=True,
+            check=False,
+            cwd=ROOT,
+        )
+        assert helped.returncode == 0, helped.stderr
+        assert "never prints a value" in " ".join(helped.stdout.split())
 
 
 def test_check_knows_every_settings_key_of_the_real_example(tmp_path: Path) -> None:
@@ -132,6 +197,30 @@ def test_apply_keeps_a_multi_line_quoted_value_intact(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
     assert_no_values(result)
     assert MULTILINE in env.read_text()
+
+
+def test_apply_splits_lines_on_newline_only(tmp_path: Path) -> None:
+    # python-dotenv keeps form feeds and Unicode line separators inside a value
+    odd = "LOG_LEVEL=SENTINEL-a\x0cb\u2028c\x85d\n"
+    example, env = files(tmp_path, TOKEN_LINE + odd)
+    result = run(SYNC, str(env), "--example", str(example), "--apply")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert_no_values(result)
+    assert odd.encode() in env.read_bytes()
+
+
+def test_apply_keeps_crlf_and_a_lone_cr_byte_for_byte(tmp_path: Path) -> None:
+    token = b'JIRA_API_TOKEN="SENTINEL-x\ry"\r\n'
+    level = b"LOG_LEVEL=SENTINEL-level\r\n"
+    original = b"# own note\r\n" + level + token
+    example, env = files(tmp_path, original)
+    result = run(SYNC, str(env), "--example", str(example), "--apply")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert_no_values(result)
+    written = env.read_bytes()
+    assert token in written and level in written
+    assert written.count(b"\n") == written.count(b"\r\n")  # inserted lines use CRLF too
+    assert (tmp_path / "local.env.bak").read_bytes() == original
 
 
 def test_apply_is_idempotent(tmp_path: Path) -> None:

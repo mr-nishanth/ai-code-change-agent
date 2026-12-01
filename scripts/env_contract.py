@@ -5,8 +5,10 @@ The contract is the set of environment variables Settings reads (core/config.py:
 come from .env.example (its metadata line `# Read by: ... | Required: yes ...`).
 
 A dotenv file is split into entries without interpreting any value: an entry is the original text
-of one assignment (several lines when a quoted value spans lines). Nothing here returns, prints or
-logs a value; callers only ever see key names, line numbers and the verbatim entry text to copy.
+of one assignment (several lines when a quoted value spans lines). Files are read and written with
+newline="" and split on "\n" only (as python-dotenv does), so CRLF, lone "\r" and other Unicode
+line separators inside values survive byte for byte. Nothing here returns, prints or logs a value;
+callers only ever see key names, line numbers and the verbatim entry text to copy.
 """
 
 import re
@@ -19,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_EXAMPLE = ROOT / ".env.example"
 _ASSIGNMENT = re.compile(r"[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*=")
 _SECTION = "# ----"
-_REQUIRED = re.compile(r"^# Read by: .*\| Required: yes\b")
+_REQUIRED = re.compile(r"^# Read by: .*\| Required: (?P<marker>.+)$")
 
 
 def settings_keys() -> frozenset[str]:
@@ -49,12 +51,34 @@ class DotenvFile:
         return [entry.key for entry in self.entries]
 
 
-def _value_end(lines: list[str], start: int, offset: int) -> int:
-    """Index of the last line of the value that starts at lines[start][offset:].
+def read_text(path: Path) -> str:
+    """The file's text with every line ending as written (no newline translation)."""
+    with path.open(encoding="utf-8", newline="") as handle:
+        return handle.read()
+
+
+def write_text(path: Path, text: str) -> None:
+    """Write text exactly as given (no newline translation)."""
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        handle.write(text)
+
+
+def split_lines(text: str) -> list[str]:
+    """Lines split on "\n" only, each keeping its line end (str.splitlines would also split on
+    "\r", "\x0c", "\u2028" and others, which python-dotenv keeps inside a value)."""
+    parts = text.split("\n")
+    lines = [part + "\n" for part in parts[:-1]]
+    if parts[-1]:
+        lines.append(parts[-1])
+    return lines
+
+
+def _value_end(lines: list[str], start: int, offset: int) -> int | None:
+    """Index of the last line of the value that starts at lines[start][offset:], or None when a
+    quoted value is never closed.
 
     A value opening with a quote runs to the matching unescaped quote, possibly on a later line
-    (python-dotenv's rule); anything else ends with its line. An unclosed quote ends the entry at
-    its first line, so the following lines show up as unreadable instead of being swallowed."""
+    (python-dotenv's rule); anything else ends with its line."""
     rest = lines[start][offset:].lstrip(" \t")
     if not rest or rest[0] not in "'\"":
         return start
@@ -72,13 +96,17 @@ def _value_end(lines: list[str], start: int, offset: int) -> int:
                 return index
         index += 1
         if index >= len(lines):
-            return start
+            return None
         text = lines[index]
 
 
-def read_dotenv(path: Path) -> DotenvFile:
-    """Split a dotenv file into entries without interpreting (or exposing) any value."""
-    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+def read_dotenv(path: Path, contract: frozenset[str]) -> DotenvFile:
+    """Split a dotenv file into entries without interpreting (or exposing) any value.
+
+    After a quoted value that is never closed, the following lines are unreadable (reported by
+    line number only) until a line that assigns a key of the contract: a continuation line such
+    as `abcDEF0123=` is part of a value, never a key name."""
+    lines = split_lines(read_text(path))
     parsed = DotenvFile()
     index = 0
     while index < len(lines):
@@ -93,9 +121,24 @@ def read_dotenv(path: Path) -> DotenvFile:
             index += 1
             continue
         end = _value_end(lines, index, match.end())
+        if end is None:
+            parsed.entries.append(Entry(match.group(1), lines[index]))
+            index = _skip_unclosed(lines, index + 1, contract, parsed.unreadable_lines)
+            continue
         parsed.entries.append(Entry(match.group(1), "".join(lines[index : end + 1])))
         index = end + 1
     return parsed
+
+
+def _skip_unclosed(lines: list[str], index: int, contract: frozenset[str], bad: list[int]) -> int:
+    """Mark lines unreadable from index up to the next line that assigns a contract key."""
+    while index < len(lines):
+        match = _ASSIGNMENT.match(lines[index])
+        if match is not None and match.group(1).upper() in contract:
+            return index
+        bad.append(index + 1)
+        index += 1
+    return index
 
 
 @dataclass
@@ -109,7 +152,7 @@ def read_example(path: Path) -> list[Section]:
     the comment lines directly above its assignment. Commented-out lines are never keys."""
     sections = [Section(header="")]
     pending: list[str] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in (line.rstrip("\r\n") for line in split_lines(read_text(path))):
         if line.startswith(_SECTION):
             sections.append(Section(header=line))
             pending = []
@@ -123,12 +166,15 @@ def read_example(path: Path) -> list[Section]:
     return [section for section in sections if section.blocks]
 
 
-def required_keys(sections: list[Section]) -> frozenset[str]:
-    """Keys whose metadata line says `Required: yes` (the local worker refuses to start
-    without them)."""
-    return frozenset(
-        key
-        for section in sections
-        for key, block in section.blocks.items()
-        if block and _REQUIRED.match(block[-1])
-    )
+def required_keys(sections: list[Section], *, deployed: bool = False) -> frozenset[str]:
+    """Keys whose metadata line says `Required: yes`: the local development worker refuses to
+    start without them. `deployed` skips the conditional ones (`Required: yes (...)`, such as
+    the development/test-only Floci endpoint), for staging and production env files."""
+    keys = set()
+    for section in sections:
+        for key, block in section.blocks.items():
+            match = _REQUIRED.match(block[-1]) if block else None
+            marker = match.group("marker") if match else ""
+            if marker == "yes" or (not deployed and marker.startswith("yes (")):
+                keys.add(key)
+    return frozenset(keys)
