@@ -29,23 +29,25 @@ docker compose -f infra/docker-compose.yml up -d --wait   # Floci: DynamoDB, SQS
 sh infra/floci/init/bootstrap.sh                     # tables, job queue + DLQ, bucket (idempotent)
 docker build -t ai-code-change-agent/execution-python:0.2.0 docker/execution
 mkdir -p -m 700 var/workspaces var/artifacts
-uv run python scripts/deploy_webhook_lambda_floci.py # webhook Lambda + HTTP API on Floci; prints the invoke URL
+uv run python scripts/deploy_webhook_lambda_floci.py # webhook Lambda + HTTP API on Floci (section 10)
 ```
 
 DynamoDB starts empty; the bootstrap creates the tables from `infra/floci/schema/` ([ADR-015](decisions/ADR-015-dynamodb-sqs-s3-persistence.md)). Floci data lives in its own volume until `docker compose -f infra/docker-compose.yml down -v`. Do not add `--remove-orphans` to `docker compose` for this project: it removes containers an older checkout left in the project.
 
-There is no API container or HTTP server: webhook intake is a native Lambda behind an HTTP API ([ADR-016](decisions/ADR-016-native-lambda-webhook-ingress.md)). The deploy script builds the ZIP with `scripts/build_lambda_package.py`, creates or updates the function, the HTTP API (`POST /webhooks/jira`, payload 2.0, `$default` stage) and its permission on Floci only, and passes the webhook settings from your Settings to the function without printing the secret. Floci runs the function as a sibling container on the `acca-floci` network. `uv run python scripts/send_test_webhook.py` posts a signed synthetic `jira:issue_created` event to the local invoke URL (it never calls Jira or GitHub).
+There is no API container or HTTP server: webhook intake is a native Lambda behind an HTTP API ([ADR-016](decisions/ADR-016-native-lambda-webhook-ingress.md)). Section 10 explains what the deploy script creates, how to test it and how to tear it down.
 
 Only Python repositories are supported; the Python image is the only execution image.
 
 ## 4. Jira webhook
 
 ```bash
-ngrok http 4566      # gives https://<id>.ngrok-free.dev, forwarding to Floci
+ngrok http 4566 --host-header=<apiId>.execute-api.localhost.floci.io:4566   # <apiId> from the deploy script; gives https://<id>.ngrok-free.dev
 ```
 
+Never run a plain `ngrok http 4566`: it publishes all of Floci (DynamoDB, S3, IAM, and the Lambda configuration that holds the webhook secret) without authentication. With `--host-header` the tunnel reaches only this API, and any other path gets 404. See section 10, step 3.
+
 In Jira, go to Settings → System → WebHooks:
-- **URL:** `https://<id>.ngrok-free.dev/execute-api/<apiId>/$default/webhooks/jira` (`<apiId>` from the deploy script);
+- **URL:** `https://<id>.ngrok-free.dev/webhooks/jira`;
 - **Event:** issue created;
 - **Secret:** the value of `JIRA_WEBHOOK_SECRET`.
 

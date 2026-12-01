@@ -63,9 +63,13 @@ Status: accepted (2026-12-01, owner decision, milestone S2134). Supersedes the F
 - **Local runs.** The same handler runs on Floci 2.5.0 (ADR-014):
   `scripts/deploy_webhook_lambda_floci.py` creates or updates the function, an HTTP API and its `$default`
   stage on `http://127.0.0.1:4566` only (Floci runs the function as a sibling container on the
-  `acca-floci` network, endpoint `http://acca-floci:4566`); the invoke URL is
-  `http://127.0.0.1:4566/execute-api/<apiId>/$default/webhooks/jira`, exposed to Jira with
-  `ngrok http 4566`. `scripts/send_test_webhook.py` posts a signed synthetic event. Floci does not enforce
+  `acca-floci` network, endpoint `http://acca-floci:4566`); the local invoke URL
+  `http://127.0.0.1:4566/execute-api/<apiId>/$default/webhooks/jira` is for `scripts/send_test_webhook.py`.
+  Jira reaches the API through
+  `ngrok http 4566 --host-header=<apiId>.execute-api.localhost.floci.io:4566` at
+  `https://<ngrok-host>/webhooks/jira`; the host header pins the tunnel to this API, so other paths get 404.
+  A plain `ngrok http 4566` must never be used: it publishes every Floci service (DynamoDB, S3, IAM, the
+  Lambda configuration holding the webhook secret) without authentication. `scripts/send_test_webhook.py` posts a signed synthetic event. Floci does not enforce
   IAM, so the role is only stored there.
 
 ## Consequences
@@ -89,5 +93,5 @@ Status: accepted (2026-12-01, owner decision, milestone S2134). Supersedes the F
 - **Keeping FastAPI for local development next to the Lambda:** two ingress paths with one contract to keep
   identical; the local path would not exercise the code that runs in AWS. Floci runs the real handler
   behind a real HTTP API event instead.
-- **A Lambda container image:** needs ECR, an image build and scanning for five pure-Python dependencies;
+- **A Lambda container image:** needs ECR, an image build and scanning for five dependencies (two ship compiled wheels: pydantic-core and PyYAML);
   a reproducible ZIP is smaller and simpler to audit.

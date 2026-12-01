@@ -9,7 +9,7 @@ Configure one Jira webhook that sends Story creation events to the webhook ingre
 | Story issue type | `Story` (`JIRA_STORY_ISSUE_TYPES`) |
 | Event | `jira:issue_created` (`JIRA_WEBHOOK_EVENT`) |
 | Webhook name and JQL | Not visible to this project; check in Jira (Settings, System, WebHooks). Recommended JQL: `project in (<your keys>) AND issuetype = Story` |
-| Callback URL | AWS: the `webhook_url` output of `infra/terraform/webhook-ingress` (validate-only, not deployed). Locally: `https://<ngrok-host>/execute-api/<apiId>/$default/webhooks/jira`, where ngrok forwards to Floci on `127.0.0.1:4566` and `<apiId>` is printed by `scripts/deploy_webhook_lambda_floci.py` |
+| Callback URL | AWS: the `webhook_url` output of `infra/terraform/webhook-ingress` (validate-only, not deployed). Locally: `https://<ngrok-host>/webhooks/jira` through `ngrok http 4566 --host-header=<apiId>.execute-api.localhost.floci.io:4566` (`<apiId>` is printed by `scripts/deploy_webhook_lambda_floci.py`). Never a plain `ngrok http 4566`, which exposes all of Floci |
 | HMAC secret | `JIRA_WEBHOOK_SECRET` (the same secret value as before; configure the same value in the Jira webhook "Secret" field) |
 
 ## Request contract
@@ -37,10 +37,9 @@ Configure one Jira webhook that sends Story creation events to the webhook ingre
 
 ## Verification procedure (local)
 
-1. Start Floci and bootstrap it, then `uv run python scripts/deploy_webhook_lambda_floci.py` (creates or updates the webhook Lambda and its HTTP API on Floci only, and prints the local invoke URL `http://127.0.0.1:4566/execute-api/<apiId>/$default/webhooks/jira`). `uv run python scripts/send_test_webhook.py` posts a signed synthetic event to it.
-2. `ngrok http 4566` and set the Jira webhook URL to `https://<ngrok-host>/execute-api/<apiId>/$default/webhooks/jira`.
-3. Create a Story in `KAN`.
-4. Expect, in the DynamoDB application table, one delivery record, one request item, and a `code_change.intake` job. There are no SQL tables named `jira_deliveries`, `code_change_requests` or `jobs`.
+1. Follow steps 1 to 4 of the [Local POC demo on Floci](#local-poc-demo-on-floci) below (Floci, deploy, the `--host-header` ngrok tunnel, the worker).
+2. Create a Story in `KAN`.
+3. Expect, in the DynamoDB application table, one delivery record, one request item, and a `code_change.intake` job. There are no SQL tables named `jira_deliveries`, `code_change_requests` or `jobs`.
 
 **Webhook delivery from real Jira** has not been recorded by this procedure. Webhook intake has been verified with unit tests of the Lambda handler (HTTP API payload 2.0 events) and DynamoDB integration tests on Floci. Outcome comments, which use the REST token and not the webhook, are a separate check in the next section.
 

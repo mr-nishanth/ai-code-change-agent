@@ -1,6 +1,6 @@
 # AI Code Change Agent: Low-Level Design
 
-Last re-checked against commit `cf07578`. Code is the source of truth. **UNVERIFIED** marks statements the repository cannot prove. Sections 5.4, 6.2, 6.3, 7.4, 7.6, the sandbox settings table, and findings F1 and F4–F6 were checked against that tree by symbol. Older `path:line` citations elsewhere in this document were not all re-walked and may have drifted. The webhook ingress (sections 1, 2.1, 3.1, 12.1, 14 and findings F8, F9, F11) was updated for the native Lambda handler at `9e57f15` (ADR-016) and is cited by symbol.
+Last re-checked against commit `cf07578`. Code is the source of truth. **UNVERIFIED** marks statements the repository cannot prove. Sections 5.4, 6.2, 6.3, 7.4, 7.6, the sandbox settings table, and findings F1 and F4–F6 were checked against that tree by symbol. Older `path:line` citations elsewhere in this document were not all re-walked and may have drifted. The webhook ingress (sections 1, 2.1, 3.1, 12.1, 14 and findings F8, F9, F11) was updated for the native Lambda handler on branch `feature/native-lambda-webhook-ingress` (FastAPI removed in `bafddb6`; ADR-016) and is cited by symbol.
 
 **Citation convention:** `path:line` references without a top-level directory are relative to `src/ai_code_change_agent/` (for example `composition.py` is `src/ai_code_change_agent/composition.py`). References starting with `infra/`, `docker/`, `config/`, `scripts/` or `pyproject.toml` are relative to the repository root. Prefer the symbol named in the sentence when a line number and the file disagree.
 
@@ -141,7 +141,7 @@ Execution images: `{"python": WORKSPACE_IMAGE}` only (`composition.py:421-424`).
 
 Order (`WebhookHandler.__call__` and `_handle` in `ingress/lambda_handler.py`, then `ReceiveJiraWebhook.handle`, `application/webhooks/receive.py:49-85`):
 
-1. Event or its headers not an object, or a non-string body: 400 `event_invalid`. A method other than `POST`: 405 `method_not_allowed` (API Gateway already routes only `POST /webhooks/jira`). Webhook service not configured: 503 `webhook_not_configured`.
+1. In this order: event or its headers not an object: 400 `event_invalid`; a method other than `POST`: 405 `method_not_allowed` (API Gateway already routes only `POST /webhooks/jira`); a non-string body: 400 `event_invalid`; webhook service not configured: 503 `webhook_not_configured`.
 2. Raw body: with `isBase64Encoded: true` the body is base64-decoded strictly (invalid: 400 `body_encoding_invalid`); otherwise the UTF-8 encoding of the body string, which gives back the exact bytes Jira signed. The JSON is never parsed and re-serialised before the signature check. Body cap `JIRA_WEBHOOK_MAX_BODY_BYTES` (413 `payload_too_large`), with oversized encoded text refused before decoding, before any other check.
 3. Content type `application/json` (else 415).
 4. HMAC-SHA256 of the raw bytes, header `X-Hub-Signature: sha256=<hex>`, only `sha256`, constant-time compare, secret of at least 16 characters (`integrations/jira/webhook.py:1-49`). Any signature failure is 401.

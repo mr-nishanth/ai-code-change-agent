@@ -45,11 +45,15 @@ uv sync --locked && cp .env.example .env            # fill in .env
 docker compose -f infra/docker-compose.yml up -d --wait   # Floci (DynamoDB, SQS, S3) on 127.0.0.1:4566
 sh infra/floci/init/bootstrap.sh                          # tables, job queue + DLQ, bucket; idempotent
 docker build -t ai-code-change-agent/execution-python:0.2.0 docker/execution
-uv run python scripts/deploy_webhook_lambda_floci.py   # webhook Lambda + HTTP API on Floci; prints the invoke URL
-ngrok http 4566                                        # Jira webhook: https://<id>.ngrok-free.dev/execute-api/<apiId>/$default/webhooks/jira
+uv run python scripts/deploy_webhook_lambda_floci.py   # webhook Lambda + HTTP API on Floci; prints the API id and ngrok command
+ngrok http 4566 --host-header=<apiId>.execute-api.localhost.floci.io:4566   # Jira webhook: https://<id>.ngrok-free.dev/webhooks/jira
 uv run ai-code-change repositories register --from-provider <owner>/<repo> --project <KEY> --enable
 uv run ai-code-change worker
 ```
+
+Never run a plain `ngrok http 4566`: it publishes every Floci service (DynamoDB, S3, IAM, Lambda configuration
+with the webhook secret) without authentication. `--host-header` pins the tunnel to the webhook API, so any other
+path gets 404. Full walkthrough: [docs/GETTING-STARTED.md](docs/GETTING-STARTED.md#10-local-poc-demo-on-floci).
 
 ## Webhook ingress (Lambda)
 
