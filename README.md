@@ -43,16 +43,17 @@ Turns a Jira Story into **draft pull requests**, for one repository or several. 
 One command per service (see `make help`):
 
 ```bash
-make poc-prepare               # Floci + bootstrap + webhook Lambda/HTTP API on Floci (no worker, no tunnel)
-make poc-status                # Floci resources, Lambda/API id, queue depth, worker
-make worker                    # worker in the foreground (Ctrl-C stops it): runs jobs, models, draft PRs
-make jira-sim ISSUE=KAN-35     # fetch the real Story, sign it, post it to the local API Gateway
-make webhook-synthetic         # synthetic signed delivery, no Jira call
-make up / make down            # Jira Cloud demo: adds the pinned ngrok tunnel and a background worker
-make help                      # every target
+make local-prepare                     # Floci + bootstrap + webhook Lambda/HTTP API (no worker, no ngrok)
+make run-story ISSUE=KAN-123 DRY_RUN=1 # checks + read-only preflight of a Story you created in Jira
+make run-story ISSUE=KAN-123           # confirm by typing the key: webhook -> worker -> draft PR -> Jira report
+make story-status ISSUE=KAN-123        # where that Story is now
+make local-status                      # Floci resources, Lambda/API id, queue depth, worker
+make help                              # every target
 ```
 
-Test levels, every target and what each changes: [docs/LOCAL-POC.md](docs/LOCAL-POC.md).
+The local end-to-end run needs no ngrok: the simulator posts the signed event straight to the Floci HTTP API.
+It does not prove that Jira Cloud itself delivers webhooks; that is the separate, optional tunnel test.
+Workflow, test levels, every target and what each changes: [docs/LOCAL-POC.md](docs/LOCAL-POC.md).
 
 Or step by step:
 

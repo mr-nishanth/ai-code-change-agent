@@ -66,7 +66,7 @@ Details: [MULTI-REPOSITORY.md](MULTI-REPOSITORY.md).
 ## Where to go next
 
 - **Set up and run:** [GETTING-STARTED.md](GETTING-STARTED.md); local POC commands and test levels: [LOCAL-POC.md](LOCAL-POC.md).
-- **Simulate a Jira delivery locally:** `make webhook-synthetic` (synthetic, no Jira) or `make jira-sim ISSUE=KAN-35`. The second reads the real Story and sends a signed `jira:issue_created` to the local webhook. The worker still re-reads the Story itself by key.
+- **Run a real Story locally (no ngrok):** `make run-story ISSUE=KAN-123`. It reads the Story you created, checks it, asks you to confirm and posts the signed `jira:issue_created` to the local Floci HTTP API. The worker then re-reads the Story itself and runs the whole flow. `make webhook-synthetic` sends a synthetic delivery without Jira.
 - **Configuration:** [CONFIGURATION.md](CONFIGURATION.md).
 - **Security:** [SECURITY.md](SECURITY.md).
 - **Architecture and decisions:** [ARCHITECTURE.md](ARCHITECTURE.md), [ARCHITECTURE-DECISIONS.md](ARCHITECTURE-DECISIONS.md).

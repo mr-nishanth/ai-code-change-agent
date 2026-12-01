@@ -1,99 +1,136 @@
-# Local POC: Makefile reference and test levels
+# Local end-to-end run: one real Jira Story, one command
 
-Everything runs on this machine with no real AWS: Floci (127.0.0.1:4566) emulates DynamoDB, SQS, S3,
-Lambda and API Gateway. Run every command from the repository root. `make help` lists every target.
+Everything runs on this machine without real AWS or ngrok. Floci (127.0.0.1:4566) emulates DynamoDB,
+SQS, S3, Lambda and API Gateway. Run every command from the repository root. `make help` lists every
+target.
 
-## Normal demonstration
+## The normal workflow
 
-```bash
-make help
-make poc-prepare               # = infra-up, infra-bootstrap, lambda-deploy-local, lambda-status
-make poc-status                # Floci resources, Lambda/API, queue depth, worker
-make worker                    # foreground worker in a second terminal (Ctrl-C stops it)
-make jira-sim ISSUE=KAN-35     # fetch the real Story, sign, post to the local API Gateway
-```
+1. **Prepare the local stack:** `make local-prepare`. It starts Floci, creates the tables, the queue and
+   its DLQ and the buckets, deploys the webhook Lambda and HTTP API, and shows their status. It is
+   idempotent.
+2. **Create a Story in Jira yourself:** use project KAN (any key in `JIRA_PROJECT_KEYS`) and issue type
+   Story.
+3. **Name the repository:** put one line in the description, for example
+   `Repository: mr-nishanth/automate_connector`. The repository must be registered, ACTIVE and mapped to
+   the project (`uv run ai-code-change repositories list` / `mappings`). Keep the change small and
+   about code that already exists, and write explicit acceptance criteria.
+4. **Check it read-only:** `make run-story ISSUE=KAN-123 DRY_RUN=1`. This runs the environment checks and
+   the preflight.
+5. **Run it:** `make run-story ISSUE=KAN-123`. Read the summary, then type the issue key to confirm.
+6. **Watch the run:** progress lines appear as the request and attempt change state. Ctrl-C stops only the
+   watching; `make story-status ISSUE=KAN-123` checks again later.
+7. **Review the results:** the draft PR and the Jira comment. The result is also written to
+   `var/run-story/KAN-123.md`.
 
-The flow is: Story → signed `jira:issue_created` → Floci HTTP API (payload 2.0) → webhook Lambda (signature,
-project and issue-type checks) → DynamoDB request, Story guard, job and outbox entry in one transaction →
-worker outbox relay → SQS → worker → it re-reads the Story from Jira by key → Deep Agent → Docker sandbox →
-validation → draft PR → Jira report. SQS carries only the job id. The webhook never calls Jira, GitHub, SQS or
-a model.
+### What `make run-story` does
+
+1. **Checks the issue key format.**
+2. **Makes sure Floci and its resources exist:** `infra-up`, `infra-bootstrap`. It deploys the Lambda only
+   when `lambda-status` fails. It never starts ngrok.
+3. **Environment checks.** It never reads or prints any value.
+   - `.env` is present, and Jira REST, the webhook secret and project keys, and the model are configured.
+   - Docker is up, and the webhook Lambda and its route are Active.
+   - The job queue is idle: nothing waiting or in flight, so no older job could start.
+4. **Read-only preflight.**
+   - Fetches the real Story through the Jira REST API and checks its project and issue type.
+   - **Refuses a Story that was already accepted.** The per-Story guard exists, so a new delivery would be
+     a duplicate.
+   - Resolves the repository with the worker's resolver and shows its base branch.
+   - Reads the campaign spend from its ledger, and refuses when the budget is exhausted.
+5. **Summary.** It shows:
+   - the Story, the repository and its base branch;
+   - the model, with its per-phase call and USD caps;
+   - the campaign spent and remaining;
+   - the workflow approval mode;
+   - whether the configuration lets the worker open a **draft PR** (`CODE_CHANGE_DELIVERY_ENABLED` and
+     `GITHUB_PR_CREATE_ENABLED`) and post a **Jira comment** (`JIRA_REPORTING_ENABLED`).
+
+   `DRY_RUN=1` stops here.
+6. **Typed confirmation.** An interactive terminal must type the issue key. Anything else, or no terminal,
+   sends nothing. Supplying `ISSUE=` is never consent. The confirmation does not replace the workflow's own
+   approval gates or the budget.
+7. **Signed delivery.** It builds the real Story's `jira:issue_created` event, signs the exact bytes and
+   posts them to the local Floci HTTP API, the simulator's code path. Only `accepted` passes.
+8. **Worker.** It starts the background worker when none is running (`worker-start`). The worker:
+   1. relays the outbox to SQS and takes the job;
+   2. **re-reads the Story from Jira itself**;
+   3. runs the Deep Agent, the Docker sandbox and validation;
+   4. opens the draft PR and posts the Jira report, as configured.
+9. **Progress and result.** It follows the request and attempt states until a terminal state, or until
+   `--timeout-minutes` (90 by default) runs out. Then it prints:
+   - the status and failure code;
+   - the draft PR, looked up read-only with `gh` by its title;
+   - the Jira report state, from `reports list`;
+   - the attempt's model cost, from `costs --issue`.
+
+   Exit code 0 means the attempt is COMPLETED.
+
+`make run-story` never inserts jobs or touches SQS, never calls the agent directly, and never writes to
+GitHub or Jira itself. The worker does those things through the normal pipeline.
 
 ## Test levels
 
 | Level | Command | Proves | Does not prove |
 |---|---|---|---|
-| 1 Synthetic | `make webhook-synthetic [ISSUE_KEY=KAN-999]` | Lambda invocation, HMAC verification, project/issue-type checks, duplicate handling, DynamoDB intake | that a real Story exists or was fetched (random id, synthetic summary) |
-| 2 Real Story | `make jira-sim ISSUE=KAN-35 [DRY_RUN=1]` | Jira authentication, real issue id/key/fields, payload construction, signing the exact bytes sent, API Gateway → Lambda, durable intake; downstream processing when a worker runs | that Jira Cloud itself delivers the webhook |
-| 3 Jira Cloud | `make up`, then a Jira webhook pointing at the ngrok URL from `make status` | real delivery from Jira Cloud through the pinned tunnel | (needs the owner's authorisation to expose a public URL) |
+| 1 Synthetic | `make webhook-synthetic [ISSUE_KEY=KAN-999]` | Lambda invocation, HMAC verification, project and issue-type checks, duplicate handling, DynamoDB intake | that a real Story exists (random id, synthetic summary; the job later fails at the worker) |
+| 2 Local E2E | `make run-story ISSUE=KAN-123`, or the lower-level `make jira-sim ISSUE=..` | Jira authentication, real Story data, signing the exact bytes, API Gateway to Lambda, durable intake, outbox and SQS, worker, Deep Agent, sandbox, validation, draft PR, Jira report | that **Jira Cloud itself** delivers the webhook |
+| 3 Jira Cloud (optional) | `make tunnel-start`, then a Jira Cloud webhook pointing at the tunnel URL | real delivery from Jira Cloud | (needs the owner's authorisation to expose a public URL) |
 
-No ngrok is needed for levels 1 and 2. For level 3, use only the pinned tunnel that `make tunnel-start` and
+Levels 1 and 2 need no ngrok and no public URL: the request goes straight to `http://127.0.0.1:4566`.
+Level 3 is a separate integration test. Use only the pinned tunnel that `make tunnel-start` and
 `make lambda-status` print: `ngrok http 4566 --host-header=<apiId>.execute-api.localhost.floci.io:4566`.
 **Never run a plain `ngrok http 4566`**, because it publishes every Floci service, including the Lambda
 configuration that holds the webhook secret.
 
-### The real-Story simulator
+### Duplicates
 
-`make jira-sim ISSUE=KAN-35` runs `uv run python -m scripts.jira_webhook_simulator.cli --issue KAN-35 --target local-api`.
-It reads the existing Story with the worker's read-only Jira REST client (`JIRA_BASE_URL`, `JIRA_EMAIL`,
-`JIRA_API_TOKEN`), so it never creates or edits an issue.
-
-- **Checks before sending:** the Story must belong to a project in `JIRA_PROJECT_KEYS` and have an issue type in
-  `JIRA_STORY_ISSUE_TYPES`, as the webhook requires.
-- **Event and signature:** it builds a Jira Cloud-shaped event with the real id, key, project, type, summary and
-  description. It serializes the event once, signs those bytes with `JIRA_WEBHOOK_SECRET`
-  (`X-Hub-Signature: sha256=...`) and posts them.
-- **Output:** the Story key, id, type and summary, the body hash, the delivery id and a one-line outcome. It
-  never prints credentials, the secret or the description.
-- **No synthetic fallback:** when Jira cannot be read, nothing is sent.
-
-Options:
-- `DRY_RUN=1` fetches, checks and signs the Story, but does not send it.
-- `--delivery-id ID` repeats a delivery id.
-- `--url` overrides the target, and accepts loopback URLs only.
-
-Exit codes: 0 accepted, duplicate or dry run; 1 failure; 2 refused before sending.
-
-Duplicates: the webhook records one request per Story (a permanent guard on the real Jira issue id). A second
-delivery for the same Story answers `duplicate` and creates no job, even with a new delivery id.
+The webhook records one request per Story: a permanent guard on the real Jira issue id. A second delivery
+for the same Story answers `duplicate` and creates no job, even with a new delivery id. That is why every
+end-to-end run needs a new Story, and why `run-story` refuses one that was already accepted.
 
 ## Targets
 
-| Target | Purpose | Changes state | Runs | Stop |
-|---|---|---|---|---|
-| `help` | list targets | no | foreground | |
-| `status` / `poc-status` | containers, worker, tunnel, queue / Floci resources, Lambda, queue, worker | no | foreground | |
-| `check`, `lint`, `typecheck`, `test` | ruff + mypy + pytest (needs Floci bootstrapped) | no | foreground | |
-| `acceptance` | `ai-code-change acceptance local` on the committed HEAD, in a temporary worktree and branch that are removed afterwards (gate G01 refuses the primary checkout); ~10 min; refuses while a worker runs | local test resources only | foreground | Ctrl-C |
-| `infra-up` (= `floci-up`) | start Floci and wait until healthy | local containers | background container | `infra-down` |
-| `infra-bootstrap` (= `floci-bootstrap`) | tables, queue + DLQ, buckets; idempotent | local Floci | foreground | |
-| `infra-down` (= `floci-down`) | stop Floci; data stays in volume `acca_floci_data` | local containers | foreground | |
-| `infra-logs` | follow the Floci log | no | foreground | Ctrl-C |
-| `infra-status` | Floci container, tables, queues, buckets | no | foreground | |
-| `lambda-build` | reproducible `dist/webhook-lambda.zip` | local file | foreground | |
-| `lambda-deploy-local` (= `lambda-deploy`) | build and create/update role, function and HTTP API on Floci; idempotent | local Floci | foreground | `lambda-delete` removes |
-| `lambda-status` | function state, API id, route, invoke URL, pinned ngrok command | no | foreground | |
-| `webhook-synthetic` (= `test-webhook`) | level 1 synthetic delivery | local job (fails at the worker: no such Story) | foreground | |
-| `jira-sim ISSUE=..` (= `poc-jira`) | level 2 real Story delivery | reads Jira; local job | foreground | |
-| `worker` | worker in the foreground under caffeinate; it also runs the outbox relay | **runs jobs: model calls, GitHub draft PRs, Jira comments** | foreground | Ctrl-C |
-| `worker-start` / `worker-stop` | the same worker in the background (`var/log/worker.log`) / graceful stop | as `worker` | background | `worker-stop` |
-| `worker-status`, `logs` | is it running, last log lines / follow the log | no | foreground | Ctrl-C (`logs`) |
-| `queue-status` | job queue and DLQ depth (waiting, in flight) | no | foreground | |
-| `github-verify` | read-only PAT and registry check | no (GitHub reads) | foreground | |
-| `env-check` | `.env` key names against the settings contract (values never printed) | no | foreground | |
-| `poc-prepare` | infra-up, infra-bootstrap, lambda-deploy-local, lambda-status | local Floci | foreground | |
-| `poc-up` | poc-prepare + background worker; refuses unless the job queue is verifiably empty (nothing waiting or in flight; Floci reachable) (`FORCE=1` overrides) | as `worker` | background worker | `poc-down` |
-| `poc-down` (= `down`) | stop worker and tunnel; Floci keeps running | local processes | foreground | |
-| `up` | level 3 demo: Floci, bootstrap, Lambda, ngrok tunnel, worker | **public tunnel** + as `worker` | background | `down` |
-| `tunnel-start` / `tunnel-stop` | pinned ngrok tunnel for the webhook API only | public URL | background | `tunnel-stop` |
-| `clean` | delete `dist/`, `build/` and tool caches only | local files | foreground | |
-| `clean-floci-data` | **destructive**: `docker compose down -v`, all local jobs, tables and artifacts; asks for `delete` | local data | foreground | |
+Columns: **Infra** starts or changes local infrastructure; **Sends** posts a webhook to the local API;
+**LLM / GitHub / Jira** says whether a model call or an external write can follow (always through the
+worker, as configured, within the budget); **Confirm** says whether it asks first.
 
-`clean` never touches `.env`, `.env.bak`, `.work/`, `var/`, Docker volumes or backups. No target sends a
-webhook, writes to GitHub or Jira or calls a model unless its name says so (`webhook-synthetic`, `jira-sim`)
-or it starts the worker (`worker`, `worker-start`, `poc-up`, `up`).
+| Target | Purpose | Infra | Sends | LLM / GitHub / Jira | Confirm | Stop |
+|---|---|---|---|---|---|---|
+| `help` | list targets | | | | | |
+| `local-prepare` | Floci up, bootstrap, deploy Lambda, show status (idempotent) | yes | | | | |
+| `local-status` (= `status`) | Floci resources, Lambda and API, queue depth, worker (read-only) | | | | | |
+| `local-up` (= `up`) | local-prepare + background worker; refuses unless the queue is provably empty (`FORCE=1`) | yes | | yes, for queued jobs | | `local-down` |
+| `local-down` (= `down`) | stop the worker (and an optional tunnel); Floci keeps running | | | | | |
+| `run-story ISSUE=..` | the whole local E2E for one Story (see above) | ensures | yes, after confirming | yes, after confirming | typed key | Ctrl-C stops watching; `worker-stop` |
+| `run-story ISSUE=.. DRY_RUN=1` | checks + read-only preflight | ensures | | | | |
+| `story-status ISSUE=..` | request and attempt state (read-only) | | | | | |
+| `infra-up` / `infra-down` | start (wait for healthy) / stop Floci; data stays in volume `acca_floci_data` | yes | | | | |
+| `infra-bootstrap` | tables, queue + DLQ, buckets (idempotent) | yes | | | | |
+| `infra-status`, `infra-logs` | resources / follow the Floci log | | | | | Ctrl-C |
+| `lambda-build` | reproducible `dist/webhook-lambda.zip` | | | | | |
+| `lambda-deploy-local` (= `lambda-deploy`) | create or update role, function and HTTP API on Floci | yes | | | | `lambda-delete` |
+| `lambda-status` | function state, API id, route, invoke URL, pinned ngrok command | | | | | |
+| `webhook-synthetic` (= `test-webhook`) | level 1 synthetic delivery | | yes | job fails at the worker (no such Story) | | |
+| `jira-sim ISSUE=.. [DRY_RUN=1]` | signed delivery for a real Story, no checks or monitoring (prefer `run-story`) | | yes | yes, if a worker runs | | |
+| `worker` | worker in the foreground; it also runs the outbox relay | | | yes, for queued jobs | | Ctrl-C |
+| `worker-start` / `worker-stop` | background worker (`var/log/worker.log`) / graceful stop | | | yes, for queued jobs | | `worker-stop` |
+| `worker-status`, `queue-status`, `logs` | worker state, queue depth, follow the log | | | | | Ctrl-C (`logs`) |
+| `github-verify` | read-only PAT and registry check | | | GitHub reads only | | |
+| `env-check` | `.env` key names against the contract (values never printed) | | | | | |
+| `check`, `lint`, `typecheck`, `test` | ruff, mypy, pytest (needs Floci bootstrapped) | | | | | |
+| `acceptance` | `ai-code-change acceptance local` on the committed HEAD in a temporary worktree and branch, removed afterwards (gate G01 refuses the primary checkout); ~8 min; refuses while a worker runs | | | | | Ctrl-C |
+| `tunnel-start` / `tunnel-stop` | **optional level 3 only**: pinned ngrok tunnel to the webhook API | public URL | | | | `tunnel-stop` |
+| `clean` | delete `dist/`, `build/` and tool caches only | | | | | |
+| `clean-floci-data` | **destructive**: `docker compose down -v`, all local jobs, tables and artifacts | yes | | | types `delete` | |
 
-Known limitations:
-- `poc-up` checks only SQS. A job still in the DynamoDB outbox, not yet relayed, starts as soon as the worker
-  starts.
-- Floci stores but does not enforce IAM, so the Lambda's least-privilege policy is not proven locally.
+`clean` never touches `.env`, `.env.bak`, `.work/`, `var/`, Docker volumes or backups.
+
+## Known limitations
+
+- **Outbox entries are invisible to the idle check.** The check sees only SQS: a job still in the
+  DynamoDB outbox, not yet relayed, would run as soon as a worker starts.
+- **IAM is not tested locally.** Floci stores but does not enforce IAM, so the Lambda's least-privilege
+  policy is not proven here.
+- **The draft PR lookup needs `gh`.** It finds the PR by its title, using the developer's `gh` login.
+  Without `gh` it reports "none found".

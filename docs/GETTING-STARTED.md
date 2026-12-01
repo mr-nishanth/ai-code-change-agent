@@ -112,20 +112,19 @@ uv run ruff check . && uv run ruff format --check . && uv run mypy
 
 ## 10. Local POC demo on Floci
 
-Shortcut: the `Makefile` runs the steps below. `make up` starts everything, `make status` prints the Jira webhook URL to configure, `make down` stops the worker and tunnel.
+Shortcut: the `Makefile` runs the steps below. `make local-prepare` does steps 1 and 2, and `make run-story ISSUE=..` does a whole local run without ngrok. For the optional Jira Cloud test (step 3), `make tunnel-start` opens the pinned tunnel and `make tunnel-status` prints the Jira webhook URL. `make local-down` stops the worker and the tunnel.
 
 ```bash
-make poc-prepare               # Floci + bootstrap + webhook Lambda/HTTP API (no worker, no tunnel)
-make worker                    # second terminal, foreground; Ctrl-C stops it
-make jira-sim ISSUE=KAN-35     # level 2: real Story -> signed webhook -> local API Gateway (no ngrok)
-make poc-status                # Floci resources, Lambda/API, queue depth, worker
-make up        # level 3: Floci + bootstrap + Lambda + ngrok (host-header) + background worker
-make status    # containers, worker, Jira webhook URL, queue depth
-make down      # stop worker (graceful) and tunnel; `make infra-down` stops Floci
-make help      # every target
+make local-prepare                     # Floci + bootstrap + webhook Lambda/HTTP API (no worker, no ngrok)
+make run-story ISSUE=KAN-123 DRY_RUN=1 # environment checks + read-only preflight
+make run-story ISSUE=KAN-123           # type the key to confirm; starts the worker and follows the run
+make story-status ISSUE=KAN-123        # state of that Story's request and attempt
+make local-status                      # Floci resources, Lambda/API, queue depth, worker
+make local-down                        # stop the worker; `make infra-down` stops Floci
 ```
 
-The three test levels (synthetic, real Story, Jira Cloud) and every target: [LOCAL-POC.md](LOCAL-POC.md).
+No ngrok is needed for a local run. The manual steps below include the optional Jira Cloud tunnel (level 3),
+a separate test of real webhook delivery. Workflow, test levels and every target: [LOCAL-POC.md](LOCAL-POC.md).
 
 The manual steps:
 

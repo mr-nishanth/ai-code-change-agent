@@ -230,7 +230,8 @@ The local scripts read the same Settings and add no keys:
 - `scripts/send_test_webhook.py` (`make webhook-synthetic`) needs `JIRA_WEBHOOK_SECRET` and `JIRA_PROJECT_KEYS`.
 - `scripts/jira_webhook_simulator` (`make jira-sim ISSUE=..`) also needs `JIRA_BASE_URL`, `JIRA_EMAIL` and
   `JIRA_API_TOKEN` (read-only REST), and honours `JIRA_STORY_ISSUE_TYPES` and `JIRA_REPOSITORY_FIELD`.
-- `scripts/local_status.py` (`make poc-status`) reads `ACCA_SQS_JOB_QUEUE_NAME` from the shell (default `acca-local-jobs`).
+- `scripts/local_status.py` (`make local-status`) reads `SQS_JOB_QUEUE_NAME` from Settings (fallback: shell `ACCA_SQS_JOB_QUEUE_NAME`, default `acca-local-jobs`).
+- `scripts/run_story.py` (`make run-story ISSUE=..`) reads the same Settings. Its summary shows `LLM_PROVIDER`, `LLM_MODEL`, `LLM_CAMPAIGN_ID` and `LLM_CAMPAIGN_BUDGET_USD` with the spend from the ledger, `WORKFLOW_APPROVAL_MODE`, and whether `CODE_CHANGE_DELIVERY_ENABLED` + `GITHUB_PR_CREATE_ENABLED` (draft PR) and `JIRA_REPORTING_ENABLED` (Jira comment) are on.
 
 See [LOCAL-POC.md](LOCAL-POC.md).
 

@@ -16,7 +16,7 @@ The worker itself is a host process (`uv run ai-code-change worker`; `make worke
 
 ## Compose: status and logs
 
-`make status` gives a one-screen summary (Floci containers, worker, tunnel, Jira webhook URL, queue depth). For detail:
+`make local-status` gives a one-screen summary (Floci resources, webhook Lambda and API, queue depth, worker; `make tunnel-status` for the optional ngrok URL). For detail:
 
 ```bash
 docker compose -f infra/docker-compose.yml ps              # project acca-floci
