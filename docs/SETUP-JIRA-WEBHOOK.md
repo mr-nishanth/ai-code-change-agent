@@ -47,3 +47,15 @@ Configure one Jira webhook that sends Story creation events to the webhook ingre
 ## Reporting (optional)
 
 `JIRA_REPORTING_ENABLED=true` adds one outcome comment through `POST /rest/api/3/issue/{key}/comment`. The API token's account needs the **Add Comments** permission in `KAN`. Verified live on KAN-7, KAN-8 and KAN-9. Multi-repository parents also read the issue comments (`GET /rest/api/3/issue/{key}/comment`) to reconcile an uncertain POST, so the account also needs **Browse Projects**.
+
+## Local POC demo on Floci
+
+No real AWS is needed: Floci runs the HTTP API and the webhook Lambda, and ngrok exposes the one route to Jira. The full walkthrough, including the worker and teardown, is in [GETTING-STARTED.md](GETTING-STARTED.md#10-local-poc-demo-on-floci).
+
+1. Start Floci and bootstrap it: `docker compose -f infra/docker-compose.yml up -d --wait`, then `sh infra/floci/init/bootstrap.sh`.
+2. Deploy the Lambda: `uv run python scripts/deploy_webhook_lambda_floci.py`. This creates or updates the function `acca-local-jira-webhook`, the HTTP API `acca-local-webhook` and the role `acca-local-webhook-lambda` on Floci only. The webhook settings come from `.env` and the secret is never printed. The script prints the API id and the local invoke URL `http://127.0.0.1:4566/execute-api/<apiId>/$default/webhooks/jira`.
+3. Run `ngrok http 4566 --host-header=<apiId>.execute-api.localhost.floci.io:4566` and set the Jira webhook URL to `https://<ngrok-host>/webhooks/jira`, with event *issue created* and secret `JIRA_WEBHOOK_SECRET`. Do not drop `--host-header`: a plain `ngrok http 4566` exposes every Floci service (DynamoDB, S3, IAM) without authentication. With the header, any path except `POST /webhooks/jira` gets 404.
+4. Start the worker: `caffeinate -i uv run ai-code-change worker`.
+5. Check the route without Jira: `uv run python scripts/send_test_webhook.py` posts a signed synthetic `jira:issue_created` delivery and prints `HTTP 200 {"status": "accepted", ...}`. Repeating it with `--delivery-id <id>` gives `duplicate`. Use `--url https://<ngrok-host>/webhooks/jira` to go through the tunnel. The worker reads the issue from Jira, so with the worker running, pass a real Story's `--issue-key` and `--issue-id`.
+6. Create a Story in Jira. Expect the delivery, request and `code_change.intake` job in `acca-local-app`, the worker's `job_claimed` log, then the draft PR and the Jira comment.
+7. Tear down with `uv run python scripts/deploy_webhook_lambda_floci.py --delete`. It removes only the function, the HTTP API and the role.

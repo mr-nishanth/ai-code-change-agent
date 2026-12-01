@@ -107,3 +107,73 @@ uv run pytest -m floci -rs         # DynamoDB, SQS, S3 and checkpoint tests only
 uv run pytest -m docker            # Docker sandbox tests (run when no worker sandbox is active)
 uv run ruff check . && uv run ruff format --check . && uv run mypy
 ```
+
+## 10. Local POC demo on Floci
+
+The whole flow runs locally with no real AWS: Jira → ngrok → Floci HTTP API (payload 2.0) → webhook Lambda on Floci → DynamoDB on Floci → worker → sandbox → draft PR → Jira report.
+
+1. **Start Floci and bootstrap it** (section 3):
+
+   ```bash
+   docker compose -f infra/docker-compose.yml up -d --wait
+   sh infra/floci/init/bootstrap.sh
+   ```
+
+2. **Deploy the webhook Lambda** to Floci. Run it again after a code or `.env` change: it updates the resources in place.
+
+   ```bash
+   uv run python scripts/deploy_webhook_lambda_floci.py
+   ```
+
+   The script refuses any endpoint that is not loopback and uses the dummy credentials `test`/`test`. It builds `dist/webhook-lambda.zip` for the host architecture (Floci runs functions on the Docker host's architecture), then creates or updates three resources:
+   - the role `acca-local-webhook-lambda`, with the Terraform policy. Floci stores the policy but does not enforce IAM;
+   - the function `acca-local-jira-webhook` (python3.12, 256 MB, 10 s). It reaches DynamoDB at `http://acca-floci:4566` from its container on the `acca-floci` network;
+   - the HTTP API `acca-local-webhook`: `POST /webhooks/jira`, AWS_PROXY payload 2.0, auto-deploy `$default` stage.
+
+   The function's `JIRA_WEBHOOK_SECRET`, `JIRA_PROJECT_KEYS`, `JIRA_STORY_ISSUE_TYPES`, `JIRA_WEBHOOK_EVENT`, `JOB_MAX_ATTEMPTS`, `LOG_LEVEL` and `ACCA_DYNAMODB_TABLE_NAME` come from your Settings (`.env`). The secret is never printed. The script prints the function ARN, the API id, the local invoke URLs and the ngrok command:
+
+   ```text
+   invoke URL (path form): POST http://127.0.0.1:4566/execute-api/<apiId>/$default/webhooks/jira
+   invoke URL (host form): POST http://<apiId>.execute-api.localhost.floci.io:4566/webhooks/jira
+   expose to Jira: ngrok http 4566 --host-header=<apiId>.execute-api.localhost.floci.io:4566
+   ```
+
+3. **Expose the route to Jira** with the printed command:
+
+   ```bash
+   ngrok http 4566 --host-header=<apiId>.execute-api.localhost.floci.io:4566
+   ```
+
+   Set the Jira webhook URL to `https://<id>.ngrok-free.dev/webhooks/jira`, with event *issue created* and the `JIRA_WEBHOOK_SECRET` value as the secret (section 4). Keep `--host-header`. It sends every tunnelled request to this API, so the tunnel reaches only `POST /webhooks/jira`, and any other path gets 404. A plain `ngrok http 4566` publishes all of Floci, without authentication: DynamoDB, S3, IAM and the rest.
+
+4. **Start the worker** (section 6): `caffeinate -i uv run ai-code-change worker`.
+
+5. **Send a test webhook**, without Jira. The script signs a synthetic `jira:issue_created` delivery with your secret and posts it to the local invoke URL:
+
+   ```bash
+   uv run python scripts/send_test_webhook.py                     # HTTP 200 {"status": "accepted", ...}
+   uv run python scripts/send_test_webhook.py --delivery-id <id>  # the same delivery again: "duplicate"
+   uv run python scripts/send_test_webhook.py --url https://<id>.ngrok-free.dev/webhooks/jira   # through the tunnel
+   ```
+
+   Options: `--project` (default: the first of `JIRA_PROJECT_KEYS`), `--issue-key`, `--issue-id`, `--issue-type` (default `Story`). The script never calls Jira or GitHub. The worker does: it reads the issue from Jira. With the worker running, pass a real Story's key and id. A random issue key gives a job that fails.
+
+6. **Watch the job.** The worker logs `job_claimed` for the `code_change.intake` job, and the request is in DynamoDB on Floci:
+
+   ```bash
+   export AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_DEFAULT_REGION=us-east-1   # dummy, this shell only
+   aws --endpoint-url http://127.0.0.1:4566 dynamodb query --table-name acca-local-app --index-name GSI1 \
+     --key-condition-expression 'GSI1PK = :k' --expression-attribute-values '{":k":{"S":"ISSUEKEY#<KEY>"}}' \
+     --query 'Items[].PK.S' --output text
+   uv run ai-code-change costs --issue <KEY>
+   ```
+
+   The draft PR and the Jira comment follow as in section 7.
+
+7. **Tear down:** stop ngrok and the worker (Ctrl+C), then delete the function, the HTTP API and the role. Nothing else is deleted:
+
+   ```bash
+   uv run python scripts/deploy_webhook_lambda_floci.py --delete
+   ```
+
+   Floci and its data stay up. `docker compose -f infra/docker-compose.yml down` stops Floci, and `down -v` also wipes its data.
