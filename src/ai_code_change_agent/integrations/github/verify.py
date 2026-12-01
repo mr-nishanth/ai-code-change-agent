@@ -43,6 +43,19 @@ class ReadCheck:
     def readable(self) -> bool:
         return self.status == 200
 
+    @property
+    def moved(self) -> bool:
+        """A 3xx: the repository was renamed or transferred (redirects are never followed)."""
+        return 300 <= self.status < 400
+
+    @property
+    def verdict(self) -> str:
+        if self.readable:
+            return "yes (200)"
+        if self.moved:
+            return f"moved ({self.status})"
+        return f"no ({self.status})"
+
 
 @dataclass(frozen=True)
 class Identity:
@@ -120,7 +133,10 @@ class GitHubAccessVerifier:
                 following = response.links.get("next", {}).get("url")
                 if not following:
                     return found
-                nxt = httpx.URL(following)
+                try:
+                    nxt = httpx.URL(following)
+                except (httpx.InvalidURL, TypeError, ValueError):
+                    raise GitHubAuthError("provider_response_invalid") from None
                 if nxt.scheme != "https" or nxt.host != API_HOST or nxt.userinfo:
                     raise GitHubAuthError("provider_response_invalid")  # token stays on GitHub
                 url, params = str(nxt), None
