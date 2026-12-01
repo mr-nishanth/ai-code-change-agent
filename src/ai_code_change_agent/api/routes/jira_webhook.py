@@ -1,8 +1,6 @@
 """POST /webhooks/jira. Thin: size cap -> use case -> HTTP mapping. Acknowledges quickly: the
 accepted Story becomes a durable job in the same transaction; no agent work happens here."""
 
-from typing import Any
-
 import structlog
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
@@ -13,25 +11,11 @@ from ai_code_change_agent.application.webhooks.receive import (
     _printable,
 )
 from ai_code_change_agent.core.logging import get_logger
-from ai_code_change_agent.domain.webhooks.models import (
-    PersistenceError,
-    RejectionCode,
-    WebhookRejected,
-)
+from ai_code_change_agent.domain.webhooks.models import PersistenceError, WebhookRejected
+from ai_code_change_agent.ingress.http import REJECTIONS, error_body, result_body
 
 router = APIRouter(prefix="/webhooks", tags=["jira-webhook"])
 _log = get_logger("webhook")
-
-_REJECTIONS: dict[RejectionCode, tuple[int, str]] = {
-    RejectionCode.CONTENT_TYPE_UNSUPPORTED: (415, "unsupported_media_type"),
-    RejectionCode.BODY_MISSING: (400, "body_missing"),
-    RejectionCode.SIGNATURE_MISSING: (401, "unauthorized"),
-    RejectionCode.SIGNATURE_MALFORMED: (401, "unauthorized"),
-    RejectionCode.SIGNATURE_UNSUPPORTED_METHOD: (401, "unauthorized"),
-    RejectionCode.SIGNATURE_MISMATCH: (401, "unauthorized"),
-    RejectionCode.DELIVERY_ID_INVALID: (400, "delivery_id_invalid"),
-    RejectionCode.PAYLOAD_INVALID: (400, "payload_invalid"),
-}
 
 
 class _TooLarge(Exception):  # noqa: N818
@@ -40,7 +24,7 @@ class _TooLarge(Exception):  # noqa: N818
 
 def _error(status: int, code: str) -> JSONResponse:
     request_id = structlog.contextvars.get_contextvars().get("request_id")
-    return JSONResponse({"error": {"code": code, "request_id": request_id}}, status_code=status)
+    return JSONResponse(error_body(code, request_id), status_code=status)
 
 
 async def _read_capped(request: Request, limit: int) -> bytes:
@@ -74,7 +58,7 @@ async def receive_jira_webhook(request: Request) -> JSONResponse:
     try:
         result = await service.handle(body, request.headers)
     except WebhookRejected as rejected:
-        status, code = _REJECTIONS[rejected.code]
+        status, code = REJECTIONS[rejected.code]
         _log.warning(
             "webhook_rejected",
             reason=rejected.code.value,
@@ -86,7 +70,4 @@ async def receive_jira_webhook(request: Request) -> JSONResponse:
         _log.error("webhook_failed", reason="database_error", delivery_id=delivery, error=str(exc))
         return _error(500, "internal_error")
 
-    content: dict[str, Any] = {"status": result.outcome.value, "deliveryId": result.delivery_id}
-    if result.reason:
-        content["reason"] = result.reason
-    return JSONResponse(content, status_code=200)
+    return JSONResponse(result_body(result), status_code=200)

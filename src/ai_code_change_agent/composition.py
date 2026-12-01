@@ -48,7 +48,6 @@ from ai_code_change_agent.core.logging import get_logger
 from ai_code_change_agent.core.tracing import configure_tracing, flush_traces
 from ai_code_change_agent.domain.dependencies.policy import DependencyPolicyError
 from ai_code_change_agent.domain.repositories.command_policy import CommandPolicy
-from ai_code_change_agent.domain.webhooks.policy import ScopePolicy
 from ai_code_change_agent.execution.docker.dependencies import DockerDependencyPreparer
 from ai_code_change_agent.execution.docker.metadata_verifier import MetadataVerifier
 from ai_code_change_agent.execution.docker.process import SubprocessRunner
@@ -56,6 +55,8 @@ from ai_code_change_agent.execution.docker.resolver_network import ResolverEgres
 from ai_code_change_agent.execution.docker.runtime import ContainerLimits, DockerWorkspaceRuntime
 from ai_code_change_agent.execution.docker.sandbox import SandboxLimits, SandboxManager
 from ai_code_change_agent.execution.s3_artifacts import S3ArtifactStore
+from ai_code_change_agent.ingress.intake import app_table as app_table
+from ai_code_change_agent.ingress.intake import build_webhook_service as build_webhook_service
 from ai_code_change_agent.integrations.aws import AwsClients
 from ai_code_change_agent.integrations.github.authentication import GitHubAppAuth
 from ai_code_change_agent.integrations.github.baseline import PROVIDER_KEY as GITHUB_KEY
@@ -68,7 +69,6 @@ from ai_code_change_agent.integrations.jira.authentication import BasicAuthentic
 from ai_code_change_agent.integrations.jira.client import JiraClientConfig, JiraHttpClient
 from ai_code_change_agent.integrations.jira.issues import JiraCloudIssueReader
 from ai_code_change_agent.integrations.jira.reporting import JiraOutcomeReporter
-from ai_code_change_agent.integrations.jira.webhook import JiraCloudSignatureVerifier
 from ai_code_change_agent.integrations.web.fetcher import HttpReferenceFetcher
 from ai_code_change_agent.integrations.web.search import AnthropicDocumentSearch
 from ai_code_change_agent.orchestration.dead_jobs import AttemptRecovery
@@ -94,18 +94,12 @@ from ai_code_change_agent.persistence.dynamodb.job_queue import DynamoSqsJobQueu
 from ai_code_change_agent.persistence.dynamodb.multirepo_store import DynamoMultiRepoStore
 from ai_code_change_agent.persistence.dynamodb.registry_store import DynamoRegistryUnitOfWork
 from ai_code_change_agent.persistence.dynamodb.usage_store import DynamoUsageStore
-from ai_code_change_agent.persistence.dynamodb.webhook_repository import DynamoWebhookRepository
 from ai_code_change_agent.providers.llm.factory import build_chat_model
 
 _log = get_logger(__name__)
 
 
 # ---- storage --------------------------------------------------------------------------------
-def app_table(settings: Settings, aws: AwsClients) -> Table:
-    """The application table (ACCA_DYNAMODB_TABLE_NAME)."""
-    return Table(aws.dynamodb, settings.dynamodb_table_name)
-
-
 ReadinessProbe = Callable[[], Awaitable[bool]]
 
 
@@ -163,25 +157,6 @@ def build_campaign_ledger(settings: Settings, aws: AwsClients) -> DynamoCampaign
 
 
 # ---- Jira -----------------------------------------------------------------------------------
-def build_webhook_service(settings: Settings, aws: AwsClients) -> ReceiveJiraWebhook:
-    if settings.jira_webhook_secret is None:
-        msg = "JIRA_WEBHOOK_SECRET is required for the webhook"
-        raise ConfigurationError(msg)
-    return ReceiveJiraWebhook(
-        verifier=JiraCloudSignatureVerifier(settings.jira_webhook_secret.get_secret_value()),
-        repository=DynamoWebhookRepository(
-            app_table(settings, aws),
-            job_max_attempts=settings.job_max_attempts,
-            delivery_retention_days=settings.jira_delivery_retention_days,
-        ),
-        policy=ScopePolicy(
-            supported_event=settings.jira_webhook_event,
-            allowed_project_keys=settings.jira_project_keys,
-            allowed_issue_types=settings.jira_story_issue_types,
-        ),
-    )
-
-
 def _jira_authenticator(settings: Settings) -> BasicAuthenticator | None:
     if not settings.jira_rest_configured:
         return None
