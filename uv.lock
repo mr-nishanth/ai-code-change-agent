@@ -40,6 +40,13 @@ dev = [
     { name = "ruff" },
     { name = "types-pyyaml" },
 ]
+webhook-lambda = [
+    { name = "boto3" },
+    { name = "pydantic" },
+    { name = "pydantic-settings" },
+    { name = "pyyaml" },
+    { name = "structlog" },
+]
 
 [package.metadata]
 requires-dist = [
@@ -67,6 +74,13 @@ dev = [
     { name = "pytest-cov", specifier = ">=5.0" },
     { name = "ruff", specifier = ">=0.6" },
     { name = "types-pyyaml", specifier = ">=6.0" },
+]
+webhook-lambda = [
+    { name = "boto3", specifier = ">=1.44" },
+    { name = "pydantic", specifier = ">=2.8" },
+    { name = "pydantic-settings", specifier = ">=2.4" },
+    { name = "pyyaml", specifier = ">=6.0" },
+    { name = "structlog", specifier = ">=24.4" },
 ]
 
 [[package]]

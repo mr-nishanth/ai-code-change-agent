@@ -33,6 +33,15 @@ dev = [
     "types-pyyaml>=6.0",
     "langgraph-checkpoint-conformance==0.0.2",
 ]
+# Exactly the runtime packages the webhook Lambda handler imports (same specifiers as above);
+# scripts/build_lambda_package.py installs this group, hash-locked, into the deployment ZIP.
+webhook-lambda = [
+    "boto3>=1.44",
+    "pydantic>=2.8",
+    "pydantic-settings>=2.4",
+    "pyyaml>=6.0",
+    "structlog>=24.4",
+]
 
 [build-system]
 requires = ["hatchling"]
@@ -57,7 +66,7 @@ select = ["E", "F", "I", "N", "W", "UP", "B", "S", "ASYNC", "C4", "SIM", "RUF"]
 python_version = "3.12"
 strict = true
 plugins = ["pydantic.mypy"]
-files = ["src", "tests"]
+files = ["src", "tests", "scripts/build_lambda_package.py"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
