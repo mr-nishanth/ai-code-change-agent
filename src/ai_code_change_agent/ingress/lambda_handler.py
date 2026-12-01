@@ -13,10 +13,12 @@ Per execution environment, the first invocation builds Settings, logging, the AW
 webhook service and ONE asyncio event loop; warm invocations reuse them (`run_until_complete` on
 that loop). There are no background threads, processes or servers.
 
-A cold start that fails (invalid Settings, or staging/production without the webhook secret and
-project keys) never escapes to API Gateway: the entry point logs `webhook_unavailable` and answers
-with the contract body (503 `webhook_not_configured` when not configured, else 500
-`internal_error`), keeps no handler and builds again on the next invocation."""
+Logging is JSON from the first cold start (a minimal fallback until Settings configures it), so
+even a Settings failure is logged as one JSON line. A cold start that fails (invalid Settings, or
+staging/production without the webhook secret and project keys) never escapes to API Gateway: the
+entry point logs `webhook_unavailable` and answers with the contract body (503
+`webhook_not_configured` when not configured, else 500 `internal_error`), keeps no handler and
+builds again on the next invocation."""
 
 import asyncio
 import base64
@@ -239,6 +241,10 @@ def _unavailable(event: Any, context: Any, exc: Exception) -> dict[str, Any]:
 def lambda_handler(event: Any, context: Any) -> dict[str, Any]:
     global _handler
     if _handler is None:
+        if not structlog.is_configured():
+            # JSON from the first line, even when Settings itself fails; from_settings then
+            # reconfigures logging from Settings
+            configure_logging("INFO", json_output=True)
         try:
             _handler = WebhookHandler.from_settings(get_settings())
         except Exception as exc:  # cold start; the next invocation tries again

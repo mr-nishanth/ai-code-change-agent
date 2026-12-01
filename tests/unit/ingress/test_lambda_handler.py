@@ -533,6 +533,32 @@ def test_an_invalid_configuration_at_cold_start_is_500_and_logs_only_the_class(
     assert recovered["statusCode"] == 503 and len(calls) == 2
 
 
+def test_a_settings_failure_before_logging_is_configured_logs_one_json_line(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def broken_settings() -> Settings:
+        return Settings.model_validate({"app_env": "test", "llm_provider": "secret-value"})
+
+    monkeypatch.setattr(lambda_handler, "get_settings", broken_settings)
+    saved = structlog.get_config()
+    structlog.reset_defaults()  # a fresh execution environment: nothing configured yet
+    lambda_handler.reset()
+    try:
+        body = body_bytes()
+        failed = lambda_handler.lambda_handler(event(body, headers(body)), CONTEXT)
+    finally:
+        lambda_handler.reset()
+        structlog.configure(**saved)
+    assert failed["statusCode"] == 500
+    out = capsys.readouterr().out
+    lines = [json.loads(line) for line in out.splitlines() if line]  # every line is JSON
+    unavailable = [x for x in lines if x["event"] == "webhook_unavailable"]
+    assert len(unavailable) == 1
+    assert unavailable[0]["reason"] == "config_invalid"
+    assert unavailable[0]["error"] == "ValidationError"
+    assert "secret-value" not in out
+
+
 def test_the_handler_logs_delivery_ids_with_the_public_printable_helper() -> None:
     from ai_code_change_agent.application.webhooks import receive
 
