@@ -16,7 +16,7 @@ In scope (implemented on `main`):
 - Deterministic repository resolution against an operator-maintained registry (no automatic registration).
 - One LangGraph workflow per attempt, with one Deep Agent used in two phases (planning, implementation) and a bounded repair loop.
 - Independent validation in fresh, network-less containers.
-- Delivery as a draft pull request through a GitHub App (create-only branch, never merge).
+- Delivery as a draft pull request through the GitHub REST API with a fine-grained personal access token (create-only branch, never merge).
 - Durable Jira outcome comments (optional, off by default).
 - Multi-repository Stories (up to `MULTI_REPO_MAX_REPOSITORIES`, default 5) as a parent with one child attempt per repository.
 - Python repositories only: one execution image and a `python`-only command policy.
@@ -31,7 +31,7 @@ Out of scope: non-Python toolchains, automatic merging, Jira transitions or fiel
 | Inputs | The Story (re-read from Jira REST by the worker; the webhook payload is not trusted), the repository registry and published repository profile, the repository's default-branch commit read through the GitHub API |
 | Processing | Intake job, then the LangGraph workflow: prepare, plan, plan gate, implement, validate (with repair), final gate, deliver, report, cleanup |
 | Outputs | A draft pull request on a new `aica/...` branch; write-once artifacts in S3 (plan, changeset, reports, manifest); one Jira comment per outcome; an LLM cost ledger in DynamoDB |
-| External dependencies | Jira Cloud (webhook + REST), GitHub (App API, codeload tarball), the model provider (Anthropic API locally or AWS Bedrock), optional LangSmith tracing, the Python package index (dependency resolution only), allow-listed documentation hosts (reference fetch/search) |
+| External dependencies | Jira Cloud (webhook + REST), GitHub (REST API with a fine-grained PAT, codeload tarball), the model provider (Anthropic API locally or AWS Bedrock), optional LangSmith tracing, the Python package index (dependency resolution only), allow-listed documentation hosts (reference fetch/search) |
 | Managed services | AWS DynamoDB (two tables), SQS (job queue + DLQ), S3 (artifacts and checkpoint offload) |
 
 ## 4. System context
@@ -43,7 +43,7 @@ Source: [diagrams/system-context.html](diagrams/system-context.html)
 Actors and systems around the agent:
 
 - **Jira Cloud** sends the webhook, is read through REST (read-only) and optionally receives one comment per outcome.
-- **GitHub** is reached only through a GitHub App installation: read-only tokens for the baseline, write tokens only at delivery.
+- **GitHub** is reached only with one fine-grained personal access token (`GITHUB_PAT_TOKEN`; Metadata read, Contents read/write, Pull requests read/write) held by the worker. Its repository selection is the external access boundary; every operation re-reads the repository first. Writes exist only in the publisher, at delivery.
 - **Model provider**: Anthropic (`ChatAnthropic`) for local development and tests, AWS Bedrock (`ChatBedrockConverse`) required in staging and production.
 - **Operator** uses the `ai-code-change` CLI to register repositories, approve or reject in manual mode, inspect reports, jobs and costs.
 - **AWS** DynamoDB, SQS and S3 hold all state. Locally these are emulated by Floci.
@@ -57,7 +57,7 @@ Source: [diagrams/high-level-architecture.html](diagrams/high-level-architecture
 | Runtime unit | What it is | Holds credentials for | Notes |
 |---|---|---|---|
 | Webhook Lambda | API Gateway HTTP API (payload format 2.0, route `POST /webhooks/jira` only) in front of a native Python Lambda, handler `ai_code_change_agent.ingress.lambda_handler.lambda_handler` (python3.12, arm64, ZIP from `scripts/build_lambda_package.py`). No web framework ([ADR-016](../decisions/ADR-016-native-lambda-webhook-ingress.md)) | Jira webhook secret, AWS (application table items only) | Verifies, deduplicates and records webhooks in one DynamoDB transaction. Never calls SQS, S3, Jira REST, GitHub or a model. No health endpoint |
-| Worker process | `ai-code-change worker`, a trusted host process (not containerised) that controls the local Docker daemon | Jira REST, GitHub App private key, model provider, AWS, optional LangSmith | Relays the outbox, claims jobs, runs the workflow, the agent, validation, delivery, Jira reporting and maintenance |
+| Worker process | `ai-code-change worker`, a trusted host process (not containerised) that controls the local Docker daemon | Jira REST, GitHub PAT, model provider, AWS, optional LangSmith | Relays the outbox, claims jobs, runs the workflow, the agent, validation, delivery, Jira reporting and maintenance |
 | Sandbox containers | Per-phase agent sandbox and per-command validation containers from `WORKSPACE_IMAGE` | none | `--network none`, read-only root, all capabilities dropped |
 | Dependency containers | Resolver (internal network only) and installer (`--network none`), plus an allow-list egress proxy | none | Only for repositories with declared Python dependencies |
 | Managed services | DynamoDB app + checkpoint tables, SQS queue + DLQ, S3 bucket | n/a | Locally: Floci emulator |
@@ -159,7 +159,7 @@ Source: [diagrams/docker-execution-security.html](diagrams/docker-execution-secu
 |---|---|
 | Webhook authentication | HMAC-SHA256 over the exact raw body (`X-Hub-Signature: sha256=...`), constant-time compare, secret of at least 16 characters, body size cap, strict payload schema. The payload is never stored (only its SHA-256) and the Story is re-read from Jira |
 | Process separation | The webhook Lambda holds only the webhook secret and item access to the application table. All other credentials live in the worker |
-| GitHub App | Installation tokens are minted per repository with least permissions (read: metadata + contents; write: + pull requests), verified from the response, kept in memory. The private key is read from a file path |
+| GitHub token | One fine-grained PAT (`SecretStr`, classic tokens refused), sent only as `Authorization: Bearer` to `api.github.com`; never in URLs, subprocesses, logs, artifacts or sandboxes; staging/production load it from AWS Secrets Manager into the worker environment. It cannot be down-scoped per call, so the reader and registration helper are GET-only by construction and tests |
 | Secrets | `SecretStr` settings, a redacting log processor, error messages expose codes or class names only |
 | Sandbox isolation | `--network none`, read-only root filesystem, `--cap-drop ALL`, `no-new-privileges`, non-root user, CPU/memory/PID/disk/time limits, no Docker socket, no host paths, no credentials; the planning phase mounts the workspace read-only |
 | Dependency egress | Resolver container only on an internal Docker network whose single exit is an allow-list proxy permitting `CONNECT host:443` to the package index; installation runs offline with `--require-hashes`; the bundle is mounted read-only |
@@ -173,7 +173,7 @@ Source: [diagrams/docker-execution-security.html](diagrams/docker-execution-secu
 ## 9. Operational considerations
 
 - **Processes:** the webhook Lambda (built with `scripts/build_lambda_package.py`, deployed behind the HTTP API) and one or more workers. `MAX_CONCURRENT_JOBS` (default 2) bounds jobs per worker. The worker needs a local Docker daemon and the execution image built in advance (`--pull never`).
-- **Startup checks:** the worker fails fast without Jira REST, GitHub App, workspace configuration, or ACTIVE DynamoDB tables. The webhook Lambda has no health or readiness endpoint; it builds its Settings, clients and service on the first invocation of an execution environment. When automatic mode cannot approve FINAL, startup logs `manual_final_approval_required` (6.1).
+- **Startup checks:** the worker fails fast without Jira REST, `GITHUB_PAT_TOKEN`, workspace configuration, or ACTIVE DynamoDB tables. The webhook Lambda has no health or readiness endpoint; it builds its Settings, clients and service on the first invocation of an execution environment. When automatic mode cannot approve FINAL, startup logs `manual_final_approval_required` (6.1).
 - **Shutdown:** the first SIGINT/SIGTERM stops claiming and gives a running job 30 s before releasing its lease (attempt refunded); a second signal cancels; a third or a 90 s deadline exits.
 - **Background work in the worker:** outbox relay every 30 s, lost-message sweep every 300 s, maintenance (dead hooks and Jira report retries) on the sweep cadence.
 - **Observability:** structured JSON logs to stdout with request ids; optional LangSmith tracing (worker only); per-attempt and per-session LLM cost reports. No metrics or alarms are defined in code.

@@ -155,7 +155,7 @@ PERMANENT: dict[str, Callable[[], BaseException]] = {
     "agent_run_timeout": lambda: AgentRunError("agent_run_timeout"),  # the phase's own budget
     "agent_output_invalid": lambda: AgentRunError("agent_output_invalid"),
     "github_baseline_mismatch": lambda: BaselineError("baseline_mismatch"),
-    "github_auth": lambda: DeliveryError("installation_auth_failed"),
+    "github_auth": lambda: DeliveryError("github_token_invalid"),
     "github_unexpected_status": lambda: DeliveryError("provider_response_unexpected"),
     "github_baseline_unexpected_status": lambda: BaselineError("provider_response_unexpected"),
 }
@@ -260,7 +260,7 @@ CASES = [  # (step, transient failure, permanent failure, the permanent failure 
     ("implement_store", "s3_500", "s3_access_denied", "artifact_storage_error"),
     ("validate_store", "s3_503_slowdown", "artifact_integrity", "artifact_hash_mismatch"),
     ("validate_dynamodb", "dynamodb_503", "dynamodb_validation", "persistenceerror"),
-    ("deliver_github_read", "github_5xx", "github_auth", "installation_auth_failed"),
+    ("deliver_github_read", "github_5xx", "github_auth", "github_token_invalid"),
 ]
 
 

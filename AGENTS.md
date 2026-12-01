@@ -22,7 +22,7 @@ Rules for any coding agent working in this repository. Product: **AI Code Change
 
 ## Security invariants
 - The Jira payload never grants access. Repository access requires both:
-  - membership in the GitHub App installation (fresh token per operation);
+  - the GitHub fine-grained PAT's repository selection (re-checked by reading the repository at the start of every operation);
   - the registry: ACTIVE repository, project mapping and published profile. Never hard-code a repository, project or owner in code; onboarding is `ai-code-change repositories register --from-provider <owner>/<repo> --project <KEY> --enable`.
 
   There is no static allowlist and no automatic registration.
@@ -40,7 +40,7 @@ Rules for any coding agent working in this repository. Product: **AI Code Change
   - never merge, force-push or write the default branch;
   - off unless `CODE_CHANGE_DELIVERY_ENABLED` and `GITHUB_PR_CREATE_ENABLED`.
 - **Jira writes:** only `integrations/jira/reporting.py` (one outcome comment), off unless `JIRA_REPORTING_ENABLED`.
-- **SDK confinement:** `deepagents`, `langgraph`, `langchain_anthropic`, `langchain_aws`, `langgraph_checkpoint_aws`, `boto3`/`botocore`, `jwt` and `cryptography` stay in their packages. `tests/unit/test_architecture.py` guards this.
+- **SDK confinement:** `deepagents`, `langgraph`, `langchain_anthropic`, `langchain_aws`, `langgraph_checkpoint_aws`, `boto3`/`botocore` stay in their packages; `jwt` and `cryptography` are not used by the application. `tests/unit/test_architecture.py` guards this.
 
 ## Engineering
 - Python 3.12 and `uv` only (`uv sync`, `uv add`, `uv run`). Commit `uv.lock`.

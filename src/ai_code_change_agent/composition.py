@@ -57,13 +57,12 @@ from ai_code_change_agent.execution.s3_artifacts import S3ArtifactStore
 from ai_code_change_agent.ingress.intake import app_table as app_table
 from ai_code_change_agent.ingress.intake import build_webhook_service as build_webhook_service
 from ai_code_change_agent.integrations.aws import AwsClients
-from ai_code_change_agent.integrations.github.authentication import GitHubAppAuth
+from ai_code_change_agent.integrations.github.authentication import GitHubTokenAuth
 from ai_code_change_agent.integrations.github.baseline import PROVIDER_KEY as GITHUB_KEY
 from ai_code_change_agent.integrations.github.baseline import GitHubBaselineReader
-from ai_code_change_agent.integrations.github.credentials import load_credentials
-from ai_code_change_agent.integrations.github.publisher import GitHubAppPublisher
+from ai_code_change_agent.integrations.github.publisher import GitHubPublisher
 from ai_code_change_agent.integrations.github.references import GitHubReferenceParser
-from ai_code_change_agent.integrations.github.repositories import GitHubAppRepositoryClient
+from ai_code_change_agent.integrations.github.repositories import GitHubRepositoryClient
 from ai_code_change_agent.integrations.jira.authentication import BasicAuthenticator
 from ai_code_change_agent.integrations.jira.client import JiraClientConfig, JiraHttpClient
 from ai_code_change_agent.integrations.jira.issues import JiraCloudIssueReader
@@ -195,29 +194,24 @@ def build_repository_resolver(settings: Settings, aws: AwsClients) -> Repository
     )
 
 
-def build_github_auth(settings: Settings) -> GitHubAppAuth | None:
-    """The one App authentication object of this process (shared by baseline reader,
-    registration client and publisher), or None without App configuration."""
-    if not settings.github_app_configured:
+def build_github_auth(settings: Settings) -> GitHubTokenAuth | None:
+    """The one GitHub authentication object of this process (shared by baseline reader,
+    registration client and publisher): the fine-grained PAT, or None without GITHUB_PAT_TOKEN.
+    There is no other GitHub credential and no fallback."""
+    if settings.github_pat_token is None:
         return None
-    return GitHubAppAuth(
-        load_credentials(
-            settings.github_app_id,
-            settings.github_app_installation_id,
-            settings.github_app_private_key_path,
-        )
-    )
+    return GitHubTokenAuth(settings.github_pat_token)
 
 
-def build_git_provider_clients(github_auth: GitHubAppAuth | None) -> GitProviderRegistry:
+def build_git_provider_clients(github_auth: GitHubTokenAuth | None) -> GitProviderRegistry:
     providers = GitProviderRegistry()
     if github_auth is not None:
-        providers.register(GITHUB_KEY, GitHubAppRepositoryClient(auth=github_auth))
+        providers.register(GITHUB_KEY, GitHubRepositoryClient(auth=github_auth))
     return providers
 
 
 def build_baseline_provider(
-    registry_uow: Callable[[], RegistryUnitOfWork], github_auth: GitHubAppAuth | None
+    registry_uow: Callable[[], RegistryUnitOfWork], github_auth: GitHubTokenAuth | None
 ) -> RegistryBaselineProvider:
     readers = BaselineReaders()
     if github_auth is not None:
@@ -226,12 +220,12 @@ def build_baseline_provider(
 
 
 def build_delivery_publishers(
-    settings: Settings, github_auth: GitHubAppAuth | None
+    settings: Settings, github_auth: GitHubTokenAuth | None
 ) -> DeliveryPublishers:
-    """The GitHub publisher is registered only with GITHUB_PR_CREATE_ENABLED (and the App)."""
+    """The GitHub publisher is registered only with GITHUB_PR_CREATE_ENABLED (and the PAT)."""
     publishers = DeliveryPublishers()
     if settings.github_pr_create_enabled and github_auth is not None:
-        publishers.register(GITHUB_KEY, GitHubAppPublisher(auth=github_auth))
+        publishers.register(GITHUB_KEY, GitHubPublisher(auth=github_auth))
     return publishers
 
 
@@ -463,7 +457,7 @@ async def worker_app(settings: Settings, aws: AwsClients | None = None) -> Async
         raise ConfigurationError(msg)
     auth = build_github_auth(settings)
     if auth is None:
-        msg = "the GitHub App configuration is required for the worker"
+        msg = "GITHUB_PAT_TOKEN is required for the worker"
         raise ConfigurationError(msg)
     registry = registry_uow_factory(settings, clients)
     changes = build_change_service(settings, clients)

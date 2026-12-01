@@ -22,7 +22,7 @@ Jira Story created ("Repository: owner/repo")
   -> worker intake: re-read the Story from Jira (payload is never trusted)
        -> resolve the repository in the registry (ACTIVE, mapped to the project, published profile)
        -> create attempt -> start the LangGraph workflow (checkpointed in DynamoDB)
-  1 prepare    pin the default branch to one commit (GitHub App token scoped to this repository)
+  1 prepare    pin the default branch to one commit (GitHub PAT; the repository is re-read first)
   2 plan       Deep Agent in a read-only, offline sandbox -> structured ImplementationPlan
                (may use search_docs / fetch_reference, which run in the worker)
   3 PLAN gate  automatic policy, unless WORKFLOW_APPROVAL_MODE=manual: safe paths, no protected
@@ -55,7 +55,7 @@ Details: [MULTI-REPOSITORY.md](MULTI-REPOSITORY.md).
 
 ## Safety in one place
 
-- **Access:** repository access requires both the GitHub App installation and the registry. Story text never grants access.
+- **Access:** repository access requires both the GitHub PAT's repository selection and the registry. Story text never grants access.
 - **Sandboxes:** no network, non-root user, read-only root filesystem, no capabilities, no Docker socket and no secrets. Dependencies come only from verified, read-only bundles.
 - **Validation:** independent of the model. Only validated changes are delivered, always as draft PRs.
 - **Cost:**

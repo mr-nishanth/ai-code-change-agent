@@ -34,7 +34,7 @@ sequenceDiagram
     participant G as LangGraph workflow
     participant A as Deep Agent (sandbox)
     participant V as Validation engine
-    participant GH as GitHub App
+    participant GH as GitHub (PAT)
     J->>API: POST /webhooks/jira (HMAC)
     API->>DB: receipt + request + intake job + outbox entry (one TransactWriteItems), 200 at once
     W->>DB: relay - query outbox (GSI3), then send
@@ -44,14 +44,14 @@ sequenceDiagram
     W->>J: read Story (REST, read-only)
     W->>DB: resolve repository via registry (no auto-registration)
     W->>G: start(attempt)
-    G->>GH: installation token (fresh, read-only) + pin default branch to one commit
+    G->>GH: re-read repository (token access check) + pin default branch to one commit
     G->>A: planning phase (read-only sandbox) -> plan
     G-->>G: PLAN gate on the plan hash (default automatic policy; manual: interrupt, operator approves via CLI)
     G->>A: implementation phase (writable sandbox, no network)
     G->>V: changeset -> fresh workspace -> profile commands -> decision
     V-->>G: PASSED (manifest) / FAILED (bounded repair or fail)
     G-->>G: FINAL gate on the manifest hash (automatic in development/test; manual in staging/production when both delivery flags are on)
-    G->>GH: re-verify installation + registry, create-only branch/commit, draft PR, re-read
+    G->>GH: re-verify repository access + registry, create-only branch/commit, draft PR, re-read
     G->>J: one outcome comment per attempt, success or failure (only if JIRA_REPORTING_ENABLED)
 ```
 

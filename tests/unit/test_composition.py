@@ -45,7 +45,7 @@ from ai_code_change_agent.persistence.dynamodb.job_queue import DynamoSqsJobQueu
 from ai_code_change_agent.persistence.dynamodb.registry_store import DynamoRegistryUnitOfWork
 from ai_code_change_agent.persistence.dynamodb.usage_store import DynamoUsageStore
 from ai_code_change_agent.persistence.dynamodb.webhook_repository import DynamoWebhookRepository
-from tests.support.fake_github import make_key
+from tests.support.fake_github import FAKE_PAT
 from tests.support.jira import PROJECT, SECRET
 from tests.support.registry_factory import build_registry_service
 
@@ -143,7 +143,7 @@ async def test_the_worker_fails_fast_on_missing_jira_or_github_configuration(
         "jira_email": "a@b.c",
         "jira_api_token": "t",
     }
-    with pytest.raises(ConfigurationError, match="GitHub App"):
+    with pytest.raises(ConfigurationError, match="GITHUB_PAT_TOKEN is required"):
         async with worker_app(floci_settings(**jira)):
             pass  # pragma: no cover - never entered
 
@@ -154,14 +154,11 @@ async def test_the_resume_handler_reports_through_the_cleanup_step_and_knows_the
     """The checkpoint_expired path reports via the workflow's own once-per-attempt report
     (CodeChangeSteps.cleanup) and finishes children through the same coordinator the child
     handler uses."""
-    make_key(tmp_path / "app.pem")
     s = floci_settings(
         jira_base_url="https://jira.invalid",
         jira_email="a@b.c",
         jira_api_token="t",
-        github_app_id=1,
-        github_app_installation_id=2,
-        github_app_private_key_path=str(tmp_path / "app.pem"),
+        github_pat_token=FAKE_PAT,
         workspace_root=str(tmp_path / "ws"),
         artifact_root=str(tmp_path / "artifacts"),
         workspace_image="img:1",
@@ -236,9 +233,7 @@ def test_startup_warns_when_automatic_mode_cannot_approve_final(
         workflow_approval_mode="automatic",
         code_change_delivery_enabled=True,
         github_pr_create_enabled=True,
-        github_app_id=1,
-        github_app_installation_id=2,
-        github_app_private_key_path="/opt/github-app.pem",
+        github_pat_token=FAKE_PAT,
     )
     note_manual_final_approval(forced)
     assert events == ["manual_final_approval_required"]
@@ -250,9 +245,7 @@ def test_startup_warns_when_automatic_mode_cannot_approve_final(
         workflow_approval_mode="automatic",
         code_change_delivery_enabled=True,
         github_pr_create_enabled=True,
-        github_app_id=1,
-        github_app_installation_id=2,
-        github_app_private_key_path="/opt/github-app.pem",
+        github_pat_token=FAKE_PAT,
     )
     note_manual_final_approval(local)
     assert events == []

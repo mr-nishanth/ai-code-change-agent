@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
+from tests.support.fake_github import FAKE_PAT
 
 from ai_code_change_agent.acceptance.catalog import CATALOG
 from ai_code_change_agent.acceptance.model import CommandResult, GitInfo
@@ -147,9 +148,7 @@ def test_delivery_flags_block_the_suite(tmp_path: Path) -> None:
     loaded = settings(
         code_change_delivery_enabled=True,
         github_pr_create_enabled=True,
-        github_app_id=1,
-        github_app_installation_id=2,
-        github_app_private_key_path="/opt/github-app.pem",
+        github_pat_token=FAKE_PAT,
     )
     runner = FakeRunner()
     report = run_local(

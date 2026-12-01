@@ -1,9 +1,9 @@
-"""Read-only registry helper: describes a repository of the App installation by owner/name.
+"""Read-only registry helper: describes a repository the GitHub token can reach, by owner/name.
 
 Used only by operator registration (`repositories register`, also with `--from-provider`). It
-requests a metadata-only installation token for that one repository name: GitHub refuses it when
-the repository is not selected in the installation. It never activates, maps or profiles
-anything; the registry service stores the repository DISABLED.
+reads `GET /repos/{owner}/{name}` with the worker's fine-grained PAT: GitHub answers 404 when the
+token was not granted that repository. It never activates, maps or profiles anything; the registry
+service stores the repository DISABLED.
 """
 
 import re
@@ -13,20 +13,21 @@ import httpx
 from ai_code_change_agent.application.git_providers.ports import ProviderRepositoryInfo
 from ai_code_change_agent.domain.repositories.errors import ProviderMismatchError
 from ai_code_change_agent.integrations.github.authentication import (
-    HEADERS,
-    GitHubAppAuth,
-    GitHubAuthError,
+    ACCESS_REFERENCE,
+    INVALID_TOKEN,
+    GitHubTokenAuth,
+    rate_limited,
 )
 
 API_BASE = "https://api.github.com"
 _OWNER_NAME = re.compile(r"[A-Za-z0-9_.-]{1,100}")
 
 
-class GitHubAppRepositoryClient:
+class GitHubRepositoryClient:
     def __init__(
         self,
         *,
-        auth: GitHubAppAuth,
+        auth: GitHubTokenAuth,
         transport: httpx.AsyncBaseTransport | None = None,
         timeout_seconds: float = 15.0,
     ) -> None:
@@ -37,8 +38,8 @@ class GitHubAppRepositoryClient:
     async def describe_repository(
         self, *, owner: str, name: str, access_reference: str
     ) -> ProviderRepositoryInfo:
-        if access_reference != f"app-installation:{self._auth.installation_id}":
-            raise ProviderMismatchError("access_reference_not_this_installation")
+        if access_reference != ACCESS_REFERENCE:
+            raise ProviderMismatchError("access_reference_not_this_credential")
         if not (_OWNER_NAME.fullmatch(owner) and _OWNER_NAME.fullmatch(name)):
             raise ProviderMismatchError("provider_identity_mismatch")
         async with httpx.AsyncClient(
@@ -48,15 +49,17 @@ class GitHubAppRepositoryClient:
             follow_redirects=False,
         ) as client:
             try:
-                token, repository_id = await self._auth.name_token(client, name)
-                response = await client.get(
-                    f"/repositories/{repository_id}",
-                    headers={**HEADERS, "Authorization": f"Bearer {token}"},
-                )
-            except GitHubAuthError as exc:
-                raise ProviderMismatchError(exc.code) from None
+                response = await client.get(f"/repos/{owner}/{name}", headers=self._auth.headers())
+            except httpx.TimeoutException:
+                raise ProviderMismatchError("provider_timeout") from None
             except httpx.HTTPError:
                 raise ProviderMismatchError("provider_unavailable") from None
+        if response.status_code == 401:
+            raise ProviderMismatchError(INVALID_TOKEN)
+        if rate_limited(response):
+            raise ProviderMismatchError("provider_rate_limited")
+        if response.status_code >= 500:
+            raise ProviderMismatchError("provider_unavailable")
         if response.status_code != 200:
             raise ProviderMismatchError("repository_inaccessible")
         try:
@@ -69,10 +72,8 @@ class GitHubAppRepositoryClient:
                 default_branch=str(body["default_branch"]),
             )
             archived = body.get("archived") is not False or body.get("disabled") is True
-        except (ValueError, KeyError, TypeError):
+        except (ValueError, KeyError, TypeError, AttributeError):
             raise ProviderMismatchError("provider_response_invalid") from None
-        if info.provider_repository_id != str(repository_id):
-            raise ProviderMismatchError("provider_identity_mismatch")
         if info.owner.lower() != owner.lower() or info.name.lower() != name.lower():
             raise ProviderMismatchError("provider_identity_mismatch")  # other account or renamed
         if archived:

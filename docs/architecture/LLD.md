@@ -120,7 +120,7 @@ Main package responsibilities:
 Startup order:
 
 1. `configure_tracing` (LangSmith, worker only) (`:521`), `AwsClients` (`:522`).
-2. Fail fast: Jira REST configured (`:523-526`); GitHub App configured (`:527-530`); `WORKSPACE_ROOT` and `WORKSPACE_IMAGE` (`:292-297`, `:533`); `ARTIFACT_ROOT` for the dependency preparer (`:316-320`, `:603`); app and checkpoint tables `ACTIVE` (`require_tables`, `:125-134`, `:554`). The model factory raises when `LLM_MODEL` and the provider's key or region are missing (`providers/llm/factory.py:47-81`).
+2. Fail fast: Jira REST configured (`:523-526`); `GITHUB_PAT_TOKEN` configured; `WORKSPACE_ROOT` and `WORKSPACE_IMAGE` (`:292-297`, `:533`); `ARTIFACT_ROOT` for the dependency preparer (`:316-320`, `:603`); app and checkpoint tables `ACTIVE` (`require_tables`, `:125-134`, `:554`). The model factory raises when `LLM_MODEL` and the provider's key or region are missing (`providers/llm/factory.py:47-81`).
 3. Build: registry unit of work, `CodeChangeService(max_repairs)` (`:489-493`), `DockerWorkspaceRuntime` (`:299-313`), `DynamoUsageStore`, `DynamoSqsJobQueue` with separate heartbeat clients (`:137-149`), `CostReporter`, `PriceTable`, `UsageTracker` with the phase budget (`:545-552`), `DynamoDBSaver` (`:555`), `ArtifactService` on S3 (`:279-289`, `:556`), `DurableJiraReporter` (`:558-561`), `RepositoryResolver` (`:562`), multi-repo `Coordinator` (`:563-572`), the dependency preparer plus a best-effort cleanup of dependency containers and build directories a dead worker left behind (`_reap_dependency_orphans`, `:323-333`, `:573-574`), `StepDependencies` including `CodingAgent` (`:575-609`), `ValidationEngine` (`:709-712`), delivery publishers (GitHub publisher only when `GITHUB_PR_CREATE_ENABLED`, `:268-275`).
 4. Graph: `WorkflowRunner(build_graph(CodeChangeSteps(deps), saver))` (`:610-611`); `AttemptRecovery` (`:613-619`).
 5. Handlers per job kind (`:630-643`), dead hooks (`:652-657`), periodic task `("jira_report_retry", reporter.retry_due)` (`:658`), `Worker(...)` (`:644-659`).
@@ -489,7 +489,7 @@ Default seccomp, no Docker socket, no host paths, no credentials (`sandbox.py:7-
 
 `integrations/github/baseline.py:1-22`, `:357-445`:
 
-1. Read-only installation token; pin `git/ref/heads/<default_branch>`; verify `git/commits`; read `git/trees?recursive=1`.
+1. Re-read `GET /repositories/<id>` (identity, access); pin `git/ref/heads/<default_branch>`; verify `git/commits`; read `git/trees?recursive=1`.
 2. `tarball/<sha>` redirects to `codeload.github.com`, fetched without the token and parsed in memory.
 3. Every member is verified against the tree; limits 5,000 files, 1 MiB per file, 50 MiB total; symlinks and submodules refused.
 4. The runtime copies files into `baseline` and `work` directories under `WORKSPACE_ROOT` (mode 0700) (`execution/docker/runtime.py:171-250`). Earlier workspaces of the same attempt are destroyed first (`orchestration/steps.py:459`).
@@ -531,9 +531,8 @@ The worker is a host process that controls the Docker daemon; it is not a contai
 
 ## 8. GitHub integration
 
-- **App authentication** (`integrations/github/authentication.py:1-167`): RS256 JWT (`iat = now - 60`, `exp = now + 540`), then `POST /app/installations/<id>/access_tokens` with `repository_ids: [id]`. Permission sets: read `{metadata: read, contents: read}`; write `{metadata: read, contents: write, pull_requests: write}`; metadata-only for registration. Granted permissions and repositories are re-verified from the response; tokens live in memory with a 300 s refresh margin. One `GitHubAppAuth` per process (`composition.py:238-249`).
-- **Private key**: read once from `GITHUB_APP_PRIVATE_KEY_PATH` (absolute path), at most 16 KiB, RSA of at least 2048 bits (`integrations/github/credentials.py:1-17`; `core/config.py:316-325`).
-- **Registration** (CLI only): `repositories register --from-provider OWNER/NAME --project KEY --enable` reads id, owner, name and default branch with a metadata-only token, creates the repository `DISABLED`, publishes the standard python profile, maps the project, then enables it (`cli/main.py:92-114`, `:211-230`, `:371-416`). Every registry write is audited (`AUDIT#` items).
+- **Authentication** (`integrations/github/authentication.py`): one fine-grained PAT, `GITHUB_PAT_TOKEN` (`SecretStr`, must match `github_pat_[A-Za-z0-9_]{20,250}`, `core/config.py` `GITHUB_PAT_RE`). `GitHubTokenAuth.headers()` gives `Authorization: Bearer <token>`, `Accept: application/vnd.github+json`, `X-GitHub-Api-Version: 2022-11-28`. Its `repr` hides the token and it refuses pickling. One `GitHubTokenAuth` per process (`composition.build_github_auth`), None without the token; the worker refuses to start without it. Required token permissions: Metadata read, Contents read/write, Pull requests read/write. A 401 is `github_token_invalid` (not retried, not transient); 403/404 on the repository read is `repository_inaccessible`; rate limits, timeouts and 5xx keep their codes and retries. No git CLI: every Git operation is REST.
+- **Registration** (CLI only): `repositories register --from-provider OWNER/NAME --project KEY --enable` reads id, owner, name and default branch with `GET /repos/{owner}/{name}` (access reference `secret:github-pat`), creates the repository `DISABLED`, publishes the standard python profile, maps the project, then enables it (`cli/main.py:92-114`, `:211-230`, `:371-416`). Every registry write is audited (`AUDIT#` items).
 - **Publishing** (`integrations/github/publisher.py:1-10`, `:266-496`): Git Database REST API only: `git/blobs`, `git/trees`, `git/commits`, `git/refs` (create only), `pulls`. No ref update, force, merge, delete or default-branch write. Remote state is re-read before writes for reconciliation.
 - **Naming** (`application/delivery/naming.py:5-32`): branch `aica/<issue-key lower>-a<n>-<changeset sha[:12]>`; commit message contains identifiers and hashes only.
 - **Pull request**: `PullRequestSpec(draft=True)`; the body states it is never merged automatically (`application/delivery/pull_request.py:28-59`).
@@ -767,9 +766,7 @@ Env names are case-insensitive. No values of secrets are shown; secrets are `Sec
 
 | Env var | Default | Required | Secret | Process | Purpose |
 |---|---|---|---|---|---|
-| `GITHUB_APP_ID` | none | yes for the worker | no | W, CLI | App id (:124) |
-| `GITHUB_APP_INSTALLATION_ID` | none | yes for the worker | no | W, CLI | installation id (:125) |
-| `GITHUB_APP_PRIVATE_KEY_PATH` | none | yes for the worker | path to a secret file | W, CLI | absolute path of the App private key (:126, :316-325) |
+| `GITHUB_PAT_TOKEN` | none | yes for the worker | **yes** | W, CLI | fine-grained PAT (`github_pat_...`); Metadata read, Contents read/write, Pull requests read/write; staging/production: from AWS Secrets Manager |
 | `GITHUB_PR_CREATE_ENABLED` | `false` | no | no | W | register the GitHub publisher (:127) |
 | `CODE_CHANGE_DELIVERY_ENABLED` | `false` | no | no | W | allow the deliver step (:128) |
 
@@ -865,7 +862,7 @@ Env names are case-insensitive. No values of secrets are shown; secrets are `Sec
 
 ### 12.2 Cross-field rules (`core/config.py:343-453`)
 
-- GitHub App id, installation id and key path: all or none; `GITHUB_PR_CREATE_ENABLED` needs the App.
+- `GITHUB_PAT_TOKEN` must be a fine-grained token; `GITHUB_PR_CREATE_ENABLED` needs it. Settings errors hide input values (`hide_input_in_errors`).
 - Jira base URL, email and token: all or none; `JIRA_REPORTING_ENABLED` needs them.
 - `LANGSMITH_TRACING` needs the key; agent id and project are mutually exclusive; the endpoint must be https.
 - `JOB_HEARTBEAT_SECONDS * 2 <= JOB_LEASE_SECONDS`; `JOB_SWEEP_SECONDS >= JOB_RELAY_SECONDS`.

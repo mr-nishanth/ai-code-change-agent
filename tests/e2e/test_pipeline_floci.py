@@ -14,7 +14,7 @@ deleted out of band and the sweep re-sends it; the planning run's checkpoint is 
 offloaded to S3 and read back intact by a fresh saver. A second test sends poison messages to the DLQ.
 A third runs a two-repository Story in manual approval mode: both children pause at their plan gates,
 are approved through the CLI, finish through their RESUME jobs, and the parent completes with one
-aggregated Jira comment (two repositories behind one fake App installation, `MultiHub`).
+aggregated Jira comment (two repositories behind one fake PAT, `MultiHub`).
 A fourth (S2119) kills the intake job's only attempt and dead-letters its message: the sweep and the
 claim record it DEAD, its on_dead hook blocks the request, and the durable Jira report survives
 three 503s and a worker restart to be posted exactly once; a redriven DLQ message changes nothing.
@@ -85,7 +85,6 @@ from tests.e2e.world import (
     install,
     make_settings,
     planning_script,
-    public_key,
     settings_document,
     tool_turn,
 )
@@ -551,16 +550,10 @@ async def test_a_multi_repository_story_in_manual_mode_completes_its_parent_once
     started = time.monotonic()
     settings = rig.settings
     changes = build_change_service(settings, rig.inspect)
-    # two repositories behind one App installation; Jira reporting on, through the fake transport
+    # two repositories reached with one PAT; Jira reporting on, through the fake transport
     web_bare = rig.res.root / "web.git"
     commit(web_bare, REPO_FILES)
-    assert settings.github_app_private_key_path is not None
-    web = FakeGitHub(
-        web_bare,
-        public_key=public_key(Path(settings.github_app_private_key_path)),
-        name="web-app",
-        repo_id=WEB_REPO_ID,
-    )
+    web = FakeGitHub(web_bare, name="web-app", repo_id=WEB_REPO_ID)
     shop = rig.world.hub
     jira = FakeJira(description=MULTI_STORY)
     model = ScriptedChatModel(

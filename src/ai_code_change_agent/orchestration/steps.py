@@ -1025,7 +1025,7 @@ class CodeChangeSteps:
             )
         if repo is None or repo.status is not RepositoryStatus.ACTIVE or not mappings:
             return await self._fail(a.id, "repository_not_authorised")
-        baseline = await self._d.baselines.read(  # re-verified (and installation re-checked)
+        baseline = await self._d.baselines.read(  # re-verified (and repository access re-checked)
             repository_id=a.repository_id,
             profile_version_id=a.profile_version_id,
             base_commit_sha=manifest.base_commit_sha,
@@ -1079,7 +1079,7 @@ class CodeChangeSteps:
                          code=receipt.failure_code)  # fmt: skip
             raise DeliveryOutcomeUnknownError
         if receipt.failure_code in GITHUB_TRANSIENT_CODES:
-            # a read, the installation token or a rate limit failed for a temporary cause (writes
+            # a read, a GitHub outage or a rate limit failed for a temporary cause (writes
             # that may have happened are UNKNOWN above): the retry reconciles from the re-reads
             _log.warning("step_transient_failure", attempt_id=str(a.id),
                          code=receipt.failure_code)  # fmt: skip

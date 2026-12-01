@@ -1,7 +1,7 @@
 """Typed settings: the environment variable contract of the AI Code Change Agent.
 
-Every variable is documented in .env.example and docs/CONFIGURATION.md. Secrets are SecretStr and
-never logged; file credentials (the GitHub App private key) are referenced by absolute path only.
+Every variable is documented in .env.example and docs/CONFIGURATION.md. Secrets (the GitHub
+fine-grained PAT, Jira and model keys...) are SecretStr and never logged.
 Production-like environments fail fast when required configuration is missing.
 """
 
@@ -28,6 +28,8 @@ _S3_BUCKET = re.compile(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]")
 # A local AWS endpoint override (Floci): loopback, or a single-label Docker host (acca-floci).
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _DOCKER_HOST = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")
+# A fine-grained personal access token. A classic token (ghp_) carries account-wide scopes: refused.
+GITHUB_PAT_RE = re.compile(r"github_pat_[A-Za-z0-9_]{20,250}")
 _IMAGE = re.compile(r"[a-z0-9][a-z0-9._/-]{0,199}(:[A-Za-z0-9._-]{1,128})?(@sha256:[0-9a-f]{64})?")
 _EMPTY_IS_UNSET = (
     "jira_base_url",
@@ -35,9 +37,7 @@ _EMPTY_IS_UNSET = (
     "jira_api_token",
     "jira_webhook_secret",
     "jira_repository_field",
-    "github_app_id",
-    "github_app_installation_id",
-    "github_app_private_key_path",
+    "github_pat_token",
     "llm_model",
     "anthropic_api_key",
     "bedrock_region",
@@ -63,8 +63,13 @@ def _split_set(value: object) -> object:
 
 
 class Settings(BaseSettings):
+    # hide_input_in_errors: a validation error never echoes the loaded values (tokens included).
     model_config = SettingsConfigDict(
-        env_file=".env", env_file_encoding="utf-8", extra="ignore", case_sensitive=False
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        case_sensitive=False,
+        hide_input_in_errors=True,
     )
 
     # ---- application ----------------------------------------------------------------------
@@ -119,10 +124,10 @@ class Settings(BaseSettings):
     jira_max_comments: int = Field(default=500, ge=1, le=5000)
     jira_reporting_enabled: bool = False  # one outcome comment; off unless explicitly enabled
 
-    # ---- GitHub App (installation = external access boundary) --------------------------------
-    github_app_id: int | None = Field(default=None, ge=1)
-    github_app_installation_id: int | None = Field(default=None, ge=1)
-    github_app_private_key_path: str | None = None
+    # ---- GitHub (fine-grained personal access token; worker only) -------------------------------
+    # Repository access: Metadata read, Contents read/write, Pull requests read/write. In staging
+    # and production it is injected into the worker environment from AWS Secrets Manager.
+    github_pat_token: SecretStr | None = None
     github_pr_create_enabled: bool = False
     code_change_delivery_enabled: bool = False
 
@@ -338,7 +343,7 @@ class Settings(BaseSettings):
             raise ValueError(msg)
         return value
 
-    @field_validator("workspace_root", "artifact_root", "github_app_private_key_path")
+    @field_validator("workspace_root", "artifact_root")
     @classmethod
     def _absolute(cls, value: str | None) -> str | None:
         if value is None:
@@ -370,19 +375,13 @@ class Settings(BaseSettings):
         sources = load_reference_sources(self.reference_sources_file)
         self._reference_hosts = sources.allowed_hosts
         self._reference_secondary_hosts = sources.secondary_hosts
-        app = [
-            self.github_app_id,
-            self.github_app_installation_id,
-            self.github_app_private_key_path,
-        ]
-        if any(v is not None for v in app) and not all(v is not None for v in app):
-            msg = (
-                "GITHUB_APP_ID, GITHUB_APP_INSTALLATION_ID and GITHUB_APP_PRIVATE_KEY_PATH must"
-                " be set together"
-            )
-            raise ValueError(msg)
-        if self.github_pr_create_enabled and not self.github_app_configured:
-            msg = "GITHUB_PR_CREATE_ENABLED=true needs the GitHub App configuration"
+        if self.github_pat_token is not None and not GITHUB_PAT_RE.fullmatch(
+            self.github_pat_token.get_secret_value()
+        ):
+            msg = "GITHUB_PAT_TOKEN must be a fine-grained personal access token (github_pat_...)"
+            raise ValueError(msg)  # the value itself is never part of the message
+        if self.github_pr_create_enabled and not self.github_configured:
+            msg = "GITHUB_PR_CREATE_ENABLED=true needs GITHUB_PAT_TOKEN"
             raise ValueError(msg)
         rest = [self.jira_base_url, self.jira_email, self.jira_api_token]
         if any(rest) and not all(rest):
@@ -497,12 +496,8 @@ class Settings(BaseSettings):
         return bool(self.jira_base_url and self.jira_email and self.jira_api_token)
 
     @property
-    def github_app_configured(self) -> bool:
-        return (
-            self.github_app_id is not None
-            and self.github_app_installation_id is not None
-            and self.github_app_private_key_path is not None
-        )
+    def github_configured(self) -> bool:
+        return self.github_pat_token is not None
 
     @property
     def llm_ledger_provider(self) -> str:
