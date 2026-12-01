@@ -12,6 +12,8 @@ _MYPY = (("uv", "run", "mypy"),)
 _TERRAFORM = (
     ("terraform", "-chdir=infra/terraform/local", "fmt", "-check"),
     ("terraform", "-chdir=infra/terraform/local", "validate"),
+    ("terraform", "-chdir=infra/terraform/webhook-ingress", "fmt", "-check"),
+    ("terraform", "-chdir=infra/terraform/webhook-ingress", "validate"),
 )
 
 
