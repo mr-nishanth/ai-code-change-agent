@@ -108,7 +108,9 @@ def _healthy_client() -> Any:
 
 
 @pytest.fixture
-def healthy(monkeypatch: pytest.MonkeyPatch) -> None:
+def healthy(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    (tmp_path / ".env").touch()  # hermetic: never the developer's real .env
+    monkeypatch.setattr(run_story, "PROJECT_ROOT", tmp_path)
     monkeypatch.setattr(run_story, "docker_ready", lambda: True)
     monkeypatch.setattr(local_status, "lambda_status", lambda c: (True, []))
     monkeypatch.setattr(local_status, "idle", lambda c: (True, []))
@@ -127,7 +129,7 @@ def test_environment_all_green() -> None:
 def test_environment_reports_missing_env_docker_and_busy_queue(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    monkeypatch.setattr(run_story, "PROJECT_ROOT", tmp_path)  # no .env there
+    (tmp_path / ".env").unlink()  # no .env there
     monkeypatch.setattr(run_story, "docker_ready", lambda: False)
     monkeypatch.setattr(local_status, "idle", lambda c: (False, ["2 waiting"]))
     failed = _failed(run_story.check_environment(_settings(), _healthy_client()))
