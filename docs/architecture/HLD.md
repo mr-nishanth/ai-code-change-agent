@@ -141,8 +141,8 @@ Source: [diagrams/infrastructure.html](diagrams/infrastructure.html)
 
 What the code enforces for `APP_ENV=staging|production`:
 
-- `LLM_PROVIDER=bedrock` is required (Anthropic API is refused).
-- `JIRA_WEBHOOK_SECRET` and `JIRA_PROJECT_KEYS` are required.
+- The worker requires `LLM_PROVIDER=bedrock` (Anthropic API is refused; `composition.require_worker_environment`).
+- The webhook Lambda requires `JIRA_WEBHOOK_SECRET` and `JIRA_PROJECT_KEYS`: it refuses to start without them and answers 503 `webhook_not_configured` (`WebhookHandler.from_settings`). Settings itself requires neither, so the worker and CLI do not hold the webhook secret and the Lambda holds no provider setting.
 - `ACCA_AWS_ENDPOINT_URL` must not be set; AWS clients use the default credential chain of the process.
 
 Webhook ingress target: `infra/terraform/webhook-ingress` defines the HTTP API (`POST /webhooks/jira` only, `$default` stage with throttling), the Lambda (python3.12, arm64, 256 MB, 10 s, environment from Settings names) and a least-privilege role (`dynamodb:PutItem` and `dynamodb:GetItem` on the application table with a `dynamodb:LeadingKeys` condition, which also authorises the `TransactWriteItems` Put items; logs on its own log group). It is **validate-only** and has never been applied.

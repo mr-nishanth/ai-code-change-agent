@@ -110,7 +110,8 @@ Main package responsibilities:
 ### 2.1 Webhook Lambda (`ingress`)
 
 - `lambda_handler(event, context)` builds one `WebhookHandler` per execution environment on the first invocation (`WebhookHandler.from_settings`): `get_settings()`, `configure_logging`, `AwsClients`, the webhook service and one asyncio event loop. Warm invocations reuse them (`run_until_complete` on that loop). No background threads, processes or servers (`ingress/lambda_handler.py`).
-- The webhook service is built only when `settings.jira_webhook_configured` (secret set and project keys non-empty) (`core/config.py` `jira_webhook_configured`). Otherwise every request answers 503 `webhook_not_configured`.
+- The webhook service is built only when `settings.jira_webhook_configured` (secret set and project keys non-empty) (`core/config.py` `jira_webhook_configured`). Otherwise, in development and test, every request answers 503 `webhook_not_configured`; in staging and production the cold start fails closed (`WebhookNotConfiguredError`).
+- A failed cold start never escapes to API Gateway: `lambda_handler` logs `webhook_unavailable` (reason `not_configured` -> 503 `webhook_not_configured`; otherwise reason `config_invalid` with the error class only -> 500 `internal_error`), keeps no handler and builds again on the next invocation.
 - `build_webhook_service` = `JiraCloudSignatureVerifier(secret)` + `DynamoWebhookRepository(app table, job_max_attempts, delivery_retention_days)` + `ScopePolicy` (`ingress/intake.py`; `composition.py` re-exports it).
 - The handler imports only intake code (no agents, orchestration, execution, providers or HTTP clients), builds no SQS or S3 client and checks no table at startup. There is no health or readiness endpoint.
 - Only the HTTP API **payload format 2.0** event is supported. The response is `{"statusCode", "headers": {"content-type": "application/json", "x-request-id"}, "body", "isBase64Encoded": false}`.
@@ -119,7 +120,7 @@ Main package responsibilities:
 
 Startup order:
 
-1. `configure_tracing` (LangSmith, worker only) (`:521`), `AwsClients` (`:522`).
+1. `require_worker_environment`: in staging/production `LLM_PROVIDER` must be `bedrock` (`ConfigurationError`; a worker-only rule, not in Settings). Then `configure_tracing` (LangSmith, worker only) (`:521`), `AwsClients` (`:522`).
 2. Fail fast: Jira REST configured (`:523-526`); `GITHUB_PAT_TOKEN` configured; `WORKSPACE_ROOT` and `WORKSPACE_IMAGE` (`:292-297`, `:533`); `ARTIFACT_ROOT` for the dependency preparer (`:316-320`, `:603`); app and checkpoint tables `ACTIVE` (`require_tables`, `:125-134`, `:554`). The model factory raises when `LLM_MODEL` and the provider's key or region are missing (`providers/llm/factory.py:47-81`).
 3. Build: registry unit of work, `CodeChangeService(max_repairs)` (`:489-493`), `DockerWorkspaceRuntime` (`:299-313`), `DynamoUsageStore`, `DynamoSqsJobQueue` with separate heartbeat clients (`:137-149`), `CostReporter`, `PriceTable`, `UsageTracker` with the phase budget (`:545-552`), `DynamoDBSaver` (`:555`), `ArtifactService` on S3 (`:279-289`, `:556`), `DurableJiraReporter` (`:558-561`), `RepositoryResolver` (`:562`), multi-repo `Coordinator` (`:563-572`), the dependency preparer plus a best-effort cleanup of dependency containers and build directories a dead worker left behind (`_reap_dependency_orphans`, `:323-333`, `:573-574`), `StepDependencies` including `CodingAgent` (`:575-609`), `ValidationEngine` (`:709-712`), delivery publishers (GitHub publisher only when `GITHUB_PR_CREATE_ENABLED`, `:268-275`).
 4. Graph: `WorkflowRunner(build_graph(CodeChangeSteps(deps), saver))` (`:610-611`); `AttemptRecovery` (`:613-619`).
@@ -748,8 +749,8 @@ Env names are case-insensitive. No values of secrets are shown; secrets are `Sec
 | `JIRA_BASE_URL` | none | yes for the worker | no | W | Jira Cloud https origin (:106, :258-266) |
 | `JIRA_EMAIL` | none | yes for the worker | no | W | REST basic auth user (:107) |
 | `JIRA_API_TOKEN` | none | yes for the worker | yes | W | REST basic auth token (:108) |
-| `JIRA_WEBHOOK_SECRET` | none | to enable the webhook; yes in staging/production | yes | L | HMAC secret, at least 16 characters (:109) |
-| `JIRA_PROJECT_KEYS` | empty | to enable the webhook; yes in staging/production | no | L | comma-separated project allow-list (:110, :244-256) |
+| `JIRA_WEBHOOK_SECRET` | none | to enable the webhook; the Lambda refuses to start without it in staging/production | yes | L | HMAC secret, at least 16 characters (:109) |
+| `JIRA_PROJECT_KEYS` | empty | to enable the webhook; the Lambda refuses to start without it in staging/production | no | L | comma-separated project allow-list (:110, :244-256) |
 | `JIRA_STORY_ISSUE_TYPES` | `Story` | no | no | L | accepted issue types (:111) |
 | `JIRA_WEBHOOK_EVENT` | `jira:issue_created` | no | no | L | accepted event (:112) |
 | `JIRA_WEBHOOK_MAX_BODY_BYTES` | `1048576` | no | no | L | body cap, 1 KiB to 10 MiB (:113) |
@@ -866,7 +867,7 @@ Env names are case-insensitive. No values of secrets are shown; secrets are `Sec
 - Jira base URL, email and token: all or none; `JIRA_REPORTING_ENABLED` needs them.
 - `LANGSMITH_TRACING` needs the key; agent id and project are mutually exclusive; the endpoint must be https.
 - `JOB_HEARTBEAT_SECONDS * 2 <= JOB_LEASE_SECONDS`; `JOB_SWEEP_SECONDS >= JOB_RELAY_SECONDS`.
-- `staging`/`production` require `LLM_PROVIDER=bedrock`, `JIRA_WEBHOOK_SECRET` and `JIRA_PROJECT_KEYS`.
+- `staging`/`production`: process-specific, not in Settings. The worker requires `LLM_PROVIDER=bedrock` (`composition.require_worker_environment`, `ConfigurationError`); the webhook Lambda requires `JIRA_WEBHOOK_SECRET` and `JIRA_PROJECT_KEYS` (`WebhookHandler.from_settings`, `WebhookNotConfiguredError`, answered 503 `webhook_not_configured`).
 - `development`/`test` require `ACCA_AWS_ENDPOINT_URL` (http, loopback or single-label Docker host, no path or credentials); `staging`/`production` forbid it (`:403-427`, `:497-512`). Ambient AWS profile and config files are disabled locally and `AWS_ENDPOINT_URL*` is ignored (`integrations/aws/clients.py:38-53`).
 - `ACCA_BEDROCK_ENDPOINT_URL`: development/test only, `bedrock` provider only, no named profile (`:429-453`).
 
@@ -918,7 +919,7 @@ Program `ai-code-change`, global `--json` (`cli/main.py:65-73`). There is no HTT
 | F12 | No S3 lifecycle rule for `artifacts/` (only the checkpoint saver's rule) | `orchestration/langgraph/checkpointer.py:61` |
 | F13 | Stale docstring: `application/jira/reports.py` says the worker's dispatcher calls `retry_due` on its relay tick; it runs as the periodic `jira_report_retry` step of the maintenance task on the sweep cadence | `application/jira/reports.py:19`; `application/jobs/worker.py:167-180`; `composition.py:658` |
 
-**Corrected in this change (comment-only edits, no behaviour change):** stale docstrings or headers in `execution/s3_artifacts.py` (S3 store is wired), `infra/docker-compose.yml` (Floci is the local AWS endpoint of the API and worker), `agents/coding/agent.py` (both harness tools, `fetch_reference` and `search_docs`), `integrations/github/credentials.py` (env name `GITHUB_APP_PRIVATE_KEY_PATH`) and `domain/changes/states.py` (gates decided automatically by default or by an operator). `StepDependencies` still defaults to `manual` (`orchestration/steps.py:282`), but composition always passes `WORKFLOW_APPROVAL_MODE`.
+**History (corrected in `cf07578`; comment-only edits, no behaviour change):** stale docstrings or headers in `execution/s3_artifacts.py` (S3 store is wired), `infra/docker-compose.yml` (Floci is the local AWS endpoint of the Lambda and worker), `agents/coding/agent.py` (both harness tools, `fetch_reference` and `search_docs`), `integrations/github/credentials.py` (env name `GITHUB_APP_PRIVATE_KEY_PATH`; that module was later removed by the fine-grained PAT migration) and `domain/changes/states.py` (gates decided automatically by default or by an operator). `StepDependencies` still defaults to `manual` (`orchestration/steps.py:282`), but composition always passes `WORKFLOW_APPROVAL_MODE`.
 
 ## 16. Deferred items
 

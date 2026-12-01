@@ -45,6 +45,11 @@ Status: accepted (2026-12-01, owner decision, milestone S2134). Supersedes the F
 - **Warm state.** The first invocation of an execution environment builds Settings, logging,
   `AwsClients`, the webhook service and one asyncio event loop; later invocations reuse them. No
   background threads, processes or servers.
+- **Fail closed at cold start.** In staging and production the handler refuses to start without
+  `JIRA_WEBHOOK_SECRET` and `JIRA_PROJECT_KEYS` (503 `webhook_not_configured`); invalid Settings answer
+  500 `internal_error`. Both log `webhook_unavailable` (reason and error class only), are never cached,
+  and the next invocation builds again. These requirements belong to the Lambda only; the worker's
+  staging/production requirement is `LLM_PROVIDER=bedrock`, which the Lambda does not read.
 - **IAM scope.** The execution role may only `dynamodb:PutItem` and `dynamodb:GetItem` on the
   application table, with `dynamodb:LeadingKeys` limited to `DELIVERY#*`, `JIRAISSUE#*`, `REQ#*`,
   `JOBKEY#*` and `JOB#*` (`TransactWriteItems` is authorised per item by the underlying `PutItem`), and
@@ -83,8 +88,11 @@ Status: accepted (2026-12-01, owner decision, milestone S2134). Supersedes the F
 - Deep Agent Studio is removed by owner decision; there is no UI. Operations stay in the CLI.
 - Cold starts add latency to the first webhook of an execution environment. Jira retries failed deliveries
   and the delivery id makes a retry a `duplicate`, so the 10 s timeout is ample for one transaction.
-- The webhook secret is a Lambda environment variable in the Terraform target; moving it to a secret
-  source is part of the deployment work (AWS-DEPLOYMENT-READINESS.md).
+- The webhook secret is a **plain Lambda environment variable** in the Terraform target: it is stored in
+  the Terraform state and anyone with `lambda:GetFunctionConfiguration` on the function can read it.
+  Moving it to Secrets Manager is an open follow-up before a real deployment
+  ([AWS-DEPLOYMENT-READINESS.md](../aws/AWS-DEPLOYMENT-READINESS.md#3-what-a-real-deployment-still-needs-needs-approval),
+  item 5).
 
 ## Rejected alternatives
 

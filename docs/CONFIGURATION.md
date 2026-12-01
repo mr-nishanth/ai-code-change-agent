@@ -4,7 +4,7 @@ Settings are defined in `src/ai_code_change_agent/core/config.py` (Pydantic Sett
 
 [`.env.example`](../.env.example) and this page list exactly the same variables, grouped the same way. In `.env.example` every key has a comment saying what it does and one metadata line: who reads it, its default, whether it is a secret, and whether it is required. `tests/unit/test_settings_docs.py` fails when Settings, `.env.example` and the tables below disagree on the set of variables, on which are secrets, or on which are required.
 
-- **Read by:** `worker` (`uv run ai-code-change worker`), `Lambda` (the Jira webhook intake handler, `ingress/lambda_handler.py`), `CLI` (the other `ai-code-change` commands), `all` (all three). Every process builds the whole `Settings` at start-up, so every process validates every variable (including the staging and production rules below), even one it never uses.
+- **Read by:** `worker` (`uv run ai-code-change worker`), `Lambda` (the Jira webhook intake handler, `ingress/lambda_handler.py`), `CLI` (the other `ai-code-change` commands), `all` (all three). Every process builds the whole `Settings` at start-up, so every process validates the value of every variable, even one it never uses. Process-specific staging and production requirements are checked by that process only (least privilege): the worker requires `LLM_PROVIDER=bedrock` (`composition.require_worker_environment`), the Lambda requires `JIRA_WEBHOOK_SECRET` and `JIRA_PROJECT_KEYS` (`WebhookHandler.from_settings`); neither needs the other's variables.
 - **Required:** a bold **Required** in the Purpose column means the local worker refuses to start without it; other conditions are spelled out as `Required: <condition>`. `--deployed` (both scripts; for a staging or production worker env file) skips the keys whose marker is conditional (`Required: yes (development/test ...)`, that is `ACCA_AWS_ENDPOINT_URL`) and reports the keys marked `must be unset in staging/production` (`ACCA_AWS_ENDPOINT_URL`, `ACCA_BEDROCK_ENDPOINT_URL`) when they are set; `check_env_keys.py` then exits with status 1. The requirements are the worker's: a Lambda-only env file will list worker keys as missing; the Lambda needs only the keys marked "Read by: Lambda" (or `all`).
 - **Secrets** are `SecretStr` and never logged. Validation errors never echo setting values (`hide_input_in_errors`).
 - **GitHub** is reached with one fine-grained personal access token, `GITHUB_PAT_TOKEN` (worker and CLI only; [SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md)).
@@ -15,7 +15,9 @@ Settings are defined in `src/ai_code_change_agent/core/config.py` (Pydantic Sett
   - `GITHUB_PR_CREATE_ENABLED` and `JIRA_REPORTING_ENABLED` require their credentials;
   - `JOB_HEARTBEAT_SECONDS` must be at most half of `JOB_LEASE_SECONDS`;
   - `JOB_SWEEP_SECONDS` must be at least `JOB_RELAY_SECONDS`;
-  - staging and production require `JIRA_WEBHOOK_SECRET`, `JIRA_PROJECT_KEYS` and `LLM_PROVIDER=bedrock`, and refuse `ACCA_AWS_ENDPOINT_URL` and `ACCA_BEDROCK_ENDPOINT_URL`;
+  - staging and production refuse `ACCA_AWS_ENDPOINT_URL` and `ACCA_BEDROCK_ENDPOINT_URL` (every process);
+  - in staging and production the worker refuses to start unless `LLM_PROVIDER=bedrock` (`ConfigurationError`); the webhook Lambda needs no provider;
+  - in staging and production the webhook Lambda refuses to start without `JIRA_WEBHOOK_SECRET` and `JIRA_PROJECT_KEYS` and answers `503 webhook_not_configured` (a cold start with invalid Settings answers `500 internal_error`; both log `webhook_unavailable` and are retried on the next invocation); the worker and CLI do not need them;
   - development and test require `ACCA_AWS_ENDPOINT_URL` (the local Floci endpoint); both endpoint violations raise `ConfigurationError`.
 
 Two scripts check a local dotenv file against this contract. Both read **key names only** and never print a value:
@@ -34,7 +36,7 @@ uv run python scripts/sync_env_comments.py .env --apply   # writes .env.bak firs
 
 | Variable | Default | Secret | Read by | Purpose |
 |---|---|---|---|---|
-| `APP_ENV` | `development` |  | all | Deployment environment: development, test, staging, production. development/test need the local Floci endpoint; staging/production need LLM_PROVIDER=bedrock, the webhook secret and project keys, and refuse every local endpoint override. |
+| `APP_ENV` | `development` |  | all | Deployment environment: development, test, staging, production. development/test need the local Floci endpoint; staging/production refuse every local endpoint override, the worker there needs LLM_PROVIDER=bedrock and the Lambda the webhook secret and project keys. |
 | `APP_NAME` | `ai-code-change-agent` |  | worker | Application name; the LangSmith project when LANGSMITH_PROJECT and LANGSMITH_AGENT_ID are unset. |
 | `LOG_LEVEL` | `INFO` |  | all | Log level: DEBUG, INFO, WARNING, ERROR. |
 | `LOG_JSON` | `true` |  | all | true: JSON log lines (structlog); false: console format. |
@@ -42,12 +44,12 @@ uv run python scripts/sync_env_comments.py .env --apply   # writes .env.bak firs
 
 ## Lambda webhook intake
 
-The Lambda builds its webhook service from these variables plus `APP_ENV`, `LOG_LEVEL`, `LOG_JSON`, `JOB_MAX_ATTEMPTS`, `ACCA_AWS_REGION`, `ACCA_AWS_ENDPOINT_URL` and `ACCA_DYNAMODB_TABLE_NAME`; it uses only the application table. Without `JIRA_WEBHOOK_SECRET` or `JIRA_PROJECT_KEYS` it answers `503 webhook_not_configured`.
+The Lambda builds its webhook service from these variables plus `APP_ENV`, `LOG_LEVEL`, `LOG_JSON`, `JOB_MAX_ATTEMPTS`, `ACCA_AWS_REGION`, `ACCA_AWS_ENDPOINT_URL` and `ACCA_DYNAMODB_TABLE_NAME`; it uses only the application table. Without `JIRA_WEBHOOK_SECRET` or `JIRA_PROJECT_KEYS` it answers `503 webhook_not_configured` (in staging and production it refuses to start and answers 503 until a cold start succeeds). It reads no `LLM_PROVIDER`. The Terraform root (`infra/terraform/webhook-ingress`) and `scripts/deploy_webhook_lambda_floci.py` pass every variable of this table.
 
 | Variable | Default | Secret | Read by | Purpose |
 |---|---|---|---|---|
-| `JIRA_WEBHOOK_SECRET` | - | **yes** | Lambda | Required: staging/production, and for the Lambda to accept webhooks. HMAC secret configured on the Jira webhook; without it (or JIRA_PROJECT_KEYS) the Lambda answers 503 webhook_not_configured. The Lambda holds only this secret. |
-| `JIRA_PROJECT_KEYS` | (empty) |  | Lambda | Required: staging/production, and for the Lambda to accept webhooks. Comma-separated Jira project keys the webhook accepts (scope only; the repository registry mapping authorises). |
+| `JIRA_WEBHOOK_SECRET` | - | **yes** | Lambda | Required: for the Lambda (in staging/production it refuses to start without it); never by the worker or CLI. HMAC secret configured on the Jira webhook; without it (or JIRA_PROJECT_KEYS) the Lambda answers 503 webhook_not_configured. The Lambda holds only this secret. |
+| `JIRA_PROJECT_KEYS` | (empty) |  | Lambda | Required: for the Lambda (in staging/production it refuses to start without it); never by the worker or CLI. Comma-separated Jira project keys the webhook accepts (scope only; the repository registry mapping authorises). |
 | `JIRA_STORY_ISSUE_TYPES` | `Story` |  | Lambda | Comma-separated issue types the webhook accepts. |
 | `JIRA_WEBHOOK_EVENT` | `jira:issue_created` |  | Lambda | The one webhook event accepted; any other is ignored. |
 | `JIRA_WEBHOOK_MAX_BODY_BYTES` | `1048576` |  | Lambda | Largest webhook body (1024..10485760); larger is 413 payload_too_large. |
@@ -139,11 +141,11 @@ Sandbox network is `--network none` in code (there is no `WORKSPACE_NETWORK_POLI
 
 ## Model provider and Deep Agent
 
-Two providers only: `anthropic` (Claude API, local development and tests) and `bedrock` (AWS Bedrock; staging and production refuse `anthropic`). Bedrock credentials come from the worker's standard AWS chain (IAM role, profile or environment) and are never read from `.env` by Settings; the Lambda and the sandboxes receive none. The model is never hard-coded.
+Two providers only: `anthropic` (Claude API, local development and tests) and `bedrock` (AWS Bedrock; in staging and production the worker refuses `anthropic`). Bedrock credentials come from the worker's standard AWS chain (IAM role, profile or environment) and are never read from `.env` by Settings; the Lambda and the sandboxes receive none. The model is never hard-coded.
 
 | Variable | Default | Secret | Read by | Purpose |
 |---|---|---|---|---|
-| `LLM_PROVIDER` | `anthropic` |  | worker (validated by all) | anthropic (Claude API: local development and tests), bedrock (AWS Bedrock: required in staging/production, which every process checks at start-up). |
+| `LLM_PROVIDER` | `anthropic` |  | worker (validated by all) | Required: bedrock for the worker in staging/production. anthropic (Claude API: local development and tests), bedrock (AWS Bedrock: the worker refuses to start in staging/production with any other provider; the Lambda needs no provider). |
 | `LLM_MODEL` | - |  | worker | **Required**. Model id, e.g. claude-haiku-5-5 (anthropic) or a Bedrock model or inference-profile id. Never hard-coded. Haiku 5.5, Sonnet 5.5 and Opus 5.5 are priced; any other id is reported as unknown cost until `LLM_PRICING_FILE` prices it. |
 | `ANTHROPIC_API_KEY` | - | **yes** | worker | Required: when LLM_PROVIDER=anthropic. Claude API key. |
 | `BEDROCK_REGION` | - |  | worker | Required: when LLM_PROVIDER=bedrock. AWS region of Bedrock, e.g. us-east-1. |
