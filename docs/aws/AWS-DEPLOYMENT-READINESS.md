@@ -51,7 +51,7 @@ code, not AWS behaviour.
 | Bedrock Runtime | LLM provider (`providers/llm/factory.py`) | Anthropic (dev/test); `bedrock` via the Floci proxy (dev/test); real Bedrock (staging/production) | Model access, a real model or inference-profile id, `LLM_PRICING_FILE` with Bedrock prices, streaming/caching review |
 | ECS / Fargate (or Lambda) | Docker sandbox (`execution/docker/*`) | `docker run` on the worker's host daemon | Security re-review of the sandbox (ADR C2, ADR-010): no network, read-only root, limits, no credentials |
 | ECR | Execution image `execution-python` | Built locally with `docker build` | Only relevant once sandboxes run outside the worker host |
-| Secrets Manager | GitHub App key, Jira token, webhook secret, LangSmith key | `.env` and a 0600 PEM file read by the worker | A secret source for `Settings` and an IAM design; not approved |
+| Secrets Manager | GitHub fine-grained PAT (`GITHUB_PAT_TOKEN`), Jira token, webhook secret, LangSmith key | `.env` read by the worker | Inject `GITHUB_PAT_TOKEN` into the worker environment from one secret; worker role `secretsmanager:GetSecretValue` on that secret ARN only (plus `kms:Decrypt` for a customer-managed key); the ingress never gets it ([SETUP-GITHUB-PAT.md](../SETUP-GITHUB-PAT.md)). Not built yet; not approved |
 | CloudWatch Logs / Metrics | Worker and API logs, metrics | structlog JSON to stdout | A handler or agent sidecar; not approved |
 | Lambda + API Gateway | Webhook intake (`acca-api`) | FastAPI container behind ngrok | A deployment choice, not needed now |
 | IAM / STS | Credentials for all of the above | Default credential chain in staging/production; dummy `test`/`test` locally | Roles for API, worker, CI and operators: [SECURITY.md](../SECURITY.md#aws-access-iam) |

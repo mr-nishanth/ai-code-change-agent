@@ -17,7 +17,7 @@ from ai_code_change_agent.core.errors import ConfigurationError
 from ai_code_change_agent.main import create_app
 from ai_code_change_agent.persistence.dynamodb import Table
 from tests.support.dynamo import JobQueues, create_table, local_clients
-from tests.support.fake_github import make_key
+from tests.support.fake_github import FAKE_PAT
 from tests.support.floci import FLOCI_ENDPOINT, unique_name
 from tests.support.jira import EVENT, ISSUE_TYPE, PROJECT, SECRET, body_bytes, headers
 
@@ -110,7 +110,6 @@ def worker_settings(
     checkpoints = create_table(aws.dynamodb, "acca-checkpoints")
     bucket = unique_name("s2116")
     aws.s3.create_bucket(Bucket=bucket)
-    make_key(tmp_path / "app.pem")
     try:
         yield _settings(
             floci,
@@ -121,9 +120,7 @@ def worker_settings(
             jira_base_url="https://jira.invalid",
             jira_email="a@b.c",
             jira_api_token="t",
-            github_app_id=1,
-            github_app_installation_id=2,
-            github_app_private_key_path=str(tmp_path / "app.pem"),
+            github_pat_token=FAKE_PAT,
             workspace_root=str(tmp_path / "ws"),
             artifact_root=str(tmp_path / "artifacts"),
             workspace_image="img:1",

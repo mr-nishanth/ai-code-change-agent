@@ -7,6 +7,7 @@ from pydantic import ValidationError
 
 from ai_code_change_agent.core.config import Settings
 from ai_code_change_agent.core.errors import ConfigurationError
+from tests.support.fake_github import FAKE_PAT
 
 
 def s(**kw: object) -> Settings:
@@ -20,9 +21,7 @@ def test_delivery_outside_development_and_test_requires_a_manual_final_gate(
     delivery = {
         "code_change_delivery_enabled": True,
         "github_pr_create_enabled": True,
-        "github_app_id": 1,
-        "github_app_installation_id": 2,
-        "github_app_private_key_path": "/opt/github-app.pem",
+        "github_pat_token": FAKE_PAT,
         "workflow_approval_mode": "automatic",
     }
     for env in ("staging", "production"):
@@ -53,7 +52,7 @@ def test_defaults_are_safe() -> None:
     assert not (
         d.github_pr_create_enabled or d.code_change_delivery_enabled or d.jira_reporting_enabled
     )
-    assert not d.github_app_configured and not d.jira_rest_configured and not d.llm_configured
+    assert not d.github_configured and not d.jira_rest_configured and not d.llm_configured
     assert d.jira_story_issue_types == frozenset({"Story"})
 
 
@@ -71,7 +70,7 @@ def test_unprefixed_names_are_read_from_the_environment(monkeypatch: pytest.Monk
 @pytest.mark.parametrize(
     "kw",
     [
-        {"github_app_id": 1},
+        {"github_pat_token": "ghp_" + "a" * 36},
         {"github_pr_create_enabled": True},
         {"jira_base_url": "https://x.atlassian.net"},
         {"jira_reporting_enabled": True},

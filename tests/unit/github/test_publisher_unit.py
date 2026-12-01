@@ -18,15 +18,9 @@ from ai_code_change_agent.application.git_providers.delivery import (
     PullRequestSpec,
 )
 from ai_code_change_agent.application.workspaces.models import ChangeOp, FileChange
-from ai_code_change_agent.integrations.github.authentication import GitHubAppAuth
-from ai_code_change_agent.integrations.github.credentials import (
-    GitHubAppCredentials,
-)
-from ai_code_change_agent.integrations.github.publisher import (
-    GitHubAppPublisher,
-)
+from ai_code_change_agent.integrations.github.publisher import GitHubPublisher
 from ai_code_change_agent.orchestration.transient import transient_cause
-from tests.support.fake_github import Fault, make_key
+from tests.support.fake_github import FAKE_PAT, Fault, pat_auth
 from tests.support.publishing import publish_rig
 
 
@@ -55,15 +49,11 @@ def base_request(**over: Any) -> DeliveryRequest:
     return replace(req, **over)
 
 
-def publisher(tmp_path: Path) -> GitHubAppPublisher:
+def publisher(tmp_path: Path) -> GitHubPublisher:
     import httpx
 
-    key = make_key(tmp_path / "k.pem")
     guard = NoNetwork()
-    return GitHubAppPublisher(
-        auth=GitHubAppAuth(GitHubAppCredentials(1, 2, key)),
-        transport=httpx.MockTransport(guard.handle),
-    )  # fmt: skip
+    return GitHubPublisher(auth=pat_auth(), transport=httpx.MockTransport(guard.handle))
 
 
 def target(**kw: Any) -> DeliveryTarget:
@@ -101,15 +91,15 @@ async def test_preflight_refuses_before_any_request(
 
 
 # ---- end to end against the git-backed fake (no network) ----------------------------------
-WRITE_SCOPE = {"metadata": "read", "contents": "write", "pull_requests": "write"}
-
-
 async def test_a_verified_draft_pull_request_is_created_on_the_pinned_base(tmp_path: Path) -> None:
     x = publish_rig(tmp_path)
     receipt = await x.publish()
     assert receipt.outcome.value == "PULL_REQUEST_CREATED" and receipt.created
     (pr,) = x.hub.pulls.values()
     assert pr["draft"] is True and pr["base"]["ref"] == "main"
+    assert pr["maintainer_can_modify"] is False
+    assert "SHOP-1" in pr["title"] and pr["body"] == x.request.pull_request.body  # type: ignore[union-attr]
+    assert receipt.base_branch == "main" and receipt.branch == x.request.branch
     assert pr["head"]["sha"] == receipt.commit_sha == receipt.pr_head_sha
     assert x.hub.git("rev-parse", f"{receipt.commit_sha}^") == x.base
     assert (
@@ -117,9 +107,15 @@ async def test_a_verified_draft_pull_request_is_created_on_the_pinned_base(tmp_p
         == "def greet():\n    return 'Goodbye'"
     )
     assert x.hub.ref("main") == x.base  # the default branch is never written
-    assert all(p == WRITE_SCOPE for p, _ in x.hub.token_meta.values())
     for method, path in x.hub.writes():
         assert method == "POST" and "merge" not in path
+    for request in x.hub.requests:  # every call: exactly the PAT headers, never the token in a URL
+        assert request.headers["authorization"] == f"Bearer {FAKE_PAT}"
+        assert request.headers["accept"] == "application/vnd.github+json"
+        assert request.headers["x-github-api-version"] == "2022-11-28"
+        assert FAKE_PAT not in str(request.url)
+        assert FAKE_PAT.encode() not in request.content  # nor in a commit, tree or PR body
+    assert FAKE_PAT not in repr(receipt)
 
 
 async def test_a_repeated_delivery_reuses_the_branch_and_pull_request(tmp_path: Path) -> None:
@@ -130,16 +126,25 @@ async def test_a_repeated_delivery_reuses_the_branch_and_pull_request(tmp_path: 
     assert second.outcome.value == "PULL_REQUEST_CREATED" and not second.created
     assert second.pr_number == first.pr_number and len(x.hub.pulls) == 1
     calls = x.hub.calls[mark:]
-    assert [p for m, p in calls if m != "GET" and "access_tokens" not in p] == []  # no write
+    assert [p for m, p in calls if m != "GET"] == []  # no write
     steps = [(s.name, s.status) for s in second.progress]
     assert ("ref", "REUSED") in steps and ("pull_request", "REUSED") in steps
 
 
-async def test_a_repository_removed_from_the_installation_is_refused(tmp_path: Path) -> None:
+async def test_a_repository_removed_from_the_token_is_refused(tmp_path: Path) -> None:
     x = publish_rig(tmp_path)
     x.hub.accessible = set()
     receipt = await x.publish()
-    assert receipt.failure_code == "installation_access_denied" and x.hub.pulls == {}
+    assert receipt.failure_code == "repository_inaccessible" and x.hub.pulls == {}
+    assert x.hub.writes() == []
+
+
+async def test_a_token_without_write_permission_creates_nothing(tmp_path: Path) -> None:
+    x = publish_rig(tmp_path)
+    x.hub.granted["contents"] = "read"
+    receipt = await x.publish()
+    assert receipt.failure_code == "permission_missing" and receipt.branch is None
+    assert x.hub.ref(x.request.branch) is None and x.hub.pulls == {}
 
 
 async def test_a_changed_file_whose_remote_bytes_differ_is_refused(tmp_path: Path) -> None:
@@ -219,11 +224,8 @@ async def test_a_pull_request_url_on_another_host_is_refused(tmp_path: Path) -> 
 
 # ---- write-path edge cases: rate limits, timeouts, reconciliation, auth, rejections ----------
 def posts(x: Any, pattern: str) -> list[str]:
-    """POSTs to the repository API (token exchanges excluded) whose path matches the pattern."""
-    return [
-        p for m, p in x.hub.calls
-        if m == "POST" and "access_tokens" not in p and re.search(pattern, p)
-    ]  # fmt: skip
+    """POSTs to the repository API whose path matches the pattern."""
+    return [p for m, p in x.hub.calls if m == "POST" and re.search(pattern, p)]
 
 
 RATE_LIMITS = [
@@ -278,7 +280,7 @@ async def test_a_timed_out_ref_creation_is_unknown_and_the_retry_looks_before_cr
     retry = await x.publish()
     second = x.hub.calls[first:]
     lookup = second.index(("GET", f"/repos/acme/shop-service/git/ref/heads/{x.request.branch}"))
-    assert all(m == "GET" for m, p in second[:lookup] if "access_tokens" not in p)
+    assert all(m == "GET" for m, _p in second[:lookup])
     assert retry.outcome.value == "PULL_REQUEST_CREATED" and len(x.hub.pulls) == 1
     ref_posts = [p for m, p in second if m == "POST" and p.endswith("/git/refs")]
     if when == "after":  # GitHub created it: discovered and reused, nothing rewritten
@@ -303,7 +305,7 @@ async def test_a_pull_request_created_behind_a_timeout_is_adopted_not_duplicated
     second = x.hub.calls[first:]
     assert retry.outcome.value == "PULL_REQUEST_CREATED" and not retry.created
     assert len(posts(x, r"/pulls$")) == 1  # exactly one creation across both runs
-    assert [p for m, p in second if m != "GET" and "access_tokens" not in p] == []
+    assert [p for m, p in second if m != "GET"] == []
     ((number, pr),) = x.hub.pulls.items()
     assert (
         retry.pr_number == number and ("GET", f"/repos/acme/shop-service/pulls/{number}") in second
@@ -315,26 +317,28 @@ async def test_a_pull_request_created_behind_a_timeout_is_adopted_not_duplicated
     assert retry.pr_head_sha == retry.commit_sha and retry.base_branch == "main"
 
 
-async def test_a_token_expired_mid_publish_is_refreshed_once_and_the_write_retried(
-    tmp_path: Path,
-) -> None:
+async def test_an_invalid_token_is_refused_before_any_write(tmp_path: Path) -> None:
     x = publish_rig(tmp_path)
-    x.hub.faults.append(Fault("POST", r"/git/blobs$", status=401))
+    x.hub.token_valid = False  # revoked or expired: GitHub answers 401
     receipt = await x.publish()
-    assert receipt.outcome.value == "PULL_REQUEST_CREATED"
-    assert x.hub.issued == 2  # the fresh exchange at the start, plus exactly one refresh
-    assert len(x.hub.pulls) == 1
+    assert receipt.outcome.value == "DELIVERY_FAILED"
+    assert receipt.failure_code == "github_token_invalid" and receipt.branch is None
+    assert x.hub.writes() == [] and x.hub.calls == [("GET", "/repos/acme/shop-service")]
+    assert (
+        transient_cause(DeliveryError(receipt.failure_code)) is None
+    )  # never retried as an outage
+    assert FAKE_PAT not in repr(receipt)
 
 
-async def test_a_write_still_unauthorised_after_one_refresh_is_a_typed_auth_failure(
+async def test_a_write_answered_401_is_a_typed_auth_failure_and_not_re_sent(
     tmp_path: Path,
 ) -> None:
     x = publish_rig(tmp_path)
     x.hub.faults.append(Fault("POST", r"/pulls$", status=401, times=3))
     receipt = await x.publish()
     assert receipt.outcome.value == "GITHUB_BRANCH_PUBLISHED"
-    assert receipt.failure_code == "installation_auth_failed" and receipt.pr_number is None
-    assert x.hub.issued == 2 and len(posts(x, r"/pulls$")) == 2  # one refresh, one retry
+    assert receipt.failure_code == "github_token_invalid" and receipt.pr_number is None
+    assert len(posts(x, r"/pulls$")) == 1  # a static token: re-sending cannot help
     assert x.hub.pulls == {}
 
 

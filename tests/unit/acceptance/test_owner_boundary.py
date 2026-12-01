@@ -6,6 +6,7 @@ import inspect
 from pathlib import Path
 
 import pytest
+from tests.support.fake_github import FAKE_PAT
 from tests.unit.acceptance.test_decide import _filled
 from tests.unit.acceptance.test_pipeline import FakeRunner, git_info, settings
 
@@ -94,9 +95,7 @@ def test_production_delivery_still_requires_a_person(monkeypatch: pytest.MonkeyP
         jira_project_keys="SHOP",
         code_change_delivery_enabled=True,
         github_pr_create_enabled=True,
-        github_app_id=1,
-        github_app_installation_id=2,
-        github_app_private_key_path="/opt/github-app.pem",
+        github_pat_token=FAKE_PAT,
     )
     assert loaded.manual_final_approval_required() is True
     assert decide(_filled(), catalog=CATALOG, local_only=True) == "APPROVED"

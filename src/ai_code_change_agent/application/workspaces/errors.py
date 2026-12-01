@@ -46,7 +46,7 @@ class CommandBlockedError(WorkspaceError):
 
 class BaselineError(WorkspaceError):
     """A pinned baseline could not be read and fully verified. Never a partial snapshot: the code
-    names the reason (identity, installation access, unsupported entry, limit, integrity...)."""
+    names the reason (identity, repository access, unsupported entry, limit, integrity...)."""
 
     code = "baseline_error"
 

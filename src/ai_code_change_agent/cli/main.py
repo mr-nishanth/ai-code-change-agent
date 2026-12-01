@@ -52,7 +52,7 @@ EXAMPLES = """examples:
   ai-code-change repositories validate-profile profile.json
   ai-code-change repositories register --key shop-api --display-name "Shop API" \\
       --provider github --provider-id 123456 --owner acme --name shop-api --branch main \\
-      --access-ref app-installation:98765
+      --access-ref secret:github-pat
   ai-code-change repositories register --from-provider acme/shop-api --project SHOP --enable
       # one command: register, standard profile (python -m pytest -q), map to SHOP, enable
   ai-code-change repositories init-profile shop-api  # standard profile with its test command
@@ -101,7 +101,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--display-name", help="default: the repository name")
     p.add_argument(
         "--access-ref",
-        help="default: app-installation:<GITHUB_APP_INSTALLATION_ID> from the environment",
+        help="default: secret:github-pat (the worker's GITHUB_PAT_TOKEN; a name, never the token)",
     )
     p.add_argument("--project", action="append", default=[], help="Jira project key to map")
     p.add_argument("--enable", action="store_true", help="set ACTIVE after the profile exists")
@@ -356,14 +356,9 @@ def _fill_register_defaults(args: argparse.Namespace) -> None:
     if args.display_name is None:
         args.display_name = name or args.key
     if args.access_ref is None:
-        from ai_code_change_agent.core.config import get_settings
+        from ai_code_change_agent.integrations.github.authentication import ACCESS_REFERENCE
 
-        installation = get_settings().github_app_installation_id
-        if installation is None:
-            raise RegistryValidationError(
-                [Finding("register", "arguments_missing", "missing --access-ref")]
-            )
-        args.access_ref = f"app-installation:{installation}"
+        args.access_ref = ACCESS_REFERENCE
 
 
 async def _new_repository(

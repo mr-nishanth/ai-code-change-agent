@@ -33,13 +33,14 @@ from ai_code_change_agent.core.errors import ConfigurationError
 from ai_code_change_agent.domain.changes.errors import ImmutableAssignmentError
 from ai_code_change_agent.domain.changes.states import AttemptStatus
 from ai_code_change_agent.integrations.aws import AwsClients
-from ai_code_change_agent.integrations.github.publisher import GitHubAppPublisher
+from ai_code_change_agent.integrations.github.publisher import GitHubPublisher
 from ai_code_change_agent.integrations.github.references import GitHubReferenceParser
 from ai_code_change_agent.integrations.jira.issues import JiraCloudIssueReader
 from ai_code_change_agent.integrations.web.fetcher import HttpReferenceFetcher
 from ai_code_change_agent.orchestration.intake import IntakeHandler, ResumeHandler
 from ai_code_change_agent.providers.llm.factory import build_chat_model
 from tests.support.changes import MemoryChanges, python_profile
+from tests.support.fake_github import FAKE_PAT
 from tests.support.github_repos import reader_rig
 from tests.support.jira_rest import make_client
 from tests.support.registry_fixtures import new_repo
@@ -352,9 +353,7 @@ def test_composition_without_configuration_fails_fast_or_stays_disabled(tmp_path
 def test_composition_wires_one_auth_object_and_least_privilege(tmp_path: Path) -> None:
     rig = reader_rig(tmp_path)
     s = settings(
-        github_app_id=1,
-        github_app_installation_id=2,
-        github_app_private_key_path=str(tmp_path / "app.pem"),
+        github_pat_token=FAKE_PAT,
         workspace_root=str(tmp_path / "ws"),
         workspace_image="img:1",
         llm_model="claude-test",
@@ -367,7 +366,7 @@ def test_composition_wires_one_auth_object_and_least_privilege(tmp_path: Path) -
     assert auth is not None and rig.auth is not auth
     assert build_delivery_publishers(s, auth).keys == ()  # PR creation off
     on = settings(**(s.model_dump() | {"github_pr_create_enabled": True}))
-    assert isinstance(build_delivery_publishers(on, auth).get("github"), GitHubAppPublisher)
+    assert isinstance(build_delivery_publishers(on, auth).get("github"), GitHubPublisher)
     assert build_baseline_provider(lambda: None, auth) is not None  # type: ignore[arg-type,return-value]
     assert build_jira_reader(s) is not None
     assert build_sandbox_manager(s) is not None and build_workspace_runtime(s) is not None

@@ -21,6 +21,7 @@ from ai_code_change_agent.domain.changes.models import (
 )
 from ai_code_change_agent.domain.changes.states import AttemptStatus
 from tests.support.changes import MemoryChanges
+from tests.support.fake_github import FAKE_PAT
 
 S = AttemptStatus
 KEY = b"k" * 32
@@ -181,9 +182,7 @@ def test_staging_and_delivery_refuse_to_start_without_a_signing_key(
         ACCA_AWS_ENDPOINT_URL="http://127.0.0.1:4566",
         code_change_delivery_enabled=True,
         github_pr_create_enabled=True,
-        github_app_id=1,
-        github_app_installation_id=2,
-        github_app_private_key_path="/opt/github-app.pem",
+        github_pat_token=FAKE_PAT,
     )
     with pytest.raises(ConfigurationError, match="APPROVAL_SIGNING_KEY"):
         open_change_service(local, lambda: None)  # type: ignore[arg-type, return-value]
@@ -208,9 +207,7 @@ def test_staging_and_delivery_refuse_to_start_without_a_signing_key(
         ACCA_AWS_ENDPOINT_URL="http://127.0.0.1:4566",
         code_change_delivery_enabled=True,
         github_pr_create_enabled=True,
-        github_app_id=1,
-        github_app_installation_id=2,
-        github_app_private_key_path="/opt/github-app.pem",
+        github_pat_token=FAKE_PAT,
         approval_signing_key="short-key",
     )
     with pytest.raises(ConfigurationError, match="at least 32 bytes"):

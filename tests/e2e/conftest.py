@@ -22,7 +22,6 @@ import pytest
 
 from tests.e2e.world import IMAGE_DEFAULT
 from tests.support.dynamo import create_job_queues, create_table, delete_job_queues, local_clients
-from tests.support.fake_github import make_key
 from tests.support.floci import floci_reachable, unique_name
 
 IMAGE = os.environ.get("WORKSPACE_IMAGE", IMAGE_DEFAULT)
@@ -112,7 +111,6 @@ def resources(
     root = tmp_path / "e2e"
     root.mkdir()
     key_path = root / "app.pem"
-    make_key(key_path)
     try:
         yield Resources(
             e2e_ready, table, checkpoints, queues.url, queues.dlq_url, bucket, key_path, root

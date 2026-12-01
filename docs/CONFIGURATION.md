@@ -3,9 +3,10 @@
 Settings are defined in `src/ai_code_change_agent/core/config.py` (Pydantic Settings). They are read from the environment or `.env`, with no prefix, except the AWS settings, which carry `ACCA_` ([AWS services](#aws-services-dynamodb-sqs-s3)). `.env.example` lists every Settings field, with the default the code uses when the variable is unset. `tests/unit/test_settings_docs.py` checks that every `ACCA_` setting appears in both files. Private attributes (`_reference_hosts`, `_reference_secondary_hosts`) are not settings. `WORKSPACE_NETWORK_POLICY` was removed; sandbox network is `--network none` in code.
 
 - **Secrets** are `SecretStr` and never logged.
-- **The GitHub App private key** is referenced by absolute path only.
+- **GitHub** is reached with one fine-grained personal access token, `GITHUB_PAT_TOKEN` (worker and CLI only). Validation errors never echo setting values (`hide_input_in_errors`).
 - **Fail-fast rules:**
-  - partial GitHub App or Jira REST configuration is refused;
+  - a `GITHUB_PAT_TOKEN` that is not a fine-grained token (`github_pat_...`; a classic `ghp_` token is refused) and partial Jira REST configuration are refused;
+  - the worker refuses to start without `GITHUB_PAT_TOKEN` (there is no GitHub App fallback);
   - `GITHUB_PR_CREATE_ENABLED` and `JIRA_REPORTING_ENABLED` require their credentials;
   - `JOB_HEARTBEAT_SECONDS` must be at most half of `JOB_LEASE_SECONDS`;
   - `JOB_SWEEP_SECONDS` must be at least `JOB_RELAY_SECONDS`;
@@ -28,8 +29,7 @@ Settings are defined in `src/ai_code_change_agent/core/config.py` (Pydantic Sett
 | JIRA_REPOSITORY_FIELD | - | | worker (custom field with the repository reference; without it the project mapping decides) |
 | JIRA_CONNECT_TIMEOUT_SECONDS, JIRA_READ_TIMEOUT_SECONDS (5, 20), JIRA_MAX_RETRIES, JIRA_MAX_RESPONSE_BYTES, JIRA_COMMENT_PAGE_SIZE, JIRA_MAX_COMMENTS | bounded defaults | | worker |
 | JIRA_REPORTING_ENABLED | false | | worker |
-| GITHUB_APP_ID, GITHUB_APP_INSTALLATION_ID | - | | worker, CLI |
-| GITHUB_APP_PRIVATE_KEY_PATH | - | path to a secret | worker, CLI |
+| GITHUB_PAT_TOKEN | - | **yes** | worker, CLI (`repositories register --from-provider`). Fine-grained PAT: repository access "Only select repositories"; Metadata read-only, Contents read/write, Pull requests read/write. Staging/production: injected into the worker environment from AWS Secrets Manager (see docs/SETUP-GITHUB-PAT.md) |
 | CODE_CHANGE_DELIVERY_ENABLED, GITHUB_PR_CREATE_ENABLED | false, false | | worker (both needed to publish) |
 | LLM_PROVIDER | anthropic | | worker. Two providers only: `anthropic` (Claude API, local development and tests) and `bedrock` (AWS Bedrock; **required** when APP_ENV is staging or production, which refuse `anthropic`). Locally `bedrock` can run through the Floci proxy with `ACCA_BEDROCK_ENDPOINT_URL` |
 | LLM_MODEL | - | | worker (Anthropic model id such as `claude-haiku-5-5`, or a Bedrock model / inference-profile id) |
@@ -50,7 +50,7 @@ Settings are defined in `src/ai_code_change_agent/core/config.py` (Pydantic Sett
 Requested names that are **deliberately absent**, because nothing uses them:
 
 - `GITHUB_API_BASE_URL`: the API host is fixed in code (`https://api.github.com`), so configuration cannot redirect tokens.
-- `GITHUB_APP_CLIENT_ID` and `GITHUB_APP_WEBHOOK_SECRET`: the App does not use OAuth or receive webhooks.
+- `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID` and `GITHUB_APP_PRIVATE_KEY_PATH`: removed (2026-12-01) with the GitHub App; GitHub authenticates with `GITHUB_PAT_TOKEN` only and old values are ignored, never a fallback.
 - `OPENAI_API_KEY`, `GOOGLE_API_KEY`, `OLLAMA_*` and `NVIDIA_*`: only Anthropic and Bedrock are supported (decision C5, amended 2026-11-26).
 - `DOCKER_HOST`: honoured from the process environment if set, never in settings.
 - `DEEP_AGENT_MAX_ITERATIONS`: the SDK's limit is the recursion limit.

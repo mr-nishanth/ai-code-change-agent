@@ -3,8 +3,10 @@ through httpx.MockTransport.
 
 Git objects are real: blobs, trees, commits and refs are created with the git CLI in a local bare
 repository, so every SHA the adapter computes is checked against Git itself, not against a second
-copy of the adapter's own arithmetic. Installation tokens are issued only for a JWT that verifies
-against the App's public key. Nothing here opens a socket.
+copy of the adapter's own arithmetic. Authentication is a fine-grained personal access token:
+every api.github.com request must carry exactly `Authorization: Bearer <PAT>` plus the GitHub
+media type and API version headers; the token's repository selection and permissions are modelled
+(`accessible`, `granted`). Nothing here opens a socket.
 """
 
 import base64
@@ -20,26 +22,20 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-import jwt
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
+from pydantic import SecretStr
+
+from ai_code_change_agent.integrations.github.authentication import GitHubTokenAuth
 
 ZERO = "0" * 40
 DOWNLOAD_HOST = "codeload.github.com"
+# A syntactically valid, obviously fake fine-grained PAT (never a real credential).
+FAKE_PAT = "github_pat_" + "FAKE0TEST0TOKEN0" * 5
 GRANTED = {"metadata": "read", "contents": "write", "pull_requests": "write"}
+_RANK = {"none": 0, "read": 1, "write": 2}
 
 
-def make_key(path: Path, bits: int = 2048, mode: int = 0o600) -> rsa.RSAPrivateKey:
-    key = rsa.generate_private_key(public_exponent=65537, key_size=bits)
-    path.write_bytes(
-        key.private_bytes(
-            serialization.Encoding.PEM,
-            serialization.PrivateFormat.TraditionalOpenSSL,
-            serialization.NoEncryption(),
-        )
-    )
-    path.chmod(mode)
-    return key
+def pat_auth(token: str = FAKE_PAT) -> GitHubTokenAuth:
+    return GitHubTokenAuth(SecretStr(token))
 
 
 @dataclass
@@ -62,38 +58,28 @@ class FakeGitHub:
         self,
         bare: Path,
         *,
-        public_key: rsa.RSAPublicKey,
-        app_id: int = 11,
-        installation_id: int = 22,
+        token: str = FAKE_PAT,
         owner: str = "acme",
         name: str = "shop-service",
         repo_id: int = 424242,
         default_branch: str = "main",
-        clock: Callable[[], float] | None = None,
-        token_ttl: int = 3600,
     ) -> None:
         self.bare = bare
-        self.public_key = public_key
-        self.app_id = app_id
-        self.installation_id = installation_id
+        self.token = token
+        self.token_valid = True  # False: revoked or expired (GitHub answers 401)
         self.owner, self.name, self.repo_id = owner, name, repo_id
         self.default_branch = default_branch
-        self.clock = clock or (lambda: datetime.now(UTC).timestamp())
-        self.token_ttl = token_ttl
-        self.granted = dict(GRANTED)
-        self.accessible = {repo_id}
-        self.installation_present = True
+        self.granted = dict(GRANTED)  # the PAT's repository permissions
+        self.accessible = {repo_id}  # the PAT's repository selection
         self.archived = False
         self.drafts_supported = True
         self.hidden_commits: set[str] = set()
         self.extra_tree_entries: list[dict[str, Any]] = []
         self.faults: list[Fault] = []
         self.calls: list[tuple[str, str]] = []
-        self.tokens: dict[str, float] = {}
-        self.issued = 0
+        self.requests: list[httpx.Request] = []  # every api.github.com request, headers included
         self.pulls: dict[int, dict[str, Any]] = {}
         # Gate D.2 (reads)
-        self.token_meta: dict[str, tuple[dict[str, str], set[int]]] = {}
         self.full_name: str | None = None  # override to simulate a rename or transfer
         self.truncate_recursive = False  # simulate a truncated recursive tree listing
         self.download_location: str | None = None  # override the tarball redirect target
@@ -118,6 +104,7 @@ class FakeGitHub:
             self.foreign_requests.append(request)
             return httpx.Response(404)
         self.calls.append((request.method, path))
+        self.requests.append(request)
         fault = self._fault(request.method, path)
         if fault is not None and fault.when == "before":
             return self._fail(fault, request)
@@ -140,32 +127,51 @@ class FakeGitHub:
         return httpx.Response(fault.status or 500, json=fault.body or {}, headers=fault.headers)
 
     # ----- routing -----------------------------------------------------------------------
+    def _authorised(self, request: httpx.Request) -> bool:
+        h = request.headers
+        return (
+            self.token_valid
+            and h.get("authorization") == f"Bearer {self.token}"
+            and h.get("accept") == "application/vnd.github+json"
+            and h.get("x-github-api-version") == "2022-11-28"
+        )
+
+    def _allowed(self, permission: str, level: str) -> bool:
+        return _RANK.get(self.granted.get(permission, "none"), 0) >= _RANK[level]
+
     def _route(self, request: httpx.Request) -> httpx.Response:
         m, path = request.method, request.url.path
-        tokens = re.fullmatch(r"/app/installations/(\d+)/access_tokens", path)
-        if tokens and m == "POST":
-            return self._exchange(request, int(tokens.group(1)))
-        token = self._authorised(request)
-        if token is None:
+        if not self._authorised(request):
             return httpx.Response(401, json={"message": "Bad credentials"})
-        perms, token_repos = self.token_meta.get(token, ({}, set()))
-        if m == "POST":
-            needed = "pull_requests" if path.endswith("/pulls") else "contents"
-            if perms.get(needed) != "write":
-                return httpx.Response(403, json={"message": "Resource not accessible"})
+        forbidden = httpx.Response(
+            403, json={"message": "Resource not accessible by personal access token"}
+        )
         by_id = re.fullmatch(r"/repositories/(\d+)", path)
         if by_id and m == "GET":
-            if int(by_id.group(1)) not in token_repos or int(by_id.group(1)) != self.repo_id:
+            if int(by_id.group(1)) != self.repo_id or self.repo_id not in self.accessible:
                 return httpx.Response(404, json={"message": "Not Found"})
             return self._repo()
         repo = f"/repos/{self.owner}/{self.name}"
-        if not path.startswith(repo):
+        if path.lower() == repo.lower() and m == "GET":
+            if self.repo_id not in self.accessible:
+                return httpx.Response(404, json={"message": "Not Found"})
+            return self._repo()
+        if not path.startswith(repo) or self.repo_id not in self.accessible:
             return httpx.Response(404, json={"message": "Not Found"})
+        if not self._allowed("metadata", "read"):
+            return forbidden
         rest = path[len(repo) :]
+        if m == "POST":
+            needed = "pull_requests" if rest == "/pulls" else "contents"
+            if not self._allowed(needed, "write"):
+                return forbidden
+        elif not self._allowed(
+            "pull_requests" if rest.startswith("/pulls") else "contents", "read"
+        ):
+            return forbidden
         body = request.read()
         data: dict[str, Any] = {} if not body else httpx.Response(200, content=body).json()
         routes: list[tuple[str, str, Callable[..., httpx.Response]]] = [
-            ("GET", r"", self._repo),
             ("GET", r"/git/commits/([0-9a-f]{40})", self._get_commit),
             ("GET", r"/git/trees/([0-9a-f]{40})", self._get_tree),
             ("GET", r"/git/blobs/([0-9a-f]{40})", self._get_blob),
@@ -184,59 +190,6 @@ class FakeGitHub:
             if hit and method == m:
                 return fn(request, data, *hit.groups())
         return httpx.Response(405, json={"message": "not supported by the fake"})
-
-    def _authorised(self, request: httpx.Request) -> str | None:
-        header = request.headers.get("authorization", "")
-        token = header.removeprefix("Bearer ")
-        expiry = self.tokens.get(token)
-        ok = expiry is not None and expiry > self.clock() and self.installation_present
-        # Access is evaluated per request, as GitHub does for repositories removed later.
-        repos = self.token_meta.get(token, ({}, set()))[1]
-        return token if ok and repos <= self.accessible else None
-
-    def _exchange(self, request: httpx.Request, installation: int) -> httpx.Response:
-        assertion = request.headers.get("authorization", "").removeprefix("Bearer ")
-        try:
-            claims = jwt.decode(
-                assertion, self.public_key, algorithms=["RS256"],
-                options={"require": ["iat", "exp", "iss"], "verify_exp": False,
-                         "verify_iat": False, "verify_nbf": False},
-            )  # fmt: skip
-        except jwt.PyJWTError:
-            return httpx.Response(401, json={"message": "A JSON web token could not be decoded"})
-        now = self.clock()  # time is checked against the fake's clock, as GitHub does with its own
-        if not claims["iat"] <= now < claims["exp"]:
-            return httpx.Response(401, json={"message": "expired or not yet valid"})
-        if claims["iss"] != str(self.app_id) or claims["exp"] - claims["iat"] > 600:
-            return httpx.Response(401, json={"message": "bad issuer"})
-        if installation != self.installation_id or not self.installation_present:
-            return httpx.Response(404, json={"message": "Not Found"})
-        wanted = httpx.Response(200, content=request.read()).json()
-        repos = set(wanted.get("repository_ids") or [])
-        for name in wanted.get("repositories") or []:
-            if name.lower() != self.name.lower():
-                return httpx.Response(422, json={"message": "repository not accessible"})
-            repos.add(self.repo_id)
-        if not repos <= self.accessible:
-            return httpx.Response(422, json={"message": "repository not accessible"})
-        rank = {"read": 1, "write": 2}
-        for perm, level in (wanted.get("permissions") or {}).items():
-            if rank.get(self.granted.get(perm, ""), 0) < rank[level]:
-                return httpx.Response(422, json={"message": "permission not granted"})
-        self.issued += 1
-        token = f"ghs_FAKE{self.issued:032d}"
-        expires = self.clock() + self.token_ttl
-        self.tokens[token] = expires
-        self.token_meta[token] = (dict(wanted.get("permissions") or {}), repos)
-        return httpx.Response(
-            201,
-            json={
-                "token": token,
-                "expires_at": datetime.fromtimestamp(expires, UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "permissions": wanted.get("permissions"),
-                "repositories": [{"id": r} for r in sorted(repos)],
-            },
-        )
 
     # ----- repository and git database ---------------------------------------------------
     def _repo(self, *_: Any) -> httpx.Response:

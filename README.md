@@ -38,7 +38,7 @@ Turns a Jira Story into **draft pull requests**, for one repository or several. 
 | [docs/DEEP-AGENT-STUDIO.md](docs/DEEP-AGENT-STUDIO.md) | React UI to watch the agent live |
 | [docs/aws/DYNAMODB-DATA-MODEL.md](docs/aws/DYNAMODB-DATA-MODEL.md) · [docs/aws/AWS-DEPLOYMENT-READINESS.md](docs/aws/AWS-DEPLOYMENT-READINESS.md) | DynamoDB/SQS/S3 design, cost, AWS readiness |
 | [docs/DOCKER-DEBUGGING.md](docs/DOCKER-DEBUGGING.md) | Inspecting containers, images, sandboxes and the Floci console |
-| [docs/SETUP-GITHUB-APP.md](docs/SETUP-GITHUB-APP.md) · [docs/SETUP-JIRA-WEBHOOK.md](docs/SETUP-JIRA-WEBHOOK.md) · [docs/EXTERNAL-INTEGRATIONS.md](docs/EXTERNAL-INTEGRATIONS.md) | External setup |
+| [docs/SETUP-GITHUB-PAT.md](docs/SETUP-GITHUB-PAT.md) · [docs/SETUP-JIRA-WEBHOOK.md](docs/SETUP-JIRA-WEBHOOK.md) · [docs/EXTERNAL-INTEGRATIONS.md](docs/EXTERNAL-INTEGRATIONS.md) | External setup |
 
 ## Quick start
 
