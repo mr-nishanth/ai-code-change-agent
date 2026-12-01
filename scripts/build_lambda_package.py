@@ -11,7 +11,8 @@ The ZIP holds two roots and nothing else:
   actually loads (plus every parent package `__init__.py`), copied from src/.
 
 Bytecode, `__pycache__` and console scripts (`bin/`, whose shebangs name the local venv) are left
-out. Any file name that looks like a secret (`.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa*`) makes
+out, and so are their rows in each dist-info RECORD, so the bytes do not depend on the checkout
+path. Any file name that looks like a secret (`.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa*`) makes
 the build fail; the only exception is botocore's public CA bundle, which botocore needs at runtime.
 Entries are sorted, with a fixed 1980-01-01 timestamp, mode 0644 and a fixed compression level, so
 the same lock file and sources give the same bytes. Prints the path, size, file count and SHA-256.
@@ -47,6 +48,7 @@ SECRET_NAME_PATTERNS = (".env", ".env.*", "*.pem", "*.key", "id_rsa*")
 PUBLIC_CA_BUNDLES = frozenset({"botocore/cacert.pem"})
 EXCLUDED_DIRS = frozenset({"__pycache__"})
 EXCLUDED_TOP_LEVEL = frozenset({"bin"})
+CONSOLE_SCRIPT_RECORD_PREFIXES = (b"bin/", b"../../bin/")
 
 
 class PackageError(Exception):
@@ -88,9 +90,31 @@ def collect_site_files(site: Path) -> dict[str, Path]:
     return files
 
 
+def strip_console_script_records(record: bytes) -> bytes:
+    """A dist-info RECORD without the rows of the console scripts left out of the archive (their
+    hashes cover a shebang naming the local venv); every other row is kept byte for byte."""
+    lines = record.splitlines(keepends=True)
+    return b"".join(line for line in lines if not line.startswith(CONSOLE_SCRIPT_RECORD_PREFIXES))
+
+
+def archive_contents(files: Mapping[str, Path]) -> dict[str, bytes]:
+    """Archive path -> bytes, with console-script rows removed from every dist-info RECORD."""
+    contents: dict[str, bytes] = {}
+    for name, path in files.items():
+        data = path.read_bytes()
+        if name.endswith(".dist-info/RECORD"):
+            data = strip_console_script_records(data)
+        contents[name] = data
+    return contents
+
+
 def module_closure(entry_module: str, src_root: Path) -> list[str]:
     """The application modules (under APP_PACKAGE) that importing entry_module loads, measured in a
-    fresh subprocess of this interpreter with src_root first on sys.path."""
+    fresh subprocess of this interpreter with src_root first on sys.path.
+
+    Only import-time imports are seen: a module the handler imported lazily, inside a function,
+    would be missing from the ZIP. tests/unit/test_lambda_package.py invokes the handler and checks
+    that a request loads nothing beyond this closure."""
     probe = (
         "import importlib, json, sys\n"
         "sys.path.insert(0, sys.argv[1])\n"
@@ -128,16 +152,16 @@ def application_files(modules: Iterable[str], src_root: Path) -> dict[str, Path]
     return files
 
 
-def write_deterministic_zip(output: Path, files: Mapping[str, Path]) -> None:
-    """Write files (archive path -> source) sorted by path, with fixed metadata."""
+def write_deterministic_zip(output: Path, contents: Mapping[str, bytes]) -> None:
+    """Write contents (archive path -> bytes) sorted by path, with fixed metadata."""
     output.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED, compresslevel=COMPRESS_LEVEL) as zf:
-        for name in sorted(files):
+        for name in sorted(contents):
             info = zipfile.ZipInfo(name, date_time=FIXED_DATE_TIME)
             info.create_system = UNIX
             info.external_attr = FILE_MODE << 16
             info.compress_type = zipfile.ZIP_DEFLATED
-            zf.writestr(info, files[name].read_bytes(), compresslevel=COMPRESS_LEVEL)
+            zf.writestr(info, contents[name], compresslevel=COMPRESS_LEVEL)
 
 
 def _uv() -> str:
@@ -192,7 +216,7 @@ def build_package(
             raise PackageError(msg)
         files.update(app)
         check_no_secret_names(files)
-        write_deterministic_zip(output, files)
+        write_deterministic_zip(output, archive_contents(files))
     data = output.read_bytes()
     return PackageResult(
         path=output,
