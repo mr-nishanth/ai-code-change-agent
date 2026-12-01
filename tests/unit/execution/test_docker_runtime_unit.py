@@ -272,6 +272,8 @@ async def test_the_github_token_never_reaches_a_sandbox_container_or_the_docker_
     await runtime.run_command(h, cmd)
     for cli in fake.runs():
         assert pat not in " ".join(cli) and "GITHUB_PAT_TOKEN" not in " ".join(cli)
+    # A real child process (not a fake): proves SubprocessRunner's environment filtering end to
+    # end, since the docker client inherits exactly what /usr/bin/env prints here.
     result = await SubprocessRunner().run(["/usr/bin/env"], deadline=10, max_output=65_536)
     assert result.exit_code == 0
     assert b"GITHUB_PAT_TOKEN" not in result.stdout and pat.encode() not in result.stdout

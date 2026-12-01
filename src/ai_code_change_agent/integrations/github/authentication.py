@@ -12,6 +12,8 @@ an exception, an artifact or a subprocess, and never handed to the sandbox. Ther
 GitHub credential and no fallback: without a valid token the GitHub adapters are not built.
 """
 
+from typing import NoReturn
+
 import httpx
 from pydantic import SecretStr
 
@@ -60,6 +62,9 @@ class GitHubTokenAuth:
     __slots__ = ("_token",)
 
     def __init__(self, token: SecretStr) -> None:
+        # Settings already validates GITHUB_PAT_TOKEN; re-checked here (defence in depth) because
+        # this class is also built outside Settings (tests, future secret sources) and the value
+        # becomes an HTTP header: a newline or a classic token must never get that far.
         if not valid_token(token):
             raise GitHubAuthError("github_token_config_invalid")
         self._token = token
@@ -67,7 +72,7 @@ class GitHubTokenAuth:
     def __repr__(self) -> str:
         return "GitHubTokenAuth(...)"
 
-    def __reduce__(self) -> str:
+    def __reduce__(self) -> NoReturn:
         raise TypeError("GitHubTokenAuth is never serialised")  # no checkpoint, artifact or copy
 
     def headers(self) -> dict[str, str]:
