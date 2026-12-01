@@ -256,7 +256,7 @@ class Settings(BaseSettings):
     job_heartbeat_seconds: int = Field(default=60, ge=5, le=1800)
     job_max_attempts: int = Field(default=3, ge=1, le=10)
     # Dispatcher role of the worker: the outbox relay is only the fallback for a job whose direct
-    # send after commit failed (and for the API's intake jobs), the sweep only recovers lost
+    # send after commit failed (and for the Lambda's intake jobs), the sweep only recovers lost
     # messages; each tick is at least one GSI3 Query, so these intervals set the idle read cost.
     job_relay_seconds: float = Field(default=30.0, ge=1, le=3600)
     job_sweep_seconds: float = Field(default=300.0, ge=10, le=86_400)
