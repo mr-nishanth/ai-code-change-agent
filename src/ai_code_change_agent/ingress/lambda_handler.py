@@ -38,7 +38,6 @@ from ai_code_change_agent.integrations.aws import AwsClients
 
 REQUEST_ID_HEADER = "x-request-id"
 _VALID_REQUEST_ID = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
-_UTF8_MAX_BYTES_PER_CHAR = 4
 _log = get_logger("webhook")
 
 
@@ -118,6 +117,7 @@ class WebhookHandler:
         structlog.contextvars.bind_contextvars(request_id=request_id)
         try:
             if headers is None:
+                _log.warning("webhook_rejected", reason="event_invalid")
                 raise _Refused(400, "event_invalid")
             status, content = self._handle(event, headers, info)
         except _Refused as refused:
@@ -136,6 +136,7 @@ class WebhookHandler:
             raise _Refused(405, "method_not_allowed")
         body = event.get("body")
         if body is not None and not isinstance(body, str):
+            _log.warning("webhook_rejected", reason="event_invalid", delivery_id=delivery)
             raise _Refused(400, "event_invalid")
         if self._service is None:
             _log.error("webhook_unavailable", reason="not_configured")
@@ -159,14 +160,19 @@ class WebhookHandler:
             raise _Refused(status, code) from None
         except PersistenceError as exc:
             _log.error(
-                "webhook_failed", reason="database_error", delivery_id=delivery, error=str(exc)
+                "webhook_failed",
+                reason="database_error",
+                delivery_id=delivery,
+                error=type(exc).__name__,
+                aws_code=exc.aws_code,
             )
             raise _Refused(500, "internal_error") from None
         return 200, result_body(result)
 
     def _raw_body(self, body: str, *, base64_encoded: bool) -> bytes | None:
-        """The exact request bytes, or None when they exceed the limit. Oversized encoded text is
-        refused before decoding to bound the work."""
+        """The exact request bytes, or None when they exceed the limit. Oversized text is refused
+        before decoding/encoding to bound the work: base64 holds 3 bytes per 4 characters, and
+        every code point is at least one UTF-8 byte."""
         if base64_encoded:
             if len(body) > self._limit * 4 // 3 + 4:
                 return None
@@ -176,7 +182,7 @@ class WebhookHandler:
                 _log.warning("webhook_rejected", reason="body_encoding_invalid")
                 raise _Refused(400, "body_encoding_invalid") from None
         else:
-            if len(body) > self._limit * _UTF8_MAX_BYTES_PER_CHAR:
+            if len(body) > self._limit:
                 return None
             try:
                 raw = body.encode("utf-8")

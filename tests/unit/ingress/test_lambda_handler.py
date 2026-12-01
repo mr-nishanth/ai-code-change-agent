@@ -7,16 +7,23 @@ import asyncio
 import json
 import subprocess
 import sys
+from collections.abc import Iterator
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import structlog
+from structlog.testing import capture_logs
 
 from ai_code_change_agent import composition
 from ai_code_change_agent.application.webhooks.receive import ReceiveJiraWebhook
 from ai_code_change_agent.core.config import Settings
 from ai_code_change_agent.core.logging import configure_logging
-from ai_code_change_agent.domain.webhooks.models import Outcome, ReceivedDelivery
+from ai_code_change_agent.domain.webhooks.models import (
+    Outcome,
+    PersistenceError,
+    ReceivedDelivery,
+)
 from ai_code_change_agent.domain.webhooks.policy import ScopePolicy
 from ai_code_change_agent.ingress import intake, lambda_handler
 from ai_code_change_agent.ingress.lambda_handler import WebhookHandler
@@ -191,7 +198,7 @@ def test_pretty_and_compact_bodies_each_verify_over_their_own_bytes(
 ) -> None:
     raw = json.dumps(payload(), indent=indent, separators=None if indent else (",", ":")).encode()
     status, content, _ = call(handler, event(raw, headers(raw, delivery_id=f"d-{indent}")))
-    assert status == 200 and content["status"] in {"accepted", "duplicate"}
+    assert (status, content["status"]) == (200, "accepted")
 
 
 def test_a_re_serialised_body_fails_the_signature(handler: Any) -> None:
@@ -272,7 +279,20 @@ def test_oversize_encoded_bodies_are_refused_before_decoding(handler: Any) -> No
         413,
         "payload_too_large",
     )
-    assert error_code(handler, event("x" * (LIMIT * 4 + 1), {})) == (413, "payload_too_large")
+    assert error_code(handler, event("x" * (LIMIT + 1), {})) == (413, "payload_too_large")
+
+
+class _NoEncode(str):
+    __slots__ = ()
+
+    def encode(self, *_args: Any, **_kwargs: Any) -> bytes:
+        raise AssertionError("encode must not be called for an oversized text body")
+
+
+def test_an_oversized_text_body_is_refused_before_encoding(handler: Any) -> None:
+    ev = event(None, {})
+    ev["body"] = _NoEncode("x" * (LIMIT + 1))
+    assert error_code(handler, ev) == (413, "payload_too_large")
 
 
 def test_multibyte_body_over_the_byte_limit_is_413(handler: Any) -> None:
@@ -364,10 +384,18 @@ def test_then_a_generated_id(handler: Any) -> None:
     assert content["error"]["request_id"] == rid
 
 
+@pytest.fixture
+def json_logging() -> Iterator[None]:
+    saved = structlog.get_config()
+    configure_logging("INFO", json_output=True)
+    yield
+    structlog.configure(**saved)
+
+
+@pytest.mark.usefixtures("json_logging")
 def test_the_request_id_is_bound_to_the_logs(
     handler: Any, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    configure_logging("INFO", json_output=True)
     body = body_bytes()
     call(handler, event(body, headers(body, extra={"x-request-id": "trace-me"})))
     lines = [json.loads(x) for x in capsys.readouterr().out.splitlines() if x.startswith("{")]
@@ -447,3 +475,68 @@ def test_the_handler_imports_no_web_framework_or_agent_stack() -> None:
         [sys.executable, "-c", code], capture_output=True, text=True, check=True
     )
     assert out.stdout.strip() == "[]"
+
+
+# ---- log hygiene -----------------------------------------------------------------------------------
+class _FailingRepository(InMemoryWebhookRepository):
+    async def record(self, delivery: ReceivedDelivery) -> Outcome:
+        raise PersistenceError("boom-driver-text", aws_code="ProvisionedThroughputExceeded")
+
+
+def test_persistence_failure_logs_only_the_class_and_aws_code() -> None:
+    h = WebhookHandler(service(_FailingRepository()), settings())
+    try:
+        body = body_bytes()
+        with capture_logs() as logs:
+            response = h(event(body, headers(body)), CONTEXT)
+    finally:
+        h.close()
+    assert response["statusCode"] == 500
+    failed = [x for x in logs if x["event"] == "webhook_failed"]
+    assert failed == [
+        {
+            "event": "webhook_failed",
+            "log_level": "error",
+            "reason": "database_error",
+            "delivery_id": "delivery-0001",
+            "error": "PersistenceError",
+            "aws_code": "ProvisionedThroughputExceeded",
+        }
+    ]
+    assert "boom-driver-text" not in repr(logs) and "boom-driver-text" not in response["body"]
+
+
+def _malformed(kind: str) -> Any:
+    body = b'{"secret-payload": 1}'
+    if kind == "event":
+        return ["secret-payload"]
+    if kind == "headers":
+        return event(body, ["secret-payload"])
+    if kind == "body":
+        ev = event(None, headers(body))
+        ev["body"] = {"secret-payload": 1}
+        return ev
+    if kind == "method":
+        return event(body, headers(body), method="GET")
+    return event("secret-payload!!", headers(body), b64=True)
+
+
+@pytest.mark.parametrize(
+    ("kind", "status", "reason"),
+    [
+        ("event", 400, "event_invalid"),
+        ("headers", 400, "event_invalid"),
+        ("body", 400, "event_invalid"),
+        ("method", 405, "method_not_allowed"),
+        ("encoding", 400, "body_encoding_invalid"),
+    ],
+)
+def test_malformed_events_are_logged_as_rejections_without_content(
+    handler: Any, kind: str, status: int, reason: str
+) -> None:
+    with capture_logs() as logs:
+        assert error_code(handler, _malformed(kind)) == (status, reason)
+    rejected = [x for x in logs if x["event"] == "webhook_rejected"]
+    assert len(rejected) == 1
+    assert rejected[0]["log_level"] == "warning" and rejected[0]["reason"] == reason
+    assert "secret-payload" not in repr(logs)
