@@ -114,8 +114,10 @@ class BoundStructuredOutputRetries(AgentMiddleware[Any, Any, Any]):
 
 def task_message(task: str, attachments: tuple[StoryAttachment, ...] = ()) -> HumanMessage:
     """The task text, then one standard content block per validated attachment: `image` for
-    images, `file` (with its platform name) for PDFs. The provider adapters turn them into
-    native image and document blocks (Anthropic and Bedrock Converse). Never a URL."""
+    images, `file` for PDFs, named `attachment-<jira id>` (unique, and within Bedrock's allowed
+    name characters; the prompt maps that id to the original filename). The provider adapters
+    turn them into native image and document blocks (Anthropic and Bedrock Converse). Never a
+    URL."""
     if not attachments:
         return HumanMessage(content=task)
     blocks: list[str | dict[str, Any]] = [{"type": "text", "text": task}]
@@ -125,7 +127,12 @@ def task_message(task: str, attachments: tuple[StoryAttachment, ...] = ()) -> Hu
             blocks.append({"type": "image", "base64": data, "mime_type": a.mime_type})
         else:
             blocks.append(
-                {"type": "file", "base64": data, "mime_type": a.mime_type, "name": a.name}
+                {
+                    "type": "file",
+                    "base64": data,
+                    "mime_type": a.mime_type,
+                    "name": f"attachment-{a.attachment_id}",
+                }
             )
     return HumanMessage(content=blocks)
 

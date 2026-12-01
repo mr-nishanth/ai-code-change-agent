@@ -46,7 +46,7 @@ def test_attachments_become_image_and_file_blocks_after_the_text() -> None:
         isinstance(image, dict) and image["type"] == "image" and image["mime_type"] == "image/png"
     )
     assert isinstance(document, dict) and document["type"] == "file"
-    assert document["mime_type"] == "application/pdf" and document["name"] == "spec.pdf"
+    assert document["mime_type"] == "application/pdf" and document["name"] == "attachment-10002"
     assert "url" not in image and "url" not in document
 
 

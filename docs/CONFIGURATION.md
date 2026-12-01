@@ -131,7 +131,7 @@ Sandbox network is `--network none` in code (there is no `WORKSPACE_NETWORK_POLI
 | `JIRA_REPORTING_ENABLED` | `false` |  | worker, CLI | Post one outcome comment (with the draft PR URL) on the Story; needs the three REST keys. |
 | `JIRA_ATTACHMENTS_ENABLED` | `true` |  | worker | Give the coding agent the Story's validated image and PDF attachments ([S2137-MULTIMODAL-ATTACHMENTS.md](S2137-MULTIMODAL-ATTACHMENTS.md)). Off: Story text only, as before. |
 | `JIRA_ATTACHMENT_ALLOWED_TYPES` | `image/png,image/jpeg,image/gif,image/webp,application/pdf` |  | worker | Accepted MIME types (comma-separated subset of these five); content must also match the type's file signature. |
-| `JIRA_ATTACHMENT_MAX_BYTES` | `5242880` |  | worker | Largest single attachment (1024..52428800); never above `ARTIFACT_MAX_BYTES`. |
+| `JIRA_ATTACHMENT_MAX_BYTES` | `5242880` |  | worker | Largest single attachment (1024..52428800); never above `ARTIFACT_MAX_BYTES`. The model input limits apply on top of it: images 3.75 MB and at most 8000 px per side, PDFs 4.5 MB. |
 | `JIRA_ATTACHMENT_MAX_TOTAL_BYTES` | `20971520` |  | worker | Largest total of attachments per Story (1024..104857600). |
 | `JIRA_ATTACHMENT_MAX_COUNT` | `5` |  | worker | Most attachments per Story (1..20); the rest are listed to the agent as skipped. |
 

@@ -108,3 +108,54 @@ def test_safe_name_never_carries_a_path_or_odd_characters(filename: str, expecte
 
 def test_mime_parameters_and_case_are_normalised() -> None:
     assert rules.normalized_type("Image/PNG; charset=binary") == "image/png"
+
+
+@pytest.mark.parametrize(
+    ("mime", "name", "size", "reason"),
+    [
+        ("image/png", "a.png", rules.MODEL_MAX_IMAGE_BYTES + 1, Rejection.TOO_LARGE_FOR_MODEL),
+        (
+            "application/pdf",
+            "a.pdf",
+            rules.MODEL_MAX_DOCUMENT_BYTES + 1,
+            Rejection.TOO_LARGE_FOR_MODEL,
+        ),
+        ("image/png", "a.png", rules.MODEL_MAX_IMAGE_BYTES, None),
+        ("application/pdf", "a.pdf", rules.MODEL_MAX_DOCUMENT_BYTES, None),
+    ],
+)
+def test_model_input_limits_apply_below_a_larger_configured_limit(
+    mime: str, name: str, size: int, reason: Rejection | None
+) -> None:
+    generous = Limits(rules.SUPPORTED_TYPES, 50_000_000, 100_000_000, 5)
+    assert rules.check_metadata(_cand(mime, name, size), generous) is reason
+
+
+def test_images_over_8000_px_per_side_are_skipped_for_the_model() -> None:
+    wide = files.png(width=8001, height=10)
+    assert rules.check_content(_cand("image/png", "w.png", len(wide)), wide) is (
+        Rejection.IMAGE_TOO_LARGE_FOR_MODEL
+    )
+    edge = files.png(width=8000, height=8000)
+    assert rules.check_content(_cand("image/png", "e.png", len(edge)), edge) is None
+
+
+@pytest.mark.parametrize("mime", sorted(rules.IMAGE_TYPES))
+def test_image_dimensions_are_read_from_every_supported_header(mime: str) -> None:
+    _, content = SAMPLES[mime]
+    assert rules.image_size(mime, content) == (1, 1)
+
+
+def test_a_jpeg_without_a_frame_header_is_corrupt() -> None:
+    no_sof = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
+    assert (
+        rules.check_content(_cand("image/jpeg", "x.jpg", len(no_sof)), no_sof) is Rejection.CORRUPT
+    )
+
+
+def test_document_names_are_unique_and_bedrock_safe() -> None:
+    import re
+
+    name = rules.document_name("10002")
+    assert name == "attachment-10002"
+    assert re.fullmatch(r"[A-Za-z0-9 ()\[\]-]+", name)

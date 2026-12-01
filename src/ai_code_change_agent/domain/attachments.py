@@ -21,6 +21,12 @@ EXTENSIONS: dict[str, frozenset[str]] = {
     "application/pdf": frozenset({".pdf"}),
 }
 SUPPORTED_TYPES = frozenset(EXTENSIONS)
+# Model input limits on RAW bytes, the stricter of the Anthropic API and Bedrock Converse:
+# images 3.75 MB (Bedrock; Anthropic's 5 MB applies to the base64 payload, about 3.75 MB raw)
+# and at most 8000 px per side; PDF documents 4.5 MB (Bedrock).
+MODEL_MAX_IMAGE_BYTES = 3_750_000
+MODEL_MAX_DOCUMENT_BYTES = 4_500_000
+MODEL_MAX_IMAGE_SIDE = 8000
 IMAGE_TYPES = frozenset(t for t in SUPPORTED_TYPES if t.startswith("image/"))
 _SAFE_NAME = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -29,6 +35,8 @@ class Rejection(StrEnum):
     TYPE_NOT_ALLOWED = "type_not_allowed"
     EXTENSION_MISMATCH = "extension_mismatch"
     TOO_LARGE = "too_large"
+    TOO_LARGE_FOR_MODEL = "too_large_for_model"
+    IMAGE_TOO_LARGE_FOR_MODEL = "image_too_large_for_model"
     TOTAL_TOO_LARGE = "total_too_large"
     TOO_MANY = "too_many"
     EMPTY = "empty"
@@ -78,6 +86,75 @@ def check_metadata(candidate: Candidate, limits: Limits) -> Rejection | None:
         return Rejection.EMPTY
     if candidate.size > limits.max_bytes:
         return Rejection.TOO_LARGE
+    if candidate.size > model_max_bytes(mime):
+        return Rejection.TOO_LARGE_FOR_MODEL
+    return None
+
+
+def model_max_bytes(mime: str) -> int:
+    return MODEL_MAX_DOCUMENT_BYTES if mime == "application/pdf" else MODEL_MAX_IMAGE_BYTES
+
+
+def document_name(attachment_id: str) -> str:
+    """The name a PDF block carries to the provider: unique per Story and within Bedrock's
+    allowed characters (letters, digits, spaces, hyphens, parentheses, square brackets)."""
+    return f"attachment-{attachment_id}"
+
+
+def image_size(mime: str, content: bytes) -> tuple[int, int] | None:
+    """(width, height) from the image header, or None when it cannot be read."""
+    try:
+        if mime == "image/png" and content[12:16] == b"IHDR":
+            return int.from_bytes(content[16:20], "big"), int.from_bytes(content[20:24], "big")
+        if mime == "image/gif":
+            return int.from_bytes(content[6:8], "little"), int.from_bytes(content[8:10], "little")
+        if mime == "image/webp":
+            return _webp_size(content)
+        if mime == "image/jpeg":
+            return _jpeg_size(content)
+    except IndexError:
+        return None
+    return None
+
+
+def _webp_size(content: bytes) -> tuple[int, int] | None:
+    kind = content[12:16]
+    if kind == b"VP8X":
+        return (
+            int.from_bytes(content[24:27], "little") + 1,
+            int.from_bytes(content[27:30], "little") + 1,
+        )
+    if kind == b"VP8L" and content[20] == 0x2F:
+        bits = int.from_bytes(content[21:25], "little")
+        return (bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1
+    if kind == b"VP8 " and content[23:26] == b"\x9d\x01\x2a":
+        return (
+            int.from_bytes(content[26:28], "little") & 0x3FFF,
+            int.from_bytes(content[28:30], "little") & 0x3FFF,
+        )
+    return None
+
+
+_SOF = frozenset({0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF})
+
+
+def _jpeg_size(content: bytes) -> tuple[int, int] | None:
+    index = 2
+    while index + 9 < len(content):
+        if content[index] != 0xFF:
+            return None
+        marker = content[index + 1]
+        if marker == 0xFF:  # fill byte
+            index += 1
+            continue
+        length = int.from_bytes(content[index + 2 : index + 4], "big")
+        if marker in _SOF:
+            height = int.from_bytes(content[index + 5 : index + 7], "big")
+            width = int.from_bytes(content[index + 7 : index + 9], "big")
+            return width, height
+        if length < 2:
+            return None
+        index += 2 + length
     return None
 
 
@@ -149,6 +226,12 @@ def check_content(candidate: Candidate, content: bytes) -> Rejection | None:
         return Rejection.SIGNATURE_MISMATCH
     if not _structure_ok(mime, content):
         return Rejection.CORRUPT
+    if mime in IMAGE_TYPES:
+        size = image_size(mime, content)
+        if size is None or 0 in size:
+            return Rejection.CORRUPT
+        if max(size) > MODEL_MAX_IMAGE_SIDE:
+            return Rejection.IMAGE_TOO_LARGE_FOR_MODEL
     return None
 
 
