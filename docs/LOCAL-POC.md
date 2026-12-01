@@ -82,7 +82,7 @@ delivery for the same Story answers `duplicate` and creates no job, even with a 
 | `github-verify` | read-only PAT and registry check | no (GitHub reads) | foreground | |
 | `env-check` | `.env` key names against the settings contract (values never printed) | no | foreground | |
 | `poc-prepare` | infra-up, infra-bootstrap, lambda-deploy-local, lambda-status | local Floci | foreground | |
-| `poc-up` | poc-prepare + background worker; refuses when jobs already wait in SQS (`FORCE=1` overrides) | as `worker` | background worker | `poc-down` |
+| `poc-up` | poc-prepare + background worker; refuses unless the job queue is verifiably empty (nothing waiting or in flight; Floci reachable) (`FORCE=1` overrides) | as `worker` | background worker | `poc-down` |
 | `poc-down` (= `down`) | stop worker and tunnel; Floci keeps running | local processes | foreground | |
 | `up` | level 3 demo: Floci, bootstrap, Lambda, ngrok tunnel, worker | **public tunnel** + as `worker` | background | `down` |
 | `tunnel-start` / `tunnel-stop` | pinned ngrok tunnel for the webhook API only | public URL | background | `tunnel-stop` |

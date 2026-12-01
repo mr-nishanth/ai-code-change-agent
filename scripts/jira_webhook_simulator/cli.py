@@ -114,6 +114,12 @@ def check_story(issue: dict[str, Any], issue_key: str, settings: Settings) -> No
         raise RefusedError(f"issue type {issue_type} is not in JIRA_STORY_ISSUE_TYPES ({allowed})")
 
 
+def printable(text: object, limit: int = 200) -> str:
+    """Jira text made safe for a terminal: control and escape characters dropped, length capped."""
+    clean = "".join(ch for ch in str(text or "") if ch.isprintable()).strip()
+    return clean if len(clean) <= limit else clean[: limit - 1] + "…"
+
+
 def build_event(issue: dict[str, Any], *, now_ms: int | None = None) -> dict[str, Any]:
     """A Jira Cloud-shaped `jira:issue_created` envelope carrying the real issue as Jira sent it."""
     return {
@@ -218,7 +224,7 @@ def main(argv: list[str] | None = None) -> int:
     }
     print(
         f"story {issue['key']} (id {issue['id']}, project {fields['project']['key']}, "
-        f"{fields['issuetype']['name']}): {str(fields.get('summary') or '').strip()}"
+        f"{fields['issuetype']['name']}): {printable(fields.get('summary'))}"
     )
     print(f"event {EVENT}, {len(body)} bytes, body sha256 {hashlib.sha256(body).hexdigest()[:16]}")
     print(f"delivery {delivery_id}")

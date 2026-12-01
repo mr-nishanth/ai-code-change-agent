@@ -3,6 +3,7 @@
     uv run python scripts/local_status.py infra    # DynamoDB tables, SQS queues, S3 buckets
     uv run python scripts/local_status.py lambda   # webhook function, HTTP API, route, invoke URL
     uv run python scripts/local_status.py queue    # job queue and DLQ depth (waiting / in flight)
+    uv run python scripts/local_status.py idle     # exit 0 only if the job queue is provably empty
 
 Every call goes to Floci on the loopback endpoint with the dummy test/test credentials, through
 the same client guard as scripts/deploy_webhook_lambda_floci.py. Environment variables of the
@@ -33,11 +34,20 @@ from scripts.deploy_webhook_lambda_floci import (  # noqa: E402
     DeployError,
     Deployment,
     Names,
+    load_settings,
     require_loopback,
 )
 
-JOB_QUEUE = os.environ.get("ACCA_SQS_JOB_QUEUE_NAME", "acca-local-jobs")
-QUEUES = (JOB_QUEUE, f"{JOB_QUEUE}-dlq")
+
+def job_queue_name() -> str:
+    """The job queue the worker uses: SQS_JOB_QUEUE_NAME from Settings (.env), else the shell
+    variable the bootstrap scripts read, else the local default."""
+    try:
+        return load_settings().sqs_job_queue_name
+    except DeployError:
+        return os.environ.get("ACCA_SQS_JOB_QUEUE_NAME", "acca-local-jobs")
+
+
 NAMES = Names()
 
 Client = Callable[[str], Any]
@@ -51,6 +61,7 @@ def floci(endpoint: str = FLOCI_ENDPOINT) -> Client:
 
 
 def infra(client: Client) -> tuple[bool, list[str]]:
+    job_queue = job_queue_name()
     tables = client("dynamodb").list_tables().get("TableNames", [])
     queues = [u.rsplit("/", 1)[-1] for u in client("sqs").list_queues().get("QueueUrls", [])]
     buckets = [b["Name"] for b in client("s3").list_buckets().get("Buckets", [])]
@@ -59,7 +70,7 @@ def infra(client: Client) -> tuple[bool, list[str]]:
         f"sqs queues:      {', '.join(sorted(queues)) or 'none'}",
         f"s3 buckets:      {', '.join(sorted(buckets)) or 'none'}",
     ]
-    ok = bool(tables) and all(q in queues for q in QUEUES) and bool(buckets)
+    ok = bool(tables) and {job_queue, f"{job_queue}-dlq"} <= set(queues) and bool(buckets)
     if not ok:
         lines.append("missing resources: run 'make infra-bootstrap'")
     return ok, lines
@@ -90,26 +101,44 @@ def lambda_status(client: Client, names: Names = NAMES) -> tuple[bool, list[str]
     return ROUTE_KEY in routes, lines
 
 
-def queue(client: Client) -> tuple[bool, list[str]]:
+def _depths(client: Client) -> list[tuple[str, int, int]]:
+    """(queue, waiting, in flight) for the job queue and its DLQ; ClientError if one is missing."""
     sqs = client("sqs")
-    lines: list[str] = []
-    for name in QUEUES:
-        try:
-            url = sqs.get_queue_url(QueueName=name)["QueueUrl"]
-        except ClientError:
-            return False, [*lines, f"{name}: missing (run 'make infra-bootstrap')"]
+    job_queue = job_queue_name()
+    depths = []
+    for name in (job_queue, f"{job_queue}-dlq"):
+        url = sqs.get_queue_url(QueueName=name)["QueueUrl"]
         attrs = sqs.get_queue_attributes(
             QueueUrl=url,
             AttributeNames=["ApproximateNumberOfMessages", "ApproximateNumberOfMessagesNotVisible"],
         )["Attributes"]
-        lines.append(
-            f"{name}: {attrs['ApproximateNumberOfMessages']} waiting, "
-            f"{attrs['ApproximateNumberOfMessagesNotVisible']} in flight"
-        )
-    return True, lines
+        waiting = int(attrs["ApproximateNumberOfMessages"])
+        in_flight = int(attrs["ApproximateNumberOfMessagesNotVisible"])
+        depths.append((name, waiting, in_flight))
+    return depths
 
 
-SECTIONS = {"infra": infra, "lambda": lambda_status, "queue": queue}
+def queue(client: Client) -> tuple[bool, list[str]]:
+    try:
+        depths = _depths(client)
+    except ClientError:
+        return False, ["job queue or DLQ missing (run 'make infra-bootstrap')"]
+    return True, [f"{n}: {w} waiting, {f} in flight" for n, w, f in depths]
+
+
+def idle(client: Client) -> tuple[bool, list[str]]:
+    """Safe to start a worker: the job queue exists and has nothing waiting or in flight. Any
+    error or missing queue counts as not idle. (Jobs still in the DynamoDB outbox are not seen.)"""
+    try:
+        name, waiting, in_flight = _depths(client)[0]
+    except ClientError:
+        return False, ["job queue missing (run 'make infra-bootstrap')"]
+    if waiting or in_flight:
+        return False, [f"{name}: {waiting} waiting, {in_flight} in flight"]
+    return True, [f"{name}: idle"]
+
+
+SECTIONS = {"infra": infra, "lambda": lambda_status, "queue": queue, "idle": idle}
 
 
 def main(argv: list[str] | None = None, client: Client | None = None) -> int:

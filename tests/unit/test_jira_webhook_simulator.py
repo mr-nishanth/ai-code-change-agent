@@ -205,3 +205,15 @@ def test_fetch_issue_needs_jira_rest_settings() -> None:
         cli.fetch_issue(
             _settings(jira_base_url=None, jira_email=None, jira_api_token=None), "KAN-35"
         )
+
+
+def test_summary_is_printed_without_terminal_control_characters(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    issue = _issue()
+    issue["fields"]["summary"] = "Fix\x1b[2J\x1b[H it\r\n" + "x" * 500
+    _wire(monkeypatch, issue=issue)
+    assert cli.main(["--issue", "KAN-35", "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "\x1b" not in out and "\r" not in out
+    assert max(len(line) for line in out.splitlines()) < 300

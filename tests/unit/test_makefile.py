@@ -85,3 +85,13 @@ def test_jira_sim_dry_run_passes_the_flag() -> None:
         "scripts.jira_webhook_simulator.cli --issue KAN-35 --target local-api --dry-run"
         in result.stdout
     )
+
+
+def test_acceptance_cleans_up_on_any_exit() -> None:
+    recipe = _recipe("acceptance")
+    assert "trap cleanup EXIT" in recipe and "|| exit 1" in recipe
+
+
+def test_poc_up_fails_closed_on_the_queue_check() -> None:
+    recipe = _recipe("poc-up")
+    assert "local_status.py idle" in recipe and "awk" not in recipe

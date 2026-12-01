@@ -92,3 +92,40 @@ def test_unreachable_floci_is_reported_without_a_traceback(
 
     assert local_status.main(["infra"], client=down) == 1
     assert "Floci not reachable" in capsys.readouterr().err
+
+
+@pytest.fixture(autouse=True)
+def _default_queue_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(local_status, "job_queue_name", lambda: "acca-local-jobs")
+
+
+def _queue_with(waiting: str, in_flight: str) -> local_status.Client:
+    sqs = _Stub(
+        get_queue_url={"QueueUrl": "http://x/q"},
+        get_queue_attributes={
+            "Attributes": {
+                "ApproximateNumberOfMessages": waiting,
+                "ApproximateNumberOfMessagesNotVisible": in_flight,
+            }
+        },
+    )
+    return _client({**HEALTHY, "sqs": sqs})
+
+
+@pytest.mark.parametrize(
+    ("waiting", "in_flight", "code"), [("0", "0", 0), ("1", "0", 1), ("0", "2", 1)]
+)
+def test_idle_only_when_nothing_waits_or_is_in_flight(
+    waiting: str, in_flight: str, code: int
+) -> None:
+    assert local_status.main(["idle"], client=_queue_with(waiting, in_flight)) == code
+
+
+def test_idle_fails_closed_on_a_missing_queue_or_unreachable_floci() -> None:
+    missing = _client({**HEALTHY, "sqs": _Stub(get_queue_url=_missing)})
+    assert local_status.main(["idle"], client=missing) == 1
+
+    def down(service: str) -> Any:
+        raise EndpointConnectionError(endpoint_url="http://127.0.0.1:4566/")
+
+    assert local_status.main(["idle"], client=down) == 1

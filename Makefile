@@ -200,10 +200,12 @@ queue-status: ## job queue and DLQ depth, waiting and in flight (read-only)
 # only the Floci endpoint is passed, vendor writes stay off.
 acceptance: ## full local acceptance gates on the committed HEAD in a temp worktree (~10 min; stop the worker first)
 	@if pgrep -f 'ai-code-change worker' >/dev/null; then echo "stop the worker first (make worker-stop): live sandboxes clash with the Docker tests"; exit 1; fi
-	@sha=$$(git rev-parse --short HEAD); branch=test/acceptance-$$sha; dir=$$(mktemp -d)/acc-wt; \
-	git worktree add -q -B $$branch $$dir HEAD && echo "acceptance of $$sha in $$dir (branch $$branch)"; \
-	(cd $$dir && ACCA_AWS_ENDPOINT_URL=$(FLOCI_URL) $(UV) run ai-code-change acceptance local); rc=$$?; \
-	git worktree remove --force $$dir; git branch -q -D $$branch; exit $$rc
+	@sha=$$(git rev-parse --short HEAD); branch=test/acceptance-$$sha; tmp=$$(mktemp -d); dir=$$tmp/acc-wt; \
+	cleanup() { git worktree remove --force "$$dir" 2>/dev/null; git branch -q -D "$$branch" 2>/dev/null; rm -rf "$$tmp"; }; \
+	trap cleanup EXIT; trap 'exit 130' INT TERM; \
+	git worktree add -q -B $$branch $$dir HEAD || exit 1; echo "acceptance of $$sha in $$dir (branch $$branch)"; \
+	cd $$dir && ACCA_AWS_ENDPOINT_URL=$(FLOCI_URL) $(UV) run ai-code-change acceptance local
+
 
 # ---- local POC: infrastructure first, agent execution only on demand ----------------------------
 # None of these sends a webhook, writes to GitHub or Jira, or calls a model by itself.
@@ -213,9 +215,10 @@ poc-prepare: infra-up infra-bootstrap lambda-deploy-local lambda-status ## Floci
 poc-synthetic: webhook-synthetic ## Level 1 webhook test (see webhook-synthetic)
 poc-jira: jira-sim ## Level 2 real-Story test: make poc-jira ISSUE=KAN-35
 poc-status: infra-status lambda-status queue-status worker-status ## everything the POC needs, read-only
-poc-up: poc-prepare ## poc-prepare + background worker (refuses if jobs already wait; FORCE=1 overrides)
-	@waiting=$$($(UV) run python scripts/local_status.py queue | awk '/acca-local-jobs:/ {print $$2}'); \
-	if [ "$${waiting:-0}" != "0" ] && [ -z "$(FORCE)" ]; then echo "$$waiting job(s) already wait in the queue; the worker would start them (model calls). Inspect, or rerun with FORCE=1"; exit 1; fi
+poc-up: poc-prepare ## poc-prepare + background worker (refuses unless the job queue is verifiably empty; FORCE=1 overrides)
+	@if [ -z "$(FORCE)" ] && ! $(UV) run python scripts/local_status.py idle; then \
+		echo "not starting the worker: the job queue is not verifiably empty (it would run those jobs: model calls). Inspect with 'make queue-status', or rerun with FORCE=1"; exit 1; fi
+
 	@$(MAKE) --no-print-directory worker-start
 poc-down: down ## stop the worker and the tunnel (Floci keeps running)
 
