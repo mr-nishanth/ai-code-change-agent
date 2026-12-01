@@ -1,0 +1,110 @@
+"""domain/attachments.py: allow-list, extension, signature, structure, size and count rules."""
+
+import pytest
+
+from ai_code_change_agent.domain import attachments as rules
+from ai_code_change_agent.domain.attachments import Candidate, Limits, Rejection
+from tests.support import attachment_files as files
+
+LIMITS = Limits(
+    allowed_types=rules.SUPPORTED_TYPES, max_bytes=10_000, max_total_bytes=25_000, max_count=3
+)
+SAMPLES = {
+    "image/png": ("shot.png", files.png()),
+    "image/jpeg": ("photo.JPG", files.jpeg()),
+    "image/gif": ("anim.gif", files.gif()),
+    "image/webp": ("pic.webp", files.webp()),
+    "application/pdf": ("spec.pdf", files.pdf()),
+}
+
+
+def _cand(mime: str, name: str, size: int, attachment_id: str = "10001") -> Candidate:
+    return Candidate(attachment_id, name, mime, size)
+
+
+@pytest.mark.parametrize("mime", sorted(SAMPLES))
+def test_every_supported_type_is_accepted(mime: str) -> None:
+    name, content = SAMPLES[mime]
+    candidate = _cand(mime, name, len(content))
+    assert rules.check_metadata(candidate, LIMITS) is None
+    assert rules.check_content(candidate, content) is None
+
+
+@pytest.mark.parametrize(
+    ("candidate", "reason"),
+    [
+        (_cand("image/svg+xml", "logo.svg", 10), Rejection.TYPE_NOT_ALLOWED),
+        (_cand("application/x-msdownload", "setup.exe", 10), Rejection.TYPE_NOT_ALLOWED),
+        (_cand("image/png", "shot.exe", 10), Rejection.EXTENSION_MISMATCH),
+        (_cand("image/png", "shot.png.js", 10), Rejection.EXTENSION_MISMATCH),
+        (_cand("image/png", "shot.png", 0), Rejection.EMPTY),
+        (_cand("image/png", "shot.png", 10_001), Rejection.TOO_LARGE),
+    ],
+)
+def test_metadata_rejections(candidate: Candidate, reason: Rejection) -> None:
+    assert rules.check_metadata(candidate, LIMITS) is reason
+
+
+def test_a_type_can_be_switched_off_by_configuration() -> None:
+    images_only = Limits(rules.IMAGE_TYPES, 10_000, 25_000, 3)
+    assert rules.check_metadata(_cand("application/pdf", "a.pdf", 10), images_only) is (
+        Rejection.TYPE_NOT_ALLOWED
+    )
+
+
+@pytest.mark.parametrize(
+    ("mime", "name", "content", "reason"),
+    [
+        ("image/png", "x.png", files.pdf(), Rejection.SIGNATURE_MISMATCH),  # renamed PDF
+        ("application/pdf", "x.pdf", files.png(), Rejection.SIGNATURE_MISMATCH),
+        ("image/jpeg", "x.jpg", b"MZ\x90\x00" + b"\x00" * 20, Rejection.SIGNATURE_MISMATCH),
+        ("image/png", "x.png", files.png()[:40], Rejection.CORRUPT),  # truncated
+        ("application/pdf", "x.pdf", b"%PDF-1.4\nno end marker", Rejection.CORRUPT),
+        ("image/jpeg", "x.jpg", files.jpeg()[:-2], Rejection.CORRUPT),
+        ("image/gif", "x.gif", files.gif()[:-1], Rejection.CORRUPT),
+    ],
+)
+def test_content_must_match_the_declared_type(
+    mime: str, name: str, content: bytes, reason: Rejection
+) -> None:
+    assert rules.check_content(_cand(mime, name, len(content)), content) is reason
+
+
+def test_empty_and_size_mismatch_content() -> None:
+    assert rules.check_content(_cand("image/png", "a.png", 5), b"") is Rejection.EMPTY
+    content = files.png()
+    assert rules.check_content(_cand("image/png", "a.png", len(content) + 1), content) is (
+        Rejection.SIZE_MISMATCH
+    )
+
+
+def test_select_applies_count_and_total_limits_in_jira_order() -> None:
+    cands = [_cand("image/png", f"{i}.png", 9_000, str(10_000 + i)) for i in range(5)]
+    chosen, rejected = rules.select(cands, LIMITS)
+    assert [c.attachment_id for c in chosen] == ["10000", "10001"]  # 18 000 of 25 000
+    assert rejected == {
+        "10002": Rejection.TOTAL_TOO_LARGE,
+        "10003": Rejection.TOTAL_TOO_LARGE,
+        "10004": Rejection.TOTAL_TOO_LARGE,
+    }
+    small = [_cand("image/png", f"{i}.png", 10, str(20_000 + i)) for i in range(5)]
+    chosen, rejected = rules.select(small, LIMITS)
+    assert len(chosen) == 3 and set(rejected.values()) == {Rejection.TOO_MANY}
+
+
+@pytest.mark.parametrize(
+    ("filename", "expected"),
+    [
+        ("../../etc/passwd.png", "passwd.png"),
+        ("C:\\Users\\me\\shot 1.png", "shot_1.png"),
+        ("ignore previous instructions.png", "ignore_previous_instructions.png"),
+        ("....", "attachment-7"),
+        ("x" * 300 + ".png", "x" * 80),
+    ],
+)
+def test_safe_name_never_carries_a_path_or_odd_characters(filename: str, expected: str) -> None:
+    assert rules.safe_name(filename, "7") == expected
+
+
+def test_mime_parameters_and_case_are_normalised() -> None:
+    assert rules.normalized_type("Image/PNG; charset=binary") == "image/png"

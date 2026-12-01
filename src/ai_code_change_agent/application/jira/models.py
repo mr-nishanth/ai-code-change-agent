@@ -54,6 +54,18 @@ class JiraCustomField(_Model):
     rich_text: JiraRichText | None = None
 
 
+class JiraAttachment(_Model):
+    """Metadata of one Story attachment. The content is always fetched by `id` through the
+    platform-built REST path; Jira's `content` URL is never stored or followed."""
+
+    id: str
+    filename: str
+    mime_type: str
+    size: int
+    created_at: datetime | None = None
+    author_account_id: str | None = None
+
+
 class JiraIssue(_Model):
     id: str
     key: str
@@ -70,6 +82,7 @@ class JiraIssue(_Model):
     created_at: datetime | None = None
     updated_at: datetime | None = None
     custom_fields: dict[str, JiraCustomField] = Field(default_factory=dict)
+    attachments: tuple[JiraAttachment, ...] = ()
     warnings: tuple[str, ...] = ()
 
 

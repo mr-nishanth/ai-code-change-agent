@@ -14,7 +14,8 @@ target.
 3. **Name the repository:** put one line in the description, for example
    `Repository: mr-nishanth/automate_connector`. The repository must be registered, ACTIVE and mapped to
    the project (`uv run ai-code-change repositories list` / `mappings`). Keep the change small and
-   about code that already exists, and write explicit acceptance criteria.
+   about code that already exists, and write explicit acceptance criteria. You may attach screenshots
+   or PDFs; the dry run lists which ones would be sent and which would be skipped, with the reason.
 4. **Check it read-only:** `make run-story ISSUE=KAN-123 DRY_RUN=1`. This runs the environment checks and
    the preflight.
 5. **Run it:** `make run-story ISSUE=KAN-123`. Read the summary, then type the issue key to confirm.
@@ -43,6 +44,8 @@ target.
    - the model, with its per-phase call and USD caps;
    - the campaign spent and remaining;
    - the workflow approval mode;
+   - the Story's attachments: which would be sent to the agent and which skipped, and why
+     (metadata only; the worker checks the content);
    - whether the configuration lets the worker open a **draft PR** (`CODE_CHANGE_DELIVERY_ENABLED` and
      `GITHUB_PR_CREATE_ENABLED`) and post a **Jira comment** (`JIRA_REPORTING_ENABLED`).
 

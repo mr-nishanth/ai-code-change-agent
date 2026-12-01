@@ -39,7 +39,7 @@ import sys
 import time
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -51,6 +51,10 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:  # run as a file: make the scripts package importable
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from ai_code_change_agent.application.attachments.collector import (  # noqa: E402
+    MODEL_UNSUPPORTED,
+    model_supports_attachments,
+)
 from ai_code_change_agent.application.delivery.pull_request import pull_request_title  # noqa: E402
 from ai_code_change_agent.application.jira.errors import JiraIntegrationError  # noqa: E402
 from ai_code_change_agent.application.repositories.resolver import (  # noqa: E402
@@ -58,6 +62,7 @@ from ai_code_change_agent.application.repositories.resolver import (  # noqa: E4
 )
 from ai_code_change_agent.cli.stores import CliStores  # noqa: E402
 from ai_code_change_agent.core.config import Settings  # noqa: E402
+from ai_code_change_agent.domain import attachments as rules  # noqa: E402
 from ai_code_change_agent.domain.changes.states import AttemptStatus  # noqa: E402
 from ai_code_change_agent.integrations.jira.mapper import map_issue  # noqa: E402
 from ai_code_change_agent.orchestration.intake import REPOSITORY_FIELD  # noqa: E402
@@ -107,6 +112,7 @@ class Plan:
     approval_mode: str
     draft_pr_enabled: bool
     jira_report_enabled: bool
+    attachments: tuple[str, ...] = ()  # preview lines: what the worker would send or skip
 
     @property
     def remaining_usd(self) -> Decimal:
@@ -198,7 +204,40 @@ async def preflight(settings: Settings, stores: CliStores, raw: dict[str, Any]) 
     )
     if plan.remaining_usd <= 0:
         raise StopRun(EXIT_REFUSED, f"campaign {plan.campaign} budget is exhausted")
-    return plan
+    return replace(plan, attachments=attachment_preview(settings, issue))
+
+
+def attachment_preview(settings: Settings, issue: Any) -> tuple[str, ...]:
+    """From Jira metadata only (nothing downloaded): which attachments the worker would give
+    the agent and which it would skip, by the same rules (content is checked by the worker)."""
+    if not issue.attachments:
+        return ()
+    if not settings.jira_attachments_enabled:
+        return (f"{len(issue.attachments)} attached; JIRA_ATTACHMENTS_ENABLED=false: none sent",)
+    if not model_supports_attachments(str(settings.llm_provider), str(settings.llm_model or "")):
+        return (f"{len(issue.attachments)} attached; {MODEL_UNSUPPORTED}: none sent",)
+    limits = rules.Limits(
+        settings.jira_attachment_allowed_types,
+        min(settings.jira_attachment_max_bytes, settings.artifact_max_bytes),
+        settings.jira_attachment_max_total_bytes,
+        settings.jira_attachment_max_count,
+    )
+    candidates = [
+        rules.Candidate(a.id, a.filename, rules.normalized_type(a.mime_type), a.size)
+        for a in issue.attachments
+    ]
+    chosen, rejected = rules.select(candidates, limits)
+    lines = [
+        f"send {rules.safe_name(c.filename, c.attachment_id)} ({c.mime_type}, {c.size} bytes)"
+        for c in chosen
+    ]
+    lines += [
+        f"skip {rules.safe_name(c.filename, c.attachment_id)} ({c.mime_type}): "
+        f"{rejected[c.attachment_id].value}"
+        for c in candidates
+        if c.attachment_id in rejected
+    ]
+    return tuple(lines)
 
 
 def summary(plan: Plan) -> list[str]:
@@ -215,6 +254,7 @@ def summary(plan: Plan) -> list[str]:
         f"Draft PR:     {yes[plan.draft_pr_enabled]}",
         f"Jira report:  {yes[plan.jira_report_enabled]}",
         "Webhook:      local Floci HTTP API only (no ngrok, no public URL)",
+        *(f"Attachment:   {line}" for line in plan.attachments),
     ]
 
 

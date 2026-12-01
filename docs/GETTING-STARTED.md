@@ -92,6 +92,12 @@ Repositories:
 
 Result: the Story gets a Jira comment and each repository gets a draft PR to review.
 
+Attachments: screenshots (PNG, JPEG, GIF, WebP) and PDF specifications attached to the Story are given to
+the agent as evidence. Each file may be up to 5 MiB, with at most 5 files and 20 MiB per Story
+(`JIRA_ATTACHMENT_*` in [CONFIGURATION.md](CONFIGURATION.md)). Other files are skipped, and the agent is
+told which ones and why. `make run-story ISSUE=.. DRY_RUN=1` previews which attachments would be sent or
+skipped ([S2137-MULTIMODAL-ATTACHMENTS.md](S2137-MULTIMODAL-ATTACHMENTS.md)).
+
 ## 8. Operate
 
 ```bash

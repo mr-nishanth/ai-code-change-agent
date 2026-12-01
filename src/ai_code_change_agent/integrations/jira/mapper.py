@@ -6,6 +6,7 @@ from typing import Any
 
 from ai_code_change_agent.application.jira.errors import JiraResponseError
 from ai_code_change_agent.application.jira.models import (
+    JiraAttachment,
     JiraComment,
     JiraCustomField,
     JiraIssue,
@@ -112,6 +113,52 @@ def _custom_field(field_id: str, value: object) -> JiraCustomField:
     return JiraCustomField(field_id=field_id, kind="unsupported")
 
 
+_ATTACHMENT_ID = re.compile(r"[1-9][0-9]{0,18}")
+
+
+def map_attachments(value: object, warnings: list[str]) -> tuple[JiraAttachment, ...]:
+    """The `attachment` field as metadata only. Entries without a numeric id, a name, a MIME type
+    or a non-negative integer size are dropped with a warning; `content`/`thumbnail` URLs are
+    ignored (downloads use the id)."""
+    if value is None:
+        return ()
+    if not isinstance(value, list):
+        warnings.append("attachments_invalid")
+        return ()
+    found: list[JiraAttachment] = []
+    for item in value:
+        if not isinstance(item, dict):
+            warnings.append("attachment_invalid")
+            continue
+        attachment_id = item.get("id")
+        attachment_id = str(attachment_id) if isinstance(attachment_id, str | int) else ""
+        filename = _str(item.get("filename"))
+        mime_type = _str(item.get("mimeType"))
+        size = item.get("size")
+        if (
+            not _ATTACHMENT_ID.fullmatch(attachment_id)
+            or filename is None
+            or mime_type is None
+            or isinstance(size, bool)
+            or not isinstance(size, int)
+            or size < 0
+        ):
+            warnings.append("attachment_invalid")
+            continue
+        author = map_user(item.get("author"))
+        found.append(
+            JiraAttachment(
+                id=attachment_id,
+                filename=filename[:255],
+                mime_type=mime_type[:100],
+                size=size,
+                created_at=parse_timestamp(item.get("created")),
+                author_account_id=author.account_id if author else None,
+            )
+        )
+    return tuple(found)
+
+
 def map_issue(raw: object, field_map: dict[str, str]) -> JiraIssue:
     if (
         not isinstance(raw, dict)
@@ -173,6 +220,7 @@ def map_issue(raw: object, field_map: dict[str, str]) -> JiraIssue:
         created_at=timestamps["created"],
         updated_at=timestamps["updated"],
         custom_fields=custom,
+        attachments=map_attachments(fields.get("attachment"), warnings),
         warnings=tuple(warnings),
     )
 

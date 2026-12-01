@@ -163,6 +163,7 @@ Source: [diagrams/docker-execution-security.html](diagrams/docker-execution-secu
 | Secrets | `SecretStr` settings, a redacting log processor, error messages expose codes or class names only |
 | Sandbox isolation | `--network none`, read-only root filesystem, `--cap-drop ALL`, `no-new-privileges`, non-root user, CPU/memory/PID/disk/time limits, no Docker socket, no host paths, no credentials; the planning phase mounts the workspace read-only |
 | Dependency egress | Resolver container only on an internal Docker network whose single exit is an allow-list proxy permitting `CONNECT host:443` to the package index; installation runs offline with `--require-hashes`; the bundle is mounted read-only |
+| Story attachments | Images and PDFs only, downloaded by numeric id through the authenticated read-only Jira client (no redirects, size-capped), checked by allowlist, extension, file signature, structure and limits, stored verbatim under opaque S3 keys, sent to the model as content blocks framed as untrusted evidence; never in the sandbox, never logged as bytes ([ADR-017](../decisions/ADR-017-multimodal-jira-attachments.md)) |
 | Agent web access | Only harness-side tools (`fetch_reference`, `search_docs`) on exact allow-listed hosts, HTTPS, public IPs, redirects re-checked |
 | Model access | Worker only; Bedrock required in staging/production |
 | Artifact integrity | Write-once S3 objects (`IfNoneMatch="*"`), re-hashed on every read and compared with the hash recorded in DynamoDB; secret-bearing artifacts refused or redacted |

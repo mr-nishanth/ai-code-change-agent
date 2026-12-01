@@ -15,6 +15,7 @@ from ai_code_change_agent.application.artifacts.redaction import find_secrets, r
 from ai_code_change_agent.application.artifacts.service import (
     REDACT_ON_SECRET,
     REFUSE_ON_SECRET,
+    STORE_VERBATIM,
     ArtifactService,
 )
 from tests.support.local_artifact_store import LocalFilesystemArtifactStore
@@ -91,8 +92,21 @@ def test_a_fine_grained_pat_is_redacted_from_artifact_text() -> None:
 
 
 def test_every_artifact_kind_has_exactly_one_policy() -> None:
-    assert set(K) == REFUSE_ON_SECRET | REDACT_ON_SECRET
+    assert set(K) == REFUSE_ON_SECRET | REDACT_ON_SECRET | STORE_VERBATIM
     assert not REFUSE_ON_SECRET & REDACT_ON_SECRET
+    assert not STORE_VERBATIM & (REFUSE_ON_SECRET | REDACT_ON_SECRET)
+    assert {
+        K.JIRA_ATTACHMENT
+    } == STORE_VERBATIM  # only untrusted input bytes, nothing platform-made
+
+
+async def test_attachment_bytes_are_stored_verbatim_and_never_decoded(
+    service: ArtifactService,
+) -> None:
+    scope = ArtifactScope(uuid.uuid4(), uuid.uuid4())
+    binary = b"\x89PNG\r\n\x1a\n\xff\xfe" + PAT.encode()  # not UTF-8, with a token-like run
+    meta = await service.put(scope, K.JIRA_ATTACHMENT, binary)
+    assert await service.get(scope, meta.id) == binary and meta.redactions == 0
 
 
 @pytest.mark.parametrize("kind", sorted(REFUSE_ON_SECRET))

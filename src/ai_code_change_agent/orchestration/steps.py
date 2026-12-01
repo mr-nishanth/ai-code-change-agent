@@ -18,7 +18,12 @@ from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, Field
 
-from ai_code_change_agent.agents.coding.configuration import MultiRepoBrief, StoryContext
+from ai_code_change_agent.agents.coding.configuration import (
+    MultiRepoBrief,
+    StoryAttachment,
+    StoryAttachmentNote,
+    StoryContext,
+)
 from ai_code_change_agent.agents.coding.schemas import ImplementationPlan, ImplementationReport
 from ai_code_change_agent.application.artifacts.errors import (
     ArtifactNotFoundError,
@@ -343,6 +348,7 @@ class StepDependencies:
     dependency_index_url: str = "https://pypi.org/simple"  # the only index a manifest may name
     multirepo: Any = None  # Coordinator: child context and parent-level Jira reporting
     infra_retry_delays: tuple[float, ...] = (2.0, 8.0)  # transient Git host failures
+    attachments: Any = None  # AttachmentCollector: validated Story attachments for the agent
 
 
 def dependency_preparation(profile: RepositoryProfile, toolchains: frozenset[str]) -> str | None:
@@ -498,6 +504,18 @@ class CodeChangeSteps:
         request = await self._d.changes.get_request(a.request_id)
         issue = await self._d.jira.get_issue(request.jira_issue_key)
         story = story_of(issue)
+        attachments: tuple[StoryAttachment, ...] = ()
+        unavailable: tuple[StoryAttachmentNote, ...] = ()
+        if self._d.attachments is not None:
+            bundle = await self._d.attachments.collect(issue, self._scope(a))
+            attachments = tuple(
+                StoryAttachment(i.attachment_id, i.name, i.mime_type, i.size, i.sha256, i.content)
+                for i in bundle.inputs
+            )
+            unavailable = tuple(
+                StoryAttachmentNote(n.attachment_id, n.name, n.mime_type, n.reason)
+                for n in bundle.notes
+            )
         loaded = await self._d.profiles.get(a.profile_version_id)
         assert a.base_commit_sha is not None  # noqa: S101 - pinned before planning
         brief = None
@@ -522,6 +540,8 @@ class CodeChangeSteps:
             base_commit_sha=a.base_commit_sha,
             validation_commands=tuple(" ".join(c.argv) for c in loaded.profile.commands),
             multi_repo=brief,
+            attachments=attachments,
+            unavailable_attachments=unavailable,
         )
 
     @asynccontextmanager

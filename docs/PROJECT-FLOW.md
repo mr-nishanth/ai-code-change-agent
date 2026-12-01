@@ -23,6 +23,8 @@ Jira Story created ("Repository: owner/repo")
        -> resolve the repository in the registry (ACTIVE, mapped to the project, published profile)
        -> create attempt -> start the LangGraph workflow (checkpointed in DynamoDB)
   1 prepare    pin the default branch to one commit (GitHub PAT; the repository is re-read first)
+               Story attachments (images, PDFs): downloaded by id, validated, stored once in S3,
+               given to both agent phases as untrusted evidence (ADR-017)
   2 plan       Deep Agent in a read-only, offline sandbox -> structured ImplementationPlan
                (may use search_docs / fetch_reference, which run in the worker)
   3 PLAN gate  automatic policy, unless WORKFLOW_APPROVAL_MODE=manual: safe paths, no protected

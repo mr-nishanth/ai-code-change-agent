@@ -436,3 +436,24 @@ def test_local_execution_never_uses_ngrok() -> None:
     assert "ngrok" not in source.replace("no ngrok", "").replace("No ngrok", "")
     recipe = MAKEFILE.read_text().split("\nrun-story:", 1)[1].split("\n\n", 1)[0]
     assert "tunnel" not in recipe and "ngrok" not in recipe
+
+
+def test_preview_lists_attachments_to_send_and_to_skip() -> None:
+    from ai_code_change_agent.application.jira.models import JiraAttachment, JiraIssue
+
+    issue = JiraIssue(
+        id="1",
+        key="KAN-1",
+        attachments=(
+            JiraAttachment(id="11", filename="layout.png", mime_type="image/png", size=1000),
+            JiraAttachment(id="12", filename="run.sh", mime_type="text/x-sh", size=10),
+        ),
+    )
+    lines = run_story.attachment_preview(_settings(), issue)
+    assert lines == (
+        "send layout.png (image/png, 1000 bytes)",
+        "skip run.sh (text/x-sh): type_not_allowed",
+    )
+    off = run_story.attachment_preview(_settings(jira_attachments_enabled=False), issue)
+    assert off == ("2 attached; JIRA_ATTACHMENTS_ENABLED=false: none sent",)
+    assert run_story.attachment_preview(_settings(), JiraIssue(id="1", key="KAN-1")) == ()

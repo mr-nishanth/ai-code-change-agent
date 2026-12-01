@@ -12,7 +12,7 @@ Turns a Jira Story into **draft pull requests**, for one repository or several. 
 |---|---|---|
 | Webhook ingress | API Gateway HTTP API → native Python Lambda | Jira webhook intake only; never runs agents ([ADR-016](docs/decisions/ADR-016-native-lambda-webhook-ingress.md)) |
 | Workflow | Python / LangGraph | One workflow per attempt, gates, retries |
-| Coding agent | Python / Deep Agents | Plans and implements inside the sandbox |
+| Coding agent | Python / Deep Agents | Plans and implements inside the sandbox; also sees the Story's validated image/PDF attachments as untrusted evidence ([ADR-017](docs/decisions/ADR-017-multimodal-jira-attachments.md)) |
 | Execution sandbox | Python Docker image (`execution-python:0.2.0`) | Offline, hardened; runs **Python repositories only** |
 | Validation | Python, independent of the agent | Fresh offline container; runs the profile's Python commands |
 | Persistence | AWS DynamoDB, SQS, S3 (locally the Floci emulator) | DynamoDB: requests, attempts, registry, job state, cost ledger, LangGraph checkpoints; SQS (+ DLQ): job delivery; S3: artifacts and large checkpoints ([ADR-015](docs/decisions/ADR-015-dynamodb-sqs-s3-persistence.md)) |

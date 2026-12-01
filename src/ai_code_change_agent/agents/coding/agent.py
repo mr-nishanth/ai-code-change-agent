@@ -17,6 +17,7 @@ the parent workflow's checkpoint).
 """
 
 import asyncio
+import base64
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -45,6 +46,7 @@ from pydantic import BaseModel, ValidationError
 from ai_code_change_agent.agents.coding.configuration import (
     AgentPhase,
     CodingAgentConfig,
+    StoryAttachment,
     StoryContext,
 )
 from ai_code_change_agent.agents.coding.prompts import (
@@ -108,6 +110,24 @@ class BoundStructuredOutputRetries(AgentMiddleware[Any, Any, Any]):
     async def abefore_model(self, state: Any, runtime: Any) -> dict[str, Any] | None:
         self._check(state)
         return None
+
+
+def task_message(task: str, attachments: tuple[StoryAttachment, ...] = ()) -> HumanMessage:
+    """The task text, then one standard content block per validated attachment: `image` for
+    images, `file` (with its platform name) for PDFs. The provider adapters turn them into
+    native image and document blocks (Anthropic and Bedrock Converse). Never a URL."""
+    if not attachments:
+        return HumanMessage(content=task)
+    blocks: list[str | dict[str, Any]] = [{"type": "text", "text": task}]
+    for a in attachments:
+        data = base64.b64encode(a.content).decode("ascii")
+        if a.mime_type.startswith("image/"):
+            blocks.append({"type": "image", "base64": data, "mime_type": a.mime_type})
+        else:
+            blocks.append(
+                {"type": "file", "base64": data, "mime_type": a.mime_type, "name": a.name}
+            )
+    return HumanMessage(content=blocks)
 
 
 class CodingAgent:
@@ -177,7 +197,14 @@ class CodingAgent:
             name=f"coding-agent-{phase.value}",
         )
 
-    async def _run[M: BaseModel](self, agent: Any, task: str, thread_id: str, schema: type[M]) -> M:
+    async def _run[M: BaseModel](
+        self,
+        agent: Any,
+        task: str,
+        thread_id: str,
+        schema: type[M],
+        attachments: tuple[StoryAttachment, ...] = (),
+    ) -> M:
         phase = thread_id.split(":")[2] if thread_id.count(":") >= 2 else "agent"
         config: dict[str, Any] = {
             "recursion_limit": self._config.recursion_limit,
@@ -194,7 +221,7 @@ class CodingAgent:
         try:
             async with budget:
                 result = await agent.ainvoke(
-                    {"messages": [HumanMessage(content=task)]}, config=config
+                    {"messages": [task_message(task, attachments)]}, config=config
                 )
         except AgentRunError:
             raise  # raised by our own middleware (e.g. structured-output retries exhausted)
@@ -226,7 +253,9 @@ class CodingAgent:
         checkpointer: BaseCheckpointSaver[Any] | None = None,
     ) -> ImplementationPlan:
         agent = self.build(AgentPhase.PLANNING, sandbox, checkpointer, thread_id)
-        return await self._run(agent, planning_task(story), thread_id, ImplementationPlan)
+        return await self._run(
+            agent, planning_task(story), thread_id, ImplementationPlan, story.attachments
+        )
 
     async def implement(
         self,
@@ -240,4 +269,4 @@ class CodingAgent:
     ) -> ImplementationReport:
         agent = self.build(AgentPhase.IMPLEMENTATION, sandbox, checkpointer, thread_id)
         task = implementation_task(story, plan, feedback)
-        return await self._run(agent, task, thread_id, ImplementationReport)
+        return await self._run(agent, task, thread_id, ImplementationReport, story.attachments)

@@ -430,6 +430,13 @@ An automatic decision stores an `automatic_decision` artifact and an approval wi
 
 - Backend: `CompositeBackend(default=DockerSandbox)` with `/large_tool_results/` and `/conversation_history/` routed to `StateBackend` (`agent.py:60-63`, `:141-143`).
 - Tools: SDK built-ins (`ls`, `read_file`, `write_file`, `edit_file`, `glob`, `grep`, `execute`, `write_todos`) on the sandbox backend (`agent.py:10-14`); harness tools `fetch_reference` (when the allow-list is non-empty) and `search_docs` (when `REFERENCE_SEARCH_ENABLED` and the provider is `anthropic` with a key; Anthropic server tool `web_search_20250305` restricted to allow-listed hosts) (`composition.py:359-418`; `agents/coding/tools.py:94`, `:146`; `integrations/web/search.py:1-37`). No Git, GitHub or Jira tools.
+- Story attachments (ADR-017): `CodeChangeSteps._story` calls `AttachmentCollector.collect` (`application/attachments/collector.py`) when `JIRA_ATTACHMENTS_ENABLED`. Here is what the collector does:
+  - It takes `JiraIssue.attachments` (from the `attachment` field, mapped by `integrations/jira/mapper.py:map_attachments`) and applies the `domain/attachments.py` rules. The rules cover the allowlist, extension, size, total and count before download, and the size, signature and structure after it.
+  - It downloads with `JiraCloudIssueReader.get_attachment_content` (`/rest/api/3/attachment/content/{id}?redirect=false` through `JiraHttpClient.get_bytes`).
+  - It stores `jira_attachment` (verbatim) and `jira_attachments` (manifest) artifacts. A later phase of the same attempt reuses the manifest and hash-checks the files.
+  - It fills `StoryContext.attachments` and `unavailable_attachments`.
+  - `CodingAgent._run` sends `task_message(task, attachments)`: the text, then standard `image` and `file` blocks. Without attachments the message is the plain text, as before.
+  - Transient download or storage errors fail the phase for a job retry. Permanent per-file problems become notes that the prompt lists. A model other than Claude gets the note `model_lacks_multimodal_input`.
 - `fetch_reference`: HTTPS only, exact allow-listed hosts from `config/reference_sources.yaml`, public IPs only, redirects re-checked, GET only, size cap (`integrations/web/fetcher.py:1-21`).
 - Middleware: `ContextEditingMiddleware` (`ClearToolUsesEdit`, trigger `LLM_CONTEXT_TOKENS // 2`, keep 5), `BoundStructuredOutputRetries` (limit 3), `ModelCallLimitMiddleware` (run limit `DEEP_AGENT_MAX_MODEL_CALLS`, exit `error`) (`agent.py:144-157`).
 - Limits per phase: `DEEP_AGENT_RECURSION_LIMIT` (250), wall clock `DEEP_AGENT_RUN_TIMEOUT_SECONDS` (5400) through `asyncio.timeout` (`agent.py:175-201`). Error codes: `agent_cost_budget_exceeded`, `agent_model_call_limit`, `agent_run_timeout`, `agent_output_invalid` (`agent.py:192-207`).
@@ -558,8 +565,8 @@ The worker is a host process that controls the Docker daemon; it is not a contai
 - Keys: `artifacts/<request-uuid>/<attempt-uuid>/<artifact-id>.blob` and `.meta.json`; the same bucket holds checkpoint offload under `checkpoints/` (`execution/s3_artifacts.py:4-5`, `:55-57`).
 - Write-once: `PutObject` with `IfNoneMatch="*"`; never updated or deleted (`s3_artifacts.py:8-10`).
 - Integrity: every read re-hashes the bytes and compares size and SHA-256 with the metadata; callers compare with the hash recorded in DynamoDB (`load_verified`) (`s3_artifacts.py:11-19`; `application/artifacts/hashing.py`).
-- Id `art_<32 hex>`. Kinds: `repository_snapshot`, `repository_dependencies`, `implementation_plan`, `changeset`, `implementation_report`, `validation_report`, `validation_evidence`, `delivery_manifest`, `delivery_result`, `delivery_progress`, `dependency_lock`, `automatic_decision`, `jira_report`, `cross_repo_contract` (`application/artifacts/models.py:9-26`).
-- Redaction: refuse-on-secret for snapshot, dependencies, plan, changeset, manifest and cross-repo contract; redact for reports and evidence (`application/artifacts/service.py:1-40`).
+- Id `art_<32 hex>`. Kinds: `repository_snapshot`, `repository_dependencies`, `implementation_plan`, `changeset`, `implementation_report`, `validation_report`, `validation_evidence`, `delivery_manifest`, `delivery_result`, `delivery_progress`, `dependency_lock`, `automatic_decision`, `jira_report`, `cross_repo_contract`, `jira_attachment`, `jira_attachments` (`application/artifacts/models.py`).
+- Redaction: refuse-on-secret for snapshot, dependencies, plan, changeset, manifest and cross-repo contract; redact for reports, evidence and the attachment manifest; store verbatim (never decoded) only for `jira_attachment`, the untrusted attachment bytes (`application/artifacts/service.py`, `STORE_VERBATIM`).
 - Limits: `ARTIFACT_MAX_BYTES` (5 MiB) per artifact, `ARTIFACT_MAX_ATTEMPT_BYTES` (100 MiB) per attempt; changed-file read cap 1 MiB (`steps.py:280`).
 - Lifecycle: no lifecycle or retention rule for `artifacts/` in the repository (UNVERIFIED for production).
 

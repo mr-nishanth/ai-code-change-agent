@@ -1,6 +1,6 @@
 """Configuration and inputs of the coding agent."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 
 
@@ -35,6 +35,29 @@ class MultiRepoBrief:
 
 
 @dataclass(frozen=True)
+class StoryAttachment:
+    """A validated Story attachment (image or PDF) sent to the model as a content block. The
+    bytes are untrusted evidence; `name` is a platform-sanitised filename."""
+
+    attachment_id: str
+    name: str
+    mime_type: str
+    size: int
+    sha256: str
+    content: bytes = field(repr=False)
+
+
+@dataclass(frozen=True)
+class StoryAttachmentNote:
+    """A Story attachment the model does not receive, with the platform's reason code."""
+
+    attachment_id: str
+    name: str
+    mime_type: str
+    reason: str
+
+
+@dataclass(frozen=True)
 class StoryContext:
     """Verified inputs for one run: Story text (untrusted) and platform-resolved identifiers."""
 
@@ -47,3 +70,5 @@ class StoryContext:
     validation_commands: tuple[str, ...] = ()
     multi_repo: MultiRepoBrief | None = None
     repository_dependencies: tuple[str, ...] = ()
+    attachments: tuple[StoryAttachment, ...] = ()
+    unavailable_attachments: tuple[StoryAttachmentNote, ...] = ()

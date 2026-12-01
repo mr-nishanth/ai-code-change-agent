@@ -33,7 +33,9 @@ BASE_FIELDS = (
     "reporter",
     "created",
     "updated",
+    "attachment",
 )
+_ATTACHMENT_ID = re.compile(r"[1-9][0-9]{0,18}")
 
 
 class JiraCloudIssueReader:
@@ -75,6 +77,19 @@ class JiraCloudIssueReader:
             operation="get_issue",
         )
         return map_issue(raw, self._field_map)
+
+    async def get_attachment_content(self, attachment_id: str, *, max_bytes: int) -> bytes:
+        """One attachment's bytes, by its numeric id only (never a URL from the payload).
+        `redirect=false` makes Jira answer with the content instead of a redirect to its media
+        service, which the client would refuse."""
+        if not _ATTACHMENT_ID.fullmatch(attachment_id):
+            raise JiraInvalidIssueReferenceError()
+        return await self._client.get_bytes(
+            f"/rest/api/3/attachment/content/{attachment_id}",
+            params={"redirect": "false"},
+            operation="get_attachment_content",
+            max_bytes=max_bytes,
+        )
 
     async def get_comments(self, issue_ref: str) -> JiraCommentList:
         path = self._path(issue_ref, "/comment")

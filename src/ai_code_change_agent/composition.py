@@ -21,7 +21,12 @@ from langchain_core.tools import BaseTool
 from ai_code_change_agent.agents.coding.agent import CodingAgent
 from ai_code_change_agent.agents.coding.configuration import CodingAgentConfig
 from ai_code_change_agent.agents.coding.tools import build_reference_tool, build_search_tool
+from ai_code_change_agent.application.artifacts.ports import ScopedArtifacts
 from ai_code_change_agent.application.artifacts.service import ArtifactService
+from ai_code_change_agent.application.attachments.collector import (
+    AttachmentCollector,
+    model_supports_attachments,
+)
 from ai_code_change_agent.application.changes.opening import open_change_service
 from ai_code_change_agent.application.changes.service import CodeChangeService
 from ai_code_change_agent.application.costs.pricing import PriceTable
@@ -45,6 +50,7 @@ from ai_code_change_agent.core.config import Settings
 from ai_code_change_agent.core.errors import ConfigurationError
 from ai_code_change_agent.core.logging import get_logger
 from ai_code_change_agent.core.tracing import configure_tracing, flush_traces
+from ai_code_change_agent.domain.attachments import Limits
 from ai_code_change_agent.domain.dependencies.policy import DependencyPolicyError
 from ai_code_change_agent.domain.repositories.command_policy import CommandPolicy
 from ai_code_change_agent.execution.docker.dependencies import DockerDependencyPreparer
@@ -169,6 +175,26 @@ def build_jira_reader(settings: Settings) -> JiraCloudIssueReader | None:
         field_map=field_map,
         comment_page_size=settings.jira_comment_page_size,
         max_comments=settings.jira_max_comments,
+    )
+
+
+def build_attachment_collector(
+    settings: Settings, reader: JiraCloudIssueReader | None, artifacts: ScopedArtifacts
+) -> AttachmentCollector | None:
+    """Story attachments for the coding agent, or None when disabled or without Jira REST.
+    The per-file limit never exceeds the artifact limit, so every accepted file can be stored."""
+    if not settings.jira_attachments_enabled or reader is None:
+        return None
+    return AttachmentCollector(
+        reader,
+        artifacts,
+        Limits(
+            allowed_types=settings.jira_attachment_allowed_types,
+            max_bytes=min(settings.jira_attachment_max_bytes, settings.artifact_max_bytes),
+            max_total_bytes=settings.jira_attachment_max_total_bytes,
+            max_count=settings.jira_attachment_max_count,
+        ),
+        model_supported=model_supports_attachments(settings.llm_provider, settings.llm_model or ""),
     )
 
 
@@ -551,6 +577,7 @@ async def worker_app(settings: Settings, aws: AwsClients | None = None) -> Async
             dependency_index_url=settings.dependency_index_url,
             multirepo=coordinator,
             toolchains=frozenset(execution_images(settings)),
+            attachments=build_attachment_collector(settings, jira, artifacts),
         )
         steps = CodeChangeSteps(deps)
         runner = WorkflowRunner(build_graph(steps, saver))

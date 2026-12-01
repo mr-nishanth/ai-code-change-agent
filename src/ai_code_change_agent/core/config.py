@@ -17,6 +17,7 @@ from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from ai_code_change_agent.core.errors import ConfigurationError
 from ai_code_change_agent.core.reference_hosts import DEFAULT_SOURCES_FILE, load_reference_sources
+from ai_code_change_agent.domain.attachments import SUPPORTED_TYPES as ATTACHMENT_SUPPORTED_TYPES
 
 Environment = Literal["development", "test", "staging", "production"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
@@ -123,6 +124,14 @@ class Settings(BaseSettings):
     jira_comment_page_size: int = Field(default=100, ge=1, le=100)
     jira_max_comments: int = Field(default=500, ge=1, le=5000)
     jira_reporting_enabled: bool = False  # one outcome comment; off unless explicitly enabled
+    # Story attachments for the coding agent (images, PDFs; docs/S2137-MULTIMODAL-ATTACHMENTS.md)
+    jira_attachments_enabled: bool = True
+    jira_attachment_allowed_types: Annotated[frozenset[str], NoDecode] = frozenset(
+        {"image/png", "image/jpeg", "image/gif", "image/webp", "application/pdf"}
+    )
+    jira_attachment_max_bytes: int = Field(default=5_242_880, ge=1024, le=52_428_800)
+    jira_attachment_max_total_bytes: int = Field(default=20_971_520, ge=1024, le=104_857_600)
+    jira_attachment_max_count: int = Field(default=5, ge=1, le=20)
 
     # ---- GitHub (fine-grained personal access token; worker only) -------------------------------
     # Repository access: Metadata read, Contents read/write, Pull requests read/write. In staging
@@ -271,11 +280,27 @@ class Settings(BaseSettings):
         return None if isinstance(value, str) and not value.strip() else value
 
     @field_validator(
-        "jira_project_keys", "jira_story_issue_types", "approval_authorized_actors", mode="before"
+        "jira_project_keys",
+        "jira_story_issue_types",
+        "approval_authorized_actors",
+        "jira_attachment_allowed_types",
+        mode="before",
     )
     @classmethod
     def _comma_separated(cls, value: object) -> object:
         return _split_set(value)
+
+    @field_validator("jira_attachment_allowed_types")
+    @classmethod
+    def _attachment_types(cls, value: frozenset[str]) -> frozenset[str]:
+        lowered = frozenset(v.lower() for v in value)
+        unknown = sorted(lowered - ATTACHMENT_SUPPORTED_TYPES)
+        if unknown:
+            msg = "JIRA_ATTACHMENT_ALLOWED_TYPES entries must be among " + ", ".join(
+                sorted(ATTACHMENT_SUPPORTED_TYPES)
+            )
+            raise ValueError(msg)
+        return lowered
 
     @field_validator("jira_project_keys")
     @classmethod

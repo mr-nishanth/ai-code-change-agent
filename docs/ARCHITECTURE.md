@@ -41,7 +41,7 @@ sequenceDiagram
     W->>Q: SendMessage (job id only)
     Q-->>W: ReceiveMessage (long poll, visibility = lease)
     W->>DB: conditional claim (lease, heartbeat), DynamoDB decides ownership
-    W->>J: read Story (REST, read-only)
+    W->>J: read Story (REST, read-only) and, per phase, its image/PDF attachments by id (validated, stored once in S3, ADR-017)
     W->>DB: resolve repository via registry (no auto-registration)
     W->>G: start(attempt)
     G->>GH: re-read repository (token access check) + pin default branch to one commit
@@ -116,6 +116,15 @@ Today the worker is a host process using the local Docker daemon, and the reposi
 3. A rootless Docker or Podman daemon per worker host.
 
 Do not mount the Docker socket into a general-purpose container, and never into a sandbox. The one documented exception is the local-only (development and test) Floci AWS emulator ([ADR-014](decisions/ADR-014-floci-local-aws-emulator.md)).
+
+## Story attachments
+
+Validated Jira image and PDF attachments are given to the existing Deep Agent as content blocks after the
+task text. They are untrusted evidence, never instructions. They are downloaded by id through the
+read-only Jira client and stored once per attempt as S3 artifacts. Anything rejected is listed to the
+agent with its reason. They never enter the Docker sandbox. Details:
+[ADR-017](decisions/ADR-017-multimodal-jira-attachments.md) and
+[S2137-MULTIMODAL-ATTACHMENTS.md](S2137-MULTIMODAL-ATTACHMENTS.md).
 
 ## Multi-repository Stories and research
 

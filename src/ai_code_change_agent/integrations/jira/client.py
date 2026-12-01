@@ -96,13 +96,39 @@ class JiraHttpClient:
     async def get_json(
         self, path: str, *, params: dict[str, str | int] | None = None, operation: str
     ) -> dict[str, Any]:
+        return await self._request(path, params, operation, self._read_json)
+
+    async def get_bytes(
+        self,
+        path: str,
+        *,
+        params: dict[str, str | int] | None = None,
+        operation: str,
+        max_bytes: int,
+    ) -> bytes:
+        """A binary resource (an attachment): same origin, authentication, no-redirect rule,
+        retries and error mapping as get_json; the body is capped at max_bytes while streaming
+        (`response_too_large`, permanent)."""
+
+        async def read(response: httpx.Response, operation: str) -> bytes:
+            return await self._read_bytes(response, operation, max_bytes)
+
+        return await self._request(path, params, operation, read)
+
+    async def _request[T](
+        self,
+        path: str,
+        params: dict[str, str | int] | None,
+        operation: str,
+        read: Callable[[httpx.Response, str], Awaitable[T]],
+    ) -> T:
         if not path.startswith(API_PREFIX) or ".." in path or "//" in path:
             msg = "path must be a plain Jira REST API path"
             raise ValueError(msg)
         attempt = 0
         while True:
             try:
-                return await self._once(path, params, operation, attempt)
+                return await self._once(path, params, operation, attempt, read)
             except JiraIntegrationError as err:
                 if not err.retryable or attempt >= self._config.max_retries:
                     raise
@@ -129,9 +155,14 @@ class JiraHttpClient:
             delay = max(delay, err.retry_after_seconds)
         return delay
 
-    async def _once(
-        self, path: str, params: dict[str, str | int] | None, operation: str, attempt: int
-    ) -> dict[str, Any]:
+    async def _once[T](
+        self,
+        path: str,
+        params: dict[str, str | int] | None,
+        operation: str,
+        attempt: int,
+        read: Callable[[httpx.Response, str], Awaitable[T]],
+    ) -> T:
         started = time.perf_counter()
         try:
             async with self._client.stream(
@@ -144,16 +175,17 @@ class JiraHttpClient:
                     attempt=attempt + 1,
                     duration_ms=round((time.perf_counter() - started) * 1000),
                 )
-                return await self._handle(response, operation)
+                await self._check_status(response, operation)
+                return await read(response, operation)
         except httpx.TimeoutException:
             raise JiraTimeoutError("request_timeout", operation=operation) from None
         except httpx.TransportError:
             raise JiraServiceUnavailableError("connection_error", operation=operation) from None
 
-    async def _handle(self, response: httpx.Response, operation: str) -> dict[str, Any]:
+    async def _check_status(self, response: httpx.Response, operation: str) -> None:
         status = response.status_code
         if 200 <= status < 300:
-            return await self._read_json(response, operation)
+            return
         if 300 <= status < 400:
             raise JiraResponseError("unexpected_redirect", operation=operation, status_code=status)
         if status == 401:
@@ -181,6 +213,17 @@ class JiraHttpClient:
     def _retry_after(response: httpx.Response) -> float | None:
         raw = response.headers.get("retry-after", "").strip()
         return float(raw) if _DIGITS.fullmatch(raw) else None
+
+    async def _read_bytes(self, response: httpx.Response, operation: str, limit: int) -> bytes:
+        declared = response.headers.get("content-length", "")
+        if declared.isascii() and declared.isdigit() and int(declared) > limit:
+            raise JiraResponseError("response_too_large", operation=operation)
+        buffer = bytearray()
+        async for chunk in response.aiter_bytes():
+            buffer.extend(chunk)
+            if len(buffer) > limit:
+                raise JiraResponseError("response_too_large", operation=operation)
+        return bytes(buffer)
 
     async def _read_json(self, response: httpx.Response, operation: str) -> dict[str, Any]:
         limit = self._config.max_response_bytes
