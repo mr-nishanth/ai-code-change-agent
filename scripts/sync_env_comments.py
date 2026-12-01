@@ -9,7 +9,9 @@ With --apply it first copies the file to <file>.bak (refused when that exists, u
 reads gets its comment block from .env.example above its original line(s), copied byte for byte
 (values are never parsed or re-quoted; line endings are kept as written). Keys Settings does not
 read are dropped and listed by name; the file's own comment lines are not carried over (the
-backup keeps them). Missing required keys are listed by name. Lines that are not KEY=value
+backup keeps them). Missing required keys are listed by name; --deployed (a staging/production
+worker file) skips the development/test-only requirements and lists the keys that must be unset
+there. Lines that are not KEY=value
 (including those after a quoted value that is never closed) stop --apply (exit status 2).
 """
 
@@ -24,7 +26,9 @@ if TYPE_CHECKING:  # mypy checks scripts/ as top-level modules
         DEFAULT_EXAMPLE,
         DotenvFile,
         Entry,
+        EnvFileError,
         Section,
+        forbidden_when_deployed,
         read_dotenv,
         read_example,
         required_keys,
@@ -37,7 +41,9 @@ else:  # python -m scripts.<name> (package) or python scripts/<name>.py (sibling
             DEFAULT_EXAMPLE,
             DotenvFile,
             Entry,
+            EnvFileError,
             Section,
+            forbidden_when_deployed,
             read_dotenv,
             read_example,
             required_keys,
@@ -49,7 +55,9 @@ else:  # python -m scripts.<name> (package) or python scripts/<name>.py (sibling
             DEFAULT_EXAMPLE,
             DotenvFile,
             Entry,
+            EnvFileError,
             Section,
+            forbidden_when_deployed,
             read_dotenv,
             read_example,
             required_keys,
@@ -102,11 +110,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--example", type=Path, default=DEFAULT_EXAMPLE)
     parser.add_argument("--apply", action="store_true", help="rewrite the file (default: dry run)")
     parser.add_argument("--overwrite-backup", action="store_true")
+    parser.add_argument(
+        "--deployed",
+        action="store_true",
+        help="a staging/production worker file: skip development/test-only requirements and "
+        "list keys that must be unset there",
+    )
     args = parser.parse_args(argv)
 
     contract = settings_keys()
-    target = read_dotenv(args.dotenv, contract)
-    sections = read_example(args.example)
+    try:
+        target = read_dotenv(args.dotenv, contract)
+        sections = read_example(args.example)
+    except EnvFileError as exc:
+        print(exc, file=sys.stderr)
+        return 2
     documented = {key for section in sections for key in section.blocks}
     seen: set[str] = set()
     for entry in target.entries:
@@ -121,8 +139,11 @@ def main(argv: list[str] | None = None) -> int:
             action = "keep, no .env.example comment"
         seen.add(key)
         print(f"{entry.key}: {action}")
-    for key in sorted(required_keys(sections) - seen):
+    for key in sorted(required_keys(sections, deployed=args.deployed) - seen):
         print(f"{key}: missing (required)")
+    if args.deployed:
+        for key in sorted(forbidden_when_deployed(sections) & seen):
+            print(f"{key}: must not be set in a deployed environment")
     if target.comment_lines:
         print(f"{target.comment_lines} comment line(s) of the file are replaced by .env.example's")
     for number in target.unreadable_lines:

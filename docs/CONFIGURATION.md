@@ -5,7 +5,7 @@ Settings are defined in `src/ai_code_change_agent/core/config.py` (Pydantic Sett
 [`.env.example`](../.env.example) and this page list exactly the same variables, grouped the same way. In `.env.example` every key has a comment saying what it does and one metadata line: who reads it, its default, whether it is a secret, and whether it is required. `tests/unit/test_settings_docs.py` fails when Settings, `.env.example` and the tables below disagree on the set of variables, on which are secrets, or on which are required.
 
 - **Read by:** `worker` (`uv run ai-code-change worker`), `Lambda` (the Jira webhook intake handler, `ingress/lambda_handler.py`), `CLI` (the other `ai-code-change` commands), `all` (all three). Every process builds the whole `Settings` at start-up, so every process validates every variable (including the staging and production rules below), even one it never uses.
-- **Required:** a bold **Required** in the Purpose column means the local worker refuses to start without it; other conditions are spelled out as `Required: <condition>`. `check_env_keys.py --deployed` skips the keys whose marker is conditional (`Required: yes (development/test ...)`, that is `ACCA_AWS_ENDPOINT_URL`).
+- **Required:** a bold **Required** in the Purpose column means the local worker refuses to start without it; other conditions are spelled out as `Required: <condition>`. `--deployed` (both scripts; for a staging or production worker env file) skips the keys whose marker is conditional (`Required: yes (development/test ...)`, that is `ACCA_AWS_ENDPOINT_URL`) and reports the keys marked `must be unset in staging/production` (`ACCA_AWS_ENDPOINT_URL`, `ACCA_BEDROCK_ENDPOINT_URL`) when they are set; `check_env_keys.py` then exits with status 1. The requirements are the worker's: a Lambda-only env file will list worker keys as missing; the Lambda needs only the keys marked "Read by: Lambda" (or `all`).
 - **Secrets** are `SecretStr` and never logged. The GitHub App private key is referenced by absolute path only.
 - **Empty is unset** for optional strings and secrets.
 - **Fail-fast rules:**
@@ -20,12 +20,12 @@ Two scripts check a local dotenv file against this contract. Both read **key nam
 
 ```bash
 uv run python scripts/check_env_keys.py .env              # unknown/obsolete keys, missing required keys
-uv run python scripts/check_env_keys.py staging.env --deployed  # skips keys required only in development/test
+uv run python scripts/check_env_keys.py staging.env --deployed  # staging/production worker file
 uv run python scripts/sync_env_comments.py .env           # dry run: key names and what would happen
 uv run python scripts/sync_env_comments.py .env --apply   # writes .env.bak first, then rewrites .env
 ```
 
-`sync_env_comments.py --apply` refuses to run when `.env.bak` exists (add `--overwrite-backup`). It rewrites the file in `.env.example` order with each key's comment block above it, copies every value and line ending byte for byte (lines are split on `\n` only, as python-dotenv does), drops keys Settings does not read (listing their names) and does not carry over the file's own comments (the backup keeps them). A quoted value that is never closed makes the following lines unreadable (reported by line number only) up to the next line that assigns a Settings key; both scripts then exit with status 2 and `--apply` writes nothing.
+`sync_env_comments.py --apply` refuses to run when `.env.bak` exists (add `--overwrite-backup`). It rewrites the file in `.env.example` order with each key's comment block above it, copies every value and line ending byte for byte (lines are split on `\n` only, as python-dotenv does), drops keys Settings does not read (listing their names) and does not carry over the file's own comments (the backup keeps them). A quoted value that is never closed makes the following lines unreadable (reported by line number only) up to the next line that assigns a Settings key; both scripts then exit with status 2 and `--apply` writes nothing. A file that is not valid UTF-8 is reported as `<path>: not valid UTF-8` (no byte or position) with exit status 2.
 
 
 ## Common (all processes)
@@ -150,7 +150,7 @@ Two providers only: `anthropic` (Claude API, local development and tests) and `b
 | `ANTHROPIC_API_KEY` | - | **yes** | worker | Required: when LLM_PROVIDER=anthropic. Claude API key. |
 | `BEDROCK_REGION` | - |  | worker | Required: when LLM_PROVIDER=bedrock. AWS region of Bedrock, e.g. us-east-1. |
 | `BEDROCK_CREDENTIALS_PROFILE` | - |  | worker | Optional AWS profile for Bedrock; credentials come from the worker's standard AWS chain, never from this file. Refused together with ACCA_BEDROCK_ENDPOINT_URL. |
-| `ACCA_BEDROCK_ENDPOINT_URL` | - |  | worker | development/test only: Bedrock through the local Floci proxy (e.g. http://127.0.0.1:4566), needs LLM_PROVIDER=bedrock; unset = real Bedrock. A proxied call is a real, paid model call. Floci's `proxy` backend forwards Converse to an OpenAI-compatible endpoint; the client uses the dummy credentials `test`/`test` and usage rows are recorded as provider `bedrock-floci`. Same guard as `ACCA_AWS_ENDPOINT_URL`. Owner authorisation needed. |
+| `ACCA_BEDROCK_ENDPOINT_URL` | - |  | worker | Must be unset in staging/production. development/test only: Bedrock through the local Floci proxy (e.g. http://127.0.0.1:4566), needs LLM_PROVIDER=bedrock; unset = real Bedrock. A proxied call is a real, paid model call. Floci's `proxy` backend forwards Converse to an OpenAI-compatible endpoint; the client uses the dummy credentials `test`/`test` and usage rows are recorded as provider `bedrock-floci`. Same guard as `ACCA_AWS_ENDPOINT_URL`. Owner authorisation needed. |
 | `LLM_REQUEST_TIMEOUT_SECONDS` | `180` |  | worker | Time limit of one model request. |
 | `LLM_MAX_RETRIES` | `2` |  | worker | Model request retries (0..10). |
 | `LLM_MAX_OUTPUT_TOKENS` | `8192` |  | worker | Output tokens per model call. |

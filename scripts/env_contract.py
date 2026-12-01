@@ -19,9 +19,17 @@ from ai_code_change_agent.core.config import Settings
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_EXAMPLE = ROOT / ".env.example"
-_ASSIGNMENT = re.compile(r"[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*=")
+# python-dotenv's whitespace: any whitespace except line breaks (so also \x0c, \x0b, \xa0 ...).
+_WS = r"[^\S\r\n]"
+_ASSIGNMENT = re.compile(rf"{_WS}*(?:export{_WS}+)?([A-Za-z_][A-Za-z0-9_]*){_WS}*=")
+_LEADING_WS = re.compile(rf"^{_WS}*")
 _SECTION = "# ----"
 _REQUIRED = re.compile(r"^# Read by: .*\| Required: (?P<marker>.+)$")
+_FORBIDDEN_DEPLOYED = "must be unset in staging/production"
+
+
+class EnvFileError(Exception):
+    """A file the scripts cannot read; the message names the path only, never its content."""
 
 
 def settings_keys() -> frozenset[str]:
@@ -53,8 +61,12 @@ class DotenvFile:
 
 def read_text(path: Path) -> str:
     """The file's text with every line ending as written (no newline translation)."""
-    with path.open(encoding="utf-8", newline="") as handle:
-        return handle.read()
+    try:
+        with path.open(encoding="utf-8", newline="") as handle:
+            return handle.read()
+    except UnicodeDecodeError:
+        # no byte, position or excerpt: those could be part of a value
+        raise EnvFileError(f"{path}: not valid UTF-8") from None
 
 
 def write_text(path: Path, text: str) -> None:
@@ -79,7 +91,7 @@ def _value_end(lines: list[str], start: int, offset: int) -> int | None:
 
     A value opening with a quote runs to the matching unescaped quote, possibly on a later line
     (python-dotenv's rule); anything else ends with its line."""
-    rest = lines[start][offset:].lstrip(" \t")
+    rest = _LEADING_WS.sub("", lines[start][offset:], count=1)
     if not rest or rest[0] not in "'\"":
         return start
     quote = rest[0]
@@ -170,11 +182,25 @@ def required_keys(sections: list[Section], *, deployed: bool = False) -> frozens
     """Keys whose metadata line says `Required: yes`: the local development worker refuses to
     start without them. `deployed` skips the conditional ones (`Required: yes (...)`, such as
     the development/test-only Floci endpoint), for staging and production env files."""
-    keys = set()
+    return frozenset(
+        key
+        for key, marker in _markers(sections).items()
+        if marker == "yes" or (not deployed and marker.startswith("yes ("))
+    )
+
+
+def _markers(sections: list[Section]) -> dict[str, str]:
+    """Each documented key's Required marker (the text after `Required: `)."""
+    markers = {}
     for section in sections:
         for key, block in section.blocks.items():
             match = _REQUIRED.match(block[-1]) if block else None
-            marker = match.group("marker") if match else ""
-            if marker == "yes" or (not deployed and marker.startswith("yes (")):
-                keys.add(key)
-    return frozenset(keys)
+            markers[key] = match.group("marker") if match else ""
+    return markers
+
+
+def forbidden_when_deployed(sections: list[Section]) -> frozenset[str]:
+    """Keys whose Required marker says they must be unset in staging/production."""
+    return frozenset(
+        key for key, marker in _markers(sections).items() if _FORBIDDEN_DEPLOYED in marker
+    )

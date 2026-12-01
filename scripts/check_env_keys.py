@@ -4,9 +4,10 @@
 
 Prints the keys that Settings does not read (unknown or obsolete: delete them) and the required
 keys that are missing (`Required: yes` in .env.example: the local development worker refuses to
-start without them). --deployed skips the conditional ones (`Required: yes (...)`, such as the
-development/test-only ACCA_AWS_ENDPOINT_URL) for a staging or production env file.
-Exit status 0 when there is neither, 1 otherwise, 2 for unreadable lines.
+start without them). --deployed is for a staging or production worker env file: it skips the
+conditional ones (`Required: yes (...)`, such as the development/test-only ACCA_AWS_ENDPOINT_URL)
+and reports the keys that must be unset there. Exit status 0 when all is well, 1 for unknown,
+missing or forbidden keys, 2 for unreadable lines or a file that is not valid UTF-8.
 """
 
 import argparse
@@ -17,6 +18,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:  # mypy checks scripts/ as top-level modules
     from env_contract import (
         DEFAULT_EXAMPLE,
+        EnvFileError,
+        forbidden_when_deployed,
         read_dotenv,
         read_example,
         required_keys,
@@ -26,6 +29,8 @@ else:  # python -m scripts.<name> (package) or python scripts/<name>.py (sibling
     try:
         from .env_contract import (
             DEFAULT_EXAMPLE,
+            EnvFileError,
+            forbidden_when_deployed,
             read_dotenv,
             read_example,
             required_keys,
@@ -34,6 +39,8 @@ else:  # python -m scripts.<name> (package) or python scripts/<name>.py (sibling
     except ImportError:
         from env_contract import (
             DEFAULT_EXAMPLE,
+            EnvFileError,
+            forbidden_when_deployed,
             read_dotenv,
             read_example,
             required_keys,
@@ -50,16 +57,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--deployed",
         action="store_true",
-        help="a staging/production file: skip keys required only conditionally (development/test)",
+        help="a staging/production worker file: skip development/test-only requirements and "
+        "report keys that must be unset there",
     )
     args = parser.parse_args(argv)
 
     contract = settings_keys()
-    target = read_dotenv(args.dotenv, contract)
+    try:
+        target = read_dotenv(args.dotenv, contract)
+        sections = read_example(args.example)
+    except EnvFileError as exc:
+        print(exc, file=sys.stderr)
+        return 2
     present = {key.upper() for key in target.key_names()}
     unknown = sorted({key for key in target.key_names() if key.upper() not in contract})
-    required = required_keys(read_example(args.example), deployed=args.deployed)
-    missing = sorted(required - present)
+    missing = sorted(required_keys(sections, deployed=args.deployed) - present)
+    forbidden = sorted(forbidden_when_deployed(sections) & present) if args.deployed else []
 
     for number in target.unreadable_lines:
         print(f"line {number}: not a KEY=value line")
@@ -69,14 +82,18 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  {key}")
     if missing:
         if args.deployed:
-            print("missing keys a deployed process requires:")
+            print("missing keys a deployed worker requires:")
         else:
             print("missing keys the local development worker requires:")
         for key in missing:
             print(f"  {key}")
+    if forbidden:
+        print("keys that must not be set in a deployed environment:")
+        for key in forbidden:
+            print(f"  {key}")
     if target.unreadable_lines:
         return 2
-    if unknown or missing:
+    if unknown or missing or forbidden:
         return 1
     print(f"ok: {len(present)} known keys, none unknown, no required key missing")
     return 0

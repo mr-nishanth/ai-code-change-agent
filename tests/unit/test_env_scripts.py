@@ -8,6 +8,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from dotenv import dotenv_values
+
 ROOT = Path(__file__).resolve().parents[2]
 CHECK = ROOT / "scripts" / "check_env_keys.py"
 SYNC = ROOT / "scripts" / "sync_env_comments.py"
@@ -34,7 +36,7 @@ JIRA_BASE_URL=https://your-site.atlassian.net
 
 # ---- AWS ----
 # The local Floci endpoint.
-# Read by: all | Default: (none) | Secret: no | Required: yes (development/test only)
+# Read by: all | Default: (none) | Secret: no | Required: yes (development/test; must be unset in staging/production)
 ACCA_AWS_ENDPOINT_URL=http://127.0.0.1:4566
 """
 
@@ -98,6 +100,8 @@ def test_check_labels_the_local_worker_requirements(tmp_path: Path) -> None:
     result = run(CHECK, str(env), "--example", str(example))
     assert result.returncode == 1
     assert "missing keys the local development worker requires:" in result.stdout
+    deployed = run(CHECK, str(env), "--example", str(example), "--deployed")
+    assert "missing keys a deployed worker requires:" not in deployed.stdout  # endpoint skipped
     assert "ACCA_AWS_ENDPOINT_URL" in result.stdout
     assert_no_values(result)
 
@@ -110,9 +114,62 @@ def test_check_deployed_skips_conditionally_required_keys(tmp_path: Path) -> Non
     example, env = files(tmp_path, TOKEN_LINE)
     missing = run(CHECK, str(env), "--example", str(example), "--deployed")
     assert missing.returncode == 1
+    assert "missing keys a deployed worker requires:" in missing.stdout
     assert "JIRA_BASE_URL" in missing.stdout  # unconditionally required, still reported
     assert "ACCA_AWS_ENDPOINT_URL" not in missing.stdout
     assert_no_values(missing)
+
+
+def test_whitespace_before_a_quote_follows_python_dotenv(tmp_path: Path) -> None:
+    # a form feed before the opening quote is whitespace to python-dotenv: one quoted value
+    raw = b'JIRA_API_TOKEN=\x0c"SECRETA\nSECRETPART=\n"\n'
+    example, env = files(tmp_path, raw)
+    assert set(dotenv_values(env)) == {"JIRA_API_TOKEN"}
+    checked = run(CHECK, str(env), "--example", str(example))
+    assert "SECRET" not in checked.stdout + checked.stderr
+    assert "line " not in checked.stdout  # nothing unreadable: the value spans lines 1-3
+    synced = run(SYNC, str(env), "--example", str(example), "--apply")
+    assert synced.returncode == 0, synced.stdout + synced.stderr
+    assert "SECRET" not in synced.stdout + synced.stderr
+    assert raw in env.read_bytes()
+    assert set(dotenv_values(env)) == {"JIRA_API_TOKEN"}
+
+
+def test_a_file_that_is_not_utf8_is_reported_by_path_only(tmp_path: Path) -> None:
+    example, env = files(tmp_path, b"JIRA_API_TOKEN=SENTINEL-\xff\xfe-bytes\n")
+    for script in (CHECK, SYNC):
+        result = run(script, str(env), "--example", str(example))
+        assert result.returncode == 2
+        assert result.stderr.strip() == f"{env}: not valid UTF-8"
+        assert "SENTINEL" not in result.stdout + result.stderr
+        assert "0xff" not in result.stdout + result.stderr
+        assert "position" not in result.stdout + result.stderr
+
+
+def test_deployed_reports_keys_that_must_be_unset(tmp_path: Path) -> None:
+    example, env = files(tmp_path, TOKEN_LINE + MULTILINE + ENDPOINT_LINE)
+    checked = run(CHECK, str(env), "--example", str(example), "--deployed")
+    assert checked.returncode == 1
+    assert "keys that must not be set in a deployed environment:" in checked.stdout
+    assert "ACCA_AWS_ENDPOINT_URL" in checked.stdout
+    assert_no_values(checked)
+    local = run(CHECK, str(env), "--example", str(example))
+    assert local.returncode == 0, local.stdout  # fine for the local worker
+    synced = run(SYNC, str(env), "--example", str(example), "--deployed")
+    assert "ACCA_AWS_ENDPOINT_URL: must not be set in a deployed environment" in synced.stdout
+    assert "missing (required)" not in synced.stdout
+    assert_no_values(synced)
+    synced_local = run(SYNC, str(env), "--example", str(example))
+    assert "must not be set" not in synced_local.stdout
+
+
+def test_sync_deployed_skips_development_only_requirements(tmp_path: Path) -> None:
+    example, env = files(tmp_path, TOKEN_LINE)
+    deployed = run(SYNC, str(env), "--example", str(example), "--deployed")
+    assert "JIRA_BASE_URL: missing (required)" in deployed.stdout
+    assert "ACCA_AWS_ENDPOINT_URL" not in deployed.stdout
+    local = run(SYNC, str(env), "--example", str(example))
+    assert "ACCA_AWS_ENDPOINT_URL: missing (required)" in local.stdout
 
 
 def test_an_unclosed_quote_never_turns_value_lines_into_key_names(tmp_path: Path) -> None:
