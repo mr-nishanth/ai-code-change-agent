@@ -11,7 +11,12 @@ signature check.
 
 Per execution environment, the first invocation builds Settings, logging, the AWS clients, the
 webhook service and ONE asyncio event loop; warm invocations reuse them (`run_until_complete` on
-that loop). There are no background threads, processes or servers."""
+that loop). There are no background threads, processes or servers.
+
+A cold start that fails (invalid Settings, or staging/production without the webhook secret and
+project keys) never escapes to API Gateway: the entry point logs `webhook_unavailable` and answers
+with the contract body (503 `webhook_not_configured` when not configured, else 500
+`internal_error`), keeps no handler and builds again on the next invocation."""
 
 import asyncio
 import base64
@@ -27,9 +32,10 @@ import structlog
 from ai_code_change_agent.application.webhooks.receive import (
     DELIVERY_ID_HEADER,
     ReceiveJiraWebhook,
-    _printable,
+    printable,
 )
 from ai_code_change_agent.core.config import Settings, get_settings
+from ai_code_change_agent.core.errors import ConfigurationError
 from ai_code_change_agent.core.logging import configure_logging, get_logger
 from ai_code_change_agent.domain.webhooks.models import PersistenceError, WebhookRejected
 from ai_code_change_agent.ingress.http import REJECTIONS, error_body, result_body
@@ -39,6 +45,10 @@ from ai_code_change_agent.integrations.aws import AwsClients
 REQUEST_ID_HEADER = "x-request-id"
 _VALID_REQUEST_ID = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _log = get_logger("webhook")
+
+
+class WebhookNotConfiguredError(ConfigurationError):
+    """Staging/production cold start without JIRA_WEBHOOK_SECRET or JIRA_PROJECT_KEYS."""
 
 
 class _Refused(Exception):  # noqa: N818 - control flow inside the handler, never escapes
@@ -76,6 +86,15 @@ def _method(context_info: Mapping[str, Any]) -> object:
     return http.get("method") if isinstance(http, dict) else None
 
 
+def _event_parts(event: Any, context: Any) -> tuple[dict[str, str] | None, Mapping[str, Any], str]:
+    """The event's headers (None when not an object), its request context and the request id."""
+    event_ok = isinstance(event, dict)
+    headers = _headers(event) if event_ok else None
+    info = event.get("requestContext") if event_ok else None
+    info = info if isinstance(info, dict) else {}
+    return headers, info, _request_id(headers or {}, info, context)
+
+
 def _response(status: int, content: dict[str, Any], request_id: str) -> dict[str, Any]:
     return {
         "statusCode": status,
@@ -96,7 +115,12 @@ class WebhookHandler:
 
     @classmethod
     def from_settings(cls, settings: Settings) -> "WebhookHandler":
+        """Development and test without webhook configuration answer 503 per request; staging and
+        production refuse to start (WebhookNotConfiguredError), failing closed."""
         configure_logging(settings.log_level, json_output=settings.log_json)
+        if settings.app_env in ("staging", "production") and not settings.jira_webhook_configured:
+            msg = f"{settings.app_env} requires JIRA_WEBHOOK_SECRET and JIRA_PROJECT_KEYS"
+            raise WebhookNotConfiguredError(msg)
         service = (
             build_webhook_service(settings, AwsClients(settings))
             if settings.jira_webhook_configured
@@ -108,11 +132,7 @@ class WebhookHandler:
         self._loop.close()
 
     def __call__(self, event: Any, context: Any) -> dict[str, Any]:
-        event_ok = isinstance(event, dict)
-        headers = _headers(event) if event_ok else None
-        info = event.get("requestContext") if event_ok else None
-        info = info if isinstance(info, dict) else {}
-        request_id = _request_id(headers or {}, info, context)
+        headers, info, request_id = _event_parts(event, context)
         structlog.contextvars.clear_contextvars()
         structlog.contextvars.bind_contextvars(request_id=request_id)
         try:
@@ -130,7 +150,7 @@ class WebhookHandler:
     def _handle(
         self, event: Mapping[str, Any], headers: dict[str, str], info: Mapping[str, Any]
     ) -> tuple[int, dict[str, Any]]:
-        delivery = _printable(headers.get(DELIVERY_ID_HEADER), 64)
+        delivery = printable(headers.get(DELIVERY_ID_HEADER), 64)
         if _method(info) not in (None, "POST"):
             _log.warning("webhook_rejected", reason="method_not_allowed", delivery_id=delivery)
             raise _Refused(405, "method_not_allowed")
@@ -203,8 +223,24 @@ def reset() -> None:
     _handler = None
 
 
+def _unavailable(event: Any, context: Any, exc: Exception) -> dict[str, Any]:
+    """The cold start failed: log the reason and the error class only (never the message, which
+    may quote configuration) and answer with the contract body."""
+    _, _, request_id = _event_parts(event, context)
+    structlog.contextvars.clear_contextvars()
+    structlog.contextvars.bind_contextvars(request_id=request_id)
+    if isinstance(exc, WebhookNotConfiguredError):
+        _log.error("webhook_unavailable", reason="not_configured")
+        return _response(503, error_body("webhook_not_configured", request_id), request_id)
+    _log.error("webhook_unavailable", reason="config_invalid", error=type(exc).__name__)
+    return _response(500, error_body("internal_error", request_id), request_id)
+
+
 def lambda_handler(event: Any, context: Any) -> dict[str, Any]:
     global _handler
     if _handler is None:
-        _handler = WebhookHandler.from_settings(get_settings())
+        try:
+            _handler = WebhookHandler.from_settings(get_settings())
+        except Exception as exc:  # cold start; the next invocation tries again
+            return _unavailable(event, context, exc)
     return _handler(event, context)

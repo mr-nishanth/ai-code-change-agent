@@ -445,10 +445,20 @@ def build_change_service(settings: Settings, aws: AwsClients) -> CodeChangeServi
     return open_change_service(settings, lambda: DynamoChangeUnitOfWork(table))
 
 
+def require_worker_environment(settings: Settings) -> None:
+    """The worker's staging/production rule: real AWS Bedrock only (the Claude API is for local
+    development and tests). Other processes (the webhook Lambda) need no model provider."""
+    if settings.app_env in ("staging", "production") and settings.llm_provider != "bedrock":
+        msg = f"{settings.app_env} worker requires LLM_PROVIDER=bedrock (anthropic is local only)"
+        raise ConfigurationError(msg)
+
+
 @asynccontextmanager
 async def worker_app(settings: Settings, aws: AwsClients | None = None) -> AsyncIterator[WorkerApp]:
-    """Everything the worker needs, built once. Fails fast on missing configuration and on a
-    missing application or checkpoint table."""
+    """Everything the worker needs, built once. Fails fast on missing configuration (in staging
+    and production also on a provider other than bedrock) and on a missing application or
+    checkpoint table."""
+    require_worker_environment(settings)
     tracing = configure_tracing(settings)  # LangSmith: worker only, off unless configured
     clients = aws or AwsClients(settings)
     jira = build_jira_reader(settings)

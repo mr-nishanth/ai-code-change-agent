@@ -87,7 +87,6 @@ def test_unprefixed_names_are_read_from_the_environment(monkeypatch: pytest.Monk
         {"job_lease_seconds": 60, "job_heartbeat_seconds": 40},
         {"max_concurrent_jobs": 0},
         {"llm_provider": "openai"},
-        {"app_env": "production"},
     ],
 )
 def test_invalid_or_incomplete_configuration_fails_fast(kw: dict[str, object]) -> None:
@@ -118,6 +117,18 @@ def test_production_requires_its_core_settings(monkeypatch: pytest.MonkeyPatch) 
         jira_project_keys="SHOP",
     )
     assert ok.jira_webhook_configured and not hasattr(ok, "database_url")  # DynamoDB only
+
+
+@pytest.mark.parametrize("env", ["staging", "production"])
+def test_a_deployed_worker_or_cli_loads_without_the_webhook_keys(
+    env: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Least privilege: only the webhook Lambda needs JIRA_WEBHOOK_SECRET and JIRA_PROJECT_KEYS
+    (it refuses to start without them); Settings itself does not require them, nor a provider."""
+    monkeypatch.delenv("ACCA_AWS_ENDPOINT_URL")
+    worker = s(app_env=env, llm_provider="bedrock")
+    assert worker.jira_webhook_secret is None and not worker.jira_webhook_configured
+    assert s(app_env=env).llm_provider == "anthropic"  # refused by the worker composition only
 
 
 def test_reference_limits_default_to_the_documented_values() -> None:

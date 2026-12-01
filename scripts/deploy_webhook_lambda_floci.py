@@ -153,9 +153,6 @@ def lambda_environment(settings: Settings) -> dict[str, str]:
         raise DeployError(msg)
     return {
         "APP_ENV": "development",
-        # Mirrors the Terraform root. The handler never calls a model; development accepts
-        # bedrock without BEDROCK_REGION or a model id.
-        "LLM_PROVIDER": "bedrock",
         "LOG_LEVEL": settings.log_level,
         "LOG_JSON": "true" if settings.log_json else "false",
         "ACCA_AWS_ENDPOINT_URL": LAMBDA_AWS_ENDPOINT,
@@ -165,6 +162,8 @@ def lambda_environment(settings: Settings) -> dict[str, str]:
         "JIRA_WEBHOOK_EVENT": settings.jira_webhook_event,
         "JIRA_PROJECT_KEYS": ",".join(sorted(settings.jira_project_keys)),
         "JIRA_STORY_ISSUE_TYPES": ",".join(sorted(settings.jira_story_issue_types)),
+        "JIRA_WEBHOOK_MAX_BODY_BYTES": str(settings.jira_webhook_max_body_bytes),
+        "ACCA_JIRA_DELIVERY_RETENTION_DAYS": str(settings.jira_delivery_retention_days),
         "JOB_MAX_ATTEMPTS": str(settings.job_max_attempts),
     }
 

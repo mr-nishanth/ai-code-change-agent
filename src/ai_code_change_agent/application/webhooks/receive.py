@@ -41,6 +41,10 @@ def _printable(value: str | None, limit: int = 100) -> str | None:
     return re.sub(r"[^ -~]", "?", value)[:limit]
 
 
+# Public name for other adapters (the Lambda handler) that log header values the same way.
+printable = _printable
+
+
 def _retry_count(value: str | None) -> int:
     if value is not None and value.isascii() and value.isdigit() and int(value) < 1000:
         return int(value)

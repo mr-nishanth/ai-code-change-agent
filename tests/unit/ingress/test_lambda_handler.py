@@ -448,6 +448,99 @@ def test_the_entry_point_builds_once_and_reuses_the_handler(
     assert len(builds) == 1
 
 
+@pytest.mark.parametrize("env", ["staging", "production"])
+def test_a_deployed_lambda_without_webhook_config_refuses_to_start(
+    env: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("ACCA_AWS_ENDPOINT_URL")
+    unconfigured = Settings.model_validate({"app_env": env, "jira_project_keys": PROJECT})
+    with pytest.raises(lambda_handler.WebhookNotConfiguredError, match="JIRA_WEBHOOK_SECRET"):
+        WebhookHandler.from_settings(unconfigured)
+
+
+def test_a_deployed_cold_start_without_webhook_config_is_503_and_retried(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("ACCA_AWS_ENDPOINT_URL")
+    builds: list[Settings] = []
+
+    def fake_settings() -> Settings:
+        cfg = Settings.model_validate({"app_env": "staging"})  # no secret, no project keys
+        builds.append(cfg)
+        return cfg
+
+    monkeypatch.setattr(lambda_handler, "get_settings", fake_settings)
+    lambda_handler.reset()
+    try:
+        body = body_bytes()
+        first = lambda_handler.lambda_handler(event(body, headers(body)), CONTEXT)
+        second = lambda_handler.lambda_handler(event(body, headers(body)), CONTEXT)
+        assert lambda_handler._handler is None
+    finally:
+        lambda_handler.reset()
+    for response in (first, second):
+        assert response["statusCode"] == 503
+        assert json.loads(response["body"]) == {
+            "error": {"code": "webhook_not_configured", "request_id": "apigw-req-1"}
+        }
+        assert response["headers"]["x-request-id"] == "apigw-req-1"
+    assert len(builds) == 2  # the failed cold start is not cached
+    # the cold start configures JSON logging before it refuses, so the lines are on stdout
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line]
+    unavailable = [x for x in lines if x["event"] == "webhook_unavailable"]
+    assert [(x["level"], x["reason"], x["request_id"]) for x in unavailable] == [
+        ("error", "not_configured", "apigw-req-1")
+    ] * 2
+
+
+def test_an_invalid_configuration_at_cold_start_is_500_and_logs_only_the_class(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[int] = []
+
+    def broken_settings() -> Settings:
+        calls.append(1)
+        if len(calls) == 1:
+            # a Settings ValidationError whose message would quote the offending value
+            return Settings.model_validate({"app_env": "test", "llm_provider": "secret-value"})
+        return Settings.model_validate({"app_env": "test"})
+
+    monkeypatch.setattr(lambda_handler, "get_settings", broken_settings)
+    lambda_handler.reset()
+    try:
+        body = body_bytes()
+        ev = event(body, {**headers(body), "x-request-id": "req-cfg-1"})
+        with capture_logs() as logs:
+            failed = lambda_handler.lambda_handler(ev, CONTEXT)
+        recovered = lambda_handler.lambda_handler(event(body, headers(body)), CONTEXT)
+    finally:
+        lambda_handler.reset()
+    assert failed["statusCode"] == 500
+    assert json.loads(failed["body"]) == {
+        "error": {"code": "internal_error", "request_id": "req-cfg-1"}
+    }
+    unavailable = [x for x in logs if x["event"] == "webhook_unavailable"]
+    assert unavailable == [
+        {
+            "event": "webhook_unavailable",
+            "log_level": "error",
+            "reason": "config_invalid",
+            "error": "ValidationError",
+        }
+    ]
+    assert "secret-value" not in repr(logs) and "secret-value" not in failed["body"]
+    # the next invocation builds again (development without webhook config: 503 per request)
+    assert recovered["statusCode"] == 503 and len(calls) == 2
+
+
+def test_the_handler_logs_delivery_ids_with_the_public_printable_helper() -> None:
+    from ai_code_change_agent.application.webhooks import receive
+
+    assert receive.printable is receive._printable
+    assert vars(lambda_handler)["printable"] is receive.printable
+    assert receive.printable("a\x00b\u00e9", 64) == "a?b?"
+
+
 # ---- wiring and isolation -----------------------------------------------------------------------
 def test_composition_reuses_the_ingress_wiring() -> None:
     assert composition.build_webhook_service is intake.build_webhook_service

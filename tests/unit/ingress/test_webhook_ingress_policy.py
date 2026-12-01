@@ -5,6 +5,7 @@ Terraform renders the template with `templatefile`; Python renders the same file
 These checks run without Terraform or AWS."""
 
 import json
+import re
 import uuid
 from datetime import UTC, datetime
 from functools import cache
@@ -12,6 +13,7 @@ from pathlib import Path
 from string import Template
 from typing import Any
 
+from ai_code_change_agent.core.config import Settings
 from ai_code_change_agent.domain.changes.models import CodeChangeRequest
 from ai_code_change_agent.persistence.dynamodb import keys
 from ai_code_change_agent.persistence.dynamodb.change_store import request_item
@@ -102,3 +104,37 @@ def test_no_other_service_is_granted() -> None:
 def test_terraform_attaches_the_same_template() -> None:
     main_tf = (STACK / "main.tf").read_text()
     assert 'templatefile("${path.module}/policy.json.tftpl"' in main_tf
+
+
+def _variable_default(name: str) -> str:
+    match = re.search(
+        rf'variable "{name}" \{{.*?\n  default\s+=\s+(\S+)\n',
+        (STACK / "variables.tf").read_text(),
+        re.S,
+    )
+    assert match, name
+    return match.group(1)
+
+
+def test_the_function_environment_passes_every_lambda_setting_it_needs() -> None:
+    env = re.search(r"variables = \{(.*?)\n    \}", (STACK / "main.tf").read_text(), re.S)
+    assert env
+    names = set(re.findall(r"^\s+([A-Z][A-Z0-9_]+)\s+=", env.group(1), re.M))
+    assert {"JIRA_WEBHOOK_MAX_BODY_BYTES", "ACCA_JIRA_DELIVERY_RETENTION_DAYS"} <= names
+    assert "LLM_PROVIDER" not in names  # a worker-side requirement; the Lambda calls no model
+    assert "JIRA_WEBHOOK_MAX_BODY_BYTES       = tostring(var.jira_webhook_max_body_bytes)" in (
+        env.group(1)
+    )
+    assert "ACCA_JIRA_DELIVERY_RETENTION_DAYS = tostring(var.jira_delivery_retention_days)" in (
+        env.group(1)
+    )
+
+
+def test_the_new_variables_default_to_the_settings_defaults() -> None:
+    fields = Settings.model_fields
+    assert _variable_default("jira_webhook_max_body_bytes") == str(
+        fields["jira_webhook_max_body_bytes"].default
+    )
+    assert _variable_default("jira_delivery_retention_days") == str(
+        fields["jira_delivery_retention_days"].default
+    )

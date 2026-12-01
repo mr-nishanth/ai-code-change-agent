@@ -31,21 +31,22 @@ resource "aws_lambda_function" "webhook" {
   memory_size      = var.memory_size
   timeout          = var.timeout
 
-  # Names as read by core/config.py Settings. LLM_PROVIDER=bedrock only satisfies the
-  # staging/production check: the handler never calls a model.
+  # Names as read by core/config.py Settings. The handler never calls a model, so there is no
+  # LLM_PROVIDER: only the worker requires bedrock in staging/production.
   environment {
     variables = {
-      APP_ENV                  = var.app_env
-      LOG_LEVEL                = var.log_level
-      LOG_JSON                 = tostring(var.log_json)
-      LLM_PROVIDER             = "bedrock"
-      JIRA_WEBHOOK_SECRET      = var.jira_webhook_secret
-      JIRA_PROJECT_KEYS        = join(",", var.jira_project_keys)
-      JIRA_STORY_ISSUE_TYPES   = join(",", var.jira_story_issue_types)
-      JIRA_WEBHOOK_EVENT       = var.jira_webhook_event
-      JOB_MAX_ATTEMPTS         = tostring(var.job_max_attempts)
-      ACCA_AWS_REGION          = var.aws_region
-      ACCA_DYNAMODB_TABLE_NAME = var.dynamodb_table_name
+      APP_ENV                           = var.app_env
+      LOG_LEVEL                         = var.log_level
+      LOG_JSON                          = tostring(var.log_json)
+      JIRA_WEBHOOK_SECRET               = var.jira_webhook_secret
+      JIRA_PROJECT_KEYS                 = join(",", var.jira_project_keys)
+      JIRA_STORY_ISSUE_TYPES            = join(",", var.jira_story_issue_types)
+      JIRA_WEBHOOK_EVENT                = var.jira_webhook_event
+      JIRA_WEBHOOK_MAX_BODY_BYTES       = tostring(var.jira_webhook_max_body_bytes)
+      ACCA_JIRA_DELIVERY_RETENTION_DAYS = tostring(var.jira_delivery_retention_days)
+      JOB_MAX_ATTEMPTS                  = tostring(var.job_max_attempts)
+      ACCA_AWS_REGION                   = var.aws_region
+      ACCA_DYNAMODB_TABLE_NAME          = var.dynamodb_table_name
     }
   }
 

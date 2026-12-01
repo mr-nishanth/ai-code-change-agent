@@ -133,7 +133,8 @@ class Settings(BaseSettings):
 
     # ---- LLM and Deep Agent ---------------------------------------------------------------
     # anthropic: the Claude API for local development and tests.
-    # bedrock: AWS Bedrock for staging and production (the only provider allowed there).
+    # bedrock: AWS Bedrock for staging and production (the only provider the worker accepts there;
+    # enforced by composition.require_worker_environment, not by Settings).
     llm_provider: Literal["anthropic", "bedrock"] = "anthropic"
     llm_model: str | None = None
     anthropic_api_key: SecretStr | None = None
@@ -405,21 +406,9 @@ class Settings(BaseSettings):
         if self.job_sweep_seconds < self.job_relay_seconds:
             msg = "JOB_SWEEP_SECONDS must be at least JOB_RELAY_SECONDS"
             raise ValueError(msg)
-        if self.app_env in ("staging", "production"):
-            if self.llm_provider != "bedrock":
-                msg = f"{self.app_env} requires LLM_PROVIDER=bedrock (anthropic is for local tests)"
-                raise ValueError(msg)
-            missing = [
-                name
-                for name, ok in (
-                    ("JIRA_WEBHOOK_SECRET", self.jira_webhook_secret is not None),
-                    ("JIRA_PROJECT_KEYS", bool(self.jira_project_keys)),
-                )
-                if not ok
-            ]
-            if missing:
-                msg = f"{self.app_env} requires: {', '.join(missing)}"
-                raise ValueError(msg)
+        # Process-specific staging/production requirements live with the process, not here (least
+        # privilege): the webhook Lambda refuses to start without its webhook configuration
+        # (ingress/lambda_handler.py) and the worker without LLM_PROVIDER=bedrock (composition).
         self._check_aws_endpoint()
         self._check_bedrock_endpoint()
         return self

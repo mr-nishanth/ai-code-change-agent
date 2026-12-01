@@ -65,7 +65,6 @@ def test_loopback_endpoint_is_normalised() -> None:
 def test_function_environment_targets_floci_from_the_docker_network() -> None:
     assert lambda_environment(_settings()) == {
         "APP_ENV": "development",
-        "LLM_PROVIDER": "bedrock",
         "LOG_LEVEL": "INFO",
         "LOG_JSON": "true",
         "ACCA_AWS_ENDPOINT_URL": "http://acca-floci:4566",
@@ -75,8 +74,19 @@ def test_function_environment_targets_floci_from_the_docker_network() -> None:
         "JIRA_WEBHOOK_EVENT": "jira:issue_created",
         "JIRA_PROJECT_KEYS": "ABC,KAN",
         "JIRA_STORY_ISSUE_TYPES": "Bug,Story",
+        "JIRA_WEBHOOK_MAX_BODY_BYTES": "1048576",
+        "ACCA_JIRA_DELIVERY_RETENTION_DAYS": "30",
         "JOB_MAX_ATTEMPTS": "3",
     }
+
+
+def test_function_environment_passes_the_body_limit_and_retention_from_settings() -> None:
+    env = lambda_environment(
+        _settings(jira_webhook_max_body_bytes=4096, ACCA_JIRA_DELIVERY_RETENTION_DAYS=7)
+    )
+    assert env["JIRA_WEBHOOK_MAX_BODY_BYTES"] == "4096"
+    assert env["ACCA_JIRA_DELIVERY_RETENTION_DAYS"] == "7"
+    assert "LLM_PROVIDER" not in env  # the Lambda never calls a model
 
 
 def test_the_function_environment_is_valid_lambda_settings(

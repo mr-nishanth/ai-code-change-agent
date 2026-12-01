@@ -102,6 +102,28 @@ variable "jira_webhook_event" {
   default     = "jira:issue_created"
 }
 
+variable "jira_webhook_max_body_bytes" {
+  description = "JIRA_WEBHOOK_MAX_BODY_BYTES: largest webhook body; larger is 413 payload_too_large."
+  type        = number
+  default     = 1048576
+
+  validation {
+    condition     = var.jira_webhook_max_body_bytes >= 1024 && var.jira_webhook_max_body_bytes <= 10485760
+    error_message = "jira_webhook_max_body_bytes must be between 1024 and 10485760."
+  }
+}
+
+variable "jira_delivery_retention_days" {
+  description = "ACCA_JIRA_DELIVERY_RETENTION_DAYS: days a delivery dedupe record lives (DynamoDB TTL)."
+  type        = number
+  default     = 30
+
+  validation {
+    condition     = var.jira_delivery_retention_days >= 1 && var.jira_delivery_retention_days <= 365
+    error_message = "jira_delivery_retention_days must be between 1 and 365."
+  }
+}
+
 variable "job_max_attempts" {
   description = "JOB_MAX_ATTEMPTS of the intake job the webhook enqueues."
   type        = number
