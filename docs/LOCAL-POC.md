@@ -64,7 +64,7 @@ delivery for the same Story answers `duplicate` and creates no job, even with a 
 | `help` | list targets | no | foreground | |
 | `status` / `poc-status` | containers, worker, tunnel, queue / Floci resources, Lambda, queue, worker | no | foreground | |
 | `check`, `lint`, `typecheck`, `test` | ruff + mypy + pytest (needs Floci bootstrapped) | no | foreground | |
-| `acceptance` | `ai-code-change acceptance local` (~8 min); refuses while a worker runs | local test resources only | foreground | Ctrl-C |
+| `acceptance` | `ai-code-change acceptance local` on the committed HEAD, in a temporary worktree and branch that are removed afterwards (gate G01 refuses the primary checkout); ~10 min; refuses while a worker runs | local test resources only | foreground | Ctrl-C |
 | `infra-up` (= `floci-up`) | start Floci and wait until healthy | local containers | background container | `infra-down` |
 | `infra-bootstrap` (= `floci-bootstrap`) | tables, queue + DLQ, buckets; idempotent | local Floci | foreground | |
 | `infra-down` (= `floci-down`) | stop Floci; data stays in volume `acca_floci_data` | local containers | foreground | |

@@ -195,9 +195,15 @@ queue-status: ## job queue and DLQ depth, waiting and in flight (read-only)
 	@$(UV) run python scripts/local_status.py queue
 
 .PHONY: acceptance
-acceptance: ## full local acceptance gates (uv run ai-code-change acceptance local; ~8 min; stop the worker first)
+# Gate G01 refuses the primary checkout, so the committed HEAD is checked out into a temporary
+# worktree on a temporary branch test/acceptance-<sha>; both are removed afterwards. No .env there:
+# only the Floci endpoint is passed, vendor writes stay off.
+acceptance: ## full local acceptance gates on the committed HEAD in a temp worktree (~10 min; stop the worker first)
 	@if pgrep -f 'ai-code-change worker' >/dev/null; then echo "stop the worker first (make worker-stop): live sandboxes clash with the Docker tests"; exit 1; fi
-	$(UV) run ai-code-change acceptance local
+	@sha=$$(git rev-parse --short HEAD); branch=test/acceptance-$$sha; dir=$$(mktemp -d)/acc-wt; \
+	git worktree add -q -B $$branch $$dir HEAD && echo "acceptance of $$sha in $$dir (branch $$branch)"; \
+	(cd $$dir && ACCA_AWS_ENDPOINT_URL=$(FLOCI_URL) $(UV) run ai-code-change acceptance local); rc=$$?; \
+	git worktree remove --force $$dir; git branch -q -D $$branch; exit $$rc
 
 # ---- local POC: infrastructure first, agent execution only on demand ----------------------------
 # None of these sends a webhook, writes to GitHub or Jira, or calls a model by itself.
