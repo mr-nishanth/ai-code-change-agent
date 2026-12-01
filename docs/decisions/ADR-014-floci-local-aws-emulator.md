@@ -45,14 +45,14 @@ without a real AWS account, real credentials or a path to real AWS.
   - the socket gives Floci root-equivalent control of the host Docker daemon (it can start, stop and
     remove any container, including live sandboxes). Floci's own reconciliation only touches containers
     labelled `floci=true`; heavy Floci tests are run only when no agent run or live sandbox is active;
-  - stop Floci (`docker compose -f infra/docker-compose.yml down`) when it is not in use.
+  - stop Floci (`docker compose -f infra/docker-compose.yml down`, or `make floci-down`, which stops it and keeps its volume) when it is not in use.
 - **Storage:** `FLOCI_STORAGE_MODE=persistent` in the dedicated volume, with
   `FLOCI_STORAGE_PRUNE_VOLUMES_ON_DELETE=true` so emulator volumes go with their resource.
 - **Only documented Floci 2.5.0 settings** in `infra/docker-compose.yml`.
 
 ## Consequences
 
-- `uv run pytest` runs the DynamoDB, SQS and S3 tests only with Floci up and bootstrapped; Floci tests
+- `uv run pytest` (`make test`) runs the DynamoDB, SQS and S3 tests only with Floci up and bootstrapped (`make floci-up floci-bootstrap`); Floci tests
   skip with a reason when Floci is absent.
 - The architecture guards (`tests/unit/test_architecture.py`) confine `boto3` to
   `integrations/aws/` and `persistence/dynamodb/` (plus the Bedrock factory).

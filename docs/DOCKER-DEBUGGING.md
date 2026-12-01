@@ -12,9 +12,11 @@ added to `infra/docker-compose.yml`.
 | none (started by Floci) | - | the web console sidecar (`127.0.0.1:4500`), the ECR registry sidecar, the webhook Lambda deployed by `scripts/deploy_webhook_lambda_floci.py` (`floci-aws-<function>-<id>`, created on the first invocation, removed after 300 s idle), RDS/ECS/Lambda containers of the Floci emulator tests (`tests/integration/floci/test_floci_containers.py`); all labelled `floci=true` | `acca-floci` |
 | none (started by the worker) | - | sandboxes `aica-sbx-*`, validation and command containers `aica-<attempt>-*`, dependency `aica-resolver-*` / `aica-installer-*`, the allow-list proxy `aica-egress-*`; all labelled `aica.managed=true` | `none`, or the `--internal` `aica-dep-resolver` network |
 
-The worker itself is a host process (`uv run ai-code-change worker`), not a container. There is no application Compose project any more: the FastAPI API container (`acca-api`, `compose.yaml`) was removed in favour of the webhook Lambda (ADR-016).
+The worker itself is a host process (`uv run ai-code-change worker`; `make worker-start` runs it in the background and `make logs` follows `var/log/worker.log`), not a container. There is no application Compose project any more: the FastAPI API container (`acca-api`, `compose.yaml`) was removed in favour of the webhook Lambda (ADR-016).
 
 ## Compose: status and logs
+
+`make status` gives a one-screen summary (Floci containers, worker, tunnel, Jira webhook URL, queue depth). For detail:
 
 ```bash
 docker compose -f infra/docker-compose.yml ps              # project acca-floci
@@ -26,6 +28,7 @@ docker logs <floci-aws-...>                                 # its stdout (struct
 
 Never pass `--remove-orphans` (or run `down`) on project `ai-code-change-agent` while containers that an
 older checkout (for example its `acca-api`) left in this project must keep running: Compose counts them as orphans of this project.
+`make floci-down` (`docker compose -f infra/docker-compose.yml stop`) stops Floci and keeps its data; `make floci-up` starts it again.
 `docker compose -f infra/docker-compose.yml down -v` deletes all local DynamoDB, SQS and S3 data.
 
 ## Sandboxes and other worker containers: safe filters

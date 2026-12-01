@@ -18,7 +18,7 @@ Everything below runs against Floci on `http://127.0.0.1:4566` with the dummy cr
 | Area | Proven by | What it shows |
 |---|---|---|
 | Emulator runtime | [`infra/docker-compose.yml`](../../infra/docker-compose.yml) | Pinned image digest, loopback-only ports, own project `acca-floci`, own network and volume, persistent storage, health check |
-| Idempotent bootstrap | [`infra/floci/init/bootstrap.sh`](../../infra/floci/init/bootstrap.sh) | The two DynamoDB tables, SQS + DLQ, S3 buckets, ECR repository, dummy secret, log groups; safe to rerun; refuses a non-loopback endpoint |
+| Idempotent bootstrap | [`infra/floci/init/bootstrap.sh`](../../infra/floci/init/bootstrap.sh) (`make floci-bootstrap`) | The two DynamoDB tables, SQS + DLQ, S3 buckets, ECR repository, dummy secret, log groups; safe to rerun; refuses a non-loopback endpoint |
 | STS / IAM | `tests/integration/floci/test_floci_core.py::test_sts_identity_and_iam_role_with_inline_policy` | Caller identity; role and inline policy CRUD (IAM policies are **not enforced** by default) |
 | S3 | `...test_floci_core.py::test_s3_object_lifecycle_and_presigned_get` | Put, head (ETag), get, list, pre-signed GET, delete |
 | SQS + DLQ | `...test_floci_core.py::test_sqs_dead_letter_redrive_and_move_back` | `maxReceiveCount` redrive to the DLQ and `StartMessageMoveTask` back |
@@ -35,7 +35,7 @@ Everything below runs against Floci on `http://127.0.0.1:4566` with the dummy cr
 | Composition and CLI | `test_composition_floci.py`, `test_cli_dynamo.py`, `test_aws_clients_floci.py` | API and worker built on Floci; operator commands; endpoint guard and dummy credentials |
 | Bedrock via the Floci proxy | `test_bedrock_proxy.py` (fake upstream) and a 5-call owner-approved canary | Converse text, tool use, tool results, multi-turn, structured output; ledger provider `bedrock-floci` ([LLM-COST-TRACKING.md](../LLM-COST-TRACKING.md#bedrock-through-floci-local-only-provider-bedrock-floci)) |
 | Terraform | [`infra/terraform/local`](../../infra/terraform/local), [`infra/terraform/webhook-ingress`](../../infra/terraform/webhook-ingress) | `init -backend=false`, `validate`, `fmt -check` only; never applied |
-| Webhook Lambda package | `tests/unit/test_lambda_package.py`, `scripts/build_lambda_package.py` | Reproducible ZIP (sorted entries, fixed timestamps) of the hash-locked `webhook-lambda` dependency group for manylinux2014 CPython 3.12 plus the handler's module closure; secret-like file names refused |
+| Webhook Lambda package | `tests/unit/test_lambda_package.py`, `scripts/build_lambda_package.py` (`make lambda-build`) | Reproducible ZIP (sorted entries, fixed timestamps) of the hash-locked `webhook-lambda` dependency group for manylinux2014 CPython 3.12 plus the handler's module closure; secret-like file names refused |
 
 **What local proof does not show:** real IAM enforcement, VPC/security-group behaviour, Fargate
 isolation, KMS, quotas, latency, cost, regional failure, or anything about the real AWS account,
@@ -54,7 +54,7 @@ code, not AWS behaviour.
 | ECR | Execution image `execution-python` | Built locally with `docker build` | Only relevant once sandboxes run outside the worker host |
 | Secrets Manager | GitHub fine-grained PAT (`GITHUB_PAT_TOKEN`), Jira token, webhook secret, LangSmith key | `.env` read by the worker | Inject `GITHUB_PAT_TOKEN` into the worker environment from one secret; worker role `secretsmanager:GetSecretValue` on that secret ARN only (plus `kms:Decrypt` for a customer-managed key); the ingress never gets it ([SETUP-GITHUB-PAT.md](../SETUP-GITHUB-PAT.md)). Not built yet; not approved |
 | CloudWatch Logs / Metrics | Worker and webhook Lambda logs, metrics | structlog JSON to stdout | A handler or agent sidecar; not approved |
-| Lambda + API Gateway | Webhook intake (`ingress/lambda_handler.py`, [ADR-016](../decisions/ADR-016-native-lambda-webhook-ingress.md)) | **Native Lambda behind an HTTP API (payload 2.0)**; locally on Floci (`scripts/deploy_webhook_lambda_floci.py`) behind ngrok; target defined in `infra/terraform/webhook-ingress` (python3.12, arm64, 256 MB, 10 s) | Apply the Terraform in the account (owner approval), the webhook secret from a secret source instead of a plain environment variable, alarms on 5xx and throttles |
+| Lambda + API Gateway | Webhook intake (`ingress/lambda_handler.py`, [ADR-016](../decisions/ADR-016-native-lambda-webhook-ingress.md)) | **Native Lambda behind an HTTP API (payload 2.0)**; locally on Floci (`scripts/deploy_webhook_lambda_floci.py`, `make lambda-deploy`) behind ngrok (`make tunnel-start`, host-header form); target defined in `infra/terraform/webhook-ingress` (python3.12, arm64, 256 MB, 10 s) | Apply the Terraform in the account (owner approval), the webhook secret from a secret source instead of a plain environment variable, alarms on 5xx and throttles |
 | IAM / STS | Credentials for all of the above | Default credential chain in staging/production; dummy `test`/`test` locally | Roles for API, worker, CI and operators: [SECURITY.md](../SECURITY.md#aws-access-iam) |
 
 ## 3. What a real deployment still needs (needs approval)

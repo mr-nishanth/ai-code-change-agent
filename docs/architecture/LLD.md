@@ -101,8 +101,8 @@ Main package responsibilities:
 | Entry point | Process | Evidence |
 |---|---|---|
 | `ai_code_change_agent.ingress.lambda_handler.lambda_handler` | Webhook Lambda (behind the API Gateway HTTP API) | `ingress/lambda_handler.py`; `infra/terraform/webhook-ingress/main.tf` (`handler`) |
-| `scripts/build_lambda_package.py` | Builds the reproducible Lambda ZIP (dependency group `webhook-lambda` plus the handler's module closure) | `scripts/build_lambda_package.py`; `pyproject.toml` `[dependency-groups] webhook-lambda` |
-| `ai-code-change` console script (`cli.main:main`) | CLI; subcommand `worker` runs the worker | `pyproject.toml:25-26`; `cli/operations.py:41-42, 104-126` |
+| `scripts/build_lambda_package.py` | Builds the reproducible Lambda ZIP (dependency group `webhook-lambda` plus the handler's module closure); `make lambda-build` | `scripts/build_lambda_package.py`; `pyproject.toml` `[dependency-groups] webhook-lambda` |
+| `ai-code-change` console script (`cli.main:main`) | CLI; subcommand `worker` runs the worker (`make worker-start` runs it in the background) | `pyproject.toml:25-26`; `cli/operations.py:41-42, 104-126` |
 | `scripts/verify_research_agent.py` | Manual live check; makes real model calls | `scripts/verify_research_agent.py:1-13` |
 
 ## 2. Composition

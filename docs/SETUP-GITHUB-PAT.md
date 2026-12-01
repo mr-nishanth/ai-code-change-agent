@@ -50,7 +50,7 @@ Least privilege compared with the App: a PAT cannot be down-scoped per call, so 
 
 ```bash
 uv run python -c "from ai_code_change_agent.core.config import Settings; print(Settings().github_configured)"
-uv run ai-code-change github verify            # read-only: owner, expiry, accessible repositories, registry access
+uv run ai-code-change github verify            # read-only: owner, expiry, accessible repositories, registry access (same as `make github-verify`)
 uv run ai-code-change github verify --strict   # also exit 2 when an ACTIVE registry repository is not readable
 uv run ai-code-change --json github verify     # one JSON document (login, expiry, repositories, registry)
 uv run ai-code-change repositories register --from-provider <owner>/<repo>

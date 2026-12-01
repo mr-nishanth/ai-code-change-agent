@@ -23,7 +23,7 @@ Settings are defined in `src/ai_code_change_agent/core/config.py` (Pydantic Sett
 Two scripts check a local dotenv file against this contract. Both read **key names only** and never print a value:
 
 ```bash
-uv run python scripts/check_env_keys.py .env              # unknown/obsolete keys, missing required keys
+uv run python scripts/check_env_keys.py .env              # unknown/obsolete keys, missing required keys (= make env-check)
 uv run python scripts/check_env_keys.py staging.env --deployed  # staging/production worker file
 uv run python scripts/sync_env_comments.py .env           # dry run: key names and what would happen
 uv run python scripts/sync_env_comments.py .env --apply   # writes .env.bak first, then rewrites .env
@@ -162,7 +162,7 @@ Two providers only: `anthropic` (Claude API, local development and tests) and `b
 
 ## AWS services (DynamoDB, SQS, S3)
 
-These variables carry the `ACCA_` prefix so the standard `AWS_*` variables of a shell (`AWS_PROFILE`, `AWS_REGION`, `AWS_ENDPOINT_URL*`) never configure the application. Clients are built only in `integrations/aws/clients.py` (`AwsClients`: one `boto3` session, clients `dynamodb`, `sqs`, `s3` and `sts` created on first use, `connect_timeout` 5 s, `read_timeout` 60 s, standard retry mode, `ignore_configured_endpoint_urls=True`). STS uses that same session, region and endpoint for `GetCallerIdentity` when the CLI records an approval. The Lambda uses only DynamoDB (the application table); the worker and the CLI use the others ([ADR-015](decisions/ADR-015-dynamodb-sqs-s3-persistence.md)). Create the local resources with `sh infra/floci/init/bootstrap.sh`. Without an endpoint (staging and production) the clients use the process's default AWS credential chain (for example an IAM role). `JOB_LEASE_SECONDS` is capped at 3,600 s, below the SQS visibility-timeout limit of 43,200 s.
+These variables carry the `ACCA_` prefix so the standard `AWS_*` variables of a shell (`AWS_PROFILE`, `AWS_REGION`, `AWS_ENDPOINT_URL*`) never configure the application. Clients are built only in `integrations/aws/clients.py` (`AwsClients`: one `boto3` session, clients `dynamodb`, `sqs`, `s3` and `sts` created on first use, `connect_timeout` 5 s, `read_timeout` 60 s, standard retry mode, `ignore_configured_endpoint_urls=True`). STS uses that same session, region and endpoint for `GetCallerIdentity` when the CLI records an approval. The Lambda uses only DynamoDB (the application table); the worker and the CLI use the others ([ADR-015](decisions/ADR-015-dynamodb-sqs-s3-persistence.md)). Create the local resources with `sh infra/floci/init/bootstrap.sh` (`make floci-bootstrap`). Without an endpoint (staging and production) the clients use the process's default AWS credential chain (for example an IAM role). `JOB_LEASE_SECONDS` is capped at 3,600 s, below the SQS visibility-timeout limit of 43,200 s.
 
 | Variable | Default | Secret | Read by | Purpose |
 |---|---|---|---|---|

@@ -27,6 +27,7 @@ owner chose AWS-native persistence for the AWS deployment, built and tested loca
     library.
 
   Schemas live in `infra/floci/schema/*.json` and are created by `sh infra/floci/init/bootstrap.sh`
+  (`make floci-bootstrap`)
   (idempotent; it refuses an index that drifted from the schema). There are no migrations.
 - **Job model.** DynamoDB holds the authoritative job state; an SQS **standard** queue with a DLQ
   (`maxReceiveCount` 20) only delivers `{"job_id"}`. The job item is the transactional outbox row: it is

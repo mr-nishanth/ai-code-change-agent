@@ -75,7 +75,8 @@ Status: accepted (2026-12-01, owner decision, milestone S2134). Supersedes the F
   `https://<ngrok-host>/webhooks/jira`; the host header pins the tunnel to this API, so other paths get 404.
   A plain `ngrok http 4566` must never be used: it publishes every Floci service (DynamoDB, S3, IAM, the
   Lambda configuration holding the webhook secret) without authentication. `scripts/send_test_webhook.py` posts a signed synthetic event. Floci does not enforce
-  IAM, so the role is only stored there.
+  IAM, so the role is only stored there. The `Makefile` wraps these steps: `make lambda-deploy`,
+  `make tunnel-start` (the host-header form above), `make test-webhook` (creates a real job), `make lambda-delete`.
 
 ## Consequences
 
