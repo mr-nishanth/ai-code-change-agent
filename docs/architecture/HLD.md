@@ -63,7 +63,7 @@ Source: [diagrams/high-level-architecture.html](diagrams/high-level-architecture
 | Managed services | DynamoDB app + checkpoint tables, SQS queue + DLQ, S3 bucket | n/a | Locally: Floci emulator |
 | External services | Jira Cloud, GitHub, Anthropic or Bedrock, LangSmith, package index, documentation hosts | n/a | |
 
-Development-only tools that are not part of the API or worker runtime: `studio/` (LangGraph Agent Server graphs for `langgraph dev`), `deep-agent-ui/` (React viewer), `scripts/verify_research_agent.py` (manual live check that makes real model calls).
+Development-only tools that are not part of the API or worker runtime: `scripts/verify_research_agent.py` (manual live check that makes real model calls).
 
 ## 6. End-to-end workflow
 

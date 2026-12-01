@@ -485,8 +485,8 @@ class CodeChangeSteps:
         ) from exc
 
     async def _agent_thread(self, attempt_id: uuid.UUID, thread_id: str) -> str:
-        """The checked thread id of a new agent run, indexed under the attempt for the studio's live
-        view (L3). Best effort: the index is dev tooling, so a failure is logged, never fatal."""
+        """The checked thread id of a new agent run, indexed under the attempt (L3). Best effort:
+        the pipeline never reads the index, so a failure is logged, never fatal."""
         thread_id = checked_thread_id(thread_id)
         try:
             await self._d.changes.record_agent_thread(attempt_id, thread_id)

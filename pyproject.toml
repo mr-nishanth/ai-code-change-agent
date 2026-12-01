@@ -35,9 +35,6 @@ dev = [
     "types-pyyaml>=6.0",
     "langgraph-checkpoint-conformance==0.0.2",
 ]
-studio = [
-    "langgraph-cli[inmem]>=0.4.44",
-]
 
 [build-system]
 requires = ["hatchling"]
@@ -49,7 +46,7 @@ packages = ["src/ai_code_change_agent"]
 [tool.ruff]
 line-length = 100
 target-version = "py312"
-src = ["src", "tests", "studio"]
+src = ["src", "tests"]
 extend-exclude = ["var"]  # workspaces, artifacts and third-party dependency bundles
 
 [tool.ruff.lint]
@@ -62,7 +59,7 @@ select = ["E", "F", "I", "N", "W", "UP", "B", "S", "ASYNC", "C4", "SIM", "RUF"]
 python_version = "3.12"
 strict = true
 plugins = ["pydantic.mypy"]
-files = ["src", "tests", "studio"]
+files = ["src", "tests"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -15,7 +15,7 @@ from ai_code_change_agent.domain.changes.models import (
 
 @dataclass(frozen=True)
 class AttemptListing:
-    """An attempt with the times the store recorded (studio listings and headers)."""
+    """An attempt with the times the store recorded (attempt listings)."""
 
     attempt: CodeChangeAttempt
     created_at: datetime
@@ -47,12 +47,10 @@ class ChangeStore(Protocol):
         another manifest already consumed the approval."""
         ...
 
-    # Studio (dev only, read-mostly) ------------------------------------------------------------
+    # Attempt listing and agent-run index -------------------------------------------------------
     async def list_recent_attempts(self, limit: int) -> list[AttemptListing]:
         """At most `limit` attempts, newest first (eventually consistent: may lag a write)."""
         ...
-
-    async def get_attempt_listing(self, attempt_id: uuid.UUID) -> AttemptListing | None: ...
 
     async def record_agent_thread(self, attempt_id: uuid.UUID, thread_id: str) -> None:
         """Index the checkpoint thread of one agent run under its attempt; idempotent."""

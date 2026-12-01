@@ -15,7 +15,6 @@ Turns a Jira Story into **draft pull requests**, for one repository or several. 
 | Coding agent | Python / Deep Agents | Plans and implements inside the sandbox |
 | Execution sandbox | Python Docker image (`execution-python:0.2.0`) | Offline, hardened; runs **Python repositories only** |
 | Validation | Python, independent of the agent | Fresh offline container; runs the profile's Python commands |
-| Studio UI | React / TypeScript / Node.js (Vite) | Development UI to watch the agent; Node.js is a local development requirement only, not an execution toolchain |
 | Persistence | AWS DynamoDB, SQS, S3 (locally the Floci emulator) | DynamoDB: requests, attempts, registry, job state, cost ledger, LangGraph checkpoints; SQS (+ DLQ): job delivery; S3: artifacts and large checkpoints ([ADR-015](docs/decisions/ADR-015-dynamodb-sqs-s3-persistence.md)) |
 
 **Scope:** multi-repository means several registered **Python** repositories per Story (for example a backend API and a Python client, SDK or worker). Node.js, React/Next.js, Android, Kotlin/Java, Flutter and iOS/Swift repositories are out of scope.
@@ -35,7 +34,6 @@ Turns a Jira Story into **draft pull requests**, for one repository or several. 
 | [docs/PYTHON-EXECUTION-AND-RESEARCH.md](docs/PYTHON-EXECUTION-AND-RESEARCH.md) | Python execution image, sandbox, documentation search |
 | [docs/DYNAMIC-DEPENDENCY-PROVISIONING.md](docs/DYNAMIC-DEPENDENCY-PROVISIONING.md) | Offline dependency bundles |
 | [docs/LLM-COST-TRACKING.md](docs/LLM-COST-TRACKING.md) | Cost ledger, reports, runaway-cost guards |
-| [docs/DEEP-AGENT-STUDIO.md](docs/DEEP-AGENT-STUDIO.md) | React UI to watch the agent live |
 | [docs/aws/DYNAMODB-DATA-MODEL.md](docs/aws/DYNAMODB-DATA-MODEL.md) · [docs/aws/AWS-DEPLOYMENT-READINESS.md](docs/aws/AWS-DEPLOYMENT-READINESS.md) | DynamoDB/SQS/S3 design, cost, AWS readiness |
 | [docs/DOCKER-DEBUGGING.md](docs/DOCKER-DEBUGGING.md) | Inspecting containers, images, sandboxes and the Floci console |
 | [docs/SETUP-GITHUB-APP.md](docs/SETUP-GITHUB-APP.md) · [docs/SETUP-JIRA-WEBHOOK.md](docs/SETUP-JIRA-WEBHOOK.md) · [docs/EXTERNAL-INTEGRATIONS.md](docs/EXTERNAL-INTEGRATIONS.md) | External setup |

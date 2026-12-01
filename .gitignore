@@ -14,7 +14,6 @@ dist/
 var/
 .DS_Store
 node_modules/
-.langgraph_api/
 .claude-flow/
 .swarm/
 .claude/settings.local.json

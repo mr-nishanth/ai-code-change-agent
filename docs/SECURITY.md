@@ -34,7 +34,6 @@ Floci does not enforce IAM, so these policies are a deployment requirement, not 
 | Worker (checkpoints, `DynamoDBSaver` 1.3.0) | Checkpoint table: `GetItem`, `PutItem`, `Query`, `BatchGetItem`, `BatchWriteItem`, `DeleteItem`, `DescribeTable`. S3 `checkpoints/*`: `PutObject`, `GetObject`, `DeleteObject` (thread deletion); bucket: `s3:GetLifecycleConfiguration`, `s3:PutLifecycleConfiguration` | The saver reads the bucket's lifecycle rules and adds its expiry rule for `checkpoints/` at construction; without the permission it only logs a warning and offloaded payloads never expire |
 | Worker (LLM) | `bedrock:InvokeModel` (Converse) on the configured model or inference profile | Real Bedrock only; the Floci mode uses dummy credentials |
 | Worker and CLI (approval attribution) | `sts:GetCallerIdentity` on the same session and endpoint as the other clients | Records `caller_identity`. Not an authorisation check. A role that can `PutItem` an approval can still forge one. This repository does not contain a production IAM policy that separates those permissions (UNVERIFIED) |
-| Studio (development only) | Read-only on both tables and `GetObject` on the bucket | Never deployed |
 | Operators (CLI) | As the worker for the registry, changes and cost commands; DLQ redrive | Human access through SSO roles, not keys |
 
 Production also needs: point-in-time recovery and deletion protection on the application table, encryption at

@@ -103,8 +103,6 @@ Main package responsibilities:
 |---|---|---|
 | `uvicorn ai_code_change_agent.main:app` | API | `main.py:49-52`; `docker/api/Dockerfile:19` |
 | `ai-code-change` console script (`cli.main:main`) | CLI; subcommand `worker` runs the worker | `pyproject.toml:25-26`; `cli/operations.py:41-42, 104-126` |
-| `langgraph.json` (`studio/agent_graph.py`, `studio/api.py`) | Development only (`langgraph dev`); not imported by `src/` | `langgraph.json:1-29` |
-| `deep-agent-ui/` | Development only React viewer | `deep-agent-ui/package.json` |
 | `scripts/verify_research_agent.py` | Manual live check; makes real model calls | `scripts/verify_research_agent.py:1-13` |
 
 ## 2. Composition

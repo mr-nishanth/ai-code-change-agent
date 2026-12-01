@@ -2,7 +2,7 @@
 
 ## 1. Prerequisites
 
-- **Local tools:** Python 3.12, [uv](https://docs.astral.sh/uv/), Docker Desktop, ngrok (or another public tunnel) and Node 22 (only for the Studio UI). Optional debugging tools: [DOCKER-DEBUGGING.md](DOCKER-DEBUGGING.md).
+- **Local tools:** Python 3.12, [uv](https://docs.astral.sh/uv/), Docker Desktop, ngrok (or another public tunnel). Optional debugging tools: [DOCKER-DEBUGGING.md](DOCKER-DEBUGGING.md).
 - **Accounts:** a Jira Cloud site, a GitHub App installed on the repositories you want to change ([SETUP-GITHUB-APP.md](SETUP-GITHUB-APP.md)), and an Anthropic API key (local) or AWS Bedrock access (staging and production).
 
 ## 2. Install and configure
@@ -88,16 +88,7 @@ Repositories:
 
 Result: the Story gets a Jira comment and each repository gets a draft PR to review.
 
-## 8. Watch it (optional): Deep Agent Studio
-
-```bash
-GRPC_VERBOSITY=ERROR GRPC_ENABLE_FORK_SUPPORT=false uv run langgraph dev --no-browser --no-reload --port 2024
-cd deep-agent-ui && npm install && npm run dev     # http://127.0.0.1:5173
-```
-
-Go to History → Jira pipeline, click an attempt, then **Watch live**. See [DEEP-AGENT-STUDIO.md](DEEP-AGENT-STUDIO.md).
-
-## 9. Operate
+## 8. Operate
 
 ```bash
 uv run ai-code-change costs --issue <KEY>               # LLM cost per stage, attempt, repository
@@ -106,7 +97,7 @@ uv run ai-code-change changes reject <attempt-id> --gate PLAN --sha256 <hash> --
 uv run ai-code-change changes retry-child <child-id>    # re-run one failed repository of a Story
 ```
 
-## 10. Quality checks
+## 9. Quality checks
 
 ```bash
 uv run pytest                      # unit + integration (coverage >= 90%; Floci up and bootstrapped)

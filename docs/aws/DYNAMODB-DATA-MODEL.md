@@ -71,7 +71,7 @@ are write-once by `If-None-Match: *`). See [AWS-DEPLOYMENT-READINESS.md](AWS-DEP
 | Code change request | `REQ#<rid>` | `REQUEST` | GSI1 `ISSUEKEY#<jira_issue_key>` / `REQ#<created_at>#<rid>` | Status projection, assignment, `row_version`. `status`: RECEIVED until the first attempt, then that attempt's status; BLOCKED when no attempt will start from this intake (it refused the request, or its job ended DEAD by any path before any attempt, including a worker that died on the last attempt, `lease_expired_attempts_exhausted`; intake is never re-run, so this is terminal). See 8.5 |
 | Attempt | `REQ#<rid>` | `ATT#<aid>` | GSI2 `LIST#ATTEMPT` / `<created_at>#<aid>` | Attempt attributes, plus `request_id` |
 | Attempt pointer | `ATTEMPT#<aid>` | `PTR` | - | Immutable `request_id`, `number`. Cache forever in-process |
-| Agent thread index | `ATTEMPT#<aid>` | `THREAD#<thread_id>` | - | `THREAD#attempt:<aid>:planning:9f3a1c2e` (studio only) |
+| Agent thread index | `ATTEMPT#<aid>` | `THREAD#<thread_id>` | - | `THREAD#attempt:<aid>:planning:9f3a1c2e` |
 | Active-attempt guard | `REQ#<rid>` | `ACTIVE#<repo>` | - | Exists while a non-terminal attempt exists for that repository (at most one live attempt per request and repository) |
 | Approval | `REQ#<rid>` | `APR#<aid>#<decided_at>#<approval_id>` | - | Append-only; optional `reason` (operator rejections only; absent = none, as on older items) |
 | Approval revocation | `APRX#<aid>` | `<approval_id>` | - | Create-only. Own partition so worker `DeleteItem` on `REQ#*` cannot remove it. A damaged seal still revokes |
@@ -142,7 +142,7 @@ optimistic race. `CodeChangeService` and `RepositoryRegistryService` retry the w
 | Index | Keys | Projection | Items | Used by | Consistency note |
 |---|---|---|---|---|---|
 | GSI1 | `GSI1PK`, `GSI1SK` | KEYS_ONLY | Request (`ISSUEKEY#`), mapping (`REPOMAPS#`) | U3 issue -> request ids (from the index keys alone); R17 by repository (display: keys, then an eventual `BatchGetItem`) | Eventual. Requests exist long before a cost query; display only for mappings. Authorisation never uses a GSI |
-| GSI2 | `GSI2PK`, `GSI2SK` | INCLUDE `entity_type`, `entity_id` | `LIST#REPOSITORY`, `LIST#MAPPING`, `LIST#AUDIT`, `LIST#ATTEMPT` | R5, R17 (no filter), R19 (filters on the two projected attributes), studio S1; keys, then an eventual `BatchGetItem` | Eventual; operator and studio listings |
+| GSI2 | `GSI2PK`, `GSI2SK` | INCLUDE `entity_type`, `entity_id` | `LIST#REPOSITORY`, `LIST#MAPPING`, `LIST#AUDIT`, `LIST#ATTEMPT` | R5, R17 (no filter), R19 (filters on the two projected attributes), the attempt list; keys, then an eventual `BatchGetItem` | Eventual; operator and attempt listings |
 | GSI3 | `GSI3PK`, `GSI3SK` | KEYS_ONLY | Non-terminal jobs: `DISPATCH` (outbox, not sent) or `SWEEP` (sent) / `<due_at>#<jid>`; DEAD jobs whose hook has not run: `DEADHOOK`; unsettled Jira reports: `REPORTDUE` / `<due_at>#<report_id>` | Relay (`DISPATCH`), sweep (`SWEEP`) (J8), dead-job hooks (`DEADHOOK`, 8.5), report retries (`REPORTDUE`, 8.6) | Eventual; each hit is re-checked with a consistent read before anything is done |
 
 No LSIs (they would cap item collections at 10 GB and must be created with the table). No index projects
@@ -464,9 +464,8 @@ for real Bedrock spend.
 | Dependency bundles | Local disk, `<ARTIFACT_ROOT>/dependency-bundles`, bind-mounted read-only into sandboxes | `composition.py:316-320` |
 | Workspaces | Local disk, `WORKSPACE_ROOT` (Docker sandbox) | `execution/docker/runtime.py` |
 | JSON documents in domain items (declaration, profile content, audit metadata) | DynamoDB string attributes (all far below 400 KB) | section 3 |
-| Studio PR link (development only) | Read through the `ArtifactStore` port (`S3ArtifactStore`) | `studio/stores.py`, `studio/history.py:159` |
 
-Paths in the evidence column are under `src/ai_code_change_agent/` except `studio/`.
+Paths in the evidence column are under `src/ai_code_change_agent/`.
 
 ## 13. Cost
 
@@ -501,7 +500,7 @@ charged per GB-month of table size: worth it for `acca-app` (the only copy of re
 ledger and audit history), optional for `acca-checkpoints` (30-day TTL; re-creatable only for finished attempts: an attempt paused at an approval gate cannot resume without its checkpoint and fails with `checkpoint_expired`).
 
 **Indexes: three, each serving real queries.** GSI1: U3 (cost report by Story: issue key -> request ids)
-and R17 by repository. GSI2: studio S1 (recent attempts), R5 (repositories), R17 (all mappings), R19
+and R17 by repository. GSI2: recent attempts, R5 (repositories), R17 (all mappings), R19
 (audit, optionally filtered). GSI3: the outbox relay and the sweep (J8). Merging GSI2 into GSI1 would not
 save money: on-demand has no per-index charge, and the same items would be written to the merged index.
 Projections are minimal (section 6):
@@ -512,10 +511,10 @@ Projections are minimal (section 6):
 | GSI2 | INCLUDE `entity_type`, `entity_id` | Listings fetch their items with one eventual `BatchGetItem`; R19 filters on the two attributes inside the index | An attempt changes on every transition: no GSI2 write any more (at least 1 WRU per transition); audit events are stored in the index as keys plus two short attributes instead of their metadata |
 | GSI3 | KEYS_ONLY | The relay and the sweep re-read every hit consistently anyway | Heartbeats, claims and lease changes never write GSI3; only the DISPATCH -> SWEEP move and the terminal REMOVE do |
 
-The price is paid on listings: a studio page of 50 attempts reads about 1.5 RRU of index keys plus
+The price is paid on listings: a page of 50 attempts reads about 1.5 RRU of index keys plus
 25 RRU (50 eventual `BatchGetItem` reads) instead of about 3.5 RRU from an ALL index. A Story's attempt
 makes 10-20 transitions, each saving at least 2 index writes, so the trade pays off unless the attempt
-list is opened many times per attempt (the studio lists on demand; it never polls the list).
+list is opened many times per attempt (it is listed on demand, never polled).
 
 **Sparse indexes.** Only these items carry index keys: GSI1 `code_change_request`, `project_mapping`;
 GSI2 `attempt`, `repository`, `project_mapping`, `audit_event`, `jira_report`; GSI3 `job` while not
@@ -525,7 +524,7 @@ test_table_schema.py`).
 
 **Reads.** Decision paths (claims, state transitions, dedupe, approvals, authorisation:
 project -> repository mapping and repository status) read strongly consistent and are never cached.
-Display-only paths read eventually consistent (half price): the studio attempt list, R5, R17 without a
+Display-only paths read eventually consistent (half price): the attempt list, R5, R17 without a
 project, R19 (both the GSI2 listing and the entity partition). The cost report (U2-U4) stays consistent
 because the parent's Jira report is built from it. Hot-path request counts are pinned by
 `tests/integration/floci/test_dynamo_call_counts.py`: webhook intake 1 `TransactWriteItems`; job claim

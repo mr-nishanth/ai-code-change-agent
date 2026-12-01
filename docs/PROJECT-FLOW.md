@@ -13,7 +13,6 @@ AI Code Change Agent turns a Jira Story into reviewed-ready **draft pull request
 | Coding agent | `agents/coding` (Deep Agents) | Plans (read-only sandbox), then implements (writable sandbox). Has no network and no credentials |
 | Validation engine | `validation/` | Rebuilds a fresh workspace from the pinned commit plus the changeset and checks paths, limits and secrets. Runs the profile's test command offline and decides PR eligibility |
 | Multi-repo coordinator | `application/multirepo` | One child per repository of a Story: ordering, contracts, aggregation |
-| Deep Agent Studio | `studio/` + `deep-agent-ui/` (dev only) | React UI: run the agent interactively, view history and watch pipeline attempts live |
 
 ## Single-repository Story
 

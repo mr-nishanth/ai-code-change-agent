@@ -15,6 +15,7 @@ from ai_code_change_agent.application.jobs.queue import Job, JobFailedError
 from ai_code_change_agent.application.repositories.resolver import RepositoryResolver
 from ai_code_change_agent.domain.changes.errors import (
     ChangeConflictError,
+    ChangeNotFoundError,
     ConcurrentModificationError,
     ImmutableAssignmentError,
     InvalidTransitionError,
@@ -372,6 +373,50 @@ async def test_approvals_are_append_only_and_ordered_by_decided_at(app_table: Ta
     assert {a.id for a in listed} == {a.id for a in made}
     assert all(a.actor_verified is False for a in listed)
     assert await svc.approvals(uuid.uuid4()) == []
+
+
+class StepClock:
+    """Each call is one second later, so creation order is the listing order."""
+
+    def __init__(self) -> None:
+        self._at = datetime(2026, 11, 27, 9, 0, tzinfo=UTC)
+
+    def now(self) -> datetime:
+        self._at += timedelta(seconds=1)
+        return self._at
+
+
+async def test_recent_attempts_come_newest_first_from_gsi2(app_table: Table) -> None:
+    clock, pointers = StepClock(), AttemptPointers()
+    svc = CodeChangeService(lambda: DynamoChangeUnitOfWork(app_table, clock, pointers=pointers))
+    first = (await svc.start_attempt(await seed_request(app_table, repository_id=uuid.uuid4()))).id
+    second = (await svc.start_attempt(await seed_request(app_table, repository_id=uuid.uuid4()))).id
+    await svc.transition(first, S.PREPARING)
+    listed = await svc.recent_attempts(10)
+    assert [x.attempt.id for x in listed] == [second, first]
+    assert listed[1].attempt.status is S.PREPARING and listed[1].updated_at > listed[1].created_at
+    assert [x.attempt.id for x in await svc.recent_attempts(1)] == [second]
+    assert await svc.recent_attempts(0) == []
+
+
+async def test_agent_threads_are_indexed_once_in_run_order(app_table: Table) -> None:
+    clock = StepClock()
+    svc = CodeChangeService(lambda: DynamoChangeUnitOfWork(app_table, clock))
+    aid = (await svc.start_attempt(await seed_request(app_table, repository_id=uuid.uuid4()))).id
+    planning = f"attempt:{aid}:planning:0000000f"
+    implementation = f"attempt:{aid}:implementation:0:00000001"
+    await svc.record_agent_thread(aid, planning)
+    await svc.record_agent_thread(aid, implementation)
+    await svc.record_agent_thread(aid, planning)  # a repeat changes nothing
+    assert await svc.agent_threads(aid) == [planning, implementation]
+    item = await app_table.get(keys.agent_thread(aid, planning))
+    assert item is not None and item["PK"] == f"ATTEMPT#{aid}" and item["entity"] == "agent_thread"
+    with pytest.raises(ValueError, match="does not belong"):
+        await svc.record_agent_thread(aid, f"attempt:{uuid.uuid4()}:planning:00000000")
+    other = uuid.uuid4()
+    with pytest.raises(ChangeNotFoundError):
+        await svc.record_agent_thread(other, f"attempt:{other}:planning:00000000")
+    assert await svc.agent_threads(uuid.uuid4()) == []
 
 
 async def test_the_attempt_pointer_is_cached_after_commit_only(app_table: Table) -> None:
