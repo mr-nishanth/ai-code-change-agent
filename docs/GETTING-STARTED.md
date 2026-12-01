@@ -112,6 +112,18 @@ uv run ruff check . && uv run ruff format --check . && uv run mypy
 
 ## 10. Local POC demo on Floci
 
+Shortcut: the `Makefile` runs the steps below. `make up` starts everything, `make status` prints the Jira webhook URL to configure, `make down` stops the worker and tunnel.
+
+```bash
+make up        # Floci + bootstrap + webhook Lambda/HTTP API on Floci + ngrok (host-header) + worker
+make status    # containers, worker, Jira webhook URL, queue depth
+make logs      # follow the worker log (var/log/worker.log)
+make down      # stop worker (graceful) and tunnel; `make floci-down` stops Floci
+make help      # every target: lambda-deploy, test-webhook, github-verify, env-check, check, ...
+```
+
+The manual steps:
+
 The whole flow runs locally with no real AWS: Jira → ngrok → Floci HTTP API (payload 2.0) → webhook Lambda on Floci → DynamoDB on Floci → worker → sandbox → draft PR → Jira report.
 
 1. **Start Floci and bootstrap it** (section 3):

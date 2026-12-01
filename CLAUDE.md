@@ -3,6 +3,7 @@
 Follow [AGENTS.md](AGENTS.md). Before changing behaviour, read the authoritative architecture: [docs/architecture/HLD.md](docs/architecture/HLD.md) and [docs/architecture/LLD.md](docs/architecture/LLD.md), plus [docs/ARCHITECTURE-DECISIONS.md](docs/ARCHITECTURE-DECISIONS.md) and [docs/SECURITY.md](docs/SECURITY.md). [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) is a short summary of those documents.
 
 ```bash
+make help                                                 # all local targets; `make up` / `make status` / `make down` for the POC stack
 uv sync
 uv run pytest                                             # needs Floci up and bootstrapped
 uv run ruff check . && uv run ruff format --check .

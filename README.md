@@ -40,6 +40,18 @@ Turns a Jira Story into **draft pull requests**, for one repository or several. 
 
 ## Quick start
 
+One command per service (see `make help`):
+
+```bash
+make up        # Floci + bootstrap + webhook Lambda/HTTP API on Floci + ngrok (host-header) + worker
+make status    # containers, worker, Jira webhook URL, queue depth
+make logs      # follow the worker log (var/log/worker.log)
+make down      # stop worker (graceful) and tunnel; `make floci-down` stops Floci
+make help      # every target: lambda-deploy, test-webhook, github-verify, env-check, check, ...
+```
+
+Or step by step:
+
 ```bash
 uv sync --locked && cp .env.example .env            # fill in .env
 docker compose -f infra/docker-compose.yml up -d --wait   # Floci (DynamoDB, SQS, S3) on 127.0.0.1:4566
