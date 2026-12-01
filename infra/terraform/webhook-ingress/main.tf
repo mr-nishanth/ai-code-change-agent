@@ -70,8 +70,8 @@ resource "aws_iam_role" "webhook" {
   assume_role_policy = data.aws_iam_policy_document.assume_lambda.json
 }
 
-# policy.json.tftpl is also loaded by Python (tests/unit/ingress/test_webhook_ingress_policy.py and
-# the local Floci copy), so the policy lives in one file.
+# policy.json.tftpl is also rendered by the policy unit test and the local Floci deploy script,
+# so the policy lives in one file.
 #
 # DynamoDB: intake calls PutItem (an ignored delivery, a DUPLICATE_ISSUE delivery), GetItem (the
 # consistent read of the Story guard) and TransactWriteItems with five Put items. A transaction is
@@ -81,7 +81,9 @@ resource "aws_iam_role" "webhook" {
 # use):
 # https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/transaction-apis-iam.html
 # dynamodb:LeadingKeys limits every item to the partitions intake writes (persistence/dynamodb/
-# keys.py: DELIVERY#, JIRAISSUE#, REQ#, JOBKEY#, JOB#).
+# keys.py: DELIVERY#, JIRAISSUE#, REQ#, JOBKEY#, JOB#); the Null guard makes a request without a
+# partition key fail the condition instead of passing ForAllValues on an empty set:
+# https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/specifying-conditions.html
 resource "aws_iam_role_policy" "webhook" {
   name = "${var.name}-intake"
   role = aws_iam_role.webhook.id

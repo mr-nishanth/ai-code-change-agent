@@ -10,6 +10,9 @@
       ],
       "Resource": "${table_arn}",
       "Condition": {
+        "Null": {
+          "dynamodb:LeadingKeys": "false"
+        },
         "ForAllValues:StringLike": {
           "dynamodb:LeadingKeys": [
             "DELIVERY#*",

@@ -7,6 +7,7 @@ These checks run without Terraform or AWS."""
 import json
 import uuid
 from datetime import UTC, datetime
+from functools import cache
 from pathlib import Path
 from string import Template
 from typing import Any
@@ -24,7 +25,9 @@ INTAKE_PREFIXES = ["DELIVERY#*", "JIRAISSUE#*", "REQ#*", "JOBKEY#*", "JOB#*"]
 FORBIDDEN_SERVICES = {"sqs", "s3", "secretsmanager", "kms", "bedrock", "sts", "iam"}
 
 
+@cache
 def _policy() -> dict[str, Any]:
+    """Rendered and parsed once; callers only read it."""
     rendered = Template(POLICY.read_text()).substitute(
         table_arn=TABLE_ARN, log_group_arn=LOG_GROUP_ARN
     )
@@ -62,7 +65,10 @@ def test_dynamodb_grants_exactly_the_intake_actions_on_the_table_only() -> None:
 
 def test_dynamodb_is_limited_to_the_intake_partitions() -> None:
     condition = _statement("IntakeTableItems")["Condition"]
-    assert condition == {"ForAllValues:StringLike": {"dynamodb:LeadingKeys": INTAKE_PREFIXES}}
+    assert condition == {
+        "Null": {"dynamodb:LeadingKeys": "false"},
+        "ForAllValues:StringLike": {"dynamodb:LeadingKeys": INTAKE_PREFIXES},
+    }
 
 
 def test_every_partition_intake_touches_matches_a_leading_key_prefix() -> None:
