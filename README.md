@@ -10,7 +10,7 @@ Turns a Jira Story into **draft pull requests**, for one repository or several. 
 
 | Component | Technology | Role |
 |---|---|---|
-| Agent API | Python / FastAPI | Jira webhook intake and health checks; never runs agents |
+| Webhook ingress | API Gateway HTTP API → native Python Lambda | Jira webhook intake only; never runs agents ([ADR-016](docs/decisions/ADR-016-native-lambda-webhook-ingress.md)) |
 | Workflow | Python / LangGraph | One workflow per attempt, gates, retries |
 | Coding agent | Python / Deep Agents | Plans and implements inside the sandbox |
 | Execution sandbox | Python Docker image (`execution-python:0.2.0`) | Offline, hardened; runs **Python repositories only** |
@@ -45,19 +45,37 @@ uv sync --locked && cp .env.example .env            # fill in .env
 docker compose -f infra/docker-compose.yml up -d --wait   # Floci (DynamoDB, SQS, S3) on 127.0.0.1:4566
 sh infra/floci/init/bootstrap.sh                          # tables, job queue + DLQ, bucket; idempotent
 docker build -t ai-code-change-agent/execution-python:0.2.0 docker/execution
-docker compose up -d --wait api && ngrok http 8000  # point the Jira webhook here
+uv run python scripts/deploy_webhook_lambda_floci.py   # webhook Lambda + HTTP API on Floci; prints the invoke URL
+ngrok http 4566                                        # Jira webhook: https://<id>.ngrok-free.dev/execute-api/<apiId>/$default/webhooks/jira
 uv run ai-code-change repositories register --from-provider <owner>/<repo> --project <KEY> --enable
 uv run ai-code-change worker
 ```
 
+## Webhook ingress (Lambda)
+
+Jira posts to `POST /webhooks/jira` on an API Gateway HTTP API (payload format 2.0), which invokes a
+native Python Lambda (`ai_code_change_agent.ingress.lambda_handler.lambda_handler`). It verifies the HMAC
+over the exact raw body, de-duplicates and records the delivery, request and intake job in one DynamoDB
+transaction, and answers at once; it never calls SQS, S3, Jira REST, GitHub or a model. There is no FastAPI
+app, no API container and no health endpoint ([ADR-016](docs/decisions/ADR-016-native-lambda-webhook-ingress.md)).
+
+```bash
+uv run python scripts/build_lambda_package.py --output dist/webhook-lambda.zip   # reproducible ZIP (arm64 default)
+terraform -chdir=infra/terraform/webhook-ingress init -backend=false && terraform -chdir=infra/terraform/webhook-ingress validate
+```
+
+`infra/terraform/webhook-ingress` describes the AWS target (python3.12, arm64, 256 MB, 10 s, least-privilege
+role) and is **validate-only**: it has never been applied. Locally the same handler runs on Floci
+(`scripts/deploy_webhook_lambda_floci.py`); see [docs/GETTING-STARTED.md](docs/GETTING-STARTED.md).
+
 ## Local AWS emulator (Floci)
 
-[Floci](https://github.com/floci-io/floci) 2.5.0, pinned by digest, is the **local AWS endpoint** of the API
-and the worker in development and test ([ADR-014](docs/decisions/ADR-014-floci-local-aws-emulator.md),
+[Floci](https://github.com/floci-io/floci) 2.5.0, pinned by digest, is the **local AWS endpoint** of the webhook
+Lambda and the worker in development and test ([ADR-014](docs/decisions/ADR-014-floci-local-aws-emulator.md),
 [ADR-015](docs/decisions/ADR-015-dynamodb-sqs-s3-persistence.md)). It runs as its own Compose project
 `acca-floci` on `127.0.0.1:4566` with the dummy credentials `test`/`test`. Host processes use
-`ACCA_AWS_ENDPOINT_URL=http://127.0.0.1:4566`; the API container joins the `acca-floci` network and uses
-`http://acca-floci:4566`. Settings refuse any non-local endpoint in development and test and any endpoint
+`ACCA_AWS_ENDPOINT_URL=http://127.0.0.1:4566`; the webhook Lambda, which Floci runs as a sibling container on the
+`acca-floci` network, uses `http://acca-floci:4566`. Settings refuse any non-local endpoint in development and test and any endpoint
 override in staging and production.
 
 ```bash

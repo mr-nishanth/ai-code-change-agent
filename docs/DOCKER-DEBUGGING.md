@@ -2,31 +2,30 @@
 
 How to look inside the local stack without changing it. Everything here is read-only unless a section
 says otherwise. The tools below are **optional host installs** (for example with Homebrew); they are never
-added to `compose.yaml` or `infra/docker-compose.yml`.
+added to `infra/docker-compose.yml`.
 
 ## What runs where
 
 | Compose project | File | Containers | Network |
 |---|---|---|---|
-| `ai-code-change-agent` | `compose.yaml` | `acca-api` (webhook intake, `127.0.0.1:8000`) | external `acca-floci` |
 | `acca-floci` | `infra/docker-compose.yml` | `acca-floci` (DynamoDB, SQS, S3, Bedrock Runtime on `127.0.0.1:4566`) | `acca-floci` |
-| none (started by Floci) | - | the web console sidecar (`127.0.0.1:4500`), the ECR registry sidecar, RDS/ECS/Lambda containers of the Floci emulator tests (`tests/integration/floci/test_floci_containers.py`); all labelled `floci=true` | `acca-floci` |
+| none (started by Floci) | - | the web console sidecar (`127.0.0.1:4500`), the ECR registry sidecar, the webhook Lambda deployed by `scripts/deploy_webhook_lambda_floci.py` (`floci-aws-<function>-<id>`, created on the first invocation, removed after 300 s idle), RDS/ECS/Lambda containers of the Floci emulator tests (`tests/integration/floci/test_floci_containers.py`); all labelled `floci=true` | `acca-floci` |
 | none (started by the worker) | - | sandboxes `aica-sbx-*`, validation and command containers `aica-<attempt>-*`, dependency `aica-resolver-*` / `aica-installer-*`, the allow-list proxy `aica-egress-*`; all labelled `aica.managed=true` | `none`, or the `--internal` `aica-dep-resolver` network |
 
-The worker itself is a host process (`uv run ai-code-change worker`), not a container.
+The worker itself is a host process (`uv run ai-code-change worker`), not a container. There is no application Compose project any more: the FastAPI API container (`acca-api`, `compose.yaml`) was removed in favour of the webhook Lambda (ADR-016).
 
 ## Compose: status and logs
 
 ```bash
-docker compose ps                                          # project ai-code-change-agent (acca-api)
-docker compose logs -f --tail 200 api
 docker compose -f infra/docker-compose.yml ps              # project acca-floci
 docker compose -f infra/docker-compose.yml logs -f --tail 200 floci
 docker inspect --format '{{json .State.Health}}' acca-floci
+docker ps --filter label=io.floci.service=lambda           # the webhook Lambda's runtime container, when warm
+docker logs <floci-aws-...>                                 # its stdout (structured JSON logs of the handler)
 ```
 
 Never pass `--remove-orphans` (or run `down`) on project `ai-code-change-agent` while containers that an
-older checkout left in this project must keep running: Compose counts them as orphans of this project.
+older checkout (for example its `acca-api`) left in this project must keep running: Compose counts them as orphans of this project.
 `docker compose -f infra/docker-compose.yml down -v` deletes all local DynamoDB, SQS and S3 data.
 
 ## Sandboxes and other worker containers: safe filters
@@ -126,10 +125,8 @@ Useful to watch a sandbox against its limits (`WORKSPACE_CPU_LIMIT`, `WORKSPACE_
 ## dive (image layers)
 
 ```bash
-docker compose config --images                              # the API image name (default ai-code-change-agent-api)
-dive ai-code-change-agent-api:latest                        # docker/api/Dockerfile
 dive ai-code-change-agent/execution-python:0.2.0           # docker/execution/Dockerfile (the sandbox image)
-CI=true dive ai-code-change-agent-api:latest                # non-interactive efficiency report
+CI=true dive ai-code-change-agent/execution-python:0.2.0   # non-interactive efficiency report
 ```
 
 Check that no `.env`, key file, `var/` workspace or cache ended up in a layer, and what each layer adds.

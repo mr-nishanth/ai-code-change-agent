@@ -12,13 +12,13 @@ Rules for any coding agent working in this repository. Product: **AI Code Change
 - The validation engine decides PR eligibility. The agent's report is never authoritative.
 - Multi-repository Stories: a deterministic coordinator (`application/multirepo`) runs one isolated child attempt per repository of the same workflow; no extra agents (ADR-013).
 - Cost guards are mandatory for every model: model-call cap, phase USD budget, bounded structured-output retries. Do not remove them.
-- One deployable application, two processes:
-  - **API** (FastAPI, webhook intake only);
+- One application, two runtimes:
+  - **webhook ingress**: an API Gateway HTTP API (payload format 2.0) in front of a native Python Lambda (`ingress/lambda_handler.py`), webhook intake only. No web framework or HTTP adapter (no FastAPI, Mangum or uvicorn) and no second ingress (ADR-016);
   - **worker** (host process via `uv run ai-code-change worker`), the trusted control plane.
 
   The worker also runs the job dispatcher (outbox relay and lost-message sweep) as a loop, not a separate service.
 
-  Persistence is AWS-native (ADR-015): DynamoDB is the only database (application table + checkpoint table), job state lives in DynamoDB and SQS (standard queue + DLQ) only delivers job ids, artifacts are write-once S3 objects, LangGraph checkpoints use `DynamoDBSaver` with S3 offload. The API never calls SQS or S3. Do not add another database, cache or queue service. Locally all of it runs on Floci (ADR-014, ADR-015).
+  Persistence is AWS-native (ADR-015): DynamoDB is the only database (application table + checkpoint table), job state lives in DynamoDB and SQS (standard queue + DLQ) only delivers job ids, artifacts are write-once S3 objects, LangGraph checkpoints use `DynamoDBSaver` with S3 offload. The webhook Lambda never calls SQS or S3. Do not add another database, cache or queue service. Locally all of it runs on Floci (ADR-014, ADR-015).
 
 ## Security invariants
 - The Jira payload never grants access. Repository access requires both:
@@ -32,7 +32,7 @@ Rules for any coding agent working in this repository. Product: **AI Code Change
 
   Dependencies come only from a trusted, hash-locked wheel bundle prepared by the worker and mounted read-only (ADR-010); anything else fails closed. Never enable networking in the sandbox. The agent's only custom tools are the harness-side `search_docs` and `fetch_reference` (exact trusted hosts from `config/reference_sources.yaml`, any path on them, no implied subdomains; run in the worker; ADR-011, docs/PYTHON-EXECUTION-AND-RESEARCH.md).
 - **Credentials:**
-  - The worker holds GitHub, Jira and LLM credentials. The API holds only the webhook secret.
+  - The worker holds GitHub, Jira and LLM credentials. The webhook Lambda holds only the webhook secret (and access to the application table).
   - The agent and its sandboxes hold none.
   - Never log or persist tokens, keys or `.env` values.
 - **GitHub writes:** only through `integrations/github/publisher.py`:

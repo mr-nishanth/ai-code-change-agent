@@ -21,7 +21,7 @@ In scope (implemented on `main`):
 - Multi-repository Stories (up to `MULTI_REPO_MAX_REPOSITORIES`, default 5) as a parent with one child attempt per repository.
 - Python repositories only: one execution image and a `python`-only command policy.
 
-Out of scope: non-Python toolchains, automatic merging, Jira transitions or field edits, any HTTP admin API (operations are a CLI), and production infrastructure as code (none exists in the repository).
+Out of scope: non-Python toolchains, automatic merging, Jira transitions or field edits, any HTTP admin API (operations are a CLI), and applied production infrastructure as code (the only AWS Terraform, `infra/terraform/webhook-ingress`, is validate-only and has never been applied).
 
 ## 3. System overview
 
@@ -56,7 +56,7 @@ Source: [diagrams/high-level-architecture.html](diagrams/high-level-architecture
 
 | Runtime unit | What it is | Holds credentials for | Notes |
 |---|---|---|---|
-| API process | FastAPI app (`uvicorn ai_code_change_agent.main:app`), container `docker/api/Dockerfile`, non-root | Jira webhook secret, AWS (DynamoDB only) | Verifies, deduplicates and records webhooks in one DynamoDB transaction. Never calls SQS, Jira REST, GitHub or a model. Health: `/health/live`, `/health/ready` |
+| Webhook Lambda | API Gateway HTTP API (payload format 2.0, route `POST /webhooks/jira` only) in front of a native Python Lambda, handler `ai_code_change_agent.ingress.lambda_handler.lambda_handler` (python3.12, arm64, ZIP from `scripts/build_lambda_package.py`). No web framework ([ADR-016](../decisions/ADR-016-native-lambda-webhook-ingress.md)) | Jira webhook secret, AWS (application table items only) | Verifies, deduplicates and records webhooks in one DynamoDB transaction. Never calls SQS, S3, Jira REST, GitHub or a model. No health endpoint |
 | Worker process | `ai-code-change worker`, a trusted host process (not containerised) that controls the local Docker daemon | Jira REST, GitHub App private key, model provider, AWS, optional LangSmith | Relays the outbox, claims jobs, runs the workflow, the agent, validation, delivery, Jira reporting and maintenance |
 | Sandbox containers | Per-phase agent sandbox and per-command validation containers from `WORKSPACE_IMAGE` | none | `--network none`, read-only root, all capabilities dropped |
 | Dependency containers | Resolver (internal network only) and installer (`--network none`), plus an allow-list egress proxy | none | Only for repositories with declared Python dependencies |
@@ -71,8 +71,8 @@ Development-only tools that are not part of the API or worker runtime: `scripts/
 
 Source: [diagrams/end-to-end-workflow.html](diagrams/end-to-end-workflow.html)
 
-1. **Webhook.** Jira posts the event. The API checks content type, HMAC signature, body size, delivery id and strict payload shape, then applies scope policy (event, project key, issue type). Out-of-scope deliveries are recorded as ignored.
-2. **Record.** In one DynamoDB transaction the API writes the delivery record, a permanent per-issue guard, the request (`RECEIVED`), a job dedupe guard and an intake job in the outbox. It answers 200 at once. Duplicate deliveries and duplicate Stories are detected by the conditional writes.
+1. **Webhook.** Jira posts the event to the HTTP API, which invokes the webhook Lambda with the raw body. The Lambda checks content type, HMAC signature, body size, delivery id and strict payload shape, then applies scope policy (event, project key, issue type). Out-of-scope deliveries are recorded as ignored.
+2. **Record.** In one DynamoDB transaction the Lambda writes the delivery record, a permanent per-issue guard, the request (`RECEIVED`), a job dedupe guard and an intake job in the outbox. It answers 200 at once. Duplicate deliveries and duplicate Stories are detected by the conditional writes.
 3. **Relay.** The worker queries the outbox and sends `{"job_id": ...}` to SQS. DynamoDB holds the job's state; SQS only delivers the id.
 4. **Claim.** A worker receives the message and claims the job with a conditional update (lease, attempt count). A heartbeat extends the lease.
 5. **Intake.** The worker re-reads the Story from Jira, parses repository declarations and resolves the repository deterministically against the registry. One repository starts one attempt; several start a multi-repository parent with child jobs.
@@ -133,7 +133,7 @@ Source: [diagrams/infrastructure.html](diagrams/infrastructure.html)
 
 - **Floci** (`infra/docker-compose.yml`, image `floci/floci:2.5.0` pinned by digest) emulates DynamoDB, SQS and S3 on `127.0.0.1:4566`. It is local emulation only and is never a production component.
 - `infra/floci/init/bootstrap.sh` creates the two tables (from `infra/floci/schema/*.json`), the queue and its DLQ, and the bucket. It also creates ECR, Secrets Manager, CloudWatch Logs and a scratch bucket that the application does not use.
-- `compose.yaml` runs only the API container, on the `acca-floci` network, read-only, all capabilities dropped. The worker runs on the host (`uv run ai-code-change worker`).
+- There is no application container. The webhook Lambda runs on Floci for local end-to-end runs: `scripts/deploy_webhook_lambda_floci.py` creates the function (Floci runs it as a sibling container on the `acca-floci` network, endpoint `http://acca-floci:4566`), the HTTP API and its `$default` stage; the local invoke URL is `http://127.0.0.1:4566/execute-api/<apiId>/$default/webhooks/jira`, exposed to Jira through ngrok. Floci does not enforce IAM. The worker runs on the host (`uv run ai-code-change worker`).
 - Settings require `ACCA_AWS_ENDPOINT_URL` (a loopback or single-label Docker host) in `development`/`test` and use dummy credentials.
 - `infra/terraform/local` is a validate-only mirror of the Floci bootstrap, pinned to the loopback endpoint; it is never applied to real AWS.
 
@@ -145,7 +145,9 @@ What the code enforces for `APP_ENV=staging|production`:
 - `JIRA_WEBHOOK_SECRET` and `JIRA_PROJECT_KEYS` are required.
 - `ACCA_AWS_ENDPOINT_URL` must not be set; AWS clients use the default credential chain of the process.
 
-What is **UNVERIFIED**: the production topology. There is no production infrastructure as code in the repository (no production Terraform, CloudFormation, CDK or Helm). Where the API and worker run, IAM roles, network layout, table/queue/bucket creation, point-in-time recovery, deletion protection, S3 lifecycle for artifacts, log shipping, metrics and alarms are not defined in the repository. [../ARCHITECTURE.md](../ARCHITECTURE.md#future-worker-deployment-proposed-not-implemented) lists options for hosting the worker; none is implemented.
+Webhook ingress target: `infra/terraform/webhook-ingress` defines the HTTP API (`POST /webhooks/jira` only, `$default` stage with throttling), the Lambda (python3.12, arm64, 256 MB, 10 s, environment from Settings names) and a least-privilege role (`dynamodb:PutItem` and `dynamodb:GetItem` on the application table with a `dynamodb:LeadingKeys` condition, which also authorises the `TransactWriteItems` Put items; logs on its own log group). It is **validate-only** and has never been applied.
+
+What is **UNVERIFIED**: the rest of the production topology. There is no other production infrastructure as code in the repository (no CloudFormation, CDK or Helm). Where the worker runs, IAM roles, network layout, table/queue/bucket creation, point-in-time recovery, deletion protection, S3 lifecycle for artifacts, log shipping, metrics and alarms are not defined in the repository. [../ARCHITECTURE.md](../ARCHITECTURE.md#future-worker-deployment-proposed-not-implemented) lists options for hosting the worker; none is implemented.
 
 ## 8. Security architecture
 
@@ -156,7 +158,7 @@ Source: [diagrams/docker-execution-security.html](diagrams/docker-execution-secu
 | Control | Design |
 |---|---|
 | Webhook authentication | HMAC-SHA256 over the exact raw body (`X-Hub-Signature: sha256=...`), constant-time compare, secret of at least 16 characters, body size cap, strict payload schema. The payload is never stored (only its SHA-256) and the Story is re-read from Jira |
-| Process separation | The API holds only the webhook secret and DynamoDB access. All other credentials live in the worker |
+| Process separation | The webhook Lambda holds only the webhook secret and item access to the application table. All other credentials live in the worker |
 | GitHub App | Installation tokens are minted per repository with least permissions (read: metadata + contents; write: + pull requests), verified from the response, kept in memory. The private key is read from a file path |
 | Secrets | `SecretStr` settings, a redacting log processor, error messages expose codes or class names only |
 | Sandbox isolation | `--network none`, read-only root filesystem, `--cap-drop ALL`, `no-new-privileges`, non-root user, CPU/memory/PID/disk/time limits, no Docker socket, no host paths, no credentials; the planning phase mounts the workspace read-only |
@@ -170,8 +172,8 @@ Source: [diagrams/docker-execution-security.html](diagrams/docker-execution-secu
 
 ## 9. Operational considerations
 
-- **Processes:** run the API (`uvicorn`) and one or more workers. `MAX_CONCURRENT_JOBS` (default 2) bounds jobs per worker. The worker needs a local Docker daemon and the execution image built in advance (`--pull never`).
-- **Startup checks:** the worker fails fast without Jira REST, GitHub App, workspace configuration, or ACTIVE DynamoDB tables. The API readiness probe checks only the application table. When automatic mode cannot approve FINAL, startup logs `manual_final_approval_required` (6.1).
+- **Processes:** the webhook Lambda (built with `scripts/build_lambda_package.py`, deployed behind the HTTP API) and one or more workers. `MAX_CONCURRENT_JOBS` (default 2) bounds jobs per worker. The worker needs a local Docker daemon and the execution image built in advance (`--pull never`).
+- **Startup checks:** the worker fails fast without Jira REST, GitHub App, workspace configuration, or ACTIVE DynamoDB tables. The webhook Lambda has no health or readiness endpoint; it builds its Settings, clients and service on the first invocation of an execution environment. When automatic mode cannot approve FINAL, startup logs `manual_final_approval_required` (6.1).
 - **Shutdown:** the first SIGINT/SIGTERM stops claiming and gives a running job 30 s before releasing its lease (attempt refunded); a second signal cancels; a third or a 90 s deadline exits.
 - **Background work in the worker:** outbox relay every 30 s, lost-message sweep every 300 s, maintenance (dead hooks and Jira report retries) on the sweep cadence.
 - **Observability:** structured JSON logs to stdout with request ids; optional LangSmith tracing (worker only); per-attempt and per-session LLM cost reports. No metrics or alarms are defined in code.
@@ -186,7 +188,7 @@ Source: [diagrams/docker-execution-security.html](diagrams/docker-execution-secu
 - No automatic DLQ redrive; `jobs dlq` only peeks. Non-terminal jobs are recovered by the sweep.
 - `DockerWorkspaceRuntime.sweep` has been removed. `destroy_attempt_workspaces` removes workspaces and containers of the attempt that is starting a workspace. There is no age-based reaper for workspaces left by a different attempt. Dependency resolver and installer containers have a separate orphan reap (`reap_orphans`); that reap does not cover attempt workspaces.
 - Python repositories only.
-- Production topology and IaC are absent (UNVERIFIED).
+- Production topology and IaC for the worker, tables, queue and bucket are absent (UNVERIFIED). The webhook-ingress Terraform is validate-only.
 
 The full list with code references is in [LLD.md section 15](LLD.md#15-known-code-findings).
 
@@ -199,5 +201,7 @@ The full list with code references is in [LLD.md section 15](LLD.md#15-known-cod
 | Reconciliation of old `RECEIVED` requests | DEAD job items written without work-index (GSI3) keys are never listed, so their requests can stay `RECEIVED`. There is no automatic backfill in code; an operator would have to set `GSI3PK = DEADHOOK` on such items so the next maintenance round runs their (idempotent) hooks | Deferred |
 
 ## 12. Last verified
+
+The webhook ingress (sections 2, 5, 6, 7, 8, 9 and 10) was updated for the native Lambda handler at `9e57f15` on `feature/native-lambda-webhook-ingress`; FastAPI, the API container, the health endpoints and Deep Agent Studio were removed there. The diagram PNGs still show the FastAPI API until they are re-rendered; the HTML sources carry the current labels.
 
 Commit `cf07578` on `chore/end-to-end-reliability-and-codebase-cleanup` ("refactor: remove proven dead code without changing runtime behaviour"). Sections 6.1, 6.2 and 10 were re-checked against that tree. Older diagram PNGs may still show an earlier caption; the HTML source of the end-to-end workflow was updated in the same change, and this document is the wording to follow until the PNG is re-rendered.

@@ -2,9 +2,9 @@
 
 Summary. The authoritative current architecture is [architecture/HLD.md](architecture/HLD.md) and [architecture/LLD.md](architecture/LLD.md) ([index](architecture/README.md)).
 
-**1 LangGraph workflow + 1 Deep Agent + 1 independent Python validation engine**, in one deployable Python application with two processes:
+**1 LangGraph workflow + 1 Deep Agent + 1 independent Python validation engine**, in one Python application with two runtimes:
 
-- **API** (FastAPI): Jira webhook intake and health checks. It never runs agents.
+- **Webhook ingress**: an API Gateway HTTP API (payload format 2.0) in front of a native Python Lambda (`ingress/lambda_handler.py`). Jira webhook intake only; it never runs agents. No web framework, no API container, no health endpoints ([ADR-016](decisions/ADR-016-native-lambda-webhook-ingress.md)).
 - **Worker**: a trusted host process that runs jobs, the workflow and the sandboxes, and the job dispatcher (outbox relay and lost-message sweep) as a loop of its own.
 
 Persistence is AWS-native ([ADR-015](decisions/ADR-015-dynamodb-sqs-s3-persistence.md)): DynamoDB, SQS and S3; locally the Floci emulator on the `acca-floci` network ([ADR-014](decisions/ADR-014-floci-local-aws-emulator.md)).
@@ -13,7 +13,7 @@ Persistence is AWS-native ([ADR-015](decisions/ADR-015-dynamodb-sqs-s3-persisten
 
 | Component | Technology | Role |
 |---|---|---|
-| Agent API | Python / FastAPI | Jira webhook intake and health checks; never runs agents |
+| Webhook ingress | API Gateway HTTP API → native Python Lambda | Jira webhook intake only; never runs agents |
 | Workflow | Python / LangGraph | One workflow per attempt, gates, retries |
 | Coding agent | Python / Deep Agents | Plans and implements inside the sandbox |
 | Execution sandbox | Python Docker image (`execution-python:0.2.0`) | Offline, hardened; runs **Python repositories only** |
@@ -27,7 +27,7 @@ Persistence is AWS-native ([ADR-015](decisions/ADR-015-dynamodb-sqs-s3-persisten
 ```mermaid
 sequenceDiagram
     participant J as Jira
-    participant API as API (FastAPI)
+    participant API as Webhook Lambda (HTTP API)
     participant DB as DynamoDB
     participant Q as SQS
     participant W as Worker (host)
@@ -59,7 +59,7 @@ sequenceDiagram
 
 | Package | Responsibility |
 |---|---|
-| `api/`, `main.py` | Webhook route (`POST /webhooks/jira`), health, request ids |
+| `ingress/` | Lambda handler for `POST /webhooks/jira` (HTTP API payload 2.0 event to `ReceiveJiraWebhook`, exact raw body, request ids, the HTTP contract) and its intake-only wiring |
 | `application/webhooks`, `domain/webhooks` | HMAC verification, scope policy, durable receipt, duplicate suppression |
 | `application/jobs`, `persistence/dynamodb/job_queue.py` | Durable job queue and worker: DynamoDB job state and outbox, SQS delivery, relay and sweep (leases, heartbeat, retries, dead jobs) |
 | `persistence/dynamodb` | DynamoDB adapters for every store (conditions and transactions instead of constraints and triggers) |
@@ -109,7 +109,7 @@ It rebuilds a fresh workspace from the pinned baseline, applies the changeset, p
 
 ## Future worker deployment (proposed, not implemented)
 
-Today the worker is a host process using the local Docker daemon, and the repository has no production infrastructure as code (`infra/terraform/local` is validate-only against Floci). The worker controls a container runtime, so it is privileged control plane. Options considered for production:
+Today the worker is a host process using the local Docker daemon, and the repository has no production infrastructure as code for it (`infra/terraform/local` is validate-only against Floci; `infra/terraform/webhook-ingress` is validate-only and covers only the webhook Lambda). The worker controls a container runtime, so it is privileged control plane. Options considered for production:
 
 1. A dedicated host or VM worker, with the Docker daemon not shared with anything else.
 2. A remote sandbox service, e.g. a microVM or Kubernetes sandbox backend, behind the same `SandboxStarter` protocol, so the worker needs no local daemon.
@@ -120,7 +120,7 @@ Do not mount the Docker socket into a general-purpose container, and never into 
 ## Multi-repository Stories and research
 
 ```
-Jira Story --webhook--> API --job--> worker: IntakeHandler
+Jira Story --webhook--> Lambda --job--> worker: IntakeHandler
    one Repository: marker  -> single attempt (unchanged)
    several markers         -> Coordinator (application/multirepo): resolve all, DAG, parent row
                                -> code_change.child jobs (one per repository, bounded parallel)

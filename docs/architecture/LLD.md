@@ -1,8 +1,8 @@
 # AI Code Change Agent: Low-Level Design
 
-Last re-checked against commit `cf07578`. Code is the source of truth. **UNVERIFIED** marks statements the repository cannot prove. Sections 5.4, 6.2, 6.3, 7.4, 7.6, the sandbox settings table, and findings F1 and F4–F6 were checked against that tree by symbol. Older `path:line` citations elsewhere in this document were not all re-walked and may have drifted.
+Last re-checked against commit `cf07578`. Code is the source of truth. **UNVERIFIED** marks statements the repository cannot prove. Sections 5.4, 6.2, 6.3, 7.4, 7.6, the sandbox settings table, and findings F1 and F4–F6 were checked against that tree by symbol. Older `path:line` citations elsewhere in this document were not all re-walked and may have drifted. The webhook ingress (sections 1, 2.1, 3.1, 12.1, 14 and findings F8, F9, F11) was updated for the native Lambda handler at `9e57f15` (ADR-016) and is cited by symbol.
 
-**Citation convention:** `path:line` references without a top-level directory are relative to `src/ai_code_change_agent/` (for example `composition.py` is `src/ai_code_change_agent/composition.py`). References starting with `infra/`, `docker/`, `config/`, `compose.yaml` or `pyproject.toml` are relative to the repository root. Prefer the symbol named in the sentence when a line number and the file disagree.
+**Citation convention:** `path:line` references without a top-level directory are relative to `src/ai_code_change_agent/` (for example `composition.py` is `src/ai_code_change_agent/composition.py`). References starting with `infra/`, `docker/`, `config/`, `scripts/` or `pyproject.toml` are relative to the repository root. Prefer the symbol named in the sentence when a line number and the file disagree.
 
 Companion documents: [HLD.md](HLD.md) (conceptual view), [../ARCHITECTURE.md](../ARCHITECTURE.md), [../aws/DYNAMODB-DATA-MODEL.md](../aws/DYNAMODB-DATA-MODEL.md), [../CONFIGURATION.md](../CONFIGURATION.md), [../SECURITY.md](../SECURITY.md).
 
@@ -31,12 +31,11 @@ Companion documents: [HLD.md](HLD.md) (conceptual view), [../ARCHITECTURE.md](..
 
 ```
 src/ai_code_change_agent/
-  main.py                 FastAPI app factory and lifespan (API entry point)
-  composition.py          composition root: wires adapters to ports for API and worker
-  api/
-    routes/health.py      GET /health/live, GET /health/ready
-    routes/jira_webhook.py POST /webhooks/jira
-    middleware/request_id.py  X-Request-ID binding
+  composition.py          composition root: wires adapters to ports for the worker and CLI
+  ingress/
+    lambda_handler.py     Lambda entry point: HTTP API payload 2.0 event -> ReceiveJiraWebhook -> response
+    http.py               the webhook's HTTP contract (rejection code -> status and error code, JSON bodies)
+    intake.py             intake-only wiring (app table, build_webhook_service), re-used by composition
   core/                   config.py (Settings), logging.py, tracing.py, reference_hosts.py, errors.py
   domain/
     changes/              request, attempt, approval models; attempt state machine; multi-repo declarations
@@ -86,7 +85,7 @@ Main package responsibilities:
 
 | Package | Responsibility | Evidence |
 |---|---|---|
-| `api/` | Three routes and one middleware | `api/routes/health.py:15-48`, `api/routes/jira_webhook.py:19-93`, `api/middleware/request_id.py:1-23` |
+| `ingress/` | Native Lambda handler for `POST /webhooks/jira` and its intake-only wiring; no web framework (ADR-016) | `ingress/lambda_handler.py` `lambda_handler`, `WebhookHandler`; `ingress/http.py`; `ingress/intake.py` |
 | `composition.py` | The only place that wires adapters to ports | `composition.py:1-6` |
 | `domain/changes` | Attempt state machine and invariants | `domain/changes/states.py:21-55`, `domain/changes/models.py:121-165` |
 | `application/jobs` | Job port, worker loop, heartbeat, dispatcher, maintenance, shutdown | `application/jobs/queue.py:1-112`, `application/jobs/worker.py` |
@@ -101,21 +100,20 @@ Main package responsibilities:
 
 | Entry point | Process | Evidence |
 |---|---|---|
-| `uvicorn ai_code_change_agent.main:app` | API | `main.py:49-52`; `docker/api/Dockerfile:19` |
+| `ai_code_change_agent.ingress.lambda_handler.lambda_handler` | Webhook Lambda (behind the API Gateway HTTP API) | `ingress/lambda_handler.py`; `infra/terraform/webhook-ingress/main.tf` (`handler`) |
+| `scripts/build_lambda_package.py` | Builds the reproducible Lambda ZIP (dependency group `webhook-lambda` plus the handler's module closure) | `scripts/build_lambda_package.py`; `pyproject.toml` `[dependency-groups] webhook-lambda` |
 | `ai-code-change` console script (`cli.main:main`) | CLI; subcommand `worker` runs the worker | `pyproject.toml:25-26`; `cli/operations.py:41-42, 104-126` |
 | `scripts/verify_research_agent.py` | Manual live check; makes real model calls | `scripts/verify_research_agent.py:1-13` |
 
 ## 2. Composition
 
-### 2.1 API (`build_api`)
+### 2.1 Webhook Lambda (`ingress`)
 
-- `ApiApp` holds `webhook_service` (or `None`) and `readiness` (`composition.py:497-502`).
-- The webhook service is built only when `settings.jira_webhook_configured` (secret set and project keys non-empty) (`composition.py:505-514`; `core/config.py:456-458`). Otherwise `POST /webhooks/jira` answers 503 `webhook_not_configured` (`api/routes/jira_webhook.py:63-66`).
-- `build_webhook_service` = `JiraCloudSignatureVerifier(secret)` + `DynamoWebhookRepository(app table, job_max_attempts, delivery_retention_days)` + `ScopePolicy` (`composition.py:157-173`).
-- Readiness probe: `DescribeTable` on the application table must be `ACTIVE`, through its own DynamoDB client bounded by `READINESS_TIMEOUT_SECONDS` (`composition.py:111-122`).
-- The API builds no SQS or S3 client (`composition.py:1-6`) and does not check the checkpoint table.
-
-Lifespan (`main.py:18-45`): `configure_logging`, `build_api(cfg)`, store service and probe on `app.state`, log `app_started`/`app_stopped`; middleware `RequestIdMiddleware`; routers `health` and `jira_webhook` only.
+- `lambda_handler(event, context)` builds one `WebhookHandler` per execution environment on the first invocation (`WebhookHandler.from_settings`): `get_settings()`, `configure_logging`, `AwsClients`, the webhook service and one asyncio event loop. Warm invocations reuse them (`run_until_complete` on that loop). No background threads, processes or servers (`ingress/lambda_handler.py`).
+- The webhook service is built only when `settings.jira_webhook_configured` (secret set and project keys non-empty) (`core/config.py` `jira_webhook_configured`). Otherwise every request answers 503 `webhook_not_configured`.
+- `build_webhook_service` = `JiraCloudSignatureVerifier(secret)` + `DynamoWebhookRepository(app table, job_max_attempts, delivery_retention_days)` + `ScopePolicy` (`ingress/intake.py`; `composition.py` re-exports it).
+- The handler imports only intake code (no agents, orchestration, execution, providers or HTTP clients), builds no SQS or S3 client and checks no table at startup. There is no health or readiness endpoint.
+- Only the HTTP API **payload format 2.0** event is supported. The response is `{"statusCode", "headers": {"content-type": "application/json", "x-request-id"}, "body", "isBase64Encoded": false}`.
 
 ### 2.2 Worker (`worker_app`, `composition.py:517-664`)
 
@@ -139,12 +137,12 @@ Execution images: `{"python": WORKSPACE_IMAGE}` only (`composition.py:421-424`).
 
 ## 3. Jira intake
 
-### 3.1 Webhook verification (API)
+### 3.1 Webhook verification (Lambda)
 
-Order (route `api/routes/jira_webhook.py:61-93`, then `ReceiveJiraWebhook.handle`, `application/webhooks/receive.py:49-85`):
+Order (`WebhookHandler.__call__` and `_handle` in `ingress/lambda_handler.py`, then `ReceiveJiraWebhook.handle`, `application/webhooks/receive.py:49-85`):
 
-1. Webhook service not configured: 503 `webhook_not_configured` (`api/routes/jira_webhook.py:63-66`).
-2. Body cap `JIRA_WEBHOOK_MAX_BODY_BYTES` via `Content-Length` and streaming count (413), before any other check (`api/routes/jira_webhook.py:47-58`, `:69-73`).
+1. Event or its headers not an object, or a non-string body: 400 `event_invalid`. A method other than `POST`: 405 `method_not_allowed` (API Gateway already routes only `POST /webhooks/jira`). Webhook service not configured: 503 `webhook_not_configured`.
+2. Raw body: with `isBase64Encoded: true` the body is base64-decoded strictly (invalid: 400 `body_encoding_invalid`); otherwise the UTF-8 encoding of the body string, which gives back the exact bytes Jira signed. The JSON is never parsed and re-serialised before the signature check. Body cap `JIRA_WEBHOOK_MAX_BODY_BYTES` (413 `payload_too_large`), with oversized encoded text refused before decoding, before any other check.
 3. Content type `application/json` (else 415).
 4. HMAC-SHA256 of the raw bytes, header `X-Hub-Signature: sha256=<hex>`, only `sha256`, constant-time compare, secret of at least 16 characters (`integrations/jira/webhook.py:1-49`). Any signature failure is 401.
 5. Non-empty body; delivery id header `x-atlassian-webhook-identifier` matching `[!-~]{1,255}` (400).
@@ -154,7 +152,7 @@ Order (route `api/routes/jira_webhook.py:61-93`, then `ReceiveJiraWebhook.handle
 
 Also recorded: `x-atlassian-webhook-retry`, `x-atlassian-webhook-flow`, and `payload_sha256`; the payload itself is never stored (`domain/webhooks/models.py:55-57`).
 
-Responses: 200 `{"status": "accepted" | "ignored" | "duplicate", "deliveryId", "reason"?}`; errors `{"error": {"code", "request_id"}}`; `PersistenceError` is 500 `internal_error` (`api/routes/jira_webhook.py:22-40`, `:77-93`).
+Responses: 200 `{"status": "accepted" | "ignored" | "duplicate", "deliveryId", "reason"?}`; errors `{"error": {"code", "request_id"}}`; `PersistenceError` and any unexpected exception are 500 `internal_error`. Rejection codes map to statuses in `ingress/http.py` `REJECTIONS`: 415 `unsupported_media_type`, 400 `body_missing`, 401 `unauthorized` (signature missing, malformed, unsupported method or mismatch), 400 `delivery_id_invalid`, 400 `payload_invalid`.
 
 ### 3.2 Dedupe and enqueue (one transaction)
 
@@ -168,7 +166,7 @@ Responses: 200 `{"status": "accepted" | "ignored" | "duplicate", "deliveryId", "
   4. `JOBKEY#code_change.intake:<rid>` / `GUARD` (permanent),
   5. `JOB#<jid>` / `JOB` (`QUEUED`, GSI3 `DISPATCH`), payload `{code_change_request_id, jira_issue_id, jira_issue_key}`.
 - Delivery already exists: `DUPLICATE`. Issue guard exists: the delivery is written alone as `DUPLICATE_ISSUE` linked to the existing request: `DUPLICATE`.
-- The API never sends to SQS; the worker relay does (section 5.2).
+- The webhook Lambda never sends to SQS; the worker relay does (section 5.2).
 
 ### 3.3 Intake job (`code_change.intake`)
 
@@ -277,7 +275,7 @@ Paths in this table are under `persistence/dynamodb/`.
 ### 4.6 Transactional outbox
 
 - A new job is a `JOBKEY#` guard plus a `JOB#` item (`payload_json`, GSI3PK `DISPATCH`) in the same transaction as the domain write (`persistence/dynamodb/job_items.py:1-13`, `:41-87`).
-- The API's intake jobs always start in `DISPATCH` (`job_queue.py:7-8`).
+- Intake jobs written by the webhook Lambda always start in `DISPATCH` (`job_queue.py:7-8`).
 - Worker-side `enqueue`: commit, send `{"job_id"}` at once, then move `DISPATCH` to `SWEEP` with `dispatched_at` (`job_queue.py:211-244`).
 - Relay `dispatch_pending`: query GSI3 `DISPATCH` with `GSI3SK <= now` (batch 100), re-read with a consistent `BatchGetItem`, send, mark `SWEEP` (`job_queue.py:492-509`, `:668-673`).
 - Sweep: query GSI3 `SWEEP`; re-send when a job is `QUEUED` and due, or `RUNNING` with an expired lease, overdue by more than the 300 s grace and not sent within it (`job_queue.py:511-526`, `:675-686`, `:131`).
@@ -341,7 +339,7 @@ Messages reach the DLQ only through `maxReceiveCount` (malformed body, unknown j
 
 | Kind | Producer | Dedupe key | Handler | Dead hook |
 |---|---|---|---|---|
-| `code_change.intake` | API webhook transaction | `code_change.intake:<rid>` | `IntakeHandler` (`orchestration/intake.py:58-135`) | `IntakeHandler.on_dead` (`intake.py:137-181`) |
+| `code_change.intake` | webhook Lambda transaction | `code_change.intake:<rid>` | `IntakeHandler` (`orchestration/intake.py:58-135`) | `IntakeHandler.on_dead` (`intake.py:137-181`) |
 | `code_change.resume` | CLI `changes approve` / `reject` | `code_change.resume:<aid>:<approval_id>` (`cli/operations.py:216-220`) | `ResumeHandler` (`intake.py:305-382`) | `AttemptRecovery.resume_dead` (`orchestration/dead_jobs.py:111`) |
 | `code_change.child` | `Coordinator.advance` | `code_change.child:<cid>:<runs>` (`application/multirepo/coordinator.py:313-316`) | `ChildHandler` (`intake.py:243-284`) | `AttemptRecovery.child_dead` (`composition.py:655`) |
 | `code_change.parent_report` | `Coordinator.report` | `code_change.parent_report:<pid>:<round>` (`coordinator.py:384-387`) | `ParentReportHandler` (`intake.py:287-302`) | `parent_report_dead` -> `settle_report` (`composition.py:667-677`) |
@@ -529,7 +527,7 @@ Recovery (`execution/docker/dependencies.py:165-198`, `:262-334`, `:364-392`):
 
 The sandbox is removed (`docker rm -f`) and the workspace destroyed in the `finally` of every step's workspace context. The runtime removes containers by label `aica.workspace`. At the start of `_workspace`, `destroy_attempt_workspaces` removes workspaces and containers recorded for that same attempt (`execution/docker/runtime.py`). `DockerWorkspaceRuntime.sweep` has been removed. There is no age-based reaper for workspaces that belong to another attempt. Dependency `reap_orphans` (7.5) does not cover those workspaces.
 
-The worker is a host process that controls the Docker daemon; it is not a Compose service (`compose.yaml:5-6`).
+The worker is a host process that controls the Docker daemon; it is not a container.
 
 ## 8. GitHub integration
 
@@ -718,7 +716,7 @@ stateDiagram-v2
 
 ## 12. Configuration reference
 
-Env names are case-insensitive. No values of secrets are shown; secrets are `SecretStr` (or, for the GitHub key, a file path). "Process": API, W (worker), CLI. Line numbers refer to `core/config.py`. Settings are read from the environment and `.env`; see [../CONFIGURATION.md](../CONFIGURATION.md) and `.env.example`.
+Env names are case-insensitive. No values of secrets are shown; secrets are `SecretStr` (or, for the GitHub key, a file path). "Process": L (webhook Lambda), W (worker), CLI. Line numbers refer to `core/config.py`. Settings are read from the environment and `.env`; see [../CONFIGURATION.md](../CONFIGURATION.md) and `.env.example`.
 
 ### 12.1 Fields
 
@@ -728,11 +726,8 @@ Env names are case-insensitive. No values of secrets are shown; secrets are `Sec
 |---|---|---|---|---|---|
 | `APP_ENV` | `development` | no | no | all | `development`, `test`, `staging` or `production`; drives the guards in 12.2 (:69) |
 | `APP_NAME` | `ai-code-change-agent` | no | no | W | default LangSmith project (:70) |
-| `APP_HOST` | `127.0.0.1` | no | no | API | bind host (:71) |
-| `APP_PORT` | `8000` | no | no | API | bind port (:72) |
 | `LOG_LEVEL` | `INFO` | no | no | all | log level (:73) |
 | `LOG_JSON` | `true` | no | no | all | JSON logs (:74) |
-| `READINESS_TIMEOUT_SECONDS` | `2.0` | no | no | API | `/health/ready` probe timeout (:75) |
 
 **AWS**
 
@@ -745,7 +740,7 @@ Env names are case-insensitive. No values of secrets are shown; secrets are `Sec
 | `ACCA_SQS_JOB_QUEUE_NAME` | `acca-local-jobs` | no | no | W, CLI | job queue (:89-91) |
 | `ACCA_S3_BUCKET_NAME` | `acca-local-artifacts` | no | no | W | artifacts and checkpoint offload (:92-94) |
 | `ACCA_CHECKPOINT_TTL_DAYS` | `30` | no | no | W | checkpoint TTL (:98-100) |
-| `ACCA_JIRA_DELIVERY_RETENTION_DAYS` | `30` | no | no | API | delivery record TTL (:101-103) |
+| `ACCA_JIRA_DELIVERY_RETENTION_DAYS` | `30` | no | no | L | delivery record TTL (:101-103) |
 
 **Jira**
 
@@ -754,11 +749,11 @@ Env names are case-insensitive. No values of secrets are shown; secrets are `Sec
 | `JIRA_BASE_URL` | none | yes for the worker | no | W | Jira Cloud https origin (:106, :258-266) |
 | `JIRA_EMAIL` | none | yes for the worker | no | W | REST basic auth user (:107) |
 | `JIRA_API_TOKEN` | none | yes for the worker | yes | W | REST basic auth token (:108) |
-| `JIRA_WEBHOOK_SECRET` | none | to enable the webhook; yes in staging/production | yes | API | HMAC secret, at least 16 characters (:109) |
-| `JIRA_PROJECT_KEYS` | empty | to enable the webhook; yes in staging/production | no | API | comma-separated project allow-list (:110, :244-256) |
-| `JIRA_STORY_ISSUE_TYPES` | `Story` | no | no | API | accepted issue types (:111) |
-| `JIRA_WEBHOOK_EVENT` | `jira:issue_created` | no | no | API | accepted event (:112) |
-| `JIRA_WEBHOOK_MAX_BODY_BYTES` | `1048576` | no | no | API | body cap, 1 KiB to 10 MiB (:113) |
+| `JIRA_WEBHOOK_SECRET` | none | to enable the webhook; yes in staging/production | yes | L | HMAC secret, at least 16 characters (:109) |
+| `JIRA_PROJECT_KEYS` | empty | to enable the webhook; yes in staging/production | no | L | comma-separated project allow-list (:110, :244-256) |
+| `JIRA_STORY_ISSUE_TYPES` | `Story` | no | no | L | accepted issue types (:111) |
+| `JIRA_WEBHOOK_EVENT` | `jira:issue_created` | no | no | L | accepted event (:112) |
+| `JIRA_WEBHOOK_MAX_BODY_BYTES` | `1048576` | no | no | L | body cap, 1 KiB to 10 MiB (:113) |
 | `JIRA_REPOSITORY_FIELD` | none | no | no | W | custom field holding the repository reference (:114) |
 | `JIRA_CONNECT_TIMEOUT_SECONDS` | `5.0` | no | no | W | REST connect timeout (:115) |
 | `JIRA_READ_TIMEOUT_SECONDS` | `20.0` | no | no | W | REST read timeout (:116) |
@@ -862,7 +857,7 @@ Env names are case-insensitive. No values of secrets are shown; secrets are `Sec
 | `MAX_CONCURRENT_JOBS` | `2` | no | no | W | claim slots per worker (:225) |
 | `JOB_LEASE_SECONDS` | `300` | no | no | W | lease and SQS visibility (:227) |
 | `JOB_HEARTBEAT_SECONDS` | `60` | no | no | W | heartbeat interval, at most lease / 2 (:228) |
-| `JOB_MAX_ATTEMPTS` | `3` | no | no | API, W | attempts per job (:229) |
+| `JOB_MAX_ATTEMPTS` | `3` | no | no | L, W | attempts per job (:229) |
 | `JOB_RELAY_SECONDS` | `30.0` | no | no | W | outbox relay interval (:233) |
 | `JOB_SWEEP_SECONDS` | `300.0` | no | no | W | sweep and maintenance interval, at least the relay interval (:234) |
 | `MULTI_REPO_MAX_REPOSITORIES` | `5` | no | no | W | repositories per Story (:235) |
@@ -898,10 +893,10 @@ Program `ai-code-change`, global `--json` (`cli/main.py:65-73`). There is no HTT
 
 ## 14. Observability
 
-- **Logging:** structlog, JSON by default, ISO UTC timestamps, context variables (`request_id`), a redaction processor for keys matching `secret`, `token`, `password`, `authorization`, `signature`, `api_key`, `credential`; output to stdout (`core/logging.py:10-42`). Configured by the API (`main.py:20`) and the worker (`cli/operations.py:107`). Story text is never logged (`application/jobs/worker.py:214`).
+- **Logging:** structlog, JSON by default, ISO UTC timestamps, context variables (`request_id`), a redaction processor for keys matching `secret`, `token`, `password`, `authorization`, `signature`, `api_key`, `credential`; output to stdout (`core/logging.py:10-42`). Configured by the webhook Lambda (`WebhookHandler.from_settings`) and the worker (`cli/operations.py:107`). Story text is never logged (`application/jobs/worker.py:214`).
 - **Event names** include `webhook_processed`, `job_claimed`, `job_succeeded`, `job_dead`, `job_lease_lost`, `automatic_decision`, `workflow_finished`, `jira_report_cancelled`.
-- **Request ids:** `RequestIdMiddleware` accepts `X-Request-ID` matching `^[A-Za-z0-9._-]{1,128}$` or generates one, binds it to the log context and echoes it (`api/middleware/request_id.py:11-23`).
-- **Health:** `GET /health/live` returns `{"status": "alive", "version"}`; `GET /health/ready` returns 503 `{"status": "not_ready", "dependencies": {"dynamodb": false}}` on any failure of the table probe (`api/routes/health.py:15-48`).
+- **Request ids:** the webhook Lambda takes the first value matching `^[A-Za-z0-9._-]{1,128}$` from the `X-Request-ID` header, the API Gateway `requestContext.requestId` or the Lambda `aws_request_id`, else generates one; it binds it to the log context and returns it in the `x-request-id` response header and in error bodies (`ingress/lambda_handler.py` `_request_id`).
+- **Health:** none. FastAPI, its `/health/live` and `/health/ready` routes and the API container were removed (ADR-016).
 - **Tracing:** LangSmith, worker only (6.7).
 - **Costs:** per-attempt and session reports (6.6), `ai-code-change costs`.
 - **Metrics and alarms:** none in code. CloudWatch log groups exist only in the Floci bootstrap; no log shipping in code (UNVERIFIED for production).
@@ -919,10 +914,10 @@ Program `ai-code-change`, global `--json` (`cli/main.py:65-73`). There is no HTT
 | F5 | Corrected: `LocalFilesystemArtifactStore` and `DirectoryBaseline` moved to `tests/support/`. Production artifacts are `S3ArtifactStore`. `ARTIFACT_ROOT` still hosts dependency bundles | `execution/s3_artifacts.py`; `execution/artifacts.py` |
 | F6 | Corrected: `WORKSPACE_NETWORK_POLICY` was removed. Sandbox network is hard-coded `--network none`. Do not document the setting as live | `execution/docker/sandbox.py`; `core/config.py` |
 | F7 | SQS `maxReceiveCount` 20 vs `JOB_MAX_ATTEMPTS` 3: a valid job's message can be dead-lettered after 20 receives (for example repeated not-due visibility changes); recovery relies on the sweep; no DLQ redrive in code | `infra/floci/init/10-sqs.sh:15`; `persistence/dynamodb/job_queue.py:9-11`, `:511-526` |
-| F8 | FastAPI `/docs` and `/openapi.json` are not disabled; whether they are exposed in production is UNVERIFIED | `main.py:39` |
-| F9 | The API does not check the checkpoint table; only the worker fails fast on both tables | `composition.py:111-134`, `:554` |
+| F8 | Corrected: FastAPI (and with it `/docs` and `/openapi.json`) was removed; the webhook is a native Lambda behind an HTTP API route for `POST /webhooks/jira` only | ADR-016 |
+| F9 | Corrected: the API readiness probe was removed; only the worker fails fast on both tables | `composition.py` `require_tables` |
 | F10 | The Floci bootstrap creates ECR, Secrets Manager, CloudWatch Logs and a scratch bucket that the application never uses | `infra/floci/init/20-s3.sh:8`, `30-ecr.sh`, `40-secrets.sh`, `50-logs.sh` |
-| F11 | No production IaC; `infra/terraform/local` is validate-only against Floci. Production topology, IAM, PITR, deletion protection and artifact lifecycle are UNVERIFIED | `infra/terraform/local/versions.tf:1-3`, `main.tf:59` |
+| F11 | No applied production IaC; `infra/terraform/local` is validate-only against Floci and `infra/terraform/webhook-ingress` (HTTP API, webhook Lambda, its role) is validate-only and never applied. Worker topology, IAM, PITR, deletion protection and artifact lifecycle are UNVERIFIED | `infra/terraform/local/versions.tf:1-3`, `main.tf:59`; `infra/terraform/webhook-ingress/versions.tf` |
 | F12 | No S3 lifecycle rule for `artifacts/` (only the checkpoint saver's rule) | `orchestration/langgraph/checkpointer.py:61` |
 | F13 | Stale docstring: `application/jira/reports.py` says the worker's dispatcher calls `retry_due` on its relay tick; it runs as the periodic `jira_report_retry` step of the maintenance task on the sweep cadence | `application/jira/reports.py:19`; `application/jobs/worker.py:167-180`; `composition.py:658` |
 

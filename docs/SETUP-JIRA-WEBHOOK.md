@@ -1,6 +1,6 @@
 # Jira webhook setup
 
-Configure one Jira webhook that sends Story creation events to the API.
+Configure one Jira webhook that sends Story creation events to the webhook ingress: an API Gateway HTTP API route `POST /webhooks/jira` that invokes the native Python webhook Lambda ([ADR-016](decisions/ADR-016-native-lambda-webhook-ingress.md)).
 
 | Item | Value |
 |---|---|
@@ -9,7 +9,7 @@ Configure one Jira webhook that sends Story creation events to the API.
 | Story issue type | `Story` (`JIRA_STORY_ISSUE_TYPES`) |
 | Event | `jira:issue_created` (`JIRA_WEBHOOK_EVENT`) |
 | Webhook name and JQL | Not visible to this project; check in Jira (Settings, System, WebHooks). Recommended JQL: `project in (<your keys>) AND issuetype = Story` |
-| Callback URL | `https://<public-host>/webhooks/jira` (placeholder until deployment; locally behind a tunnel such as ngrok to `127.0.0.1:8000`) |
+| Callback URL | AWS: the `webhook_url` output of `infra/terraform/webhook-ingress` (validate-only, not deployed). Locally: `https://<ngrok-host>/execute-api/<apiId>/$default/webhooks/jira`, where ngrok forwards to Floci on `127.0.0.1:4566` and `<apiId>` is printed by `scripts/deploy_webhook_lambda_floci.py` |
 | HMAC secret | `JIRA_WEBHOOK_SECRET` (the same secret value as before; configure the same value in the Jira webhook "Secret" field) |
 
 ## Request contract
@@ -28,20 +28,21 @@ Configure one Jira webhook that sends Story creation events to the API.
 | New delivery id for the same Story | 200 `duplicate`. Recorded as `DUPLICATE_ISSUE`; no second request or job. |
 | Out of scope (project, type or event) | 200 `ignored`, with the reason recorded |
 | Bad or missing signature | 401 with a generic body |
-| Malformed request | 400 |
+| Method other than `POST`, or another path | 404 from API Gateway (only `POST /webhooks/jira` is routed); the handler itself answers 405 for a non-POST event |
+| Malformed request | 400 (`body_missing`, `delivery_id_invalid`, `payload_invalid`, or `event_invalid` / `body_encoding_invalid` for a malformed API Gateway event) |
 | Wrong content type | 415 |
 | Body too large | 413 |
 | Webhook not configured | 503 |
-| Database error | 500 with no detail |
+| Database error or unexpected exception | 500 `internal_error` with no detail |
 
 ## Verification procedure (local)
 
-1. `docker compose up -d --wait api`.
-2. Expose `127.0.0.1:8000` with a tunnel and set the Jira webhook URL to `https://<tunnel>/webhooks/jira`.
+1. Start Floci and bootstrap it, then `uv run python scripts/deploy_webhook_lambda_floci.py` (creates or updates the webhook Lambda and its HTTP API on Floci only, and prints the local invoke URL `http://127.0.0.1:4566/execute-api/<apiId>/$default/webhooks/jira`). `uv run python scripts/send_test_webhook.py` posts a signed synthetic event to it.
+2. `ngrok http 4566` and set the Jira webhook URL to `https://<ngrok-host>/execute-api/<apiId>/$default/webhooks/jira`.
 3. Create a Story in `KAN`.
 4. Expect, in the DynamoDB application table, one delivery record, one request item, and a `code_change.intake` job. There are no SQL tables named `jira_deliveries`, `code_change_requests` or `jobs`.
 
-**Webhook delivery from real Jira** has not been recorded by this procedure. Webhook intake has been verified with unit tests, DynamoDB integration tests on Floci and a local HTTP check (an unsigned request is rejected with 401). Outcome comments, which use the REST token and not the webhook, are a separate check in the next section.
+**Webhook delivery from real Jira** has not been recorded by this procedure. Webhook intake has been verified with unit tests of the Lambda handler (HTTP API payload 2.0 events) and DynamoDB integration tests on Floci. Outcome comments, which use the REST token and not the webhook, are a separate check in the next section.
 
 ## Reporting (optional)
 

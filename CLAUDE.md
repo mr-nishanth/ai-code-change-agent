@@ -9,7 +9,10 @@ uv run ruff check . && uv run ruff format --check .
 uv run mypy
 docker compose -f infra/docker-compose.yml up -d --wait   # Floci: DynamoDB, SQS, S3 on 127.0.0.1:4566
 sh infra/floci/init/bootstrap.sh                          # tables, queue + DLQ, bucket (idempotent)
-uv run uvicorn ai_code_change_agent.main:app --reload
+uv run pytest tests/unit/ingress                          # the Lambda webhook handler, invoked in-process
+uv run python scripts/build_lambda_package.py --output dist/webhook-lambda.zip   # reproducible Lambda ZIP
+uv run python scripts/deploy_webhook_lambda_floci.py      # Floci only: HTTP API -> webhook Lambda
+uv run python scripts/send_test_webhook.py                # signed synthetic webhook to the local invoke URL
 uv run ai-code-change worker
 ```
 
