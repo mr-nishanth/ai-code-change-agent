@@ -115,12 +115,17 @@ uv run ruff check . && uv run ruff format --check . && uv run mypy
 Shortcut: the `Makefile` runs the steps below. `make up` starts everything, `make status` prints the Jira webhook URL to configure, `make down` stops the worker and tunnel.
 
 ```bash
-make up        # Floci + bootstrap + webhook Lambda/HTTP API on Floci + ngrok (host-header) + worker
+make poc-prepare               # Floci + bootstrap + webhook Lambda/HTTP API (no worker, no tunnel)
+make worker                    # second terminal, foreground; Ctrl-C stops it
+make jira-sim ISSUE=KAN-35     # level 2: real Story -> signed webhook -> local API Gateway (no ngrok)
+make poc-status                # Floci resources, Lambda/API, queue depth, worker
+make up        # level 3: Floci + bootstrap + Lambda + ngrok (host-header) + background worker
 make status    # containers, worker, Jira webhook URL, queue depth
-make logs      # follow the worker log (var/log/worker.log)
-make down      # stop worker (graceful) and tunnel; `make floci-down` stops Floci
-make help      # every target: lambda-deploy, test-webhook, github-verify, env-check, check, ...
+make down      # stop worker (graceful) and tunnel; `make infra-down` stops Floci
+make help      # every target
 ```
+
+The three test levels (synthetic, real Story, Jira Cloud) and every target: [LOCAL-POC.md](LOCAL-POC.md).
 
 The manual steps:
 

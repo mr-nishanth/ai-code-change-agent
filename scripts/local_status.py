@@ -1,0 +1,133 @@
+"""Read-only status of the local Floci POC resources (no secrets, no writes).
+
+    uv run python scripts/local_status.py infra    # DynamoDB tables, SQS queues, S3 buckets
+    uv run python scripts/local_status.py lambda   # webhook function, HTTP API, route, invoke URL
+    uv run python scripts/local_status.py queue    # job queue and DLQ depth (waiting / in flight)
+
+Every call goes to Floci on the loopback endpoint with the dummy test/test credentials, through
+the same client guard as scripts/deploy_webhook_lambda_floci.py. Environment variables of the
+function (they hold the webhook secret) are never read. Exit code 1 when Floci is unreachable or a
+resource is missing.
+"""
+
+import argparse
+import os
+import sys
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from botocore.config import Config  # type: ignore[import-untyped]
+from botocore.exceptions import BotoCoreError, ClientError  # type: ignore[import-untyped]
+
+from ai_code_change_agent.integrations.aws.clients import local_session
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:  # run as a file: make the scripts package importable
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from scripts.deploy_webhook_lambda_floci import (  # noqa: E402
+    FLOCI_ENDPOINT,
+    REGION,
+    ROUTE_KEY,
+    DeployError,
+    Deployment,
+    Names,
+    require_loopback,
+)
+
+JOB_QUEUE = os.environ.get("ACCA_SQS_JOB_QUEUE_NAME", "acca-local-jobs")
+QUEUES = (JOB_QUEUE, f"{JOB_QUEUE}-dlq")
+NAMES = Names()
+
+Client = Callable[[str], Any]
+
+
+def floci(endpoint: str = FLOCI_ENDPOINT) -> Client:
+    url = require_loopback(endpoint)
+    session = local_session(REGION)
+    config = Config(connect_timeout=3, read_timeout=10, retries={"max_attempts": 1})
+    return lambda service: session.client(service, endpoint_url=url, config=config)
+
+
+def infra(client: Client) -> tuple[bool, list[str]]:
+    tables = client("dynamodb").list_tables().get("TableNames", [])
+    queues = [u.rsplit("/", 1)[-1] for u in client("sqs").list_queues().get("QueueUrls", [])]
+    buckets = [b["Name"] for b in client("s3").list_buckets().get("Buckets", [])]
+    lines = [
+        f"dynamodb tables: {', '.join(sorted(tables)) or 'none'}",
+        f"sqs queues:      {', '.join(sorted(queues)) or 'none'}",
+        f"s3 buckets:      {', '.join(sorted(buckets)) or 'none'}",
+    ]
+    ok = bool(tables) and all(q in queues for q in QUEUES) and bool(buckets)
+    if not ok:
+        lines.append("missing resources: run 'make infra-bootstrap'")
+    return ok, lines
+
+
+def lambda_status(client: Client, names: Names = NAMES) -> tuple[bool, list[str]]:
+    lines: list[str] = []
+    try:
+        conf = client("lambda").get_function_configuration(FunctionName=names.function)
+    except ClientError:
+        return False, [f"function {names.function}: not deployed (run 'make lambda-deploy-local')"]
+    lines.append(
+        f"function {names.function}: {conf.get('State', '?')}, {conf.get('Runtime')}, "
+        f"{conf.get('Architectures', ['?'])[0]}, last modified {conf.get('LastModified')}"
+    )
+    apigw = client("apigatewayv2")
+    ids = [a["ApiId"] for a in apigw.get_apis().get("Items", []) if a.get("Name") == names.api]
+    if len(ids) != 1:
+        lines.append(f"http api {names.api}: expected one, found {len(ids)}")
+        return False, lines
+    routes = [r["RouteKey"] for r in apigw.get_routes(ApiId=ids[0]).get("Items", [])]
+    deployment = Deployment(function_arn="", api_id=ids[0], endpoint=FLOCI_ENDPOINT)
+    lines += [
+        f"http api {names.api}: id {ids[0]}, routes {', '.join(routes) or 'none'}",
+        f"invoke URL: POST {deployment.path_url}",
+        f"ngrok (Level 3 only): ngrok http 4566 --host-header={deployment.execute_api_host}",
+    ]
+    return ROUTE_KEY in routes, lines
+
+
+def queue(client: Client) -> tuple[bool, list[str]]:
+    sqs = client("sqs")
+    lines: list[str] = []
+    for name in QUEUES:
+        try:
+            url = sqs.get_queue_url(QueueName=name)["QueueUrl"]
+        except ClientError:
+            return False, [*lines, f"{name}: missing (run 'make infra-bootstrap')"]
+        attrs = sqs.get_queue_attributes(
+            QueueUrl=url,
+            AttributeNames=["ApproximateNumberOfMessages", "ApproximateNumberOfMessagesNotVisible"],
+        )["Attributes"]
+        lines.append(
+            f"{name}: {attrs['ApproximateNumberOfMessages']} waiting, "
+            f"{attrs['ApproximateNumberOfMessagesNotVisible']} in flight"
+        )
+    return True, lines
+
+
+SECTIONS = {"infra": infra, "lambda": lambda_status, "queue": queue}
+
+
+def main(argv: list[str] | None = None, client: Client | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Read-only status of the local Floci POC.")
+    parser.add_argument("section", choices=sorted(SECTIONS))
+    args = parser.parse_args(argv)
+    try:
+        ok, lines = SECTIONS[args.section](client or floci())
+    except (DeployError, ClientError) as exc:
+        print(f"status failed: {exc}", file=sys.stderr)
+        return 1
+    except BotoCoreError as exc:  # Floci unreachable
+        print(f"status failed: Floci not reachable ({type(exc).__name__})", file=sys.stderr)
+        return 1
+    for line in lines:
+        print(f"  {line}")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

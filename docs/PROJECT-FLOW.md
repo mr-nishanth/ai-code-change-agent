@@ -65,7 +65,8 @@ Details: [MULTI-REPOSITORY.md](MULTI-REPOSITORY.md).
 
 ## Where to go next
 
-- **Set up and run:** [GETTING-STARTED.md](GETTING-STARTED.md).
+- **Set up and run:** [GETTING-STARTED.md](GETTING-STARTED.md); local POC commands and test levels: [LOCAL-POC.md](LOCAL-POC.md).
+- **Simulate a Jira delivery locally:** `make webhook-synthetic` (synthetic, no Jira) or `make jira-sim ISSUE=KAN-35`. The second reads the real Story and sends a signed `jira:issue_created` to the local webhook. The worker still re-reads the Story itself by key.
 - **Configuration:** [CONFIGURATION.md](CONFIGURATION.md).
 - **Security:** [SECURITY.md](SECURITY.md).
 - **Architecture and decisions:** [ARCHITECTURE.md](ARCHITECTURE.md), [ARCHITECTURE-DECISIONS.md](ARCHITECTURE-DECISIONS.md).

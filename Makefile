@@ -1,9 +1,14 @@
 # ACCA local POC: one command per service.
 #
-#   make help       list every target
-#   make up         Floci + bootstrap + webhook Lambda on Floci + ngrok tunnel + worker
-#   make status     what is running, the public webhook URL, the queue
-#   make down       stop the worker and the tunnel (Floci keeps running; `make floci-down` stops it)
+#   make help                     list every target
+#   make poc-prepare              Floci + bootstrap + webhook Lambda (no worker, no tunnel, no model)
+#   make worker                   run the worker in the foreground (Ctrl-C stops it)
+#   make jira-sim ISSUE=KAN-35    fetch a real Story and post its signed webhook to local Floci
+#   make poc-status               containers, Lambda/API, queue depth, worker
+#   make up / make down           full Jira Cloud demo incl. ngrok tunnel (Level 3) / stop worker + tunnel
+#
+# Test levels: 1 `make webhook-synthetic` (no Jira), 2 `make jira-sim ISSUE=..` (real Story, no
+# ngrok), 3 `make up` + a Jira Cloud webhook pointing at the ngrok URL (owner authorisation).
 #
 # Flow: Jira -> ngrok -> Floci API Gateway (HTTP API v2) -> webhook Lambda -> DynamoDB job
 #       -> worker -> Deep Agent -> Docker sandbox -> validation -> GitHub draft PR -> Jira report.
@@ -17,6 +22,10 @@ UV          ?= uv
 FLOCI_URL   := http://127.0.0.1:4566
 COMPOSE     := docker compose -f infra/docker-compose.yml
 API_NAME    := acca-local-webhook
+ISSUE       ?=
+ISSUE_KEY   ?=
+DRY_RUN     ?=
+FORCE       ?=
 RUN_DIR     := var/run
 LOG_DIR     := var/log
 WORKER_LOG  := $(LOG_DIR)/worker.log
@@ -29,7 +38,7 @@ API_ID = $(shell $(UV) run python -c "import boto3; c = boto3.client('apigateway
 
 .PHONY: help
 help: ## list targets
-	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z_-]+:.*## / {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
+	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z_-]+:.*## / {printf "  \033[36m%-20s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
 # ---- setup ---------------------------------------------------------------------------------
 
@@ -50,7 +59,7 @@ status: ## show containers, worker, tunnel, webhook URL and queue depth
 	@echo "== containers"; docker ps --format '  {{.Names}}\t{{.Status}}' | grep -E 'acca-floci|floci-aws' || echo "  Floci is not running"
 	@echo "== worker";  pgrep -f 'ai-code-change worker' >/dev/null && echo "  running (log: $(WORKER_LOG))" || echo "  stopped"
 	@echo "== tunnel";  curl -s -m 3 localhost:4040/api/tunnels | $(UV) run python -c "import sys, json; t = json.load(sys.stdin)['tunnels']; print('  Jira webhook URL: ' + t[0]['public_url'] + '/webhooks/jira' if t else '  stopped')" 2>/dev/null || echo "  stopped"
-	@echo "== queue";   $(UV) run python -c "import boto3; s = boto3.client('sqs', endpoint_url='$(FLOCI_URL)', region_name='us-east-1', aws_access_key_id='test', aws_secret_access_key='test'); [print('  ' + q + ': ' + s.get_queue_attributes(QueueUrl=s.get_queue_url(QueueName=q)['QueueUrl'], AttributeNames=['ApproximateNumberOfMessages'])['Attributes']['ApproximateNumberOfMessages'] + ' waiting') for q in ('acca-local-jobs', 'acca-local-jobs-dlq')]" 2>/dev/null || echo "  Floci not reachable"
+	@echo "== queue";   $(UV) run python scripts/local_status.py queue || true
 
 # ---- Floci (local AWS: DynamoDB, SQS, S3, Lambda, API Gateway) -------------------------------
 
@@ -148,3 +157,68 @@ test: ## full test suite (needs Floci up and bootstrapped)
 
 .PHONY: check
 check: lint typecheck test ## lint + typecheck + tests
+
+# ---- aliases matching the S2135 runbook names (same recipes as above) -------------------------
+
+.PHONY: infra-up infra-down infra-bootstrap infra-logs infra-status
+infra-up: floci-up ## alias of floci-up: start Floci (DynamoDB, SQS, S3, Lambda, API Gateway)
+infra-bootstrap: floci-bootstrap ## alias of floci-bootstrap: tables, queue + DLQ, buckets (idempotent)
+infra-down: floci-down ## alias of floci-down: stop Floci (data stays in its volume)
+infra-logs: ## follow the Floci container log (Ctrl-C stops following)
+	$(COMPOSE) logs -f --tail=200 floci
+infra-status: ## Floci container + DynamoDB tables, SQS queues, S3 buckets (read-only)
+	@docker ps --format '  {{.Names}}\t{{.Status}}' | grep -E 'acca-floci|floci-aws' || echo "  Floci is not running"
+	@$(UV) run python scripts/local_status.py infra
+
+.PHONY: lambda-deploy-local lambda-status
+lambda-deploy-local: lambda-deploy ## alias of lambda-deploy: build + deploy/update the webhook Lambda on Floci
+lambda-status: ## webhook function state, HTTP API id, route, invoke URL (read-only)
+	@$(UV) run python scripts/local_status.py lambda
+
+.PHONY: webhook-synthetic
+webhook-synthetic: ## Level 1: signed SYNTHETIC delivery, no Jira call (ISSUE_KEY=KAN-999 optional; creates a job)
+	$(UV) run python scripts/send_test_webhook.py $(if $(ISSUE_KEY),--issue-key $(ISSUE_KEY))
+
+.PHONY: jira-sim
+jira-sim: ## Level 2: fetch REAL Story ISSUE=KAN-35 from Jira, sign, post to local Floci (DRY_RUN=1: no send)
+	@if [ -z "$(ISSUE)" ]; then echo "usage: make jira-sim ISSUE=KAN-35 [DRY_RUN=1]"; exit 2; fi
+	$(UV) run python -m scripts.jira_webhook_simulator.cli --issue $(ISSUE) --target local-api $(if $(DRY_RUN),--dry-run)
+
+.PHONY: worker worker-status queue-status
+worker: ## run the worker in the FOREGROUND (Ctrl-C stops it; it also runs the outbox relay). Background: worker-start
+	@if pgrep -f 'ai-code-change worker' >/dev/null; then echo "a worker is already running (make worker-stop first)"; exit 1; fi
+	@if command -v caffeinate >/dev/null; then exec caffeinate -i $(UV) run ai-code-change worker; else exec $(UV) run ai-code-change worker; fi
+worker-status: ## is the worker running, and the last lines of its background log
+	@pgrep -fl 'bin/ai-code-change worker' || echo "  worker stopped"
+	@[ -f $(WORKER_LOG) ] && { echo "== last lines of $(WORKER_LOG)"; tail -n 5 $(WORKER_LOG); } || true
+queue-status: ## job queue and DLQ depth, waiting and in flight (read-only)
+	@$(UV) run python scripts/local_status.py queue
+
+.PHONY: acceptance
+acceptance: ## full local acceptance gates (uv run ai-code-change acceptance local; ~8 min; stop the worker first)
+	@if pgrep -f 'ai-code-change worker' >/dev/null; then echo "stop the worker first (make worker-stop): live sandboxes clash with the Docker tests"; exit 1; fi
+	$(UV) run ai-code-change acceptance local
+
+# ---- local POC: infrastructure first, agent execution only on demand ----------------------------
+# None of these sends a webhook, writes to GitHub or Jira, or calls a model by itself.
+
+.PHONY: poc-prepare poc-synthetic poc-jira poc-status poc-up poc-down
+poc-prepare: infra-up infra-bootstrap lambda-deploy-local lambda-status ## Floci + bootstrap + webhook Lambda, then show it
+poc-synthetic: webhook-synthetic ## Level 1 webhook test (see webhook-synthetic)
+poc-jira: jira-sim ## Level 2 real-Story test: make poc-jira ISSUE=KAN-35
+poc-status: infra-status lambda-status queue-status worker-status ## everything the POC needs, read-only
+poc-up: poc-prepare ## poc-prepare + background worker (refuses if jobs already wait; FORCE=1 overrides)
+	@waiting=$$($(UV) run python scripts/local_status.py queue | awk '/acca-local-jobs:/ {print $$2}'); \
+	if [ "$${waiting:-0}" != "0" ] && [ -z "$(FORCE)" ]; then echo "$$waiting job(s) already wait in the queue; the worker would start them (model calls). Inspect, or rerun with FORCE=1"; exit 1; fi
+	@$(MAKE) --no-print-directory worker-start
+poc-down: down ## stop the worker and the tunnel (Floci keeps running)
+
+# ---- cleanup ---------------------------------------------------------------------------------------
+
+.PHONY: clean clean-floci-data
+clean: ## remove build output and tool caches only (never .env, .work/, var/, Docker volumes, backups)
+	rm -rf dist build .pytest_cache .mypy_cache .ruff_cache htmlcov .coverage coverage.xml
+	find src tests scripts -type d -name __pycache__ -prune -exec rm -rf {} +
+clean-floci-data: ## DESTRUCTIVE: delete Floci and its data volume (all local jobs, tables, artifacts); asks first
+	@read -r -p "Delete the Floci container AND volume acca_floci_data (all local POC state)? type 'delete': " answer; \
+	if [ "$$answer" = "delete" ]; then $(COMPOSE) down -v; else echo "aborted"; exit 1; fi

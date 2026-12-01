@@ -14,6 +14,7 @@ uv run pytest tests/unit/ingress                          # the Lambda webhook h
 uv run python scripts/build_lambda_package.py --output dist/webhook-lambda.zip   # reproducible Lambda ZIP
 uv run python scripts/deploy_webhook_lambda_floci.py      # Floci only: HTTP API -> webhook Lambda
 uv run python scripts/send_test_webhook.py                # signed synthetic webhook to the local invoke URL
+make jira-sim ISSUE=KAN-35 [DRY_RUN=1]                    # real Story -> signed webhook -> local API Gateway (docs/LOCAL-POC.md)
 uv run ai-code-change worker
 ```
 

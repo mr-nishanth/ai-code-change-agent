@@ -226,6 +226,14 @@ Shell or Compose variables, never read by `Settings` (commented out at the end o
 
 The Floci container itself is configured only with documented `FLOCI_*` variables in `infra/docker-compose.yml`.
 
+The local scripts read the same Settings and add no keys:
+- `scripts/send_test_webhook.py` (`make webhook-synthetic`) needs `JIRA_WEBHOOK_SECRET` and `JIRA_PROJECT_KEYS`.
+- `scripts/jira_webhook_simulator` (`make jira-sim ISSUE=..`) also needs `JIRA_BASE_URL`, `JIRA_EMAIL` and
+  `JIRA_API_TOKEN` (read-only REST), and honours `JIRA_STORY_ISSUE_TYPES` and `JIRA_REPOSITORY_FIELD`.
+- `scripts/local_status.py` (`make poc-status`) reads `ACCA_SQS_JOB_QUEUE_NAME` from the shell (default `acca-local-jobs`).
+
+See [LOCAL-POC.md](LOCAL-POC.md).
+
 Requested names that are **deliberately absent**, because nothing uses them:
 
 - `GITHUB_API_BASE_URL`: the API host is fixed in code (`https://api.github.com`), so configuration cannot redirect tokens.

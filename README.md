@@ -43,12 +43,16 @@ Turns a Jira Story into **draft pull requests**, for one repository or several. 
 One command per service (see `make help`):
 
 ```bash
-make up        # Floci + bootstrap + webhook Lambda/HTTP API on Floci + ngrok (host-header) + worker
-make status    # containers, worker, Jira webhook URL, queue depth
-make logs      # follow the worker log (var/log/worker.log)
-make down      # stop worker (graceful) and tunnel; `make floci-down` stops Floci
-make help      # every target: lambda-deploy, test-webhook, github-verify, env-check, check, ...
+make poc-prepare               # Floci + bootstrap + webhook Lambda/HTTP API on Floci (no worker, no tunnel)
+make poc-status                # Floci resources, Lambda/API id, queue depth, worker
+make worker                    # worker in the foreground (Ctrl-C stops it): runs jobs, models, draft PRs
+make jira-sim ISSUE=KAN-35     # fetch the real Story, sign it, post it to the local API Gateway
+make webhook-synthetic         # synthetic signed delivery, no Jira call
+make up / make down            # Jira Cloud demo: adds the pinned ngrok tunnel and a background worker
+make help                      # every target
 ```
+
+Test levels, every target and what each changes: [docs/LOCAL-POC.md](docs/LOCAL-POC.md).
 
 Or step by step:
 
