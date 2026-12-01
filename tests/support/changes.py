@@ -87,17 +87,13 @@ class MemoryChangeStore:
             return True
         return current == (manifest_sha256, seal)
 
-    async def get_attempt_listing(self, attempt_id: uuid.UUID) -> AttemptListing | None:
-        attempt = self.s.attempts.get(attempt_id)
-        if attempt is None:
-            return None
-        created = self.s.created.get(attempt_id, datetime.now(UTC))
-        return AttemptListing(attempt, created, created)
-
     async def list_recent_attempts(self, limit: int) -> list[AttemptListing]:
-        listings = [await self.get_attempt_listing(a) for a in self.s.attempts]
-        found = [x for x in listings if x is not None]
-        return sorted(found, key=lambda x: x.created_at, reverse=True)[: max(limit, 0)]
+        now = datetime.now(UTC)
+        listings = []
+        for attempt_id, attempt in self.s.attempts.items():
+            created = self.s.created.get(attempt_id, now)
+            listings.append(AttemptListing(attempt, created, created))
+        return sorted(listings, key=lambda x: x.created_at, reverse=True)[: max(limit, 0)]
 
     async def record_agent_thread(self, attempt_id: uuid.UUID, thread_id: str) -> None:
         runs = self.s.threads.setdefault(attempt_id, [])

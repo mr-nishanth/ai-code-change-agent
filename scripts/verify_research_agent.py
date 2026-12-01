@@ -25,18 +25,20 @@ from ai_code_change_agent.agents.coding.configuration import CodingAgentConfig, 
 from ai_code_change_agent.application.costs.usage import UsageTracker
 from ai_code_change_agent.application.workspaces.models import WorkspaceHandle
 from ai_code_change_agent.composition import (
-    build_chat_model,
     build_price_table,
     build_reference_tools,
     build_sandbox_manager,
     build_usage_store,
+    require_worker_environment,
 )
 from ai_code_change_agent.core.config import get_settings
 from ai_code_change_agent.integrations.aws import AwsClients
+from ai_code_change_agent.providers.llm.factory import build_chat_model
 
 
 async def main(work: str) -> None:
     s = get_settings()
+    require_worker_environment(s)  # the worker's provider rule (bedrock only when deployed)
     store = build_usage_store(s, AwsClients(s))
     attempt = uuid.uuid4()
     usage = UsageTracker(

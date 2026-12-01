@@ -6,24 +6,23 @@ AI Code Change Agent turns a Jira Story into reviewed-ready **draft pull request
 
 | Component | Where | Does |
 |---|---|---|
-| API (FastAPI) | `api/`, container `acca-api` | Receives the Jira webhook, verifies its HMAC signature, de-duplicates it and queues an intake job. Holds only the webhook secret |
+| Webhook ingress | API Gateway HTTP API → native Python Lambda (`ingress/lambda_handler.py`); locally the same Lambda on Floci | Receives the Jira webhook, verifies its HMAC signature over the exact raw body, de-duplicates it and queues an intake job. Holds only the webhook secret ([ADR-016](decisions/ADR-016-native-lambda-webhook-ingress.md)) |
 | DynamoDB, SQS, S3 | AWS; locally the Floci container `acca-floci` | DynamoDB: requests, attempts, approvals, job state and outbox, registry, parent/child executions, LLM usage ledger, LangGraph checkpoints. SQS (+ DLQ): job delivery. S3: artifacts and large checkpoint payloads ([ADR-015](decisions/ADR-015-dynamodb-sqs-s3-persistence.md)) |
-| Worker | `uv run ai-code-change worker` (host process) | The trusted control plane: runs jobs, the workflow, Docker sandboxes, validation, GitHub delivery and Jira reporting. Holds the credentials |
+| Worker | `uv run ai-code-change worker` (host process; `make worker-start` / `make worker-stop`) | The trusted control plane: runs jobs, the workflow, Docker sandboxes, validation, GitHub delivery and Jira reporting. Holds the credentials |
 | Repository registry | `application/repositories`, CLI `ai-code-change repositories` | Which repositories are allowed, for which Jira projects, with which execution profile (toolchain, test command, limits) |
 | Coding agent | `agents/coding` (Deep Agents) | Plans (read-only sandbox), then implements (writable sandbox). Has no network and no credentials |
 | Validation engine | `validation/` | Rebuilds a fresh workspace from the pinned commit plus the changeset and checks paths, limits and secrets. Runs the profile's test command offline and decides PR eligibility |
 | Multi-repo coordinator | `application/multirepo` | One child per repository of a Story: ordering, contracts, aggregation |
-| Deep Agent Studio | `studio/` + `deep-agent-ui/` (dev only) | React UI: run the agent interactively, view history and watch pipeline attempts live |
 
 ## Single-repository Story
 
 ```
 Jira Story created ("Repository: owner/repo")
-  -> webhook -> API: verify HMAC, dedupe, store, queue "intake" job
+  -> webhook -> HTTP API -> Lambda: verify HMAC, dedupe, store, queue "intake" job
   -> worker intake: re-read the Story from Jira (payload is never trusted)
        -> resolve the repository in the registry (ACTIVE, mapped to the project, published profile)
        -> create attempt -> start the LangGraph workflow (checkpointed in DynamoDB)
-  1 prepare    pin the default branch to one commit (GitHub App token scoped to this repository)
+  1 prepare    pin the default branch to one commit (GitHub PAT; the repository is re-read first)
   2 plan       Deep Agent in a read-only, offline sandbox -> structured ImplementationPlan
                (may use search_docs / fetch_reference, which run in the worker)
   3 PLAN gate  automatic policy, unless WORKFLOW_APPROVAL_MODE=manual: safe paths, no protected
@@ -56,7 +55,7 @@ Details: [MULTI-REPOSITORY.md](MULTI-REPOSITORY.md).
 
 ## Safety in one place
 
-- **Access:** repository access requires both the GitHub App installation and the registry. Story text never grants access.
+- **Access:** repository access requires both the GitHub PAT's repository selection and the registry. Story text never grants access.
 - **Sandboxes:** no network, non-root user, read-only root filesystem, no capabilities, no Docker socket and no secrets. Dependencies come only from verified, read-only bundles.
 - **Validation:** independent of the model. Only validated changes are delivered, always as draft PRs.
 - **Cost:**

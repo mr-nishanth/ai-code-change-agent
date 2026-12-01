@@ -9,7 +9,7 @@ Jira issue_created ─► API (HMAC, dedupe) ─► intake job (DynamoDB + SQS)
    ─► Jira GET issue ─► resolve "Repository: <name|owner/name>" ─► registry: registered, ACTIVE,
       mapped to the project, published profile (newer profile adopted between attempts)
       └─ not resolvable ─► Jira comment "could not start" (no attempt)
-   ─► attempt: pin default-branch commit (fresh GitHub App token = installation access check)
+   ─► attempt: pin default-branch commit (repository re-read with the GitHub PAT = access check)
    ─► PLAN  (Deep Agent, read-only sandbox, may fetch allow-listed docs)
    ─► PLAN policy gate (automatic) ─ reject ─► REJECTED ─► Jira comment
    ─► dependency bundle (wheels only, hash-locked, offline install, cached) ─ fail ─► FAILED
@@ -100,14 +100,14 @@ Keep delivery and reporting **false** when evaluating a new model or repository.
 
 ## Onboarding a repository (operator, no redeploy)
 
-Grant the repository to the GitHub App, then run:
+Grant the repository to the GitHub fine-grained PAT (Only select repositories), then run:
 
 ```bash
 # one command: register (identity read from GitHub), standard profile, Jira mapping, enable
 uv run ai-code-change repositories register --from-provider <owner>/<repo> --project <JIRA KEY> --enable
 ```
 
-- **Key, name, access:** the key is derived from the repository name (`My_Repo` → `my-repo`), the display name defaults to the repository name and the access reference to `app-installation:<GITHUB_APP_INSTALLATION_ID>`. Override with `--key`, `--display-name`, `--access-ref`.
+- **Key, name, access:** the key is derived from the repository name (`My_Repo` → `my-repo`), the display name defaults to the repository name and the access reference to `secret:github-pat` (a name, never the token). Override with `--key`, `--display-name`, `--access-ref`.
 - **Profile:** the standard profile for `--toolchain` (default `python`) is created and published, with its test command (`python -m pytest -q`). Use `--no-profile` to supply your own (`create-version` + `publish`), or `init-profile <key> --test-command "..."` later to replace it.
 - **Test command fallback:** a profile without a test command still gets its toolchain's standard test command at runtime, so no repository needs per-repository configuration.
 

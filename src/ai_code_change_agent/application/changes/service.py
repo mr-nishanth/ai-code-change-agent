@@ -70,16 +70,9 @@ class CodeChangeService:
             return await self._accepted(uow, attempt)
 
     async def recent_attempts(self, limit: int) -> list[AttemptListing]:
-        """Newest first, at most `limit` (studio listing, eventually consistent)."""
+        """Newest first, at most `limit` (attempt listing, eventually consistent)."""
         async with self._uow() as uow:
             return await uow.store.list_recent_attempts(limit)
-
-    async def attempt_listing(self, attempt_id: uuid.UUID) -> AttemptListing:
-        async with self._uow() as uow:
-            listing = await uow.store.get_attempt_listing(attempt_id)
-        if listing is None:
-            raise ChangeNotFoundError("attempt_not_found")
-        return listing
 
     @retry_concurrent
     async def record_agent_thread(self, attempt_id: uuid.UUID, thread_id: str) -> None:

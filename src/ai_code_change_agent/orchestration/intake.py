@@ -131,7 +131,7 @@ class IntakeHandler:
                 f"AI Code Change Agent could not start {issue.key}.\n"
                 f"Reason: {code} ({result.detail}).\n"
                 "Name the target repository in the description, for example "
-                "'Repository: owner/name'. It must be granted to the GitHub App, registered, "
+                "'Repository: owner/name'. It must be granted to ACCA's GitHub token, registered, "
                 "ACTIVE and mapped to this Jira project by an operator.\n"
                 "Retryable: no, the cause must be fixed first."
             )

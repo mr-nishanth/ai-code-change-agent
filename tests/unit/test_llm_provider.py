@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
+from ai_code_change_agent.composition import require_worker_environment, worker_app
 from ai_code_change_agent.core.config import Settings
 from ai_code_change_agent.core.errors import ConfigurationError
 from ai_code_change_agent.providers.llm.factory import build_chat_model
@@ -35,9 +36,30 @@ def test_anthropic_builds_the_claude_api_model_without_a_network_call() -> None:
 
 
 @pytest.mark.parametrize("env", ["staging", "production"])
-def test_anthropic_is_refused_in_staging_and_production(env: str) -> None:
-    with pytest.raises(ValidationError, match="requires LLM_PROVIDER=bedrock"):
-        s(app_env=env, llm_model="claude-haiku-5-5", anthropic_api_key="k", **PROD)
+async def test_the_worker_refuses_anthropic_in_staging_and_production(
+    env: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A worker-side rule (composition), not a Settings rule: the webhook Lambda has no provider."""
+    monkeypatch.delenv("ACCA_AWS_ENDPOINT_URL")
+    settings = s(app_env=env, llm_model="claude-haiku-5-5", anthropic_api_key="k")
+    with pytest.raises(ConfigurationError, match="worker requires LLM_PROVIDER=bedrock"):
+        require_worker_environment(settings)
+    with pytest.raises(ConfigurationError, match="worker requires LLM_PROVIDER=bedrock"):
+        async with worker_app(settings):
+            pytest.fail("the worker must not start")  # pragma: no cover
+
+
+@pytest.mark.parametrize("env", ["development", "test"])
+def test_the_worker_accepts_anthropic_locally(env: str) -> None:
+    require_worker_environment(s(app_env=env, llm_model="m", anthropic_api_key="k"))
+
+
+@pytest.mark.parametrize("env", ["staging", "production"])
+def test_the_worker_accepts_bedrock_in_staging_and_production(
+    env: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("ACCA_AWS_ENDPOINT_URL")
+    require_worker_environment(bedrock(app_env=env))
 
 
 @pytest.mark.parametrize("provider", ["nvidia", "ollama", "openai"])

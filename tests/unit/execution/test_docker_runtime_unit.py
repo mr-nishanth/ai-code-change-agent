@@ -21,7 +21,7 @@ from ai_code_change_agent.application.workspaces.models import (
 )
 from ai_code_change_agent.domain.repositories.command_policy import CommandKind
 from ai_code_change_agent.execution import fs
-from ai_code_change_agent.execution.docker.process import ProcessResult
+from ai_code_change_agent.execution.docker.process import ProcessResult, SubprocessRunner
 from ai_code_change_agent.execution.docker.runtime import (
     ContainerLimits,
     DockerWorkspaceRuntime,
@@ -256,6 +256,27 @@ async def test_only_fixed_and_policy_allowed_environment_reaches_the_container(
     assert autoload.endswith("=1")
     assert "do-not-leak" not in " ".join(cli)
     assert cli[cli.index("--workdir") + 1] == "/workspace/src"
+
+
+async def test_the_github_token_never_reaches_a_sandbox_container_or_the_docker_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The worker holds GITHUB_PAT_TOKEN; neither the container (argv --env) nor the docker client
+    process (its environment) ever receives it, whatever the command asks for."""
+    pat = "github_pat_" + "S" * 60
+    monkeypatch.setenv("GITHUB_PAT_TOKEN", pat)
+    runtime, fake, h = await created(tmp_path)
+    cmd = ApprovedCommand(
+        "tests", "python", CommandKind.TEST, ("pytest", "-q", "tests"), "src", 30, {"TZ": "UTC"}
+    )
+    await runtime.run_command(h, cmd)
+    for cli in fake.runs():
+        assert pat not in " ".join(cli) and "GITHUB_PAT_TOKEN" not in " ".join(cli)
+    # A real child process (not a fake): proves SubprocessRunner's environment filtering end to
+    # end, since the docker client inherits exactly what /usr/bin/env prints here.
+    result = await SubprocessRunner().run(["/usr/bin/env"], deadline=10, max_output=65_536)
+    assert result.exit_code == 0
+    assert b"GITHUB_PAT_TOKEN" not in result.stdout and pat.encode() not in result.stdout
 
 
 async def test_pytest_plugin_autoload_is_disabled_only_for_pytest(tmp_path: Path) -> None:

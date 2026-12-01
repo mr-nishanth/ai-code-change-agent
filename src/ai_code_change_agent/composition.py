@@ -1,15 +1,15 @@
 """Composition root: the only place that wires adapters to ports. Built once per process.
 
 Storage is DynamoDB (application table and checkpoint table), SQS (the job queue) and S3
-(artifacts and offloaded checkpoints), all through one `AwsClients` per process. The API builds
-only the webhook repository and its readiness probe on DynamoDB; it never creates an SQS or S3
-client."""
+(artifacts and offloaded checkpoints), all through one `AwsClients` per process. Webhook intake
+(the Lambda handler, `ingress`) builds only the webhook repository on DynamoDB; it never creates an
+SQS or S3 client."""
 
 import asyncio
 import contextlib
 import sys
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
+from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from decimal import Decimal
@@ -40,7 +40,6 @@ from ai_code_change_agent.application.references.ports import SearchResult
 from ai_code_change_agent.application.repositories.ports import RegistryUnitOfWork
 from ai_code_change_agent.application.repositories.profile_reader import ProfileReader
 from ai_code_change_agent.application.repositories.resolver import RepositoryResolver
-from ai_code_change_agent.application.webhooks.receive import ReceiveJiraWebhook
 from ai_code_change_agent.application.workspaces.registry_baseline import RegistryBaselineProvider
 from ai_code_change_agent.core.config import Settings
 from ai_code_change_agent.core.errors import ConfigurationError
@@ -48,7 +47,6 @@ from ai_code_change_agent.core.logging import get_logger
 from ai_code_change_agent.core.tracing import configure_tracing, flush_traces
 from ai_code_change_agent.domain.dependencies.policy import DependencyPolicyError
 from ai_code_change_agent.domain.repositories.command_policy import CommandPolicy
-from ai_code_change_agent.domain.webhooks.policy import ScopePolicy
 from ai_code_change_agent.execution.docker.dependencies import DockerDependencyPreparer
 from ai_code_change_agent.execution.docker.metadata_verifier import MetadataVerifier
 from ai_code_change_agent.execution.docker.process import SubprocessRunner
@@ -56,19 +54,19 @@ from ai_code_change_agent.execution.docker.resolver_network import ResolverEgres
 from ai_code_change_agent.execution.docker.runtime import ContainerLimits, DockerWorkspaceRuntime
 from ai_code_change_agent.execution.docker.sandbox import SandboxLimits, SandboxManager
 from ai_code_change_agent.execution.s3_artifacts import S3ArtifactStore
+from ai_code_change_agent.ingress.intake import app_table as app_table
+from ai_code_change_agent.ingress.intake import build_webhook_service as build_webhook_service
 from ai_code_change_agent.integrations.aws import AwsClients
-from ai_code_change_agent.integrations.github.authentication import GitHubAppAuth
+from ai_code_change_agent.integrations.github.authentication import GitHubTokenAuth
 from ai_code_change_agent.integrations.github.baseline import PROVIDER_KEY as GITHUB_KEY
 from ai_code_change_agent.integrations.github.baseline import GitHubBaselineReader
-from ai_code_change_agent.integrations.github.credentials import load_credentials
-from ai_code_change_agent.integrations.github.publisher import GitHubAppPublisher
+from ai_code_change_agent.integrations.github.publisher import GitHubPublisher
 from ai_code_change_agent.integrations.github.references import GitHubReferenceParser
-from ai_code_change_agent.integrations.github.repositories import GitHubAppRepositoryClient
+from ai_code_change_agent.integrations.github.repositories import GitHubRepositoryClient
 from ai_code_change_agent.integrations.jira.authentication import BasicAuthenticator
 from ai_code_change_agent.integrations.jira.client import JiraClientConfig, JiraHttpClient
 from ai_code_change_agent.integrations.jira.issues import JiraCloudIssueReader
 from ai_code_change_agent.integrations.jira.reporting import JiraOutcomeReporter
-from ai_code_change_agent.integrations.jira.webhook import JiraCloudSignatureVerifier
 from ai_code_change_agent.integrations.web.fetcher import HttpReferenceFetcher
 from ai_code_change_agent.integrations.web.search import AnthropicDocumentSearch
 from ai_code_change_agent.orchestration.dead_jobs import AttemptRecovery
@@ -94,35 +92,12 @@ from ai_code_change_agent.persistence.dynamodb.job_queue import DynamoSqsJobQueu
 from ai_code_change_agent.persistence.dynamodb.multirepo_store import DynamoMultiRepoStore
 from ai_code_change_agent.persistence.dynamodb.registry_store import DynamoRegistryUnitOfWork
 from ai_code_change_agent.persistence.dynamodb.usage_store import DynamoUsageStore
-from ai_code_change_agent.persistence.dynamodb.webhook_repository import DynamoWebhookRepository
 from ai_code_change_agent.providers.llm.factory import build_chat_model
 
 _log = get_logger(__name__)
 
 
 # ---- storage --------------------------------------------------------------------------------
-def app_table(settings: Settings, aws: AwsClients) -> Table:
-    """The application table (ACCA_DYNAMODB_TABLE_NAME)."""
-    return Table(aws.dynamodb, settings.dynamodb_table_name)
-
-
-ReadinessProbe = Callable[[], Awaitable[bool]]
-
-
-def build_readiness_probe(settings: Settings, aws: AwsClients) -> ReadinessProbe:
-    """True when `DescribeTable` reports the application table ACTIVE. The probe has its own
-    DynamoDB client bounded by READINESS_TIMEOUT_SECONDS; a failure is `PersistenceError` (a code,
-    never driver text) or a timeout, which the health route turns into 503."""
-    table = Table(
-        aws.dynamodb_probe(settings.readiness_timeout_seconds), settings.dynamodb_table_name
-    )
-
-    async def probe() -> bool:
-        return await table.status() == "ACTIVE"
-
-    return probe
-
-
 async def require_tables(settings: Settings, aws: AwsClients) -> None:
     """Fail fast when the application or checkpoint table does not exist or is not ACTIVE."""
     for name in (settings.dynamodb_table_name, settings.dynamodb_checkpoint_table_name):
@@ -163,25 +138,6 @@ def build_campaign_ledger(settings: Settings, aws: AwsClients) -> DynamoCampaign
 
 
 # ---- Jira -----------------------------------------------------------------------------------
-def build_webhook_service(settings: Settings, aws: AwsClients) -> ReceiveJiraWebhook:
-    if settings.jira_webhook_secret is None:
-        msg = "JIRA_WEBHOOK_SECRET is required for the webhook"
-        raise ConfigurationError(msg)
-    return ReceiveJiraWebhook(
-        verifier=JiraCloudSignatureVerifier(settings.jira_webhook_secret.get_secret_value()),
-        repository=DynamoWebhookRepository(
-            app_table(settings, aws),
-            job_max_attempts=settings.job_max_attempts,
-            delivery_retention_days=settings.jira_delivery_retention_days,
-        ),
-        policy=ScopePolicy(
-            supported_event=settings.jira_webhook_event,
-            allowed_project_keys=settings.jira_project_keys,
-            allowed_issue_types=settings.jira_story_issue_types,
-        ),
-    )
-
-
 def _jira_authenticator(settings: Settings) -> BasicAuthenticator | None:
     if not settings.jira_rest_configured:
         return None
@@ -238,29 +194,24 @@ def build_repository_resolver(settings: Settings, aws: AwsClients) -> Repository
     )
 
 
-def build_github_auth(settings: Settings) -> GitHubAppAuth | None:
-    """The one App authentication object of this process (shared by baseline reader,
-    registration client and publisher), or None without App configuration."""
-    if not settings.github_app_configured:
+def build_github_auth(settings: Settings) -> GitHubTokenAuth | None:
+    """The one GitHub authentication object of this process (shared by baseline reader,
+    registration client and publisher): the fine-grained PAT, or None without GITHUB_PAT_TOKEN.
+    There is no other GitHub credential and no fallback."""
+    if settings.github_pat_token is None:
         return None
-    return GitHubAppAuth(
-        load_credentials(
-            settings.github_app_id,
-            settings.github_app_installation_id,
-            settings.github_app_private_key_path,
-        )
-    )
+    return GitHubTokenAuth(settings.github_pat_token)
 
 
-def build_git_provider_clients(github_auth: GitHubAppAuth | None) -> GitProviderRegistry:
+def build_git_provider_clients(github_auth: GitHubTokenAuth | None) -> GitProviderRegistry:
     providers = GitProviderRegistry()
     if github_auth is not None:
-        providers.register(GITHUB_KEY, GitHubAppRepositoryClient(auth=github_auth))
+        providers.register(GITHUB_KEY, GitHubRepositoryClient(auth=github_auth))
     return providers
 
 
 def build_baseline_provider(
-    registry_uow: Callable[[], RegistryUnitOfWork], github_auth: GitHubAppAuth | None
+    registry_uow: Callable[[], RegistryUnitOfWork], github_auth: GitHubTokenAuth | None
 ) -> RegistryBaselineProvider:
     readers = BaselineReaders()
     if github_auth is not None:
@@ -269,12 +220,12 @@ def build_baseline_provider(
 
 
 def build_delivery_publishers(
-    settings: Settings, github_auth: GitHubAppAuth | None
+    settings: Settings, github_auth: GitHubTokenAuth | None
 ) -> DeliveryPublishers:
-    """The GitHub publisher is registered only with GITHUB_PR_CREATE_ENABLED (and the App)."""
+    """The GitHub publisher is registered only with GITHUB_PR_CREATE_ENABLED (and the PAT)."""
     publishers = DeliveryPublishers()
     if settings.github_pr_create_enabled and github_auth is not None:
-        publishers.register(GITHUB_KEY, GitHubAppPublisher(auth=github_auth))
+        publishers.register(GITHUB_KEY, GitHubPublisher(auth=github_auth))
     return publishers
 
 
@@ -494,31 +445,20 @@ def build_change_service(settings: Settings, aws: AwsClients) -> CodeChangeServi
     return open_change_service(settings, lambda: DynamoChangeUnitOfWork(table))
 
 
-# ---- API ------------------------------------------------------------------------------------
-@dataclass
-class ApiApp:
-    """What the API process needs: webhook intake (None when not configured) and readiness."""
-
-    webhook_service: ReceiveJiraWebhook | None
-    readiness: ReadinessProbe
-
-
-def build_api(settings: Settings, aws: AwsClients | None = None) -> ApiApp:
-    """DynamoDB only: the webhook repository writes the delivery, request and job (with its outbox
-    entry) in one transaction; the worker relays the job to SQS."""
-    clients = aws or AwsClients(settings)
-    return ApiApp(
-        webhook_service=(
-            build_webhook_service(settings, clients) if settings.jira_webhook_configured else None
-        ),
-        readiness=build_readiness_probe(settings, clients),
-    )
+def require_worker_environment(settings: Settings) -> None:
+    """The worker's staging/production rule: real AWS Bedrock only (the Claude API is for local
+    development and tests). Other processes (the webhook Lambda) need no model provider."""
+    if settings.app_env in ("staging", "production") and settings.llm_provider != "bedrock":
+        msg = f"{settings.app_env} worker requires LLM_PROVIDER=bedrock (anthropic is local only)"
+        raise ConfigurationError(msg)
 
 
 @asynccontextmanager
 async def worker_app(settings: Settings, aws: AwsClients | None = None) -> AsyncIterator[WorkerApp]:
-    """Everything the worker needs, built once. Fails fast on missing configuration and on a
-    missing application or checkpoint table."""
+    """Everything the worker needs, built once. Fails fast on missing configuration (in staging
+    and production also on a provider other than bedrock) and on a missing application or
+    checkpoint table."""
+    require_worker_environment(settings)
     tracing = configure_tracing(settings)  # LangSmith: worker only, off unless configured
     clients = aws or AwsClients(settings)
     jira = build_jira_reader(settings)
@@ -527,7 +467,7 @@ async def worker_app(settings: Settings, aws: AwsClients | None = None) -> Async
         raise ConfigurationError(msg)
     auth = build_github_auth(settings)
     if auth is None:
-        msg = "the GitHub App configuration is required for the worker"
+        msg = "GITHUB_PAT_TOKEN is required for the worker"
         raise ConfigurationError(msg)
     registry = registry_uow_factory(settings, clients)
     changes = build_change_service(settings, clients)

@@ -2,7 +2,7 @@
 
 One `boto3.session.Session` holds the three clients. Each is created on first use, under a lock
 (boto3 clients are thread-safe once created; sessions are not), so a process only builds the
-clients it touches: the API, which never calls SQS or S3, has a DynamoDB client only.
+clients it touches: webhook intake, which never calls SQS or S3, has a DynamoDB client only.
 
 With an endpoint override (development/test, the local Floci emulator; Settings guarantees it is a
 loopback or single-label Docker host) the session is built from a botocore session whose profile,
@@ -64,16 +64,6 @@ def heartbeat_config() -> Config:
     )
 
 
-def probe_config(timeout_seconds: float) -> Config:
-    """A readiness probe: one attempt, bounded by the probe's own timeout (no botocore retries)."""
-    return Config(
-        connect_timeout=timeout_seconds,
-        read_timeout=timeout_seconds,
-        retries={"mode": "standard", "total_max_attempts": 1},
-        ignore_configured_endpoint_urls=True,
-    )
-
-
 def local_session(region: str) -> Any:
     """A boto3 session for the local emulator: static dummy credentials, no profile, no AWS config
     or shared-credentials file (also used by the LLM factory's Floci Bedrock mode)."""
@@ -128,11 +118,6 @@ class AwsClients:
         """SQS for the renewal's ChangeMessageVisibility only (`heartbeat_config`); never for
         the long-poll receive, which needs READ_TIMEOUT_SECONDS."""
         return self._client("sqs", heartbeat_config())
-
-    def dynamodb_probe(self, timeout_seconds: float) -> Any:
-        """A separate DynamoDB client for readiness probes (`probe_config`): a probe never waits
-        on the application client's retries and timeouts."""
-        return self._client("dynamodb", probe_config(timeout_seconds))
 
     def _client(self, service: str, config: Config) -> Any:
         with self._session_lock:

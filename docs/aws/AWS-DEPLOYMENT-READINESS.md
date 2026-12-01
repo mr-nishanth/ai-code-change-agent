@@ -3,9 +3,9 @@
 Status: 2026-11-27. [Floci](https://github.com/floci-io/floci) 2.5.0 is the local AWS emulator
 ([ADR-014](../decisions/ADR-014-floci-local-aws-emulator.md)). The application persists to DynamoDB (the only
 database), SQS with a DLQ (job delivery) and S3 (write-once artifacts and checkpoint offload), and `bedrock` can
-run locally through the Floci proxy ([ADR-015](../decisions/ADR-015-dynamodb-sqs-s3-persistence.md)). There is
-**no production infrastructure as code** in this repository: `infra/terraform/local` is validate-only against
-Floci. Current architecture: [../architecture/HLD.md](../architecture/HLD.md),
+run locally through the Floci proxy ([ADR-015](../decisions/ADR-015-dynamodb-sqs-s3-persistence.md)). No infrastructure
+as code in this repository has been applied: `infra/terraform/local` is validate-only against Floci, and
+`infra/terraform/webhook-ingress` (the webhook HTTP API, Lambda and role) is validate-only and never applied. Current architecture: [../architecture/HLD.md](../architecture/HLD.md),
 [../architecture/LLD.md](../architecture/LLD.md).
 
 Related: [DYNAMODB-DATA-MODEL.md](DYNAMODB-DATA-MODEL.md).
@@ -18,7 +18,7 @@ Everything below runs against Floci on `http://127.0.0.1:4566` with the dummy cr
 | Area | Proven by | What it shows |
 |---|---|---|
 | Emulator runtime | [`infra/docker-compose.yml`](../../infra/docker-compose.yml) | Pinned image digest, loopback-only ports, own project `acca-floci`, own network and volume, persistent storage, health check |
-| Idempotent bootstrap | [`infra/floci/init/bootstrap.sh`](../../infra/floci/init/bootstrap.sh) | The two DynamoDB tables, SQS + DLQ, S3 buckets, ECR repository, dummy secret, log groups; safe to rerun; refuses a non-loopback endpoint |
+| Idempotent bootstrap | [`infra/floci/init/bootstrap.sh`](../../infra/floci/init/bootstrap.sh) (`make floci-bootstrap`) | The two DynamoDB tables, SQS + DLQ, S3 buckets, ECR repository, dummy secret, log groups; safe to rerun; refuses a non-loopback endpoint |
 | STS / IAM | `tests/integration/floci/test_floci_core.py::test_sts_identity_and_iam_role_with_inline_policy` | Caller identity; role and inline policy CRUD (IAM policies are **not enforced** by default) |
 | S3 | `...test_floci_core.py::test_s3_object_lifecycle_and_presigned_get` | Put, head (ETag), get, list, pre-signed GET, delete |
 | SQS + DLQ | `...test_floci_core.py::test_sqs_dead_letter_redrive_and_move_back` | `maxReceiveCount` redrive to the DLQ and `StartMessageMoveTask` back |
@@ -34,7 +34,8 @@ Everything below runs against Floci on `http://127.0.0.1:4566` with the dummy cr
 | Artifacts | `test_s3_artifacts.py` | Write-once `IfNoneMatch="*"`, re-hash on read, tamper detection, listing across pages |
 | Composition and CLI | `test_composition_floci.py`, `test_cli_dynamo.py`, `test_aws_clients_floci.py` | API and worker built on Floci; operator commands; endpoint guard and dummy credentials |
 | Bedrock via the Floci proxy | `test_bedrock_proxy.py` (fake upstream) and a 5-call owner-approved canary | Converse text, tool use, tool results, multi-turn, structured output; ledger provider `bedrock-floci` ([LLM-COST-TRACKING.md](../LLM-COST-TRACKING.md#bedrock-through-floci-local-only-provider-bedrock-floci)) |
-| Terraform | [`infra/terraform/local`](../../infra/terraform/local) | `init -backend=false`, `validate`, `fmt -check` only; never applied |
+| Terraform | [`infra/terraform/local`](../../infra/terraform/local), [`infra/terraform/webhook-ingress`](../../infra/terraform/webhook-ingress) | `init -backend=false`, `validate`, `fmt -check` only; never applied |
+| Webhook Lambda package | `tests/unit/test_lambda_package.py`, `scripts/build_lambda_package.py` (`make lambda-build`) | Reproducible ZIP (sorted entries, fixed timestamps) of the hash-locked `webhook-lambda` dependency group for manylinux2014 CPython 3.12 plus the handler's module closure; secret-like file names refused |
 
 **What local proof does not show:** real IAM enforcement, VPC/security-group behaviour, Fargate
 isolation, KMS, quotas, latency, cost, regional failure, or anything about the real AWS account,
@@ -51,18 +52,19 @@ code, not AWS behaviour.
 | Bedrock Runtime | LLM provider (`providers/llm/factory.py`) | Anthropic (dev/test); `bedrock` via the Floci proxy (dev/test); real Bedrock (staging/production) | Model access, a real model or inference-profile id, `LLM_PRICING_FILE` with Bedrock prices, streaming/caching review |
 | ECS / Fargate (or Lambda) | Docker sandbox (`execution/docker/*`) | `docker run` on the worker's host daemon | Security re-review of the sandbox (ADR C2, ADR-010): no network, read-only root, limits, no credentials |
 | ECR | Execution image `execution-python` | Built locally with `docker build` | Only relevant once sandboxes run outside the worker host |
-| Secrets Manager | GitHub App key, Jira token, webhook secret, LangSmith key | `.env` and a 0600 PEM file read by the worker | A secret source for `Settings` and an IAM design; not approved |
-| CloudWatch Logs / Metrics | Worker and API logs, metrics | structlog JSON to stdout | A handler or agent sidecar; not approved |
-| Lambda + API Gateway | Webhook intake (`acca-api`) | FastAPI container behind ngrok | A deployment choice, not needed now |
+| Secrets Manager | GitHub fine-grained PAT (`GITHUB_PAT_TOKEN`), Jira token, webhook secret, LangSmith key | `.env` read by the worker | Inject `GITHUB_PAT_TOKEN` into the worker environment from one secret; worker role `secretsmanager:GetSecretValue` on that secret ARN only (plus `kms:Decrypt` for a customer-managed key); the ingress never gets it ([SETUP-GITHUB-PAT.md](../SETUP-GITHUB-PAT.md)). Not built yet; not approved |
+| CloudWatch Logs / Metrics | Worker and webhook Lambda logs, metrics | structlog JSON to stdout | A handler or agent sidecar; not approved |
+| Lambda + API Gateway | Webhook intake (`ingress/lambda_handler.py`, [ADR-016](../decisions/ADR-016-native-lambda-webhook-ingress.md)) | **Native Lambda behind an HTTP API (payload 2.0)**; locally on Floci (`scripts/deploy_webhook_lambda_floci.py`, `make lambda-deploy`) behind ngrok (`make tunnel-start`, host-header form); target defined in `infra/terraform/webhook-ingress` (python3.12, arm64, 256 MB, 10 s) | Apply the Terraform in the account (owner approval), the webhook secret from a secret source instead of a plain environment variable, alarms on 5xx and throttles |
 | IAM / STS | Credentials for all of the above | Default credential chain in staging/production; dummy `test`/`test` locally | Roles for API, worker, CI and operators: [SECURITY.md](../SECURITY.md#aws-access-iam) |
 
 ## 3. What a real deployment still needs (needs approval)
 
 1. **The AWS account, region and IaC** for the two tables, the queue and DLQ and the bucket (the
-   validate-only Terraform in `infra/terraform/local` covers the local resources only; real-AWS modules are
-   deferred to the deployment milestone).
-2. **IAM roles** per process as in [SECURITY.md](../SECURITY.md#aws-access-iam): the API only on the
-   application table; the worker on both tables, the queue and the bucket, including
+   validate-only Terraform in `infra/terraform/local` covers the local resources only, and
+   `infra/terraform/webhook-ingress` only the webhook ingress; the remaining real-AWS modules are deferred to
+   the deployment milestone).
+2. **IAM roles** per process as in [SECURITY.md](../SECURITY.md#aws-access-iam): the webhook Lambda only on
+   intake items of the application table (defined in `infra/terraform/webhook-ingress`); the worker on both tables, the queue and the bucket, including
    `s3:GetLifecycleConfiguration`/`s3:PutLifecycleConfiguration` for the checkpoint saver and no
    `s3:DeleteObject` on `artifacts/`.
 3. **Real Bedrock:** model access, the model or inference-profile id and its prices (`LLM_PRICING_FILE`).

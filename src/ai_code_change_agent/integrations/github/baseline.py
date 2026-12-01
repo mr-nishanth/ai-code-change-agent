@@ -1,9 +1,10 @@
-"""GitHub App baseline reader: one exact commit of a registered repository, fully verified.
+"""GitHub baseline reader: one exact commit of a registered repository, fully verified.
 
-Flow (all GET except the token exchange; nothing is ever written):
+Flow (GET only; nothing is ever written). Every request carries the worker's fine-grained PAT
+(`GitHubTokenAuth`); a 401 means the token is invalid, expired or revoked and fails at once.
 
-1. A fresh read-only installation token for exactly the registered numeric repository id. GitHub
-   refuses the exchange when the repository is not (or no longer) selected in the installation.
+1. The repository is re-read by its registered numeric id at the start of every operation: GitHub
+   answers 404 when the token was not (or no longer) granted that repository.
 2. `GET /repositories/{id}`: the id, owner/name (registered identity), archived and disabled state
    and, when pinning, the registered default branch must all match.
 3. Pin: `GET git/ref/heads/{default_branch}` gives one commit SHA (once per attempt).
@@ -44,9 +45,9 @@ from ai_code_change_agent.application.workspaces.models import BaselineFile
 from ai_code_change_agent.application.workspaces.paths import validate_relative_path
 from ai_code_change_agent.integrations.github.authentication import (
     HEADERS,
+    INVALID_TOKEN,
     UNEXPECTED_RESPONSE,
-    GitHubAppAuth,
-    GitHubAuthError,
+    GitHubTokenAuth,
     rate_limited,
 )
 from ai_code_change_agent.integrations.github.gitobj import blob_sha, tree_sha
@@ -82,34 +83,18 @@ def _json(response: httpx.Response) -> Any:
 
 
 class _Session:
-    """One client and one read-only token for one repository and one operation."""
+    """One client for one repository and one operation."""
 
-    def __init__(
-        self, client: httpx.AsyncClient, auth: GitHubAppAuth, repository_id: int, sleep: Sleep
-    ) -> None:
+    def __init__(self, client: httpx.AsyncClient, auth: GitHubTokenAuth, sleep: Sleep) -> None:
         self.client = client
         self._auth = auth
-        self._id = repository_id
         self._sleep = sleep
-        self._fresh = True  # every operation starts with a new installation-membership check
-
-    async def _token(self) -> str:
-        try:
-            token = await self._auth.token(self.client, self._id, scope="read", fresh=self._fresh)
-        except GitHubAuthError as exc:
-            raise BaselineError(exc.code) from None
-        self._fresh = False
-        return token
 
     async def get(self, path: str, *, params: dict[str, str] | None = None) -> httpx.Response:
-        refreshed = False
         attempt = 0
         while True:
-            token = await self._token()
             try:
-                response = await self.client.get(
-                    path, params=params, headers={**HEADERS, "Authorization": f"Bearer {token}"}
-                )
+                response = await self.client.get(path, params=params, headers=self._auth.headers())
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 if attempt < len(RETRIES):
                     await self._sleep(RETRIES[attempt])
@@ -121,12 +106,8 @@ class _Session:
                     else ("provider_unavailable")
                 )
                 raise BaselineError(code) from None
-            if response.status_code == 401 and not refreshed:
-                self._auth.invalidate(self._id, "read")
-                refreshed = True
-                continue
             if response.status_code == 401:
-                raise BaselineError("installation_auth_failed")
+                raise BaselineError(INVALID_TOKEN)  # a static token: retrying cannot help
             if rate_limited(response):
                 raise BaselineError("provider_rate_limited")  # never waited out here
             if response.status_code >= 500:
@@ -142,7 +123,7 @@ class GitHubBaselineReader:
     def __init__(
         self,
         *,
-        auth: GitHubAppAuth,
+        auth: GitHubTokenAuth,
         transport: httpx.AsyncBaseTransport | None = None,
         timeout_seconds: float = 30.0,
         sleep: Sleep = asyncio.sleep,
@@ -156,7 +137,7 @@ class GitHubBaselineReader:
     async def pin(self, repository: ProviderRepository) -> str:
         self._check(repository)
         async with self._client() as client:
-            s = _Session(client, self._auth, int(repository.provider_repository_id), self._sleep)
+            s = _Session(client, self._auth, self._sleep)
             await self._verify_repository(s, repository, pinning=True)
             branch = quote(repository.default_branch, safe="/")
             response = await s.get(f"{self._repo(repository)}/git/ref/heads/{branch}")
@@ -182,7 +163,7 @@ class GitHubBaselineReader:
         if not _SHA1.fullmatch(commit_sha):
             raise BaselineError("baseline_request_invalid")
         async with self._client() as client:
-            s = _Session(client, self._auth, int(repository.provider_repository_id), self._sleep)
+            s = _Session(client, self._auth, self._sleep)
             await self._verify_repository(s, repository, pinning=False)
             root = await self._commit_tree(s, repository, commit_sha)
             entries = await self._listing(s, repository, root)

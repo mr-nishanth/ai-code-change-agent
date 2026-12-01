@@ -1,6 +1,7 @@
 # ADR-014: Floci as the local AWS emulator
 
-Status: accepted (2026-11-27), extended by [ADR-015](ADR-015-dynamodb-sqs-s3-persistence.md). The
+Status: accepted (2026-11-27), extended by [ADR-015](ADR-015-dynamodb-sqs-s3-persistence.md); the API
+container it mentions was replaced by the webhook Lambda ([ADR-016](ADR-016-native-lambda-webhook-ingress.md)). The
 Docker-socket exception below amends the [ARCHITECTURE.md](../ARCHITECTURE.md#future-worker-deployment-proposed-not-implemented)
 guidance; the owner should confirm its wording. Current architecture:
 [architecture/HLD.md](../architecture/HLD.md), [architecture/LLD.md](../architecture/LLD.md).
@@ -14,10 +15,11 @@ without a real AWS account, real credentials or a path to real AWS.
 
 - **Floci 2.5.0 is the local AWS emulator, for development and test only.** It runs in its own Compose file,
   [`infra/docker-compose.yml`](../../infra/docker-compose.yml), as project `acca-floci`, pinned by
-  digest. It is not a service of `compose.yaml`; there is no production infrastructure as code in this
-  repository (`infra/terraform/local` is validate-only against Floci).
-- **What uses it.** The API (container, `http://acca-floci:4566` on the external `acca-floci` network) and
-  the worker and CLI (host, `http://127.0.0.1:4566`) through `ACCA_AWS_ENDPOINT_URL`, which Settings
+  digest. It is a Compose project of its own; no infrastructure as code in this repository has been applied
+  (`infra/terraform/local` is validate-only against Floci).
+- **What uses it.** The webhook Lambda (deployed to Floci by `scripts/deploy_webhook_lambda_floci.py`;
+  Floci runs it as a sibling container on the `acca-floci` network, endpoint `http://acca-floci:4566`;
+  ADR-016) and the worker and CLI (host, `http://127.0.0.1:4566`) through `ACCA_AWS_ENDPOINT_URL`, which Settings
   require in development and test and refuse in staging and production (ADR-015 endpoint guard). Also the
   `floci` pytest marker (`tests/integration/floci/`, helper `tests/support/floci.py`), the idempotent
   bootstrap (`infra/floci/init/`) and the validate-only Terraform. Sandboxes never reach it
@@ -38,19 +40,19 @@ without a real AWS account, real credentials or a path to real AWS.
   granted to **this one container only**, on these terms:
   - Floci is a single-purpose local emulator, not a general-purpose container, and runs only on a
     developer machine; never in CI against shared daemons, never in staging or production;
-  - the socket is never mounted into `acca-api`, the sandboxes, the dependency resolver or any
+  - the socket is never mounted into the sandboxes, the dependency resolver or any
     container Floci spawns (Floci itself rejects the socket as an ECS host volume);
   - the socket gives Floci root-equivalent control of the host Docker daemon (it can start, stop and
     remove any container, including live sandboxes). Floci's own reconciliation only touches containers
     labelled `floci=true`; heavy Floci tests are run only when no agent run or live sandbox is active;
-  - stop Floci (`docker compose -f infra/docker-compose.yml down`) when it is not in use.
+  - stop Floci (`docker compose -f infra/docker-compose.yml down`, or `make floci-down`, which stops it and keeps its volume) when it is not in use.
 - **Storage:** `FLOCI_STORAGE_MODE=persistent` in the dedicated volume, with
   `FLOCI_STORAGE_PRUNE_VOLUMES_ON_DELETE=true` so emulator volumes go with their resource.
 - **Only documented Floci 2.5.0 settings** in `infra/docker-compose.yml`.
 
 ## Consequences
 
-- `uv run pytest` runs the DynamoDB, SQS and S3 tests only with Floci up and bootstrapped; Floci tests
+- `uv run pytest` (`make test`) runs the DynamoDB, SQS and S3 tests only with Floci up and bootstrapped (`make floci-up floci-bootstrap`); Floci tests
   skip with a reason when Floci is absent.
 - The architecture guards (`tests/unit/test_architecture.py`) confine `boto3` to
   `integrations/aws/` and `persistence/dynamodb/` (plus the Bedrock factory).
@@ -59,8 +61,9 @@ without a real AWS account, real credentials or a path to real AWS.
 
 ## Rejected alternatives
 
-- **Overlay on `compose.yaml`** (`-f compose.yaml -f infra/docker-compose.yml`): merges into project
-  `ai-code-change-agent` and puts Floci-spawned containers on the application network.
+- **Overlay on the application's `compose.yaml`** (removed with the API container by ADR-016;
+  `-f compose.yaml -f infra/docker-compose.yml`): merged into project `ai-code-change-agent` and put
+  Floci-spawned containers on the application network.
 - **LocalStack or several single-service emulators:** more infrastructure for the same proof.
 - **Mock mode** (`FLOCI_SERVICES_ECS_MOCK`, `FLOCI_SERVICES_RDS_MOCK`): would avoid the socket but runs
   no containers, so the emulator's container-backed services would prove nothing.

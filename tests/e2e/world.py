@@ -23,8 +23,6 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
 from langchain_core.messages import AIMessage
 
 from ai_code_change_agent import composition
@@ -34,11 +32,11 @@ from ai_code_change_agent.application.git_providers.delivery import DeliveryPubl
 from ai_code_change_agent.application.workspaces.registry_baseline import RegistryBaselineProvider
 from ai_code_change_agent.core.config import Settings
 from ai_code_change_agent.integrations.github.baseline import GitHubBaselineReader
-from ai_code_change_agent.integrations.github.publisher import GitHubAppPublisher
+from ai_code_change_agent.integrations.github.publisher import GitHubPublisher
 from ai_code_change_agent.integrations.jira.issues import JiraCloudIssueReader
 from ai_code_change_agent.persistence.dynamodb.job_queue import DynamoSqsJobQueue
 from tests.support import jira_rest
-from tests.support.fake_github import DOWNLOAD_HOST, FakeGitHub
+from tests.support.fake_github import DOWNLOAD_HOST, FAKE_PAT, FakeGitHub
 from tests.support.jira import EVENT, SECRET
 from tests.support.models import ScriptedChatModel
 
@@ -125,9 +123,7 @@ def settings_document(
         "jira_base_url": jira_rest.BASE_URL,
         "jira_email": jira_rest.EMAIL,
         "jira_api_token": jira_rest.TOKEN,
-        "github_app_id": 11,
-        "github_app_installation_id": 22,
-        "github_app_private_key_path": str(key_path),
+        "github_pat_token": FAKE_PAT,
         "github_pr_create_enabled": True,
         "code_change_delivery_enabled": True,
         "approval_signing_key": "e2e-approval-signing-key-32-bytes!",
@@ -243,9 +239,8 @@ class FakeJira:
 
 
 class MultiHub:
-    """Several `FakeGitHub` repositories behind one App installation and one transport: each
-    request goes to the repository it names (path, repository id, or the token it asks for), so
-    an installation token issued for one repository is refused by the others."""
+    """Several `FakeGitHub` repositories reached with one fine-grained PAT over one transport:
+    each request goes to the repository it names (path or repository id)."""
 
     def __init__(self, *hubs: FakeGitHub) -> None:
         self.hubs = hubs
@@ -266,14 +261,6 @@ class MultiHub:
             return names.get(hit.group(1), self.hubs[0])
         if hit := re.fullmatch(r"/repositories/(\d+)", path):
             return ids.get(int(hit.group(1)), self.hubs[0])
-        if path.endswith("/access_tokens"):
-            wanted = json.loads(request.read() or b"{}")
-            for repo_id in wanted.get("repository_ids") or []:
-                if repo_id in ids:
-                    return ids[repo_id]
-            for name in wanted.get("repositories") or []:
-                if name in names:
-                    return names[name]
         return self.hubs[0]
 
 
@@ -286,16 +273,8 @@ class World:
     github: MultiHub | None = None  # several repositories; else `hub` serves the only one
 
 
-def public_key(key_path: Path) -> rsa.RSAPublicKey:
-    key = serialization.load_pem_private_key(key_path.read_bytes(), password=None)
-    assert isinstance(key, rsa.RSAPrivateKey)
-    return key.public_key()
-
-
 def build_world(settings: Settings, bare: Path, model: ScriptedChatModel) -> World:
-    assert settings.github_app_private_key_path is not None
-    key = public_key(Path(settings.github_app_private_key_path))
-    hub = FakeGitHub(bare, public_key=key, repo_id=REPO_ID)
+    hub = FakeGitHub(bare, repo_id=REPO_ID)
     model.profile = {"max_input_tokens": settings.llm_context_tokens}
     return World(settings, hub, FakeJira(), model)
 
@@ -319,9 +298,7 @@ def install(world: World, setattr_: Callable[[Any, str, Any], None]) -> None:
 
     def publishers(settings: Settings, auth: Any) -> DeliveryPublishers:
         assert settings.github_pr_create_enabled and auth is not None
-        return DeliveryPublishers(
-            {"github": GitHubAppPublisher(auth=auth, transport=hub.transport())}
-        )
+        return DeliveryPublishers({"github": GitHubPublisher(auth=auth, transport=hub.transport())})
 
     def job_queue(settings: Settings, aws: Any) -> DynamoSqsJobQueue:
         return DynamoSqsJobQueue(

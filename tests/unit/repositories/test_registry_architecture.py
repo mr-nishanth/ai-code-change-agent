@@ -3,8 +3,6 @@ import re
 from pathlib import Path
 
 from ai_code_change_agent.application.git_providers.ports import GitProviderClient
-from ai_code_change_agent.core.config import Settings
-from ai_code_change_agent.main import create_app
 
 ROOT = Path(__file__).resolve().parents[3]
 SRC = ROOT / "src" / "ai_code_change_agent"
@@ -44,7 +42,7 @@ def test_application_never_imports_adapters_or_cli() -> None:
                 (
                     "ai_code_change_agent.persistence",
                     "ai_code_change_agent.integrations",
-                    "ai_code_change_agent.api",
+                    "ai_code_change_agent.ingress",
                     "ai_code_change_agent.cli",
                 )
             ), (f, name)
@@ -93,15 +91,11 @@ def test_no_process_execution_or_shell_in_product_code() -> None:
 
 
 def test_no_registry_or_jira_admin_http_routes_exist() -> None:
-    app = create_app(Settings.model_validate({"app_env": "test"}))
-    paths = {getattr(r, "path", "") for r in app.routes}
-    assert not [
-        p for p in paths if re.search(r"repositor|registry|alias|profile|mapping|internal|admin", p)
-    ]
-    for f in (SRC / "api").rglob("*.py"):
-        assert not [
-            i for i in imports(f) if "application.repositories" in i and f.name != "composition.py"
-        ], f
+    """The only HTTP ingress is the webhook Lambda handler: no web app package, and intake never
+    reaches the registry."""
+    assert not (SRC / "api").exists() and not (SRC / "main.py").exists()
+    for f in (SRC / "ingress").rglob("*.py"):
+        assert not [i for i in imports(f) if "application.repositories" in i], f
 
 
 def test_no_vendor_centric_names_in_registry_code() -> None:

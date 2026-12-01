@@ -2,8 +2,8 @@
 SDK specifics stay in this module.
 
 Two providers, three modes:
-- `anthropic`: the Claude API, for local development and tests (Settings refuses it in staging and
-  production);
+- `anthropic`: the Claude API, for local development and tests (the worker refuses it in staging
+  and production: `composition.require_worker_environment`);
 - `bedrock` without an endpoint override: AWS Bedrock Converse for staging and production;
   credentials come from the worker's standard AWS chain (IAM role, profile, environment), never
   from settings;

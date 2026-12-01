@@ -1,0 +1,37 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "IntakeTableItems",
+      "Effect": "Allow",
+      "Action": [
+        "dynamodb:PutItem",
+        "dynamodb:GetItem"
+      ],
+      "Resource": "${table_arn}",
+      "Condition": {
+        "Null": {
+          "dynamodb:LeadingKeys": "false"
+        },
+        "ForAllValues:StringLike": {
+          "dynamodb:LeadingKeys": [
+            "DELIVERY#*",
+            "JIRAISSUE#*",
+            "REQ#*",
+            "JOBKEY#*",
+            "JOB#*"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "FunctionLogs",
+      "Effect": "Allow",
+      "Action": [
+        "logs:CreateLogStream",
+        "logs:PutLogEvents"
+      ],
+      "Resource": "${log_group_arn}:*"
+    }
+  ]
+}

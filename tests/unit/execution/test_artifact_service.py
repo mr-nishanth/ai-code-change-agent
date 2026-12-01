@@ -23,6 +23,7 @@ K = ArtifactKind
 SCOPE = ArtifactScope(uuid.uuid4(), uuid.uuid4())
 AWS = "AKIAABCDEFGHIJKLMNOP"
 GH = "ghp_" + "a1B2c3D4e5" * 4
+PAT = "github_pat_" + "11ABCDEFG0" + "a1B2_c3D4e" * 8  # fine-grained PAT shape (fake)
 PEM = "-----BEGIN RSA PRIVATE KEY-----\nMIIEabc\n-----END RSA PRIVATE KEY-----"
 
 
@@ -40,6 +41,8 @@ def service(tmp_path: Path) -> ArtifactService:
     [
         (f"key={AWS}", "aws_access_key"),
         (f"token {GH}", "github_token"),
+        (f"GITHUB_PAT_TOKEN={PAT}", "github_token"),
+        (f"Authorization: Bearer {PAT}", "github_token"),
         (PEM, "private_key"),
         ("sk-ant-" + "x1" * 20, "anthropic_key"),
         ("sk-" + "Ab1" * 10, "api_key"),
@@ -79,6 +82,12 @@ def test_redaction_replaces_values_and_keeps_surrounding_text() -> None:
     cleaned, count = redact_text(f"a {AWS} b {GH} c")
     assert count == 2 and AWS not in cleaned and GH not in cleaned
     assert cleaned.startswith("a [REDACTED:aws_access_key] b ") and cleaned.endswith(" c")
+
+
+def test_a_fine_grained_pat_is_redacted_from_artifact_text() -> None:
+    cleaned, count = redact_text(f"cfg {PAT}\nnext")
+    assert count == 1 and PAT not in cleaned and "github_pat_" not in cleaned
+    assert cleaned == "cfg [REDACTED:github_token]\nnext"
 
 
 def test_every_artifact_kind_has_exactly_one_policy() -> None:

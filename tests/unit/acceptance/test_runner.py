@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from ai_code_change_agent.acceptance.catalog import CATALOG
+from ai_code_change_agent.acceptance.catalog import CATALOG, TERRAFORM_ROOTS
 from ai_code_change_agent.acceptance.model import AcceptanceCommandError
 from ai_code_change_agent.acceptance.runner import SubprocessRunner, guard_argv
 
@@ -74,3 +74,21 @@ def test_selectors_point_at_files_that_exist() -> None:
                 assert path.is_dir(), selector
             else:
                 assert path.is_file(), selector
+
+
+def test_terraform_gate_initialises_each_root_without_a_backend_before_validate() -> None:
+    """A fresh checkout has no .terraform/: init (no backend, committed lock only) precedes
+    validate, and fmt -check and validate stay as they were."""
+    (g23,) = [spec for spec in CATALOG if spec.gate_id == "G23"]
+    root_dir = Path(__file__).resolve().parents[3]
+    expected: list[tuple[str, ...]] = []
+    for root in TERRAFORM_ROOTS:
+        assert (root_dir / root / ".terraform.lock.hcl").is_file(), root
+        chdir = f"-chdir={root}"
+        expected += [
+            ("terraform", chdir, "fmt", "-check"),
+            ("terraform", chdir, "init", "-backend=false", "-input=false", "-lockfile=readonly"),
+            ("terraform", chdir, "validate"),
+        ]
+    assert list(g23.commands) == expected
+    assert not any("apply" in command or "plan" in command for command in g23.commands)

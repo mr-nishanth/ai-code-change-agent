@@ -9,10 +9,22 @@ _RUFF = (
     ("uv", "run", "ruff", "format", "--check", "."),
 )
 _MYPY = (("uv", "run", "mypy"),)
-_TERRAFORM = (
-    ("terraform", "-chdir=infra/terraform/local", "fmt", "-check"),
-    ("terraform", "-chdir=infra/terraform/local", "validate"),
-)
+TERRAFORM_ROOTS = ("infra/terraform/local", "infra/terraform/webhook-ingress")
+
+
+def _terraform(root: str) -> tuple[tuple[str, ...], ...]:
+    """fmt -check, then validate. validate needs an initialised directory, so a fresh checkout
+    runs `init -backend=false` first: no backend, no state, and `-lockfile=readonly` refuses any
+    provider other than the committed lock file's. On an initialised directory it is a no-op."""
+    chdir = f"-chdir={root}"
+    return (
+        ("terraform", chdir, "fmt", "-check"),
+        ("terraform", chdir, "init", "-backend=false", "-input=false", "-lockfile=readonly"),
+        ("terraform", chdir, "validate"),
+    )
+
+
+_TERRAFORM = tuple(command for root in TERRAFORM_ROOTS for command in _terraform(root))
 
 
 def _junit(gate_id: str, name: str, selectors: tuple[str, ...]) -> GateSpec:
@@ -182,7 +194,7 @@ CATALOG: tuple[GateSpec, ...] = (
         "Terraform validation",
         True,
         "commands",
-        "terraform fmt -check and validate exit 0; apply is not run",
+        "terraform fmt -check, init -backend=false and validate exit 0; apply is not run",
         commands=_TERRAFORM,
     ),
 )

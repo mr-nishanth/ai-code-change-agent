@@ -39,4 +39,4 @@ Do **not** use the skill's `share.py` or any public gallery: these are internal 
 
 ## Last verified
 
-Commit `cf07578`. When the code changes, re-check the cited symbols in LLD.md and update this line. The end-to-end workflow HTML lede matches the FINAL override. Its PNG was not re-rendered in this change; follow HLD section 6.1 if the image caption disagrees.
+Commit `cf07578`. When the code changes, re-check the cited symbols in LLD.md and update this line. The end-to-end workflow HTML lede matches the FINAL override. The system-context, high-level-architecture, end-to-end-workflow, infrastructure, data-messaging-flow and docker-execution-security PNGs were re-rendered for the native Lambda webhook ingress (ADR-016) on `feature/native-lambda-webhook-ingress`; follow HLD section 6.1 if a caption disagrees.

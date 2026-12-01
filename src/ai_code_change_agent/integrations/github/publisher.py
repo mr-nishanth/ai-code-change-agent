@@ -1,4 +1,4 @@
-"""GitHub App publisher: verified branch, commit and draft pull request through the Git Database
+"""GitHub publisher: verified branch, commit and draft pull request through the Git Database
 and Pulls REST APIs, behind the existing DeliveryPublisher port.
 
 Only verified inputs arrive here (registered identity, approved base commit, the patch's file
@@ -7,6 +7,8 @@ text). Every object GitHub creates is compared with a locally computed expectati
 calls are POST to git/blobs, git/trees, git/commits, git/refs (create only) and pulls. There is no
 ref update, no force, no merge, no delete and no write to the default branch. Remote state is
 re-read before every write so a retry after an unknown outcome reconciles instead of duplicating.
+Every request carries the worker's fine-grained PAT (`GitHubTokenAuth`); a 401 means the token is
+invalid, expired or revoked and fails at once (a write that got a 401 was not applied).
 """
 
 import base64
@@ -33,10 +35,9 @@ from ai_code_change_agent.application.workspaces.paths import (
     validate_relative_path,
 )
 from ai_code_change_agent.integrations.github.authentication import (
-    HEADERS,
+    INVALID_TOKEN,
     UNEXPECTED_RESPONSE,
-    GitHubAppAuth,
-    GitHubAuthError,
+    GitHubTokenAuth,
     rate_limited,
 )
 from ai_code_change_agent.integrations.github.gitobj import (
@@ -59,11 +60,9 @@ class _Api:
     """One authenticated client for one repository. Reads that time out are retryable; writes that
     time out, fail at transport level or return 5xx have an unknown outcome."""
 
-    def __init__(self, client: httpx.AsyncClient, auth: GitHubAppAuth, repository_id: int) -> None:
+    def __init__(self, client: httpx.AsyncClient, auth: GitHubTokenAuth) -> None:
         self._client = client
         self._auth = auth
-        self._repository_id = repository_id
-        self._fresh = True  # the first call of every delivery re-checks installation membership
 
     async def call(
         self,
@@ -76,39 +75,21 @@ class _Api:
         write = method != "GET"
         if write and (method != "POST" or not _WRITE_PATHS.fullmatch(path)):
             raise DeliveryError("delivery_request_invalid")  # no other write exists
-        for first in (True, False):
-            try:
-                token = await self._auth.token(
-                    self._client, self._repository_id, scope="write", fresh=self._fresh
-                )
-            except GitHubAuthError as exc:
-                raise DeliveryError(exc.code) from None
-            self._fresh = False
-            try:
-                response = await self._client.request(
-                    method,
-                    path,
-                    json=json,
-                    params=params,
-                    headers={**HEADERS, "Authorization": f"Bearer {token}"},
-                )
-            except httpx.TimeoutException:
-                raise DeliveryError(UNKNOWN_OUTCOME_CODE if write else "provider_timeout") from None
-            except httpx.HTTPError:
-                raise DeliveryError(
-                    UNKNOWN_OUTCOME_CODE if write else "provider_unavailable"
-                ) from None
-            if response.status_code == 401 and first:
-                self._auth.invalidate(self._repository_id, "write")  # expired or revoked
-                continue
-            if response.status_code == 401:
-                raise DeliveryError("installation_auth_failed")
-            if rate_limited(response):
-                raise DeliveryError("provider_rate_limited")
-            if response.status_code >= 500:
-                raise DeliveryError(UNKNOWN_OUTCOME_CODE if write else "provider_unavailable")
-            return response
-        raise DeliveryError("installation_auth_failed")  # pragma: no cover - loop always returns
+        try:
+            response = await self._client.request(
+                method, path, json=json, params=params, headers=self._auth.headers()
+            )
+        except httpx.TimeoutException:
+            raise DeliveryError(UNKNOWN_OUTCOME_CODE if write else "provider_timeout") from None
+        except httpx.HTTPError:
+            raise DeliveryError(UNKNOWN_OUTCOME_CODE if write else "provider_unavailable") from None
+        if response.status_code == 401:
+            raise DeliveryError(INVALID_TOKEN)  # a static token: retrying cannot help
+        if rate_limited(response):
+            raise DeliveryError("provider_rate_limited")
+        if response.status_code >= 500:
+            raise DeliveryError(UNKNOWN_OUTCOME_CODE if write else "provider_unavailable")
+        return response
 
 
 def _json(response: httpx.Response) -> Any:
@@ -118,11 +99,11 @@ def _json(response: httpx.Response) -> Any:
         raise DeliveryError("provider_unavailable") from None
 
 
-class GitHubAppPublisher:
+class GitHubPublisher:
     def __init__(
         self,
         *,
-        auth: GitHubAppAuth,
+        auth: GitHubTokenAuth,
         transport: httpx.AsyncBaseTransport | None = None,
         timeout_seconds: float = 15.0,
     ) -> None:
@@ -141,7 +122,7 @@ class GitHubAppPublisher:
                 timeout=self._timeout,
                 follow_redirects=False,
             ) as client:
-                api = _Api(client, self._auth, int(request.target.provider_repository_id))
+                api = _Api(client, self._auth)
                 return await self._deliver(api, request, steps)
         except DeliveryError as exc:
             branch_exists = any(s.name == "ref" and s.status != "UNKNOWN" for s in steps)

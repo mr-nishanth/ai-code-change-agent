@@ -16,10 +16,10 @@ Items (DYNAMODB-DATA-MODEL.md 4, one item collection per Story, `PK = REQ#<rid>`
   (replaces the partial unique index): created with the attempt, deleted in the transaction that
   makes it terminal.
 - `REQ#<rid>/APR#<aid>#<decided_at>#<approval_id>`: append-only approvals, sorted by decision time.
-- `ATTEMPT#<aid>/THREAD#<thread_id>`: one per agent run (L3), written when the run starts, so the
-  studio finds an attempt's checkpoint threads (the checkpoint table has no thread-prefix query).
+- `ATTEMPT#<aid>/THREAD#<thread_id>`: one per agent run (L3), written when the run starts, so an
+  attempt's checkpoint threads can be found (the checkpoint table has no thread-prefix query).
 
-The studio's attempt list (S1) is GSI2 `LIST#ATTEMPT`, newest first (eventually consistent): the
+The attempt list is GSI2 `LIST#ATTEMPT`, newest first (eventually consistent): the
 index projects keys only, so the listed attempts are fetched with one eventually consistent
 `BatchGetItem` (an attempt update then never writes GSI2).
 
@@ -463,9 +463,9 @@ class DynamoChangeStore:
         )
         return True
 
-    # Studio: S1, S3, L3 ------------------------------------------------------------------
+    # Attempt listing and agent-run index ---------------------------------------------------
     async def list_recent_attempts(self, limit: int) -> list[AttemptListing]:
-        """S1: GSI2 `LIST#ATTEMPT`, descending by creation time (eventually consistent)."""
+        """GSI2 `LIST#ATTEMPT`, descending by creation time (eventually consistent)."""
         if limit < 1:
             return []
         index_rows = await self._u.table.query(
@@ -478,10 +478,6 @@ class DynamoChangeStore:
         )
         rows = await self._u.table.fetch(index_rows, consistent=False)
         return [_listing(row) for row in rows]
-
-    async def get_attempt_listing(self, attempt_id: uuid.UUID) -> AttemptListing | None:
-        item = await self._attempt_item(attempt_id, depend=False)
-        return _listing(item) if item is not None else None
 
     async def record_agent_thread(self, attempt_id: uuid.UUID, thread_id: str) -> None:
         """L3: `ATTEMPT#<aid>/THREAD#<thread_id>`, created once (a second call changes nothing)."""

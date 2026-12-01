@@ -12,17 +12,17 @@ Rules for any coding agent working in this repository. Product: **AI Code Change
 - The validation engine decides PR eligibility. The agent's report is never authoritative.
 - Multi-repository Stories: a deterministic coordinator (`application/multirepo`) runs one isolated child attempt per repository of the same workflow; no extra agents (ADR-013).
 - Cost guards are mandatory for every model: model-call cap, phase USD budget, bounded structured-output retries. Do not remove them.
-- One deployable application, two processes:
-  - **API** (FastAPI, webhook intake only);
+- One application, two runtimes:
+  - **webhook ingress**: an API Gateway HTTP API (payload format 2.0) in front of a native Python Lambda (`ingress/lambda_handler.py`), webhook intake only. No web framework or HTTP adapter (no FastAPI, Mangum or uvicorn) and no second ingress (ADR-016);
   - **worker** (host process via `uv run ai-code-change worker`), the trusted control plane.
 
   The worker also runs the job dispatcher (outbox relay and lost-message sweep) as a loop, not a separate service.
 
-  Persistence is AWS-native (ADR-015): DynamoDB is the only database (application table + checkpoint table), job state lives in DynamoDB and SQS (standard queue + DLQ) only delivers job ids, artifacts are write-once S3 objects, LangGraph checkpoints use `DynamoDBSaver` with S3 offload. The API never calls SQS or S3. Do not add another database, cache or queue service. Locally all of it runs on Floci (ADR-014, ADR-015).
+  Persistence is AWS-native (ADR-015): DynamoDB is the only database (application table + checkpoint table), job state lives in DynamoDB and SQS (standard queue + DLQ) only delivers job ids, artifacts are write-once S3 objects, LangGraph checkpoints use `DynamoDBSaver` with S3 offload. The webhook Lambda never calls SQS or S3. Do not add another database, cache or queue service. Locally all of it runs on Floci (ADR-014, ADR-015).
 
 ## Security invariants
 - The Jira payload never grants access. Repository access requires both:
-  - membership in the GitHub App installation (fresh token per operation);
+  - the GitHub fine-grained PAT's repository selection (re-checked by reading the repository at the start of every operation);
   - the registry: ACTIVE repository, project mapping and published profile. Never hard-code a repository, project or owner in code; onboarding is `ai-code-change repositories register --from-provider <owner>/<repo> --project <KEY> --enable`.
 
   There is no static allowlist and no automatic registration.
@@ -32,7 +32,7 @@ Rules for any coding agent working in this repository. Product: **AI Code Change
 
   Dependencies come only from a trusted, hash-locked wheel bundle prepared by the worker and mounted read-only (ADR-010); anything else fails closed. Never enable networking in the sandbox. The agent's only custom tools are the harness-side `search_docs` and `fetch_reference` (exact trusted hosts from `config/reference_sources.yaml`, any path on them, no implied subdomains; run in the worker; ADR-011, docs/PYTHON-EXECUTION-AND-RESEARCH.md).
 - **Credentials:**
-  - The worker holds GitHub, Jira and LLM credentials. The API holds only the webhook secret.
+  - The worker holds GitHub, Jira and LLM credentials. The webhook Lambda holds only the webhook secret (and access to the application table).
   - The agent and its sandboxes hold none.
   - Never log or persist tokens, keys or `.env` values.
 - **GitHub writes:** only through `integrations/github/publisher.py`:
@@ -40,15 +40,15 @@ Rules for any coding agent working in this repository. Product: **AI Code Change
   - never merge, force-push or write the default branch;
   - off unless `CODE_CHANGE_DELIVERY_ENABLED` and `GITHUB_PR_CREATE_ENABLED`.
 - **Jira writes:** only `integrations/jira/reporting.py` (one outcome comment), off unless `JIRA_REPORTING_ENABLED`.
-- **SDK confinement:** `deepagents`, `langgraph`, `langchain_anthropic`, `langchain_aws`, `langgraph_checkpoint_aws`, `boto3`/`botocore`, `jwt` and `cryptography` stay in their packages. `tests/unit/test_architecture.py` guards this.
+- **SDK confinement:** `deepagents`, `langgraph`, `langchain_anthropic`, `langchain_aws`, `langgraph_checkpoint_aws`, `boto3`/`botocore` stay in their packages; `jwt` and `cryptography` are not used by the application. `tests/unit/test_architecture.py` guards this.
 
 ## Engineering
 - Python 3.12 and `uv` only (`uv sync`, `uv add`, `uv run`). Commit `uv.lock`.
 - Pydantic v2, boto3 (DynamoDB, SQS and S3 clients only from `integrations/aws/clients.py`), `langgraph-checkpoint-aws==1.3.0` (exact pin), structlog. There are no migrations: table schemas live in `infra/floci/schema/` and every invariant is a condition expression or transaction.
 - Configuration uses unprefixed names, except the AWS settings, which use `ACCA_` so the shell's `AWS_*` variables never configure the application (see `docs/CONFIGURATION.md`). `.env` is never committed. `.env.example` has placeholders only.
 - **AWS endpoints:** development and test always use the local Floci endpoint (`http://127.0.0.1:4566` from the host, `http://acca-floci:4566` from containers) with the dummy credentials `test`/`test`; never weaken the endpoint guard in `core/config.py`. Real AWS calls need explicit owner authorisation, like real model calls.
-- **Local services:** `docker compose -f infra/docker-compose.yml up -d --wait`, then `sh infra/floci/init/bootstrap.sh`. Never pass `--remove-orphans` to `docker compose` on project `ai-code-change-agent` (it would remove containers an older checkout left in that project). Debugging: `docs/DOCKER-DEBUGGING.md`.
-- **Quality gate before reporting done:**
+- **Local services:** `make floci-up` (`docker compose -f infra/docker-compose.yml up -d --wait`), then `make floci-bootstrap` (`sh infra/floci/init/bootstrap.sh`). `make help` lists every target of the local stack (`make up`, `make status`, `make down`, ...). Never pass `--remove-orphans` to `docker compose` on project `ai-code-change-agent` (it would remove containers an older checkout left in that project). Debugging: `docs/DOCKER-DEBUGGING.md`.
+- **Quality gate before reporting done** (`make check` runs all four; `make lint`, `make typecheck` and `make test` run them separately):
   - `uv run ruff check .`
   - `uv run ruff format --check .`
   - `uv run mypy` (strict)

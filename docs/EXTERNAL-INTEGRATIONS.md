@@ -3,7 +3,7 @@
 | Integration | Used for | Configuration | Verified |
 |---|---|---|---|
 | Jira Cloud | Story intake (signed webhook), Story reads, one outcome comment per Story or report round | `JIRA_BASE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN` [secret], `JIRA_WEBHOOK_SECRET` [secret], `JIRA_PROJECT_KEYS`, `JIRA_REPORTING_ENABLED` | Live: KAN-7, KAN-8, KAN-9 |
-| GitHub App | Repository identity, pinned baselines, draft PR delivery (create-only, never merge) | `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID`, `GITHUB_APP_PRIVATE_KEY_PATH`, `CODE_CHANGE_DELIVERY_ENABLED`, `GITHUB_PR_CREATE_ENABLED` | Live: draft PRs on four repositories |
+| GitHub (fine-grained PAT) | Repository identity, pinned baselines, draft PR delivery (create-only, never merge) | `GITHUB_PAT_TOKEN`, `CODE_CHANGE_DELIVERY_ENABLED`, `GITHUB_PR_CREATE_ENABLED` | Live: draft PRs on four repositories |
 | Anthropic Claude API | LLM for local development and tests; worker-side documentation search | `LLM_PROVIDER=anthropic`, `LLM_MODEL`, `ANTHROPIC_API_KEY` [secret] | Live with claude-haiku-5-5 |
 | AWS Bedrock | LLM for staging and production (required there); locally through the Floci Bedrock Runtime proxy | `LLM_PROVIDER=bedrock`, `LLM_MODEL`, `BEDROCK_REGION`, AWS credential chain; locally `ACCA_BEDROCK_ENDPOINT_URL` | Floci proxy: fake-upstream tests and a 5-call canary (2026-11-27); real Bedrock not yet |
 | PyPI (`DEPENDENCY_INDEX_URL`) | Hash-locked wheels for dependency bundles (resolver container only) | `DEPENDENCY_*` | Live: one bundle |
@@ -14,4 +14,4 @@
 
 Variable names and defaults: [CONFIGURATION.md](CONFIGURATION.md). Approval and delivery rules: [architecture/HLD.md](architecture/HLD.md#61-approval-gates). STS caller identity is attribution, not authorisation: [SECURITY.md](SECURITY.md).
 
-Setup guides: [SETUP-GITHUB-APP.md](SETUP-GITHUB-APP.md) and [SETUP-JIRA-WEBHOOK.md](SETUP-JIRA-WEBHOOK.md).
+Setup guides: [SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md) and [SETUP-JIRA-WEBHOOK.md](SETUP-JIRA-WEBHOOK.md).

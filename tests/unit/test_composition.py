@@ -16,13 +16,12 @@ from ai_code_change_agent import composition
 from ai_code_change_agent.application.webhooks.receive import ReceiveJiraWebhook
 from ai_code_change_agent.composition import (
     app_table,
-    build_api,
     build_artifact_service,
     build_change_service,
     build_job_queue,
-    build_readiness_probe,
     build_repository_resolver,
     build_usage_store,
+    build_webhook_service,
     note_manual_final_approval,
     registry_uow_factory,
     require_tables,
@@ -42,12 +41,11 @@ from ai_code_change_agent.orchestration.intake import (
     ResumeHandler,
 )
 from ai_code_change_agent.orchestration.steps import CodeChangeSteps
-from ai_code_change_agent.persistence.dynamodb import PersistenceError
 from ai_code_change_agent.persistence.dynamodb.job_queue import DynamoSqsJobQueue
 from ai_code_change_agent.persistence.dynamodb.registry_store import DynamoRegistryUnitOfWork
 from ai_code_change_agent.persistence.dynamodb.usage_store import DynamoUsageStore
 from ai_code_change_agent.persistence.dynamodb.webhook_repository import DynamoWebhookRepository
-from tests.support.fake_github import make_key
+from tests.support.fake_github import FAKE_PAT
 from tests.support.jira import PROJECT, SECRET
 from tests.support.registry_factory import build_registry_service
 
@@ -105,48 +103,16 @@ def test_every_builder_wires_dynamodb_sqs_and_s3_from_aws_clients() -> None:
         assert client.meta.endpoint_url == LOCAL
 
 
-def test_the_api_builds_the_dynamodb_webhook_repository_and_no_sqs_or_s3_client() -> None:
+def test_intake_builds_the_dynamodb_webhook_repository_and_no_sqs_or_s3_client() -> None:
     s = floci_settings(jira_webhook_secret=SECRET, jira_project_keys=PROJECT)
     aws = AwsClients(s)
-    api = build_api(s, aws)
-    assert isinstance(api.webhook_service, ReceiveJiraWebhook)
-    repository = api.webhook_service._repository
+    service = build_webhook_service(s, aws)
+    assert isinstance(service, ReceiveJiraWebhook)
+    repository = service._repository
     assert isinstance(repository, DynamoWebhookRepository)
     assert repository._table.name == TABLE
     created = set(vars(aws))
     assert "dynamodb" in created and "sqs" not in created and "s3" not in created
-
-
-def test_the_api_without_webhook_configuration_has_readiness_only() -> None:
-    api = build_api(floci_settings())
-    assert api.webhook_service is None and api.readiness is not None
-
-
-def _probe_with(aws: AwsClients) -> tuple[Any, Stubber]:
-    client = aws.dynamodb_probe(1.5)
-    aws.dynamodb_probe = lambda _timeout: client  # type: ignore[method-assign,assignment]
-    return client, Stubber(client)
-
-
-async def test_readiness_is_describe_table_on_the_app_table_with_its_own_bounded_client() -> None:
-    s = floci_settings(readiness_timeout_seconds=1.5)
-    aws = AwsClients(s)
-    client, stub = _probe_with(aws)
-    config = client.meta.config
-    assert (config.connect_timeout, config.read_timeout) == (1.5, 1.5)
-    assert config.retries["total_max_attempts"] == 1
-    probe = build_readiness_probe(s, aws)
-    with stub:
-        stub.add_response("describe_table", describe(), {"TableName": TABLE})
-        stub.add_response("describe_table", describe("CREATING"), {"TableName": TABLE})
-        stub.add_client_error("describe_table", "ResourceNotFoundException", NOT_FOUND_TEXT, 400)
-        assert await probe() is True
-        assert await probe() is False
-        with pytest.raises(PersistenceError) as missing:
-            await probe()
-        stub.assert_no_pending_responses()
-    assert str(missing.value) == "ResourceNotFoundException"
-    assert missing.value.__cause__ is None and "s2116-secret-name" not in repr(missing.value)
 
 
 async def test_the_worker_refuses_to_start_without_its_tables() -> None:
@@ -177,7 +143,7 @@ async def test_the_worker_fails_fast_on_missing_jira_or_github_configuration(
         "jira_email": "a@b.c",
         "jira_api_token": "t",
     }
-    with pytest.raises(ConfigurationError, match="GitHub App"):
+    with pytest.raises(ConfigurationError, match="GITHUB_PAT_TOKEN is required"):
         async with worker_app(floci_settings(**jira)):
             pass  # pragma: no cover - never entered
 
@@ -188,14 +154,11 @@ async def test_the_resume_handler_reports_through_the_cleanup_step_and_knows_the
     """The checkpoint_expired path reports via the workflow's own once-per-attempt report
     (CodeChangeSteps.cleanup) and finishes children through the same coordinator the child
     handler uses."""
-    make_key(tmp_path / "app.pem")
     s = floci_settings(
         jira_base_url="https://jira.invalid",
         jira_email="a@b.c",
         jira_api_token="t",
-        github_app_id=1,
-        github_app_installation_id=2,
-        github_app_private_key_path=str(tmp_path / "app.pem"),
+        github_pat_token=FAKE_PAT,
         workspace_root=str(tmp_path / "ws"),
         artifact_root=str(tmp_path / "artifacts"),
         workspace_image="img:1",
@@ -234,17 +197,17 @@ async def test_the_resume_handler_reports_through_the_cleanup_step_and_knows_the
     assert resume._changes is app.changes
 
 
-def test_composition_main_and_cli_have_no_sql_left() -> None:
+def test_composition_ingress_and_cli_have_no_sql_left() -> None:
     result = subprocess.run(
         [  # noqa: S607
             "git", "grep", "-n", r"Postgres\|SqlAlchemy\|Sql[A-Z]", "--",
-            "src/ai_code_change_agent/composition.py", "src/ai_code_change_agent/main.py",
+            "src/ai_code_change_agent/composition.py", "src/ai_code_change_agent/ingress",
             "src/ai_code_change_agent/cli",
         ],
         cwd=ROOT, capture_output=True, text=True, check=False, timeout=30,
     )  # fmt: skip
     assert result.returncode == 1 and result.stdout == "", result.stdout
-    for path in ("composition.py", "main.py", "api/routes/health.py"):
+    for path in ("composition.py", "ingress/intake.py", "ingress/lambda_handler.py"):
         text = (ROOT / "src" / "ai_code_change_agent" / path).read_text()
         for word in ("sqlalchemy", "DATABASE_URL", "database_url", "create_engine"):
             assert word not in text, (path, word)
@@ -270,9 +233,7 @@ def test_startup_warns_when_automatic_mode_cannot_approve_final(
         workflow_approval_mode="automatic",
         code_change_delivery_enabled=True,
         github_pr_create_enabled=True,
-        github_app_id=1,
-        github_app_installation_id=2,
-        github_app_private_key_path="/opt/github-app.pem",
+        github_pat_token=FAKE_PAT,
     )
     note_manual_final_approval(forced)
     assert events == ["manual_final_approval_required"]
@@ -284,9 +245,7 @@ def test_startup_warns_when_automatic_mode_cannot_approve_final(
         workflow_approval_mode="automatic",
         code_change_delivery_enabled=True,
         github_pr_create_enabled=True,
-        github_app_id=1,
-        github_app_installation_id=2,
-        github_app_private_key_path="/opt/github-app.pem",
+        github_pat_token=FAKE_PAT,
     )
     note_manual_final_approval(local)
     assert events == []
