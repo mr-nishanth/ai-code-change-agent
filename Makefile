@@ -201,7 +201,7 @@ queue-status: ## job queue and DLQ depth, waiting and in flight (read-only)
 acceptance: ## full local acceptance gates on the committed HEAD in a temp worktree (~10 min; stop the worker first)
 	@if pgrep -f 'ai-code-change worker' >/dev/null; then echo "stop the worker first (make worker-stop): live sandboxes clash with the Docker tests"; exit 1; fi
 	@sha=$$(git rev-parse --short HEAD); branch=test/acceptance-$$sha; tmp=$$(mktemp -d); dir=$$tmp/acc-wt; \
-	cleanup() { git worktree remove --force "$$dir" 2>/dev/null; git branch -q -D "$$branch" 2>/dev/null; rm -rf "$$tmp"; }; \
+	repo=$$(pwd); cleanup() { cd "$$repo"; git worktree remove --force "$$dir" 2>/dev/null; git branch -q -D "$$branch" 2>/dev/null; rm -rf "$$tmp"; }; \
 	trap cleanup EXIT; trap 'exit 130' INT TERM; \
 	git worktree add -q -B $$branch $$dir HEAD || exit 1; echo "acceptance of $$sha in $$dir (branch $$branch)"; \
 	cd $$dir && ACCA_AWS_ENDPOINT_URL=$(FLOCI_URL) $(UV) run ai-code-change acceptance local

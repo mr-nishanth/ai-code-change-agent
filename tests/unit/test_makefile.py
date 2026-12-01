@@ -90,6 +90,7 @@ def test_jira_sim_dry_run_passes_the_flag() -> None:
 def test_acceptance_cleans_up_on_any_exit() -> None:
     recipe = _recipe("acceptance")
     assert "trap cleanup EXIT" in recipe and "|| exit 1" in recipe
+    assert 'cd "$$repo"' in recipe  # git commands run from the repo, not the removed worktree
 
 
 def test_poc_up_fails_closed_on_the_queue_check() -> None:
