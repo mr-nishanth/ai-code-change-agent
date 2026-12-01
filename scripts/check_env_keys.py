@@ -19,6 +19,7 @@ if TYPE_CHECKING:  # mypy checks scripts/ as top-level modules
     from env_contract import (
         DEFAULT_EXAMPLE,
         EnvFileError,
+        empty_is_unset_keys,
         forbidden_when_deployed,
         read_dotenv,
         read_example,
@@ -30,6 +31,7 @@ else:  # python -m scripts.<name> (package) or python scripts/<name>.py (sibling
         from .env_contract import (
             DEFAULT_EXAMPLE,
             EnvFileError,
+            empty_is_unset_keys,
             forbidden_when_deployed,
             read_dotenv,
             read_example,
@@ -40,6 +42,7 @@ else:  # python -m scripts.<name> (package) or python scripts/<name>.py (sibling
         from env_contract import (
             DEFAULT_EXAMPLE,
             EnvFileError,
+            empty_is_unset_keys,
             forbidden_when_deployed,
             read_dotenv,
             read_example,
@@ -71,8 +74,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     present = {key.upper() for key in target.key_names()}
     unknown = sorted({key for key in target.key_names() if key.upper() not in contract})
-    missing = sorted(required_keys(sections, deployed=args.deployed) - present)
-    forbidden = sorted(forbidden_when_deployed(sections) & present) if args.deployed else []
+    is_set = target.set_keys(empty_is_unset_keys())  # empty counts as unset, as in Settings
+    missing = sorted(required_keys(sections, deployed=args.deployed) - is_set)
+    forbidden = sorted(forbidden_when_deployed(sections) & is_set) if args.deployed else []
 
     for number in target.unreadable_lines:
         print(f"line {number}: not a KEY=value line")

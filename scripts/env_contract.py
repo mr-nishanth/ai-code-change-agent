@@ -15,7 +15,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ai_code_change_agent.core.config import Settings
+from ai_code_change_agent.core.config import _EMPTY_IS_UNSET, Settings
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_EXAMPLE = ROOT / ".env.example"
@@ -23,6 +23,9 @@ DEFAULT_EXAMPLE = ROOT / ".env.example"
 _WS = r"[^\S\r\n]"
 _ASSIGNMENT = re.compile(rf"{_WS}*(?:export{_WS}+)?([A-Za-z_][A-Za-z0-9_]*){_WS}*=")
 _LEADING_WS = re.compile(rf"^{_WS}*")
+# A value Settings sees as empty after python-dotenv and str.strip(): only whitespace, or a quoted
+# string of whitespace (double quotes may spell it with escapes) optionally followed by a comment.
+_EMPTY_VALUE = re.compile(rf"(?:(?:\"(?:\s|\\[fnrtv])*\"|'\s*'){_WS}*(?:#[^\r\n]*)?)?{_WS}*\r?\n?")
 _SECTION = "# ----"
 _REQUIRED = re.compile(r"^# Read by: .*\| Required: (?P<marker>.+)$")
 _FORBIDDEN_DEPLOYED = "must be unset in staging/production"
@@ -32,13 +35,19 @@ class EnvFileError(Exception):
     """A file the scripts cannot read; the message names the path only, never its content."""
 
 
+def _env_name(name: str) -> str:
+    alias = Settings.model_fields[name].validation_alias
+    return (alias if isinstance(alias, str) else name).upper()
+
+
 def settings_keys() -> frozenset[str]:
     """The environment variable names Settings reads (upper case; Settings is case-insensitive)."""
-    names = set()
-    for name, info in Settings.model_fields.items():
-        alias = info.validation_alias
-        names.add((alias if isinstance(alias, str) else name).upper())
-    return frozenset(names)
+    return frozenset(_env_name(name) for name in Settings.model_fields)
+
+
+def empty_is_unset_keys() -> frozenset[str]:
+    """Keys whose empty (or whitespace-only) value Settings treats as unset (_EMPTY_IS_UNSET)."""
+    return frozenset(_env_name(name) for name in _EMPTY_IS_UNSET)
 
 
 @dataclass(frozen=True)
@@ -47,6 +56,15 @@ class Entry:
 
     key: str
     text: str
+
+    def is_empty(self) -> bool:
+        """True when the value is empty once stripped: only whitespace, or a quoted string of
+        whitespace, optionally followed by a comment. Returns a bool only, never the value."""
+        match = _ASSIGNMENT.match(self.text)
+        if match is None:
+            return False
+        rest = _LEADING_WS.sub("", self.text[match.end() :], count=1)
+        return _EMPTY_VALUE.fullmatch(rest) is not None
 
 
 @dataclass
@@ -57,6 +75,14 @@ class DotenvFile:
 
     def key_names(self) -> list[str]:
         return [entry.key for entry in self.entries]
+
+    def set_keys(self, empty_is_unset: frozenset[str]) -> frozenset[str]:
+        """Upper-case keys Settings would see as set: the last assignment of a key wins, and an
+        empty value of a key in `empty_is_unset` counts as unset (as in Settings)."""
+        last = {entry.key.upper(): entry for entry in self.entries}
+        return frozenset(
+            key for key, entry in last.items() if not (key in empty_is_unset and entry.is_empty())
+        )
 
 
 def read_text(path: Path) -> str:

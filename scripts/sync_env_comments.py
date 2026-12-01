@@ -28,6 +28,7 @@ if TYPE_CHECKING:  # mypy checks scripts/ as top-level modules
         Entry,
         EnvFileError,
         Section,
+        empty_is_unset_keys,
         forbidden_when_deployed,
         read_dotenv,
         read_example,
@@ -43,6 +44,7 @@ else:  # python -m scripts.<name> (package) or python scripts/<name>.py (sibling
             Entry,
             EnvFileError,
             Section,
+            empty_is_unset_keys,
             forbidden_when_deployed,
             read_dotenv,
             read_example,
@@ -57,6 +59,7 @@ else:  # python -m scripts.<name> (package) or python scripts/<name>.py (sibling
             Entry,
             EnvFileError,
             Section,
+            empty_is_unset_keys,
             forbidden_when_deployed,
             read_dotenv,
             read_example,
@@ -139,10 +142,11 @@ def main(argv: list[str] | None = None) -> int:
             action = "keep, no .env.example comment"
         seen.add(key)
         print(f"{entry.key}: {action}")
-    for key in sorted(required_keys(sections, deployed=args.deployed) - seen):
+    is_set = target.set_keys(empty_is_unset_keys())  # empty counts as unset, as in Settings
+    for key in sorted(required_keys(sections, deployed=args.deployed) - is_set):
         print(f"{key}: missing (required)")
     if args.deployed:
-        for key in sorted(forbidden_when_deployed(sections) & seen):
+        for key in sorted(forbidden_when_deployed(sections) & is_set):
             print(f"{key}: must not be set in a deployed environment")
     if target.comment_lines:
         print(f"{target.comment_lines} comment line(s) of the file are replaced by .env.example's")

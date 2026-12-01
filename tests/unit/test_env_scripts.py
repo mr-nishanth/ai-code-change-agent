@@ -8,6 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 from dotenv import dotenv_values
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -163,6 +164,55 @@ def test_deployed_reports_keys_that_must_be_unset(tmp_path: Path) -> None:
     assert "must not be set" not in synced_local.stdout
 
 
+@pytest.mark.parametrize(
+    "line",
+    [
+        "ACCA_AWS_ENDPOINT_URL=\n",
+        "ACCA_AWS_ENDPOINT_URL=   \n",
+        "ACCA_AWS_ENDPOINT_URL=\x0c\t\n",
+        'ACCA_AWS_ENDPOINT_URL=""\n',
+        "ACCA_AWS_ENDPOINT_URL=''  # none\n",
+        'export ACCA_AWS_ENDPOINT_URL = ""#none\n',
+        "ACCA_AWS_ENDPOINT_URL=",
+        "ACCA_AWS_ENDPOINT_URL=#SENTINEL-not-a-comment\n",
+        'ACCA_AWS_ENDPOINT_URL=" "\n',
+        'ACCA_AWS_ENDPOINT_URL="\\t\\n"  # escapes\n',
+        "ACCA_AWS_ENDPOINT_URL=' \t'\n",
+        'ACCA_AWS_ENDPOINT_URL=" SENTINEL "\n',
+        "ACCA_AWS_ENDPOINT_URL=SENTINEL-set\n",
+    ],
+)
+def test_deployed_treats_an_empty_forbidden_key_as_unset_like_settings(
+    tmp_path: Path, line: str
+) -> None:
+    example, env = files(tmp_path, TOKEN_LINE + MULTILINE + line)
+    # Settings strips the value and treats an empty result as unset (_EMPTY_IS_UNSET)
+    unset = not (dotenv_values(env)["ACCA_AWS_ENDPOINT_URL"] or "").strip()
+    checked = run(CHECK, str(env), "--example", str(example), "--deployed")
+    assert checked.returncode == (0 if unset else 1), checked.stdout
+    synced = run(SYNC, str(env), "--example", str(example), "--deployed")
+    assert ("must not be set" in synced.stdout) is not unset
+    assert_no_values(checked)
+    assert_no_values(synced)
+
+
+def test_an_empty_required_key_counts_as_missing(tmp_path: Path) -> None:
+    lines = (
+        'JIRA_API_TOKEN=""  # SENTINEL-comment\n'
+        "JIRA_BASE_URL=SENTINEL-earlier\n"
+        "JIRA_BASE_URL=   \n" + ENDPOINT_LINE  # the last assignment wins, and it is empty
+    )
+    example, env = files(tmp_path, lines)
+    checked = run(CHECK, str(env), "--example", str(example))
+    assert checked.returncode == 1
+    assert "JIRA_API_TOKEN" in checked.stdout and "JIRA_BASE_URL" in checked.stdout
+    assert_no_values(checked)
+    synced = run(SYNC, str(env), "--example", str(example))
+    assert "JIRA_API_TOKEN: missing (required)" in synced.stdout
+    assert "JIRA_BASE_URL: missing (required)" in synced.stdout
+    assert_no_values(synced)
+
+
 def test_sync_deployed_skips_development_only_requirements(tmp_path: Path) -> None:
     example, env = files(tmp_path, TOKEN_LINE)
     deployed = run(SYNC, str(env), "--example", str(example), "--deployed")
@@ -210,7 +260,9 @@ def test_check_knows_every_settings_key_of_the_real_example(tmp_path: Path) -> N
     env = tmp_path / "copy.env"
     env.write_text((ROOT / ".env.example").read_text())
     result = run(CHECK, str(env))
-    assert result.returncode == 0, result.stdout
+    # every key is known; only the placeholders left empty are reported (empty counts as unset)
+    assert result.returncode in (0, 1), result.stdout
+    assert "unknown" not in result.stdout
 
 
 def test_dry_run_prints_key_names_and_actions_only_and_changes_nothing(tmp_path: Path) -> None:
