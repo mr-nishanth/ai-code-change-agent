@@ -110,8 +110,8 @@ def test_validation_is_independent_of_any_model() -> None:
             ), (p, name)
 
 
-def test_the_api_never_runs_agents_sandboxes_or_workflows() -> None:
-    for p in [*files("api"), SRC / "main.py"]:
+def test_webhook_intake_never_runs_agents_sandboxes_or_workflows() -> None:
+    for p in files("ingress"):
         for name in imports(p):
             assert not name.startswith(
                 (

@@ -70,11 +70,8 @@ class Settings(BaseSettings):
     # ---- application ----------------------------------------------------------------------
     app_env: Environment = "development"
     app_name: str = Field(default="ai-code-change-agent", pattern=r"^[a-z][a-z0-9-]{1,62}$")
-    app_host: str = "127.0.0.1"
-    app_port: int = Field(default=8000, ge=1, le=65535)
     log_level: LogLevel = "INFO"
     log_json: bool = True
-    readiness_timeout_seconds: float = Field(default=2.0, gt=0, le=30)
 
     # ---- AWS: DynamoDB, SQS and S3 (integrations/aws/clients.py) ------------------------------
     # ACCA_-prefixed names so the standard AWS_* variables of a shell never configure the app.

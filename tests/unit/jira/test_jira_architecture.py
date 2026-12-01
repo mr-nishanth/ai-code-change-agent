@@ -52,7 +52,7 @@ def test_application_depends_only_inward() -> None:
     banned_prefixes = (
         "ai_code_change_agent.integrations",
         "ai_code_change_agent.persistence",
-        "ai_code_change_agent.api",
+        "ai_code_change_agent.ingress",
     )
     for f in (SRC / "application").rglob("*.py"):
         for name in _imports(f):

@@ -1,6 +1,6 @@
 """S2116 Task 18: the whole pipeline, locally and deterministically, on Floci and Docker.
 
-Signed synthetic Jira webhook -> FastAPI app (in-process ASGI) -> DynamoDB (delivery, request, job +
+Signed synthetic Jira webhook -> Lambda handler (API Gateway HTTP API v2 events) -> DynamoDB (delivery, request, job +
 outbox) -> dispatcher relay -> SQS -> worker claim -> intake with fake Jira REST -> resolver on a
 registry seeded in DynamoDB -> workflow with a scripted tool-calling model (planning in a read-only
 Docker sandbox) -> plan gate interrupt -> CLI approve -> resume job -> implementation in a writable
@@ -56,9 +56,9 @@ from ai_code_change_agent.composition import (
 from ai_code_change_agent.core.config import Settings, get_settings
 from ai_code_change_agent.domain.changes.states import AttemptStatus
 from ai_code_change_agent.execution.docker.sandbox import DockerSandbox, SandboxLimits
+from ai_code_change_agent.ingress.lambda_handler import WebhookHandler
 from ai_code_change_agent.integrations.aws import AwsClients
 from ai_code_change_agent.integrations.jira.reporting import JiraOutcomeReporter
-from ai_code_change_agent.main import create_app
 from ai_code_change_agent.orchestration.langgraph.checkpointer import (
     CHECKPOINT_S3_PREFIX,
     dynamodb_checkpointer,
@@ -92,6 +92,7 @@ from tests.e2e.world import (
 from tests.e2e.world import PLAN as PLAN_DOC
 from tests.e2e.world import REPORT as REPORT_DOC
 from tests.support import jira_rest
+from tests.support.apigw import post
 from tests.support.fake_github import FakeGitHub
 from tests.support.github_repos import commit
 from tests.support.jira import body_bytes, headers
@@ -101,7 +102,6 @@ from tests.support.registry_fixtures import new_repo
 
 pytestmark = [pytest.mark.floci, pytest.mark.docker, pytest.mark.integration]
 REPO = Path(__file__).resolve().parents[2]
-WEBHOOK = "/webhooks/jira"
 OFFLOAD_THRESHOLD = 358_400  # DynamoDBSaver's per-payload limit (DM 9.2)
 
 
@@ -115,6 +115,18 @@ async def until[T](fn: Callable[[], Awaitable[T]], what: str, limit: float = 120
         if time.monotonic() > deadline:
             raise AssertionError(f"timed out after {limit:.0f}s waiting for {what}")
         await asyncio.sleep(0.25)
+
+
+async def deliver_twice(settings: Settings, body: bytes) -> tuple[tuple[int, Any], ...]:
+    """The signed webhook, delivered twice through a Lambda handler built from `settings`. The
+    handler runs each invocation on its own event loop, so it is called off this one."""
+    handler = WebhookHandler.from_settings(settings)
+    try:
+        first = await asyncio.to_thread(post, handler, body, headers(body))
+        again = await asyncio.to_thread(post, handler, body, headers(body))
+    finally:
+        handler.close()
+    return first, again
 
 
 def scan(aws: AwsClients, table: str) -> list[dict[str, Any]]:
@@ -274,21 +286,13 @@ async def test_the_whole_pipeline_survives_a_crash_a_lost_message_and_a_large_ch
     changes = build_change_service(settings, rig.inspect)
     await seed_registry(rig)
 
-    # 1. Webhook -> API -> one DynamoDB transaction (delivery, request, job + outbox entry).
-    app = create_app(settings)
+    # 1. Webhook -> Lambda handler -> one DynamoDB transaction (delivery, request, job + outbox entry).
     body = body_bytes(key=ISSUE_KEY, project=PROJECT, issue_id="10001", summary="Say goodbye")
-    async with (
-        app.router.lifespan_context(app),
-        httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://acca.test"
-        ) as api,
-    ):
-        first = await api.post(WEBHOOK, content=body, headers=headers(body))
-        again = await api.post(WEBHOOK, content=body, headers=headers(body))
-    assert first.status_code == 200 and first.json()["status"] == "accepted"
-    assert again.status_code == 200 and again.json()["status"] == "duplicate"
+    first, again = await deliver_twice(settings, body)
+    assert first == (200, {"status": "accepted", "deliveryId": "delivery-0001"})
+    assert again == (200, {"status": "duplicate", "deliveryId": "delivery-0001"})
     intake = rig.job("code_change.intake")
-    assert len(rig.jobs()) == 1 and intake["GSI3PK"]["S"] == "DISPATCH"  # the API never calls SQS
+    assert len(rig.jobs()) == 1 and intake["GSI3PK"]["S"] == "DISPATCH"  # intake never calls SQS
     request_id = uuid.UUID(json.loads(intake["payload_json"]["S"])["code_change_request_id"])
     # a duplicate SQS message for the same job, before the relay sends the real one
     rig.inspect.sqs.send_message(
@@ -582,17 +586,9 @@ async def test_a_multi_repository_story_in_manual_mode_completes_its_parent_once
     await seed_web_app(rig)
 
     # webhook (signed) -> one accepted delivery, the replay is a duplicate
-    app = create_app(settings)
     body = body_bytes(key=ISSUE_KEY, project=PROJECT, issue_id="10001", summary="Say goodbye")
-    async with (
-        app.router.lifespan_context(app),
-        httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://acca.test"
-        ) as api,
-    ):
-        first = await api.post(WEBHOOK, content=body, headers=headers(body))
-        again = await api.post(WEBHOOK, content=body, headers=headers(body))
-    assert first.json()["status"] == "accepted" and again.json()["status"] == "duplicate"
+    first, again = await deliver_twice(settings, body)
+    assert first[1]["status"] == "accepted" and again[1]["status"] == "duplicate"
     intake = rig.job("code_change.intake")
     request_id = uuid.UUID(json.loads(intake["payload_json"]["S"])["code_change_request_id"])
     store = DynamoMultiRepoStore(app_table(settings, rig.inspect))
@@ -732,17 +728,9 @@ async def test_a_crashed_last_attempt_ends_dead_terminal_and_reported_once_despi
     table = app_table(settings, rig.inspect)
 
     # 1. webhook -> request + intake job (outbox); a duplicate delivery is recognised
-    app = create_app(settings)
     body = body_bytes(key=ISSUE_KEY, project=PROJECT, issue_id="10001", summary="Say goodbye")
-    async with (
-        app.router.lifespan_context(app),
-        httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://acca.test"
-        ) as api,
-    ):
-        first = await api.post(WEBHOOK, content=body, headers=headers(body))
-        again = await api.post(WEBHOOK, content=body, headers=headers(body))
-    assert first.json()["status"] == "accepted" and again.json()["status"] == "duplicate"
+    first, again = await deliver_twice(settings, body)
+    assert first[1]["status"] == "accepted" and again[1]["status"] == "duplicate"
     intake = rig.job("code_change.intake")
     job_id = intake["id"]["S"]
     assert intake["max_attempts"]["N"] == "1" and intake["GSI3PK"]["S"] == "DISPATCH"

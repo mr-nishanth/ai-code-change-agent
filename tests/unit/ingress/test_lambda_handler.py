@@ -4,7 +4,6 @@ Uses the real ReceiveJiraWebhook, JiraCloudSignatureVerifier and ScopePolicy ove
 repository; every signature is an HMAC over the exact bytes the event carries."""
 
 import asyncio
-import base64
 import json
 import subprocess
 import sys
@@ -22,6 +21,7 @@ from ai_code_change_agent.domain.webhooks.policy import ScopePolicy
 from ai_code_change_agent.ingress import intake, lambda_handler
 from ai_code_change_agent.ingress.lambda_handler import WebhookHandler
 from ai_code_change_agent.integrations.jira.webhook import JiraCloudSignatureVerifier
+from tests.support.apigw import http_api_event as event
 from tests.support.jira import EVENT, ISSUE_TYPE, PROJECT, SECRET, body_bytes, headers, payload
 from tests.support.memory_repo import InMemoryWebhookRepository
 
@@ -61,27 +61,6 @@ def handler(repo: InMemoryWebhookRepository) -> Any:
     h = WebhookHandler(service(repo), settings())
     yield h
     h.close()
-
-
-def event(
-    body: bytes | str | None,
-    hdrs: Any,
-    *,
-    method: str = "POST",
-    b64: bool = False,
-    request_id: str = "apigw-req-1",
-) -> dict[str, Any]:
-    if isinstance(body, bytes):
-        body = base64.b64encode(body).decode() if b64 else body.decode("utf-8")
-    return {
-        "version": "2.0",
-        "routeKey": "POST /webhooks/jira",
-        "rawPath": "/webhooks/jira",
-        "headers": hdrs,
-        "requestContext": {"http": {"method": method}, "requestId": request_id},
-        "body": body,
-        "isBase64Encoded": b64,
-    }
 
 
 def call(h: Any, ev: Any, context: Any = CONTEXT) -> tuple[int, dict[str, Any], dict[str, str]]:

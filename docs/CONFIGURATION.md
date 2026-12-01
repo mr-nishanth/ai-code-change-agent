@@ -15,9 +15,8 @@ Settings are defined in `src/ai_code_change_agent/core/config.py` (Pydantic Sett
 | Variable | Default | Secret | Used by |
 |---|---|---|---|
 | APP_ENV | development | | all (`development`, `test`, `staging`, `production`) |
-| APP_NAME, APP_HOST, APP_PORT | ai-code-change-agent, 127.0.0.1, 8000 | | API (host, port); worker (APP_NAME: default LangSmith project) |
+| APP_NAME | ai-code-change-agent | | worker (default LangSmith project) |
 | LOG_LEVEL, LOG_JSON | INFO, true | | all |
-| READINESS_TIMEOUT_SECONDS | 2.0 | | API (`/health/ready` DynamoDB probe timeout) |
 | JIRA_BASE_URL, JIRA_EMAIL | - | | worker (read, report) |
 | JIRA_API_TOKEN | - | **yes** | worker |
 | JIRA_WEBHOOK_SECRET | - | **yes** | API |
@@ -81,7 +80,6 @@ Not settings (shell or Compose variables, never read by `Settings`):
 | ACCA_FLOCI_ENDPOINT_URL | http://127.0.0.1:4566 | `tests/support/floci.py` and `infra/floci/init/*.sh` (loopback `http` only) |
 | ACCA_FLOCI_INIT_DIR, ACCA_FLOCI_HEALTHY | (set by the scripts) | internal to `infra/floci/init/` |
 | ACCA_DYNAMODB_RECREATE_ON_DRIFT | unset | `infra/floci/init/60-dynamodb.sh`: `1` deletes and recreates a local table whose indexes drifted from `infra/floci/schema` (its items are lost) |
-| ACCA_API_CONTAINER_NAME, ACCA_API_PORT | acca-api, 8000 | `compose.yaml`: container name and loopback host port of the API (for a second stack, e.g. `acca-verify-api` on 18000) |
 
 The Floci container itself is configured only with documented `FLOCI_*` variables in `infra/docker-compose.yml`.
 

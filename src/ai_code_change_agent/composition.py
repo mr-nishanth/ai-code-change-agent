@@ -1,15 +1,15 @@
 """Composition root: the only place that wires adapters to ports. Built once per process.
 
 Storage is DynamoDB (application table and checkpoint table), SQS (the job queue) and S3
-(artifacts and offloaded checkpoints), all through one `AwsClients` per process. The API builds
-only the webhook repository and its readiness probe on DynamoDB; it never creates an SQS or S3
-client."""
+(artifacts and offloaded checkpoints), all through one `AwsClients` per process. Webhook intake
+(the Lambda handler, `ingress`) builds only the webhook repository on DynamoDB; it never creates an
+SQS or S3 client."""
 
 import asyncio
 import contextlib
 import sys
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
+from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from decimal import Decimal
@@ -40,7 +40,6 @@ from ai_code_change_agent.application.references.ports import SearchResult
 from ai_code_change_agent.application.repositories.ports import RegistryUnitOfWork
 from ai_code_change_agent.application.repositories.profile_reader import ProfileReader
 from ai_code_change_agent.application.repositories.resolver import RepositoryResolver
-from ai_code_change_agent.application.webhooks.receive import ReceiveJiraWebhook
 from ai_code_change_agent.application.workspaces.registry_baseline import RegistryBaselineProvider
 from ai_code_change_agent.core.config import Settings
 from ai_code_change_agent.core.errors import ConfigurationError
@@ -100,23 +99,6 @@ _log = get_logger(__name__)
 
 
 # ---- storage --------------------------------------------------------------------------------
-ReadinessProbe = Callable[[], Awaitable[bool]]
-
-
-def build_readiness_probe(settings: Settings, aws: AwsClients) -> ReadinessProbe:
-    """True when `DescribeTable` reports the application table ACTIVE. The probe has its own
-    DynamoDB client bounded by READINESS_TIMEOUT_SECONDS; a failure is `PersistenceError` (a code,
-    never driver text) or a timeout, which the health route turns into 503."""
-    table = Table(
-        aws.dynamodb_probe(settings.readiness_timeout_seconds), settings.dynamodb_table_name
-    )
-
-    async def probe() -> bool:
-        return await table.status() == "ACTIVE"
-
-    return probe
-
-
 async def require_tables(settings: Settings, aws: AwsClients) -> None:
     """Fail fast when the application or checkpoint table does not exist or is not ACTIVE."""
     for name in (settings.dynamodb_table_name, settings.dynamodb_checkpoint_table_name):
@@ -467,27 +449,6 @@ def build_cost_reporter(
 def build_change_service(settings: Settings, aws: AwsClients) -> CodeChangeService:
     table = app_table(settings, aws)
     return open_change_service(settings, lambda: DynamoChangeUnitOfWork(table))
-
-
-# ---- API ------------------------------------------------------------------------------------
-@dataclass
-class ApiApp:
-    """What the API process needs: webhook intake (None when not configured) and readiness."""
-
-    webhook_service: ReceiveJiraWebhook | None
-    readiness: ReadinessProbe
-
-
-def build_api(settings: Settings, aws: AwsClients | None = None) -> ApiApp:
-    """DynamoDB only: the webhook repository writes the delivery, request and job (with its outbox
-    entry) in one transaction; the worker relays the job to SQS."""
-    clients = aws or AwsClients(settings)
-    return ApiApp(
-        webhook_service=(
-            build_webhook_service(settings, clients) if settings.jira_webhook_configured else None
-        ),
-        readiness=build_readiness_probe(settings, clients),
-    )
 
 
 @asynccontextmanager

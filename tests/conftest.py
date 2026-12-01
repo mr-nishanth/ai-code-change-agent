@@ -1,10 +1,8 @@
 from pathlib import Path
 
 import pytest
-from fastapi.testclient import TestClient
 
 from ai_code_change_agent.core.config import Settings
-from ai_code_change_agent.main import create_app
 
 _AMBIENT_AWS = (
     "AWS_ACCESS_KEY_ID",
@@ -43,8 +41,3 @@ def _isolated_cwd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture
 def settings() -> Settings:
     return Settings.model_validate({"app_env": "test", "log_json": True})
-
-
-@pytest.fixture
-def client(settings: Settings) -> TestClient:
-    return TestClient(create_app(settings))

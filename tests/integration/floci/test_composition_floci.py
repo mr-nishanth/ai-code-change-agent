@@ -1,4 +1,4 @@
-"""The switched composition against Floci: the API (webhook intake + readiness) and the worker.
+"""The switched composition against Floci: webhook intake (the Lambda handler) and the worker.
 
 Each test uses its own `s2116-<uuid>` tables, queue (+ DLQ) and bucket, deleted afterwards; Settings carry an
 explicit loopback endpoint and `app_table` sets `AWS_PROFILE`/`AWS_ENDPOINT_URL` to unusable values
@@ -9,20 +9,19 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from fastapi.testclient import TestClient
 
 from ai_code_change_agent.composition import worker_app
 from ai_code_change_agent.core.config import Settings
 from ai_code_change_agent.core.errors import ConfigurationError
-from ai_code_change_agent.main import create_app
+from ai_code_change_agent.ingress.lambda_handler import WebhookHandler
 from ai_code_change_agent.persistence.dynamodb import Table
+from tests.support.apigw import post
 from tests.support.dynamo import JobQueues, create_table, local_clients
 from tests.support.fake_github import make_key
 from tests.support.floci import FLOCI_ENDPOINT, unique_name
 from tests.support.jira import EVENT, ISSUE_TYPE, PROJECT, SECRET, body_bytes, headers
 
 pytestmark = [pytest.mark.floci, pytest.mark.integration]
-URL = "/webhooks/jira"
 
 
 def _settings(floci: str, **kw: Any) -> Settings:
@@ -48,7 +47,7 @@ def _count(items: list[dict[str, Any]], prefix: str) -> int:
 
 
 @pytest.fixture
-def api(floci: str, app_table: Table) -> Iterator[TestClient]:
+def handler(floci: str, app_table: Table) -> Iterator[WebhookHandler]:
     cfg = _settings(
         floci,
         ACCA_DYNAMODB_TABLE_NAME=app_table.name,
@@ -57,49 +56,32 @@ def api(floci: str, app_table: Table) -> Iterator[TestClient]:
         jira_story_issue_types=ISSUE_TYPE,
         jira_webhook_event=EVENT,
     )
-    with TestClient(create_app(cfg)) as client:
-        yield client
+    h = WebhookHandler.from_settings(cfg)
+    try:
+        yield h
+    finally:
+        h.close()
 
 
-def test_a_signed_webhook_is_one_dynamodb_transaction_and_the_api_is_ready(
-    api: TestClient, app_table: Table, monkeypatch: pytest.MonkeyPatch
+def test_a_signed_webhook_is_one_dynamodb_transaction(
+    handler: WebhookHandler, app_table: Table, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.delenv("DATABASE_URL", raising=False)
-    assert api.get("/health/ready").json() == {
-        "status": "ready",
-        "dependencies": {"dynamodb": True},
-    }
     body = body_bytes()
-    r = api.post(URL, content=body, headers=headers(body))
-    assert r.status_code == 200 and r.json()["status"] == "accepted"
-    assert api.post(URL, content=body, headers=headers(body)).json()["status"] == "duplicate"
+    status, content = post(handler, body, headers(body))
+    assert status == 200 and content["status"] == "accepted"
+    assert post(handler, body, headers(body))[1]["status"] == "duplicate"
     wrong = body_bytes(project="OTHER", issue_id="2", key="OTHER-2")
-    ignored = api.post(URL, content=wrong, headers=headers(wrong, delivery_id="d-2"))
-    assert ignored.json()["status"] == "ignored"
-    bad = api.post(
-        URL, content=body, headers=headers(body, delivery_id="d-3", signature="sha256=" + "0" * 64)
-    )
-    assert bad.status_code == 401
+    _, ignored = post(handler, wrong, headers(wrong, delivery_id="d-2"))
+    assert ignored["status"] == "ignored"
+    bad, _ = post(handler, body, headers(body, delivery_id="d-3", signature="sha256=" + "0" * 64))
+    assert bad == 401
     items = _items(app_table)
     assert _count(items, "REQ#") == 1
     jobs = [i for i in items if i["PK"]["S"].startswith("JOB#")]
     assert len(jobs) == 1 and jobs[0]["kind"]["S"] == "code_change.intake"
-    assert jobs[0]["GSI3PK"]["S"] == "DISPATCH"  # the API never calls SQS: the relay sends it
+    assert jobs[0]["GSI3PK"]["S"] == "DISPATCH"  # intake never calls SQS: the relay sends it
     assert _count(items, "DELIVERY#") == 2  # the rejected delivery is not stored
-
-
-def test_readiness_is_503_with_a_missing_table_and_shows_no_driver_text(
-    floci: str, capsys: pytest.CaptureFixture[str]
-) -> None:
-    missing = unique_name("s2116")
-    with TestClient(create_app(_settings(floci, ACCA_DYNAMODB_TABLE_NAME=missing))) as client:
-        r = client.get("/health/ready")
-    assert r.status_code == 503
-    assert r.json() == {"status": "not_ready", "dependencies": {"dynamodb": False}}
-    (logs,) = [line for line in capsys.readouterr().out.splitlines() if "readiness_" in line]
-    assert "readiness_dynamodb_failed" in logs and "PersistenceError" in logs
-    for leaked in (missing, "not found", "ResourceNotFound"):
-        assert leaked not in r.text and leaked not in logs
 
 
 @pytest.fixture
