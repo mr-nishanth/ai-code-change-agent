@@ -24,6 +24,7 @@ from ai_code_change_agent.application.multirepo.models import (
 from ai_code_change_agent.domain.changes.models import CodeChangeAttempt, CodeChangeRequest
 from ai_code_change_agent.domain.changes.multirepo import parse_story
 from ai_code_change_agent.domain.changes.states import AttemptStatus
+from ai_code_change_agent.domain.repositories.target import RepositoryTarget
 from ai_code_change_agent.orchestration.intake import ResumeHandler
 from ai_code_change_agent.persistence.dynamodb import PersistenceError, Table, keys
 from ai_code_change_agent.persistence.dynamodb.change_store import request_item
@@ -137,6 +138,26 @@ async def test_unknown_ids_and_duplicate_children(app_table: Table) -> None:
     twins = [child(pid, 0, "a"), child(pid, 0, "b")]
     with pytest.raises(ValueError, match="distinct"):
         await store.create(Parent(pid, uuid.uuid4(), ParentStatus.RUNNING, {}), twins)
+
+
+async def test_each_child_persists_its_authorised_target_without_a_token(app_table: Table) -> None:
+    """The child item stores the live check's target (provider id, canonical owner/name, default
+    branch); a reload gives the same target, and a child without one stays without one."""
+    store = DynamoMultiRepoStore(app_table)
+    request_id = await seed_request(app_table)
+    parent = Parent(uuid.uuid4(), request_id, ParentStatus.RUNNING, {"repositories": []})
+    target = RepositoryTarget("github", "Acme", "Backend-API", "4242", "main", T0)
+    with_target = replace(
+        child(parent.id, 0, target.full_name), repository_id=target.repository_id, target=target
+    )
+    await store.create(parent, [with_target, child(parent.id, 1, "acme/web-app")])
+    loaded = await store.child(with_target.id)
+    assert loaded is not None and loaded.target == target
+    assert loaded.repository_id == target.repository_id
+    _, kids = await store.load(parent.id)
+    assert [k.target for k in sorted(kids, key=lambda k: k.position)] == [target, None]
+    for item in await all_items(app_table):
+        assert "token" not in str(item).lower() and "github_pat_" not in str(item)
 
 
 # M6-M7 ------------------------------------------------------------------------------------------

@@ -45,19 +45,25 @@ from ai_code_change_agent.application.workspaces.paths import (
     validate_relative_path,
 )
 from ai_code_change_agent.integrations.github.authentication import (
+    API_BASE,
     INVALID_TOKEN,
     UNEXPECTED_RESPONSE,
     GitHubTokenAuth,
-    rate_limited,
 )
 from ai_code_change_agent.integrations.github.gitobj import (
     blob_sha,
     commit_sha,
     tree_sha,
 )
+from ai_code_change_agent.integrations.github.http import (
+    GITHUB_REQUEST_BUDGET_EXCEEDED,
+    GitHubRateLimitedError,
+    GitHubRequestBudgetError,
+    GitHubRequestPolicy,
+    response_message,
+)
 
 PROVIDER_KEY = "github"
-API_BASE = "https://api.github.com"  # fixed: never from a Story, a model or the registry
 AUTHOR = ("AI Code Change Agent", "noreply@ai-code-change-agent.invalid")  # as the local publisher
 _OWNER_NAME = re.compile(r"[A-Za-z0-9_.-]{1,100}")
 _SHA1 = re.compile(r"[0-9a-f]{40}")
@@ -67,12 +73,19 @@ _WRITE_PATHS = re.compile(r"/repos/[^/]+/[^/]+/(git/(blobs|trees|commits|refs)|p
 
 
 class _Api:
-    """One authenticated client for one repository. Reads that time out are retryable; writes that
-    time out, fail at transport level or return 5xx have an unknown outcome."""
+    """One authenticated client for one repository, through the shared request policy
+    (integrations/github/http.py). Reads are retried there on 5xx and transport failures, then
+    are retryable; writes that time out, fail at transport level or return 5xx have an unknown
+    outcome. A rate-limited request (read or write) was not applied: `provider_rate_limited`
+    with GitHub's wait; it is never re-sent here, and the job's retry re-reads the branch and the
+    open pull request before any write, so no duplicate pull request can result."""
 
-    def __init__(self, client: httpx.AsyncClient, auth: GitHubTokenAuth) -> None:
+    def __init__(
+        self, client: httpx.AsyncClient, auth: GitHubTokenAuth, policy: GitHubRequestPolicy
+    ) -> None:
         self._client = client
         self._auth = auth
+        self._policy = policy
 
     async def call(
         self,
@@ -86,27 +99,53 @@ class _Api:
         if write and (method != "POST" or not _WRITE_PATHS.fullmatch(path)):
             raise DeliveryError("delivery_request_invalid")  # no other write exists
         try:
-            response = await self._client.request(
-                method, path, json=json, params=params, headers=self._auth.headers()
+            response = await self._policy.send(
+                self._client, method, path, json=json, params=params, headers=self._auth.headers()
             )
+        except GitHubRateLimitedError as exc:  # not applied, write or read
+            raise DeliveryError(
+                "provider_rate_limited", retry_after_seconds=exc.retry_after_seconds
+            ) from None
+        except GitHubRequestBudgetError:  # nothing was sent
+            raise DeliveryError(GITHUB_REQUEST_BUDGET_EXCEEDED) from None
         except httpx.TimeoutException:
             raise DeliveryError(UNKNOWN_OUTCOME_CODE if write else "provider_timeout") from None
         except httpx.HTTPError:
             raise DeliveryError(UNKNOWN_OUTCOME_CODE if write else "provider_unavailable") from None
         if response.status_code == 401:
             raise DeliveryError(INVALID_TOKEN)  # a static token: retrying cannot help
-        if rate_limited(response):
-            raise DeliveryError("provider_rate_limited")
         if response.status_code >= 500:
             raise DeliveryError(UNKNOWN_OUTCOME_CODE if write else "provider_unavailable")
         return response
 
 
-def _json(response: httpx.Response) -> Any:
+def _json(response: httpx.Response, *, written: bool = False) -> Any:
+    """The JSON body. An unusable body (HTML, truncated, not JSON) of a read is terminal
+    (`provider_response_unexpected`); of a write GitHub accepted, the outcome is unknown (the
+    write happened: the next run reconciles from re-reads)."""
     try:
         return response.json()
-    except ValueError:
-        raise DeliveryError("provider_unavailable") from None
+    except (ValueError, UnicodeDecodeError):
+        raise DeliveryError(UNKNOWN_OUTCOME_CODE if written else UNEXPECTED_RESPONSE) from None
+
+
+def _forbidden_code(response: httpx.Response) -> str:
+    """A 403 on a read that is not a rate limit: organisation SSO or token approval, else the
+    token's grant was removed."""
+    message = response_message(response)
+    if response.headers.get("x-github-sso") or "saml" in message or "approv" in message:
+        return "github_access_denied"
+    return OPERATION_NOT_AUTHORIZED
+
+
+def _created_number(response: httpx.Response) -> int:
+    """The number of the pull request GitHub just created; an unusable body leaves the outcome
+    unknown (the next run finds the open pull request for the branch instead of posting again)."""
+    body = _json(response, written=True)
+    number = body.get("number") if isinstance(body, dict) else None
+    if not isinstance(number, int) or isinstance(number, bool) or number < 1:
+        raise DeliveryError(UNKNOWN_OUTCOME_CODE)
+    return number
 
 
 class GitHubPublisher:
@@ -116,10 +155,12 @@ class GitHubPublisher:
         auth: GitHubTokenAuth,
         transport: httpx.AsyncBaseTransport | None = None,
         timeout_seconds: float = 15.0,
+        policy: GitHubRequestPolicy | None = None,
     ) -> None:
         self._auth = auth
         self._transport = transport
         self._timeout = httpx.Timeout(timeout_seconds, connect=5.0)
+        self._policy = policy or GitHubRequestPolicy()
 
     # ----- entry point -------------------------------------------------------------------
     async def publish(self, request: DeliveryRequest) -> DeliveryReceipt:
@@ -132,7 +173,7 @@ class GitHubPublisher:
                 timeout=self._timeout,
                 follow_redirects=False,
             ) as client:
-                api = _Api(client, self._auth)
+                api = _Api(client, self._auth, self._policy)
                 return await self._deliver(api, request, steps)
         except DeliveryError as exc:
             branch_exists = any(s.name == "ref" and s.status != "UNKNOWN" for s in steps)
@@ -149,6 +190,7 @@ class GitHubPublisher:
                 failure_code=exc.code,
                 progress=tuple(steps),
                 failure_operation=exc.operation,
+                retry_after_seconds=exc.retry_after_seconds,
             )
 
     def _preflight(self, request: DeliveryRequest) -> None:
@@ -241,15 +283,23 @@ class GitHubPublisher:
     async def _verify_repository(self, api: _Api, repo: str, request: DeliveryRequest) -> None:
         t = request.target
         response = await api.call("GET", repo)
-        if response.status_code in (403, 404):
+        if response.status_code == 403:
+            raise DeliveryError(_forbidden_code(response))
+        if response.status_code in (404, 410, 451):
             raise DeliveryError(OPERATION_NOT_AUTHORIZED)  # the token's grant was removed
+        if response.status_code in (301, 302, 307, 308):
+            raise DeliveryError("repository_identity_changed")  # renamed or moved: never followed
         if response.status_code != 200:
             raise DeliveryError(UNEXPECTED_RESPONSE)
         body = _json(response)
+        if not isinstance(body, dict):
+            raise DeliveryError(UNEXPECTED_RESPONSE)
         if str(body.get("id")) != t.provider_repository_id:
             raise DeliveryError("target_identity_invalid")
-        if body.get("archived") is not False or body.get("disabled") is True:
-            raise DeliveryError("repository_inaccessible")
+        if body.get("archived") is not False:
+            raise DeliveryError("repository_archived")
+        if body.get("disabled") is True:
+            raise DeliveryError("repository_disabled")
         if body.get("default_branch") != t.default_branch:
             raise DeliveryError("base_branch_not_allowed")  # only the registered default branch
 
@@ -349,7 +399,9 @@ class GitHubPublisher:
                 {"content": base64.b64encode(data).decode(), "encoding": "base64"},
                 steps,
             )
-            if response.status_code != 201 or _json(response).get("sha") != blob_sha(data):
+            if response.status_code != 201 or _json(response, written=True).get("sha") != blob_sha(
+                data
+            ):
                 raise DeliveryError("delivery_tree_mismatch")
             mode = entries[c.path][0] if c.op is ChangeOp.MODIFY else "100644"
             items.append({"path": c.path, "mode": mode, "type": "blob", "sha": blob_sha(data)})
@@ -357,7 +409,7 @@ class GitHubPublisher:
         response = await self._write(
             api, "tree", f"{repo}/git/trees", {"base_tree": base_tree, "tree": items}, steps
         )
-        if response.status_code != 201 or _json(response).get("sha") != expected_tree:
+        if response.status_code != 201 or _json(response, written=True).get("sha") != expected_tree:
             raise DeliveryError("delivery_tree_mismatch")
         steps.append(DeliveryStep("tree", "CREATED", expected_tree))
         who = {
@@ -378,7 +430,7 @@ class GitHubPublisher:
             },
             steps,
         )
-        body = _json(response) if response.status_code == 201 else {}
+        body = _json(response, written=True) if response.status_code == 201 else {}
         if (body.get("tree") or {}).get("sha") != expected_tree:
             raise DeliveryError("delivery_tree_mismatch")
         if body.get("sha") != expected_commit:
@@ -403,7 +455,7 @@ class GitHubPublisher:
             api, "ref", f"{repo}/git/refs", {"ref": f"refs/heads/{branch}", "sha": commit}, steps
         )
         if response.status_code == 201:
-            if (_json(response).get("object") or {}).get("sha") != commit:
+            if (_json(response, written=True).get("object") or {}).get("sha") != commit:
                 raise DeliveryError("branch_conflict")
             steps.append(DeliveryStep("ref", "CREATED", commit))
             return
@@ -435,7 +487,10 @@ class GitHubPublisher:
             raise DeliveryError(REQUIRED_PERMISSION_MISSING, operation="pull_requests")
         if response.status_code != 200:
             raise DeliveryError(UNEXPECTED_RESPONSE)
-        found = [p for p in _json(response) if (p.get("head") or {}).get("ref") == request.branch]
+        listing = _json(response)
+        if not isinstance(listing, list) or not all(isinstance(p, dict) for p in listing):
+            raise DeliveryError(UNEXPECTED_RESPONSE)
+        found = [p for p in listing if (p.get("head") or {}).get("ref") == request.branch]
         if not found:
             return None
         for pr in found:
@@ -487,7 +542,7 @@ class GitHubPublisher:
                 steps,
             )
             if response.status_code == 201:
-                number, created = int(_json(response)["number"]), True
+                number, created = _created_number(response), True
             elif response.status_code == 422:  # an open PR may already exist for this head
                 number = await self._find_pull_request(api, repo, request, commit)
                 if number is None:

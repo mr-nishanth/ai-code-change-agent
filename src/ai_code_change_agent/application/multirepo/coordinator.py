@@ -1,8 +1,12 @@
 """Deterministic coordination of a multi-repository Story (no model decides anything here).
 
-* start: resolve EVERY declared repository through the registry (ACTIVE, project mapping,
-  published profile) and validate the dependency graph before any child runs. One unresolved
-  repository or a bad graph blocks the whole parent: no clone, workspace or model call happens.
+* start: authorise EVERY declared repository with the live check of the access token (the same
+  strict extractor and LiveRepositoryResolver as a single-repository Story; no registry) and
+  validate the dependency graph before any child exists. One invalid, inaccessible or unsupported
+  repository, or a bad graph, blocks the whole parent with that repository's code: no clone,
+  workspace or model call happens. A temporary failure (rate limit, outage) stores nothing and
+  retries the intake job. Each child stores its authorised target (canonical owner/name,
+  provider id, default branch); its attempt copies it.
 * advance: queue the children whose dependencies completed with a published contract; block the
   children whose upstream failed; finish the parent and post one aggregated Jira comment.
 * child_finished: record the child's outcome (PR, branch, contract artifact) from its attempt.
@@ -46,9 +50,14 @@ from ai_code_change_agent.domain.changes.multirepo import (
     DeclarationError,
     RepositoryDeclaration,
     dependency_order,
+    reference_key,
 )
 from ai_code_change_agent.domain.changes.states import AttemptStatus
-from ai_code_change_agent.domain.repositories.resolution import ResolutionRequest
+from ai_code_change_agent.domain.repositories.resolution import ResolutionRequest, ResolutionResult
+from ai_code_change_agent.domain.repositories.selection import (
+    RepositorySelectionError,
+    parse_reference,
+)
 from ai_code_change_agent.validation.schemas import ValidationReport
 
 _log = get_logger(__name__)
@@ -132,14 +141,48 @@ class MultiRepoBlockedError(Exception):
         self.report = report
 
 
+class ResolutionRetryableError(Exception):
+    """A repository's live check failed for a temporary cause (the host's rate limit, an outage)
+    before any parent or child existed: the intake job is retried (all or nothing), or refused
+    with `result` once its attempts are used up."""
+
+    def __init__(self, reference: str, result: ResolutionResult) -> None:
+        super().__init__(result.failure_code)
+        self.code = result.failure_code
+        self.reference = reference
+        self.result = result
+
+
+def _named(reference: str, position: int) -> str:
+    """A declared repository as it may appear in a report: its validated owner/name, never an
+    invalid value (that one is named by its position)."""
+    try:
+        return parse_reference(reference).full_name
+    except RepositorySelectionError:
+        return f"repository #{position}"
+
+
+def _safe_text(value: str) -> str:
+    return "".join(ch for ch in value if ch.isascii() and (ch.isalnum() or ch in "._/-"))[:100]
+
+
+def _problem(name: str, result: ResolutionResult) -> str:
+    code = result.failure_code
+    detail = result.detail if result.detail not in ("", code, name) else ""
+    line = f"{name}: {code}" + (f" ({detail})" if detail else "")
+    return line + (f". Fix: {result.advice}" if result.advice else "")
+
+
 def _blocked_report(issue_key: str, problems: list[str]) -> str:
     return (
         f"AI Code Change Agent could not start {issue_key} (multi-repository).\n"
-        "Nothing was cloned, changed or published. Fix the Story or the registry:\n"
+        "Nothing was cloned, changed or published: every repository is checked before any of "
+        "them starts, and one that fails stops them all. Fix the Story or the token:\n"
         + "\n".join(f"- {p}" for p in problems)
-        + "\nEach repository must be granted to the Git host app, registered, ACTIVE and "
-        "mapped to this Jira project by an operator; dependencies must name declared "
-        "repositories and form no cycle.\nRetryable: no, the cause must be fixed first."
+        + "\nEach repository must be named on its own line as 'Repository: owner/repo', be granted "
+        "to ACCA's fine-grained personal access token (its 'Only select repositories'), be "
+        "active (not archived) and have an accepted primary language; dependencies must name "
+        "declared repositories and form no cycle.\nRetryable: no, the cause must be fixed first."
     )
 
 
@@ -190,49 +233,68 @@ class Coordinator:
             parent = existing[0]
             if parent.status is ParentStatus.BLOCKED:  # refused again, with the stored problems
                 stored = [str(p) for p in parent.declaration.get("problems", [])]
-                raise MultiRepoBlockedError(
-                    "multi_repository_blocked", _blocked_report(issue_key, stored)
-                )
+                code = str(parent.declaration.get("code") or "multi_repository_blocked")
+                raise MultiRepoBlockedError(code, _blocked_report(issue_key, stored))
             await self.advance(parent.id)
             return parent
         declaration_doc: dict[str, Any] = {
             "repositories": [
                 {
-                    "reference": d.reference,
+                    "reference": _named(d.reference, i),
                     "role": d.role,
                     "responsibility": d.responsibility,
                     "depends_on": d.depends_on,
                 }
-                for d in declarations
+                for i, d in enumerate(declarations, 1)
             ]
         }
         problems: list[str] = []
+        codes: list[str] = []
         if len(declarations) > self._max:
             problems.append(f"too many repositories: {len(declarations)} (limit {self._max})")
+            codes.append("multi_repository_too_many")
         resolved: list[tuple[RepositoryDeclaration, Any]] = []
-        for d in declarations[: self._max]:
+        for i, d in enumerate(declarations[: self._max], 1):
+            name = _named(d.reference, i)
             result = await self._resolver.resolve(
                 ResolutionRequest(issue_key, project_key, (d.reference,))
             )
+            if result.retryable:  # all or nothing: no parent, no child, the intake job is retried
+                raise ResolutionRetryableError(name, result)
             if not result.resolved:
-                problems.append(f"{d.reference}: {result.outcome.value.lower()} ({result.detail})")
+                problems.append(_problem(name, result))
+                codes.append(result.failure_code)
+            elif result.target is None:  # pragma: no cover - the live resolver always sets it
+                problems.append(f"{name}: repository_target_missing")
+                codes.append("repository_target_missing")
             else:
                 resolved.append((d, result))
-        keys = [r.repository_key for _, r in resolved]
-        if len(set(keys)) != len(keys):
+        ids = [r.repository_id for _, r in resolved]
+        if len(set(ids)) != len(ids):
             problems.append("the same repository is declared twice")
+            codes.append("repository_declared_twice")
+        keys = [r.repository_key for _, r in resolved]
         edges: dict[str, list[str]] = {}
         if not problems:
             alias: dict[str, str] = {}
             for d, r in resolved:
-                for name in (d.reference.lower(), _short(d.reference), r.repository_key):
+                for name in (
+                    reference_key(d.reference),
+                    _short(d.reference),
+                    r.repository_key.lower(),
+                    _short(r.repository_key),
+                ):
                     alias.setdefault(name, r.repository_key)
             for d, r in resolved:
                 needs = []
                 for dep in d.depends_on:
-                    key = alias.get(dep.lower()) or alias.get(_short(dep))
+                    key = alias.get(reference_key(dep)) or alias.get(_short(dep))
                     if key is None:
-                        problems.append(f"{d.reference}: depends on unknown repository '{dep}'")
+                        problems.append(
+                            f"{r.repository_key}: depends on an undeclared repository "
+                            f"('{_safe_text(dep)}')"
+                        )
+                        codes.append("dependency_unknown_repository")
                     elif key not in needs:  # one edge per upstream, however often it is named
                         needs.append(key)
                 edges[r.repository_key] = needs
@@ -241,14 +303,15 @@ class Coordinator:
                     order = dependency_order(keys, edges)
                 except DeclarationError as exc:
                     problems.append(f"{exc.code} ({exc.detail})")
+                    codes.append(exc.code)
         if problems:
+            code = codes[0] if codes else "multi_repository_blocked"
             declaration_doc["problems"] = problems
+            declaration_doc["code"] = code
             parent = Parent(uuid.uuid4(), request_id, ParentStatus.BLOCKED, declaration_doc)
             parent, _ = await self._store.create(parent, [])
             await self._store.set_request_status(request_id, "BLOCKED")
-            raise MultiRepoBlockedError(
-                "multi_repository_blocked", _blocked_report(issue_key, problems)
-            )
+            raise MultiRepoBlockedError(code, _blocked_report(issue_key, problems))
         position = {key: i for i, key in enumerate(order)}
         parent = Parent(uuid.uuid4(), request_id, ParentStatus.RUNNING, declaration_doc)
         children = [
@@ -264,6 +327,7 @@ class Coordinator:
                 responsibility=d.responsibility,
                 depends_on=tuple(edges[r.repository_key]),
                 status=ChildStatus.WAITING,
+                target=r.target,
             )
             for d, r in resolved
         ]

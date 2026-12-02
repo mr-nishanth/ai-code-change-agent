@@ -107,6 +107,36 @@ async def test_success_completes_the_job() -> None:
     assert await worker(q, {"k.one": ok}).run_once() is None  # nothing left
 
 
+async def test_each_job_runs_inside_its_own_job_context() -> None:
+    """The composition root uses this for the per-job GitHub request budget: every handler run
+    gets a fresh context, entered and exited around it, even when the handler fails."""
+    entered: list[uuid.UUID] = []
+    exited: list[uuid.UUID] = []
+    inside: list[bool] = []
+
+    @contextlib.contextmanager
+    def per_job(j: Job) -> Any:
+        entered.append(j.id)
+        try:
+            yield
+        finally:
+            exited.append(j.id)
+
+    async def handler(j: Job) -> None:
+        inside.append(entered[-1] == j.id and j.id not in exited)
+        if j.kind == "k.bad":
+            raise JobRetryableError("transient")
+
+    first, second = job(), job("k.bad")
+    q = MemoryQueue([first, second])
+    w = Worker(q, {"k.one": handler, "k.bad": handler}, lease_seconds=60,
+               heartbeat_seconds=30, poll_seconds=0.01, job_context=per_job)  # fmt: skip
+    await w.run_once()
+    await w.run_once()
+    assert entered == exited == [first.id, second.id] and inside == [True, True]
+    assert q.completed == [first.id] and [f[1] for f in q.failed] == ["transient"]
+
+
 async def test_a_claimed_job_is_logged_with_its_attempt_and_never_its_payload() -> None:
     async def ok(j: Job) -> None:
         return None

@@ -121,6 +121,11 @@ def _target(item: Item) -> RepositoryTarget | None:
         raise CorruptItemError(TARGET) from None
 
 
+# Shared with the multi-repository store (each child carries its authorised target).
+encode_target = _encode_target
+decode_target = _target
+
+
 def _set_target(item: Item, target: RepositoryTarget | None) -> None:
     if target is None:
         item.pop(TARGET, None)

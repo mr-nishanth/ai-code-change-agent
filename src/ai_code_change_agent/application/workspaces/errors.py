@@ -1,5 +1,7 @@
 """Workspace errors. Messages are fixed codes: never paths, content or command output."""
 
+from datetime import datetime
+
 
 class WorkspaceError(Exception):
     code = "workspace_error"
@@ -50,8 +52,16 @@ class BaselineError(WorkspaceError):
 
     code = "baseline_error"
 
-    def __init__(self, code: str) -> None:
+    def __init__(
+        self,
+        code: str,
+        *,
+        retry_after_seconds: float | None = None,
+        reset_at: datetime | None = None,
+    ) -> None:
         self.code = code
+        self.retry_after_seconds = retry_after_seconds  # a rate limit's wait, for the job's backoff
+        self.reset_at = reset_at  # when that rate limit resets (UTC)
         super().__init__(code)
 
 

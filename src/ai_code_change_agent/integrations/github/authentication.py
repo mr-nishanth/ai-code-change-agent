@@ -18,6 +18,9 @@ import httpx
 from pydantic import SecretStr
 
 from ai_code_change_agent.core.config import GITHUB_PAT_RE
+from ai_code_change_agent.integrations.github.http import API_BASE, classify
+
+__all__ = ["API_BASE", "GitHubTokenAuth", "rate_limited", "valid_token"]
 
 # The opaque registry access reference that names this credential (never the credential itself).
 ACCESS_REFERENCE = "secret:github-pat"
@@ -44,11 +47,8 @@ UNEXPECTED_RESPONSE = "provider_response_unexpected"
 
 
 def rate_limited(response: httpx.Response) -> bool:
-    if response.status_code == 429:
-        return True
-    return response.status_code == 403 and (
-        response.headers.get("x-ratelimit-remaining") == "0" or "retry-after" in response.headers
-    )
+    """A primary or secondary rate limit (integrations/github/http.py `classify`)."""
+    return classify(response, now=0.0) is not None
 
 
 def valid_token(token: SecretStr | None) -> bool:

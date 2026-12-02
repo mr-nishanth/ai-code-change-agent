@@ -99,6 +99,8 @@ class DeliveryReceipt:
     # The operation whose permission is missing ("contents" or "pull_requests") for
     # github_required_permission_missing; a fixed word, never a response body.
     failure_operation: str | None = None
+    # A rate limit's wait (seconds) for a retryable failure: the job is retried after it.
+    retry_after_seconds: float | None = None
 
 
 class DeliveryPublisher(Protocol):

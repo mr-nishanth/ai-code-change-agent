@@ -74,12 +74,30 @@ def test_backups_are_forbidden(tmp_path: Path) -> None:
     assert "backups" in safety.reason
 
 
-def test_the_named_main_checkout_is_forbidden() -> None:
-    root = Path("/Users/nishanth/Documents/tekion/ai-code-change-agent")
-    safety = inspect_safety(root, _git(root, primary=Path("/somewhere-else")), settings=_settings())
-    assert safety.may_run_suite is False
-    assert safety.reason is not None
+def test_a_worktree_inside_the_primary_checkout_may_run(tmp_path: Path) -> None:
+    """No fixed path: the primary checkout comes from git, wherever it lives; a worktree nested
+    in it is not the checkout itself."""
+    primary = tmp_path / "main-checkout"
+    root = primary / ".worktrees" / "feature"
+    root.mkdir(parents=True)
+    safety = inspect_safety(
+        root, _git(root, primary=primary), settings=_settings(), credentials=lambda _s: True
+    )
+    assert safety.may_run_suite is True and safety.reason is None
+
+
+def test_the_backups_beside_the_primary_checkout_are_forbidden(tmp_path: Path) -> None:
+    primary = tmp_path / "main-checkout"
+    root = tmp_path / "acca-backups"  # the folder itself (a copy inside it is refused by name)
+    root.mkdir(parents=True)
+    safety = inspect_safety(root, _git(root, primary=primary), settings=_settings())
+    assert safety.may_run_suite is False and safety.reason is not None
     assert "forbidden checkout" in safety.reason
+
+
+def test_no_fixed_checkout_path_is_compiled_in() -> None:
+    source = Path(inspect_safety.__code__.co_filename).read_text()
+    assert "/Users/" not in source and "/home/" not in source
 
 
 def test_delivery_and_bad_credentials_do_not_start_the_suite(tmp_path: Path) -> None:

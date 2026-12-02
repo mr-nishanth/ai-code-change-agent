@@ -7,8 +7,9 @@ No registry, no project mapping, no default repository and no LLM. The resolver
 2. reads it live with the worker's own access token (the RepositoryAccess port, one GET): the
    token's selected repositories ARE the authorisation, so a repository the token was not granted
    is refused by the Git host itself;
-3. refuses an archived repository and one whose primary language is not the built-in profile's
-   (Python); a repository that reports no language (for example an empty one) is accepted;
+3. refuses an archived or disabled repository and one whose primary language is not one of the
+   allowed languages (setting ACCA_REPOSITORY_LANGUAGES, default Python, the built-in profile's
+   language); a repository that reports no language (for example a new one) is accepted;
 4. returns the authorised target with the provider's canonical owner/name casing, its immutable
    id and default branch, and the built-in default profile.
 
@@ -17,7 +18,7 @@ raises for an expected outcome: failures are results with a fixed `code`, `retry
 limit, outage) and `advice` for the Jira report.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 
 from ai_code_change_agent.application.git_providers.ports import (
@@ -31,6 +32,8 @@ from ai_code_change_agent.domain.repositories.resolution import (
     ResolutionResult,
 )
 from ai_code_change_agent.domain.repositories.selection import (
+    REPOSITORY_ARCHIVED,
+    REPOSITORY_DISABLED,
     REPOSITORY_PROFILE_UNSUPPORTED,
     REPOSITORY_REFERENCE_INVALID,
     REPOSITORY_SELECTION_AMBIGUOUS,
@@ -92,6 +95,7 @@ def _failed(
     detail: str = "",
     retryable: bool = False,
     retry_after_seconds: float | None = None,
+    reset_at: datetime | None = None,
 ) -> ResolutionResult:
     return ResolutionResult(
         outcome=outcome,
@@ -100,6 +104,7 @@ def _failed(
         retryable=retryable,
         retry_after_seconds=retry_after_seconds,
         advice=advice,
+        reset_at=reset_at,
     )
 
 
@@ -109,9 +114,14 @@ class LiveRepositoryResolver:
         access: RepositoryAccess,
         *,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        languages: Iterable[str] = (BUILTIN_PROFILE_LANGUAGE,),
     ) -> None:
         self._access = access
         self._clock = clock
+        self._languages = {language.strip().lower() for language in languages if language.strip()}
+        if not self._languages:
+            raise ValueError("at least one repository language must be allowed")
+        self._language_text = ", ".join(sorted(language.strip() for language in languages))
 
     async def resolve(self, request: ResolutionRequest) -> ResolutionResult:
         try:
@@ -131,32 +141,42 @@ class LiveRepositoryResolver:
         try:
             state = await self._access.read_repository(owner=reference.owner, name=reference.name)
         except RepositoryAccessError as exc:
+            hint = (
+                f" (now {exc.hint})"
+                if exc.hint and "/" in exc.hint
+                else (f" ({exc.hint})" if exc.hint else "")
+            )
             return _failed(
                 ResolutionOutcome.PROVIDER_UNAVAILABLE
                 if exc.retryable
                 else ResolutionOutcome.ACCESS_REFUSED,
                 exc.code,
                 exc.advice,
-                detail=reference.full_name,
+                detail=f"{reference.full_name}{hint}",
                 retryable=exc.retryable,
                 retry_after_seconds=exc.retry_after_seconds,
+                reset_at=exc.reset_at,
             )
         full_name = f"{state.owner}/{state.name}"
-        if state.archived:
+        if state.archived or state.disabled:
+            which = "archived" if state.archived else "disabled"
             return _failed(
                 ResolutionOutcome.PROFILE_UNSUPPORTED,
-                REPOSITORY_PROFILE_UNSUPPORTED,
-                "The repository is archived (read-only); unarchive it or name an active one.",
-                detail=f"{full_name}: archived",
+                REPOSITORY_ARCHIVED if state.archived else REPOSITORY_DISABLED,
+                f"The repository is {which} on the Git host (read-only); "
+                + ("unarchive it" if state.archived else "ask an owner to re-enable it")
+                + " or name an active one.",
+                detail=f"{full_name}: {which}",
             )
         language = state.primary_language
-        if language is not None and language.lower() != BUILTIN_PROFILE_LANGUAGE.lower():
+        if language is not None and language.lower() not in self._languages:
             return _failed(
                 ResolutionOutcome.PROFILE_UNSUPPORTED,
                 REPOSITORY_PROFILE_UNSUPPORTED,
-                f"ACCA supports {BUILTIN_PROFILE_LANGUAGE} repositories only; this repository's "
-                "primary language is reported as another language.",
-                detail=f"{full_name}: primary language not {BUILTIN_PROFILE_LANGUAGE}",
+                f"ACCA accepts repositories whose primary language is {self._language_text} "
+                "(ACCA_REPOSITORY_LANGUAGES); this repository's primary language is reported as "
+                "another language.",
+                detail=f"{full_name}: primary language not {self._language_text}",
             )
         try:
             target = RepositoryTarget(

@@ -184,7 +184,7 @@ async def test_costs_by_attempt_and_issue_from_the_dynamodb_ledger(app_table: Ta
     code, out, err = await acli("costs", "--issue", "SHOP-2")
     assert code == 0 and err == ""
     assert out.index(f"({fx.A21.id})") < out.index(f"({fx.A22.id})")  # oldest attempt first
-    assert "shop-web       : $0.0301 USD" in out
+    assert "acme/shop-web  : $0.0301 USD" in out  # from the attempt's stored target
     code, out, err = await acli("costs", "--session", str(fx.SESSION_NOW))
     assert code == 0 and err == ""
     assert "Session LLM Cost : at least $1.3639 (INCOMPLETE: 1 call(s) without usage) USD" in out

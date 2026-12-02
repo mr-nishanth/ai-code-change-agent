@@ -46,6 +46,7 @@ _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _DOCKER_HOST = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")
 # A fine-grained personal access token. A classic token (ghp_) carries account-wide scopes: refused.
 GITHUB_PAT_RE = re.compile(r"github_pat_[A-Za-z0-9_]{20,250}")
+_LANGUAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 +#.'-]{0,39}")
 _IMAGE = re.compile(r"[a-z0-9][a-z0-9._/-]{0,199}(:[A-Za-z0-9._-]{1,128})?(@sha256:[0-9a-f]{64})?")
 _EMPTY_IS_UNSET = (
     "jira_base_url",
@@ -239,6 +240,21 @@ class Settings(BaseSettings):
     github_pat_token: SecretStr | None = None
     github_pr_create_enabled: bool = False
     code_change_delivery_enabled: bool = False
+    # A GitHub rate limit whose wait is at most this is waited out inline (once); a longer one
+    # reschedules the job through the queue's retry path instead of holding a worker slot.
+    github_rate_limit_inline_wait_seconds: float = Field(
+        default=30.0, ge=0, le=120, validation_alias="ACCA_GITHUB_RATE_LIMIT_INLINE_WAIT_SECONDS"
+    )
+    # GitHub requests one job may send (a multi-repository fan-out or a loop cannot drain the
+    # token's hourly quota); exceeding it fails the job with github_request_budget_exceeded.
+    github_max_requests_per_job: int = Field(
+        default=300, ge=10, le=5000, validation_alias="ACCA_GITHUB_MAX_REQUESTS_PER_JOB"
+    )
+    # Primary languages (as GitHub reports them) a Story's repository may have; comma-separated.
+    # A repository that reports no language is accepted. The built-in profile runs Python.
+    repository_languages: str = Field(
+        default="Python", validation_alias="ACCA_REPOSITORY_LANGUAGES"
+    )
 
     # ---- LLM and Deep Agent ---------------------------------------------------------------
     # anthropic: the Claude API for local development and tests.
@@ -397,6 +413,18 @@ class Settings(BaseSettings):
     max_repair_attempts: int = Field(default=1, ge=0, le=3)
 
     # ---- validators ----------------------------------------------------------------------------
+    @field_validator("repository_languages")
+    @classmethod
+    def _repository_languages(cls, value: str) -> str:
+        names = [n.strip() for n in value.split(",")]
+        if not any(names) or not all(_LANGUAGE.fullmatch(n) for n in names if n):
+            msg = (
+                "ACCA_REPOSITORY_LANGUAGES must be a comma-separated list of GitHub language "
+                "names such as 'Python' or 'Python,Jupyter Notebook'"
+            )
+            raise ValueError(msg)
+        return ",".join(n for n in names if n)
+
     @field_validator(*_EMPTY_IS_UNSET, mode="before")
     @classmethod
     def _empty_is_unset(cls, value: object) -> object:
@@ -715,6 +743,10 @@ class Settings(BaseSettings):
     @property
     def github_configured(self) -> bool:
         return self.github_pat_token is not None
+
+    @property
+    def repository_language_list(self) -> tuple[str, ...]:
+        return tuple(n for n in self.repository_languages.split(",") if n)
 
     @property
     def llm_ledger_provider(self) -> str:

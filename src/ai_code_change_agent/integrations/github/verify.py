@@ -12,13 +12,13 @@ from typing import Any
 import httpx
 
 from ai_code_change_agent.integrations.github.authentication import (
+    API_BASE,
     INVALID_TOKEN,
     GitHubAuthError,
     GitHubTokenAuth,
     rate_limited,
 )
 
-API_BASE = "https://api.github.com"
 API_HOST = "api.github.com"
 EXPIRY_HEADER = "github-authentication-token-expiration"
 MAX_PAGES = 50  # 5,000 repositories at 100 per page

@@ -11,6 +11,7 @@ media type and API version headers; the token's repository selection and permiss
 
 import base64
 import gzip
+import itertools
 import os
 import re
 import subprocess
@@ -25,6 +26,7 @@ import httpx
 from pydantic import SecretStr
 
 from ai_code_change_agent.integrations.github.authentication import GitHubTokenAuth
+from ai_code_change_agent.integrations.github.http import GitHubRequestPolicy
 
 ZERO = "0" * 40
 DOWNLOAD_HOST = "codeload.github.com"
@@ -36,6 +38,23 @@ _RANK = {"none": 0, "read": 1, "write": 2}
 
 def pat_auth(token: str = FAKE_PAT) -> GitHubTokenAuth:
     return GitHubTokenAuth(SecretStr(token))
+
+
+async def _no_sleep(_: float) -> None:
+    return None
+
+
+def later_policy(*, inline_wait_cap_seconds: float = 0.0) -> GitHubRequestPolicy:
+    """The real request policy for tests whose next call stands for a later job run: its clock
+    jumps an hour at every reading (so a rate limit's gate has always reset by the retry), there
+    are no real sleeps and no jitter, and no rate limit is waited out inline by default."""
+    ticks = itertools.count(1_800_000_000, 3600)
+    return GitHubRequestPolicy(
+        inline_wait_cap_seconds=inline_wait_cap_seconds,
+        sleep=_no_sleep,
+        clock=lambda: float(next(ticks)),
+        rand=lambda: 0.0,
+    )
 
 
 @dataclass
@@ -227,6 +246,7 @@ class FakeGitHub:
                 "id": self.repo_id, "full_name": self.full_name or f"{self.owner}/{self.name}",
                 "archived": self.archived, "disabled": False,
                 "default_branch": self.default_branch, "private": True,
+                "permissions": {"admin": False, "push": True, "pull": True},
             },
         )  # fmt: skip
 

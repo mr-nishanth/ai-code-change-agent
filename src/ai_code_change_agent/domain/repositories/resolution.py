@@ -8,6 +8,7 @@ resolver fills `code` (a fixed failure code), `retryable`, `advice` and, when re
 
 import uuid
 from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
 
 from ai_code_change_agent.domain.repositories.target import RepositoryTarget
@@ -75,6 +76,7 @@ class ResolutionResult:
     retryable: bool = False
     retry_after_seconds: float | None = None
     advice: str | None = None  # what to fix, for the Jira report
+    reset_at: datetime | None = None  # when a provider rate limit resets (UTC), if known
 
     @property
     def failure_code(self) -> str:

@@ -84,6 +84,7 @@ from ai_code_change_agent.integrations.aws import AwsClients
 from ai_code_change_agent.integrations.github.authentication import GitHubTokenAuth
 from ai_code_change_agent.integrations.github.baseline import PROVIDER_KEY as GITHUB_KEY
 from ai_code_change_agent.integrations.github.baseline import GitHubBaselineReader
+from ai_code_change_agent.integrations.github.http import GitHubRequestPolicy, request_budget
 from ai_code_change_agent.integrations.github.publisher import GitHubPublisher
 from ai_code_change_agent.integrations.github.references import GitHubReferenceParser
 from ai_code_change_agent.integrations.github.repositories import GitHubRepositoryClient
@@ -299,10 +300,26 @@ def build_repository_resolver(settings: Settings, aws: AwsClients) -> Repository
     )
 
 
-def build_live_repository_resolver(github_auth: GitHubTokenAuth) -> LiveRepositoryResolver:
-    """The intake's resolver: the Story's one owner/repo, authorised by a live GET with the PAT
-    (no registry read). The registry resolver stays for the operator CLI and multi-repo children."""
-    return LiveRepositoryResolver(GitHubRepositoryClient(auth=github_auth))
+def build_github_policy(settings: Settings) -> GitHubRequestPolicy:
+    """The one GitHub request policy of this process (rate limits, inline-wait cap, jittered
+    retries of reads), shared by every GitHub client so they share one rate-limit gate."""
+    return GitHubRequestPolicy(
+        inline_wait_cap_seconds=settings.github_rate_limit_inline_wait_seconds
+    )
+
+
+def build_live_repository_resolver(
+    github_auth: GitHubTokenAuth,
+    settings: Settings | None = None,
+    policy: GitHubRequestPolicy | None = None,
+) -> LiveRepositoryResolver:
+    """The intake's and the multi-repository coordinator's resolver: every Story owner/repo is
+    authorised by a live GET with the PAT (no registry read). The registry resolver stays for the
+    operator CLI only."""
+    languages = settings.repository_language_list if settings is not None else ("Python",)
+    return LiveRepositoryResolver(
+        GitHubRepositoryClient(auth=github_auth, policy=policy), languages=languages
+    )
 
 
 def build_github_auth(settings: Settings) -> GitHubTokenAuth | None:
@@ -322,21 +339,25 @@ def build_git_provider_clients(github_auth: GitHubTokenAuth | None) -> GitProvid
 
 
 def build_baseline_provider(
-    registry_uow: Callable[[], RegistryUnitOfWork], github_auth: GitHubTokenAuth | None
+    registry_uow: Callable[[], RegistryUnitOfWork],
+    github_auth: GitHubTokenAuth | None,
+    policy: GitHubRequestPolicy | None = None,
 ) -> RegistryBaselineProvider:
     readers = BaselineReaders()
     if github_auth is not None:
-        readers.register(GITHUB_KEY, GitHubBaselineReader(auth=github_auth))
+        readers.register(GITHUB_KEY, GitHubBaselineReader(auth=github_auth, policy=policy))
     return RegistryBaselineProvider(registry_uow, readers)
 
 
 def build_delivery_publishers(
-    settings: Settings, github_auth: GitHubTokenAuth | None
+    settings: Settings,
+    github_auth: GitHubTokenAuth | None,
+    policy: GitHubRequestPolicy | None = None,
 ) -> DeliveryPublishers:
     """The GitHub publisher is registered only with GITHUB_PR_CREATE_ENABLED (and the PAT)."""
     publishers = DeliveryPublishers()
     if settings.github_pr_create_enabled and github_auth is not None:
-        publishers.register(GITHUB_KEY, GitHubPublisher(auth=github_auth))
+        publishers.register(GITHUB_KEY, GitHubPublisher(auth=github_auth, policy=policy))
     return publishers
 
 
@@ -634,7 +655,9 @@ async def worker_app(settings: Settings, aws: AwsClients | None = None) -> Async
             build_jira_reporter(settings),
             DynamoJiraReportStore(app_table(settings, clients)),
         )
-        resolver = build_repository_resolver(settings, clients)
+        github_policy = build_github_policy(settings)
+        # one live resolver (same extractor and checks) for single- and multi-repository Stories
+        resolver = build_live_repository_resolver(auth, settings, github_policy)
         coordinator = build_coordinator(
             settings,
             store=DynamoMultiRepoStore(app_table(settings, clients)),
@@ -654,7 +677,7 @@ async def worker_app(settings: Settings, aws: AwsClients | None = None) -> Async
             changes=changes,
             registry_uow=registry,
             profiles=ProfileReader(registry),
-            baselines=build_baseline_provider(registry, auth),
+            baselines=build_baseline_provider(registry, auth, github_policy),
             runtime=runtime,
             sandboxes=build_sandbox_manager(settings),
             agent=CodingAgent(
@@ -677,7 +700,7 @@ async def worker_app(settings: Settings, aws: AwsClients | None = None) -> Async
             engine=_engine(runtime),
             artifacts=artifacts,
             jira=jira,
-            publishers=build_delivery_publishers(settings, auth),
+            publishers=build_delivery_publishers(settings, auth, github_policy),
             reporter=reporter,
             delivery_enabled=settings.code_change_delivery_enabled,
             pr_create_enabled=settings.github_pr_create_enabled,
@@ -705,7 +728,7 @@ async def worker_app(settings: Settings, aws: AwsClients | None = None) -> Async
         intake = IntakeHandler(
             changes=changes,
             jira=jira,
-            resolver=build_live_repository_resolver(auth),
+            resolver=resolver,
             start=costs.around(runner.start),
             repository_field_configured=settings.jira_repository_field is not None,
             reporter=deps.reporter,
@@ -741,6 +764,8 @@ async def worker_app(settings: Settings, aws: AwsClients | None = None) -> Async
                 PARENT_REPORT: parent_report_dead(coordinator),
             },
             periodic=[("jira_report_retry", reporter.retry_due)],
+            # every job gets its own GitHub request budget (ACCA_GITHUB_MAX_REQUESTS_PER_JOB)
+            job_context=lambda _job: request_budget(settings.github_max_requests_per_job),
         )
         note_manual_final_approval(settings)
         yield WorkerApp(worker, runner, changes, costs)
@@ -785,7 +810,7 @@ def build_coordinator(
     usage: CostQuery,
     changes: CodeChangeService,
     artifacts: Any,
-    resolver: RepositoryResolver,
+    resolver: LiveRepositoryResolver,
     reporter: Any,
 ) -> Coordinator:
     """The multi-repository coordinator over the given store, job queue and usage ledger."""

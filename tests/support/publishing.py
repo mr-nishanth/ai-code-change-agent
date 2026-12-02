@@ -17,7 +17,7 @@ from ai_code_change_agent.application.git_providers.delivery import (
 from ai_code_change_agent.application.workspaces.models import ChangeOp, FileChange
 from ai_code_change_agent.application.workspaces.paths import tree_hash
 from ai_code_change_agent.integrations.github.publisher import GitHubPublisher
-from tests.support.fake_github import FakeGitHub
+from tests.support.fake_github import FakeGitHub, later_policy
 from tests.support.github_repos import blob_bytes, reader_rig
 
 CHANGES = (
@@ -67,5 +67,5 @@ def publish_rig(tmp_path: Path, changes: tuple[FileChange, ...] = CHANGES) -> Pu
         ),
         pull_request=PullRequestSpec("[SHOP-1] AI Code Change Agent change", "body"),
     )
-    publisher = GitHubPublisher(auth=rig.auth, transport=rig.hub.transport())
+    publisher = GitHubPublisher(auth=rig.auth, transport=rig.hub.transport(), policy=later_policy())
     return PublishRig(rig.hub, publisher, request, rig.sha)

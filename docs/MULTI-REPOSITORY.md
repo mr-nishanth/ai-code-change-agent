@@ -25,7 +25,14 @@ Dependencies:            (optional, same meaning as "Depends on")
   - one `Repository:` marker keeps the single-repository flow unchanged;
   - two or more create a parent;
   - at most `MULTI_REPO_MAX_REPOSITORIES` (default 5).
-- **What markers can name:** a repository key, `owner/name` or a URL. They only *name* repositories. This multi-repository path is **legacy and registry-based**: a single-repository Story (one `Repository: owner/repo`) does not use the registry and is authorised live by the PAT. Here every repository is resolved through the registry, which checks that it is ACTIVE, mapped to the Story's Jira project and has a published profile.
+- **What markers can name:** exactly `owner/name` (GitHub's character rules), one per `Repository:` line. A URL, a bare name or anything else is refused as `repository_reference_invalid`, and the invalid text is never echoed back.
+- **Live authorisation, no registry:** every declared repository is authorised the same way as a single-repository Story: one `GET /repos/{owner}/{name}` with the fine-grained PAT (`LiveRepositoryResolver`). The repository must be readable by the token, not archived or disabled, and its primary language must be in `ACCA_REPOSITORY_LANGUAGES` (default `Python`). The registry is not read, and there is no allowlist.
+- **All or nothing, before any child work:** every reference is resolved before a parent or child exists.
+  - One invalid, inaccessible, archived, disabled or unsupported reference fails the whole Story. The Jira comment lists each failing reference by name with its code (`github_repository_inaccessible`, `repository_archived`, `repository_profile_unsupported`, ...) and how to fix it. The job fails with the first code.
+  - A temporary failure (`github_rate_limited`, `github_unavailable`) stops the checks at once and stores nothing. The intake job is rescheduled through the queue's retry path, honouring GitHub's wait. When its `JOB_MAX_ATTEMPTS` are used up, the Story is refused with `github_rate_limited`, and the comment says when the limit resets (UTC) and to file a new Story after that.
+- **Duplicates and casing:** references that differ only in case (`Acme/API` and `acme/api`), or that repeat, name one repository. Two references that turn out to be the same GitHub repository id are refused. Each child stores GitHub's canonical `owner/name`, and children are ordered deterministically (dependency order, then by name).
+- **Authorised target per child:** each child (DynamoDB item) and each child attempt stores its own `repository_target` (provider, owner, name, provider repository id, default branch; never a token). The child's baseline download and its publish use that stored target and repeat the live check by id, exactly like a single-repository attempt.
+- **Single- vs multi-repository:** the worker always wires the coordinator, so any Story with two or more distinct `Repository:` lines uses this contract. An intake built without a coordinator refuses such a Story as `repository_selection_ambiguous` and never picks one of them.
 - **Dependencies:** they name declared repositories (key or repository name). They must form a DAG.
 - **Nothing is hard-coded:** the parser reads only these markers and never names a repository, owner, role or project.
 
@@ -42,10 +49,10 @@ parent: when every child is final -> COMPLETED | PARTIALLY_COMPLETED | FAILED
         -> one aggregated Jira comment per report round, on the parent Story (durable lifecycle below)
 ```
 
-- **Blocked before any work:** if any repository is unknown, DISABLED, unmapped or has no profile, or a dependency is unknown or cyclic, the parent is **BLOCKED** before anything runs (no clone, workspace, token or model call). One Jira comment then lists exactly what to fix. Repositories are never registered from Story text.
+- **Blocked before any work:** if any repository fails its live check (see above), or a dependency is unknown or cyclic, the parent is **BLOCKED** before anything runs (no download, workspace or model call). One Jira comment then lists exactly what to fix, and the parent stores the failure code so that a replay is refused the same way.
 - **Ordering:** independent children run in parallel, bounded by `MAX_CONCURRENT_JOBS`. A dependent child is queued only after every upstream child has **COMPLETED** (validated, PR created) **and** published a contract.
 - **Manual approval mode:** a child that stops at a gate leaves its `code_change.child` job SUCCEEDED and stays RUNNING. The `code_change.resume` job started by the approval finishes it: once the resumed attempt is terminal (COMPLETED, FAILED, REJECTED, or FAILED with `checkpoint_expired` when its checkpoint expired first) the child is recorded and the parent advanced, so the parent never stays RUNNING after its last child. A child still at a gate notifies nothing; a duplicate notification records nothing new and the parent is reported once. A late `code_change.resume` job for an old attempt that `retry-child` already unlinked from its child posts no comment of its own when its checkpoint has expired: the attempt's request has a parent, so it is never reported as a single-repository failure on the Story.
-- **Isolation:** each child has its own attempt, branch, workspace, sandbox, agent thread, validation and PR. Workspaces are never shared, and the GitHub token is scoped to that one repository and used only by worker delivery code.
+- **Isolation:** each child has its own attempt, branch, workspace, sandbox, agent thread, validation and PR. Workspaces are never shared. The fine-grained PAT is used only by worker GitHub code; it is never stored, logged or shown to a model.
 
 ## Cross-repository contracts
 
@@ -56,6 +63,8 @@ parent: when every child is final -> COMPLETED | PARTIALLY_COMPLETED | FAILED
 - **No contract:** dependents are **BLOCKED** (`upstream_contract_missing:<repository>`) instead of guessing an API.
 
 ## Failures, retries and idempotency
+
+- **GitHub rate limits:** see [SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md#rate-limits-and-edge-cases). The whole fan-out shares one per-process rate-limit gate, and each job has its own request budget (`ACCA_GITHUB_MAX_REQUESTS_PER_JOB`).
 
 - **Failed child:** its dependents are BLOCKED (`upstream_failed:<repository>`). Siblings that completed keep their PRs.
 - **Retry:** `uv run ai-code-change changes retry-child <child-id>` re-runs only that child, plus the children it blocked. It starts a new attempt and branch; history is kept. The parent then reports again in a new round.

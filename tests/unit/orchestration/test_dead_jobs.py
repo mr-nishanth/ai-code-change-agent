@@ -392,3 +392,18 @@ async def test_a_refusal_whose_request_got_an_attempt_meanwhile_posts_nothing() 
     with pytest.raises(JobFailedError):
         await handler(payload)
     assert jira.comments == [] and await handler._reporter.retry_due() == 0
+
+
+@pytest.mark.parametrize("last_error", ["github_rate_limited", "provider_rate_limited"])
+async def test_an_attempt_whose_retries_ran_out_on_the_rate_limit_fails_with_that_code(
+    last_error: str,
+) -> None:
+    """The Jira note then says GitHub's rate limit stopped the run and when to try again."""
+    changes, rec = MemoryChanges(), Recorded()
+    _, attempt = await attempt_in(changes, S.IMPLEMENTING)
+    await recovery(changes, rec).resume_dead(
+        dead("code_change.resume", last_error, attempt_id=attempt.id)
+    )
+    after = await changes.service().get_attempt(attempt.id)
+    assert after.status is S.FAILED and after.failure_code == "github_rate_limited"
+    assert rec.reported == [attempt.id]

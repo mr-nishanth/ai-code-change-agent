@@ -43,7 +43,10 @@ from ai_code_change_agent.application.delivery.manifest import DeliveryManifest
 from ai_code_change_agent.application.delivery.naming import branch_name, commit_message
 from ai_code_change_agent.application.delivery.pull_request import build_pull_request
 from ai_code_change_agent.application.dependencies.ports import DependencyBundle, DependencyPreparer
-from ai_code_change_agent.application.errors import ArtifactIntegrityError
+from ai_code_change_agent.application.errors import (
+    ArtifactIntegrityError,
+    WorkflowPreconditionError,
+)
 from ai_code_change_agent.application.git_providers.baseline import VerifiedBaseline
 from ai_code_change_agent.application.git_providers.delivery import (
     BaselineEntry,
@@ -271,6 +274,11 @@ _NEW_STORY = (
     "moved; once the cause is resolved, file a new Story"
 )
 _FIX_FIRST = "no, fix the cause first. " + _NEW_STORY
+# Rate-limit codes of the GitHub adapters: a job that ran out of retries on one of them ends the
+# attempt with GITHUB_RATE_LIMITED (dead_jobs.AttemptRecovery), so the report says so.
+GITHUB_RATE_LIMITED = "github_rate_limited"
+RATE_LIMIT_CODES = frozenset({GITHUB_RATE_LIMITED, "provider_rate_limited"})
+GITHUB_REQUEST_BUDGET_EXCEEDED = "github_request_budget_exceeded"
 # Dependency preparation failures with a known operator remedy (execution/docker/dependencies.py).
 _CODE_ADVICE = {
     "dependency_tls_certificate_error": (
@@ -309,8 +317,46 @@ _CODE_ADVICE.update(
             "no, fix the cause first: the repository was archived after it was authorised; "
             "unarchive it. " + _NEW_STORY
         ),
+        "repository_disabled": (
+            "no, fix the cause first: GitHub disabled the repository after it was authorised. "
+            + _NEW_STORY
+        ),
+        "repository_empty": (
+            "no, fix the cause first: the repository is empty (no commit on its default branch); "
+            "push an initial commit. " + _NEW_STORY
+        ),
+        "github_access_denied": (
+            f"no, fix the cause first: GitHub refused {_PAT} for this repository; when the "
+            "organisation enforces SAML single sign-on or approves fine-grained tokens, an "
+            "organisation owner must approve the token (or its owner authorise it for SSO). "
+            + _NEW_STORY
+        ),
+        "github_repository_inaccessible": (
+            f"no, fix the cause first: the repository is gone or not granted to {_PAT}. "
+            + _NEW_STORY
+        ),
+        GITHUB_RATE_LIMITED: (
+            f"not automatically: GitHub's API rate limit for {_PAT} stayed exhausted through every "
+            "automatic retry (JOB_MAX_ATTEMPTS). The primary limit resets within an hour of being "
+            "reached (GitHub's x-ratelimit-reset); fewer concurrent Stories, or a lower "
+            "ACCA_GITHUB_MAX_REQUESTS_PER_JOB, keep the token within its quota. " + _NEW_STORY
+        ),
+        GITHUB_REQUEST_BUDGET_EXCEEDED: (
+            "no, an operator must check why this job sent so many GitHub requests "
+            "(ACCA_GITHUB_MAX_REQUESTS_PER_JOB) before raising the limit. " + _NEW_STORY
+        ),
+        "provider_response_unexpected": (
+            "no, an operator must check the network path to api.github.com: GitHub (or a proxy) "
+            "answered with a response ACCA cannot use (an unexpected status, an HTML page or a "
+            "truncated or changed body). " + _NEW_STORY
+        ),
+        "profile_toolchain_missing": (
+            "no, the repository profile names no toolchain, so no execution image can run it; an "
+            "operator must fix the profile. " + _NEW_STORY
+        ),
     }
 )
+
 _PERMISSION_LINES = {
     "contents": (
         "Missing token permission: Contents: Read and write (writing the branch and commit)"
@@ -638,7 +684,9 @@ class CodeChangeSteps:
         await self._d.runtime.destroy_attempt_workspaces(a.id)  # crash recovery (same attempt)
         handle = await self._d.runtime.create(spec, source)
         profile = (await self._d.profiles.get(a.profile_version_id)).profile
-        toolchain = profile.toolchains[0] if profile.toolchains else "python"
+        if not profile.toolchains:  # never a silent default execution image
+            raise WorkflowPreconditionError("profile_toolchain_missing")
+        toolchain = profile.toolchains[0]
         sandbox = None
         try:
             sandbox = await self._d.sandboxes.start(
@@ -1179,7 +1227,9 @@ class CodeChangeSteps:
             # that may have happened are UNKNOWN above): the retry reconciles from the re-reads
             _log.warning("step_transient_failure", attempt_id=str(a.id),
                          code=receipt.failure_code)  # fmt: skip
-            raise TransientStepError(receipt.failure_code)
+            raise TransientStepError(
+                receipt.failure_code, retry_after_seconds=receipt.retry_after_seconds
+            )
         return await self._fail(a.id, receipt.failure_code or "delivery_failed")
 
     async def report(self, attempt_id: uuid.UUID) -> StepResult:

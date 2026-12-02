@@ -15,14 +15,13 @@ import pytest
 from ai_code_change_agent.application.costs.pricing import TokenUsage
 from ai_code_change_agent.application.costs.usage import LlmCallRecord
 from ai_code_change_agent.domain.changes.models import CodeChangeAttempt, CodeChangeRequest
-from ai_code_change_agent.domain.repositories.models import NewRepository
+from ai_code_change_agent.domain.repositories.target import RepositoryTarget
 from ai_code_change_agent.persistence.dynamodb import Table, keys
 from ai_code_change_agent.persistence.dynamodb.change_store import (
     AttemptPointers,
     DynamoChangeUnitOfWork,
     request_item,
 )
-from ai_code_change_agent.persistence.dynamodb.registry_store import DynamoRegistryUnitOfWork
 from ai_code_change_agent.persistence.dynamodb.usage_store import DynamoUsageStore
 from tests.support import cost_ledger as fx
 
@@ -30,26 +29,15 @@ pytestmark = [pytest.mark.floci, pytest.mark.integration]
 GOLDEN = Path(__file__).parent / "golden" / "usage_reports.txt"
 
 
+def target(key: str) -> RepositoryTarget:
+    """The authorised target an attempt of the fixture stored at intake (no registry item)."""
+    number = str(1 + [spec.key for spec in fx.REPOS].index(key))
+    return RepositoryTarget("github", "acme", key, number, "main", fx.T0)
+
+
 async def seed(table: Table) -> None:
-    """The fixture's repositories, Stories and attempts, written by the real adapters."""
-    repo_ids: dict[str, uuid.UUID] = {}
-    for spec in fx.REPOS:
-        async with DynamoRegistryUnitOfWork(table) as uow:
-            repo = await uow.store.add_repository(
-                NewRepository(
-                    repository_key=spec.key,
-                    display_name=spec.key,
-                    git_provider="github",
-                    provider_repository_id=spec.key,
-                    owner="acme",
-                    name=spec.key,
-                    default_branch="main",
-                    access_reference="ref",
-                ),
-                created_by="test",
-            )
-            await uow.commit()
-        repo_ids[spec.key] = repo.id
+    """The fixture's Stories and attempts, written by the real adapters. Each attempt carries its
+    own authorised repository target; the cost report reads the repository from there."""
     for req in fx.REQUESTS:
         request = CodeChangeRequest(req.id, req.jira_issue_id, req.issue_key, req.project_key)
         await table.put(request_item(request, created_at=fx.T0))
@@ -60,10 +48,11 @@ async def seed(table: Table) -> None:
                     id=a.id,
                     request_id=a.request.id,
                     number=a.number,
-                    repository_id=repo_ids[a.repository],
+                    repository_id=target(a.repository).repository_id,
                     profile_version_id=uuid.uuid4(),
                     status=a.status,
                     failure_code=a.failure_code,
+                    target=target(a.repository),
                 )
             )
             await uow.commit()
@@ -194,10 +183,10 @@ async def test_joins_are_batched_and_read_once_per_call(app_table: Table) -> Non
         attempt_ids=[fx.A11.id, fx.A12.id, fx.A21.id, fx.A22.id, fx.A31.id]
     )
     assert len(rows) == 13 and gets == []
-    assert len(batches) == 3  # pointers; attempts + requests; repositories
+    assert len(batches) == 2  # pointers; attempts + requests (the repository is on the attempt)
     batches.clear()
     await store.rows(issue_keys=["SHOP-1", "SHOP-2"])  # attempts and requests come from U3
-    assert len(batches) == 1 and gets == []  # repositories only
+    assert batches == [] and gets == []  # the repository is on each attempt: no extra read
 
 
 async def test_a_row_whose_attempt_is_unknown_has_no_join_data(app_table: Table) -> None:

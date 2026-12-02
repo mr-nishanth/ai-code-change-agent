@@ -74,9 +74,11 @@ class CliStores:
         read-only. Without a token every check fails as github_authentication_failed."""
         auth = build_github_auth(self.settings)
         return (
-            build_live_repository_resolver(auth)
+            build_live_repository_resolver(auth, self.settings)
             if auth is not None
-            else LiveRepositoryResolver(_NoToken())
+            else LiveRepositoryResolver(
+                _NoToken(), languages=self.settings.repository_language_list
+            )
         )
 
     def job_queue(self) -> DynamoSqsJobQueue:
@@ -109,6 +111,6 @@ class CliStores:
             usage=self.usage,
             changes=self.changes,
             artifacts=self.artifacts(),
-            resolver=self.resolver(),
+            resolver=self.live_resolver(),
             reporter=DurableJiraReporter(build_jira_reporter(self.settings), self.reports()),
         )

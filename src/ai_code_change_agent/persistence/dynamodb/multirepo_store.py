@@ -35,7 +35,12 @@ from ai_code_change_agent.application.multirepo.models import (
     ReportState,
 )
 from ai_code_change_agent.persistence.dynamodb import keys
-from ai_code_change_agent.persistence.dynamodb.change_store import AttemptPointers
+from ai_code_change_agent.persistence.dynamodb.change_store import (
+    TARGET,
+    AttemptPointers,
+    decode_target,
+    encode_target,
+)
 from ai_code_change_agent.persistence.dynamodb.clock import Clock, SystemClock
 from ai_code_change_agent.persistence.dynamodb.codec import (
     decode_enum,
@@ -129,6 +134,7 @@ def _child(item: Item) -> Child:
         pr_url=_opt_str(item, "pr_url"),
         branch=_opt_str(item, "branch"),
         failure_code=_opt_str(item, "failure_code"),
+        target=decode_target(item),
     )
 
 
@@ -231,6 +237,8 @@ class DynamoMultiRepoStore:
                 item["role"] = c.role
             if c.responsibility is not None:
                 item["responsibility"] = c.responsibility
+            if c.target is not None:  # written once, at creation (never a credential)
+                item[TARGET] = encode_target(c.target)
             tx.put(item, condition=_NEW)
             tx.put(
                 {

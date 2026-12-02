@@ -171,10 +171,18 @@ class CodeChangeService:
 
     @retry_concurrent
     async def start_repository_attempt(
-        self, request_id: uuid.UUID, repository_id: uuid.UUID, profile_version_id: uuid.UUID
+        self,
+        request_id: uuid.UUID,
+        repository_id: uuid.UUID,
+        profile_version_id: uuid.UUID,
+        *,
+        target: RepositoryTarget | None = None,
     ) -> CodeChangeAttempt:
         """A multi-repository child's attempt: a new one, or the active one for this repository
-        of the request (idempotent: a re-run job never adds a second)."""
+        of the request (idempotent: a re-run job never adds a second). `target` (the child's
+        authorised repository; its `repository_id` must match) is stored on a new attempt."""
+        if target is not None and target.repository_id != repository_id:
+            raise ChangeValidationError("repository_target_mismatch")
         async with self._uow() as uow:
             req = await uow.store.lock_request(request_id)
             if req is None:
@@ -191,6 +199,7 @@ class CodeChangeService:
                 number=max((a.number for a in attempts), default=0) + 1,
                 repository_id=repository_id,
                 profile_version_id=profile_version_id,
+                target=target,
             )
             await uow.store.add_attempt(attempt)
             await uow.commit()

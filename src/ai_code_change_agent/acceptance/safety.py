@@ -23,10 +23,7 @@ from ai_code_change_agent.integrations.aws.clients import (
     AwsClients,
 )
 
-_FORBIDDEN = (
-    Path("/Users/nishanth/Documents/tekion/ai-code-change-agent"),
-    Path("/Users/nishanth/Documents/tekion/acca-backups"),
-)
+_BACKUPS = "acca-backups"  # the backup copies' directory name, beside the primary checkout
 Loader = Callable[[], Settings]
 CredentialCheck = Callable[[Settings], bool]
 
@@ -127,11 +124,14 @@ def _place(root: Path, git: GitInfo) -> str | None:
     resolved = root.resolve()
     if resolved == git.primary_worktree.resolve():
         return "forbidden checkout: primary worktree"
-    if any(part == "acca-backups" for part in resolved.parts):
+    if any(part == _BACKUPS for part in resolved.parts):
         return "forbidden checkout: backups"
-    for banned in _FORBIDDEN:
-        if resolved == banned.resolve():
-            return f"forbidden checkout: {banned}"
+    # Derived from git, never a fixed path: the primary checkout and its sibling backups folder.
+    # (worktrees may live inside the primary checkout, so only the checkout itself is refused)
+    primary = git.primary_worktree.resolve()
+    backups = primary.parent / _BACKUPS
+    if resolved in (primary, backups) or backups in resolved.parents:
+        return "forbidden checkout: primary worktree or backups"
     return None
 
 

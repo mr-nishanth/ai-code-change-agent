@@ -5,6 +5,7 @@ Deliberately absent: clone, branch, commit, push and pull-request operations.
 """
 
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Protocol
 
 
@@ -34,8 +35,10 @@ class ProviderRepositoryState:
     owner: str  # canonical casing
     name: str
     default_branch: str
-    archived: bool  # archived or disabled: read-only, never a target
+    archived: bool  # archived: read-only, never a target
     primary_language: str | None  # None when the provider reports none (e.g. an empty repo)
+    disabled: bool = False  # disabled by the provider: never a target
+    fork: bool = False  # a fork is its own repository: the target is the fork, never its source
 
 
 class RepositoryAccessError(Exception):
@@ -50,12 +53,16 @@ class RepositoryAccessError(Exception):
         retryable: bool = False,
         retry_after_seconds: float | None = None,
         advice: str = "",
+        reset_at: datetime | None = None,
+        hint: str = "",
     ) -> None:
         super().__init__(code)
         self.code = code
         self.retryable = retryable
         self.retry_after_seconds = retry_after_seconds
         self.advice = advice
+        self.reset_at = reset_at  # when a rate limit resets (UTC), for the Jira report
+        self.hint = hint  # a short, validated detail (e.g. a repository's new owner/name)
 
 
 class RepositoryAccess(Protocol):

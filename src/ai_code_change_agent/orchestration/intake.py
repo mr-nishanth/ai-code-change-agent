@@ -10,6 +10,7 @@ edited Story) and only re-checks it live."""
 import contextlib
 import uuid
 from collections.abc import Awaitable, Callable
+from datetime import UTC
 from typing import Any
 
 from ai_code_change_agent.application.changes.service import CodeChangeService
@@ -26,9 +27,11 @@ from ai_code_change_agent.application.multirepo.coordinator import (
     Coordinator,
     MultiRepoBlockedError,
     ReportRetryableError,
+    ResolutionRetryableError,
 )
 from ai_code_change_agent.application.multirepo.models import ChildStatus, ReportState
 from ai_code_change_agent.application.repositories.live_resolver import (
+    SELECTION_ADVICE,
     LiveRepositoryResolver,
     story_references,
 )
@@ -38,7 +41,10 @@ from ai_code_change_agent.domain.changes.models import CodeChangeRequest
 from ai_code_change_agent.domain.changes.multirepo import DeclarationError, parse_story
 from ai_code_change_agent.domain.changes.states import AttemptStatus
 from ai_code_change_agent.domain.repositories.resolution import ResolutionResult
-from ai_code_change_agent.domain.repositories.selection import REPOSITORY_IDENTITY_CHANGED
+from ai_code_change_agent.domain.repositories.selection import (
+    REPOSITORY_IDENTITY_CHANGED,
+    REPOSITORY_SELECTION_AMBIGUOUS,
+)
 from ai_code_change_agent.orchestration.langgraph.runner import CheckpointExpiredError
 
 INTAKE = "code_change.intake"
@@ -119,12 +125,23 @@ class IntakeHandler:
             text = _not_started(issue.key, f"invalid repository declarations: {exc}")
             raise await self._refused(request, exc.code, issue.key, text) from None
         if len(declarations) > 1:
+            # Two or more distinct repositories, each on its own 'Repository:' line: the
+            # multi-repository contract (docs/MULTI-REPOSITORY.md). Without a coordinator the
+            # Story names more than one repository for a single-repository run: ambiguous.
             if self._coordinator is None:
-                raise await self._refused(request, "multi_repository_disabled")
+                text = _repository_text(
+                    issue.key,
+                    REPOSITORY_SELECTION_AMBIGUOUS,
+                    f"{len(declarations)} repositories",
+                    SELECTION_ADVICE[REPOSITORY_SELECTION_AMBIGUOUS],
+                )
+                raise await self._refused(request, REPOSITORY_SELECTION_AMBIGUOUS, issue.key, text)
             try:
                 await self._coordinator.start(
                     request_id, issue.key, request.jira_project_key, declarations
                 )
+            except ResolutionRetryableError as exc:  # nothing was stored: retry the whole check
+                await self._unless_resolved(job, request, issue.key, exc.result)
             except MultiRepoBlockedError as exc:
                 raise await self._refused(request, exc.code, issue.key, exc.report) from None
             return
@@ -134,7 +151,7 @@ class IntakeHandler:
             # identity is reused (the Story is not read for a repository again) and re-checked
             # live; the provider's immutable id must still be the one stored.
             result = await self._resolver.recheck(stored)
-            await self._unless_resolved(request, issue.key, result)
+            await self._unless_resolved(job, request, issue.key, result)
             assert result.target is not None  # noqa: S101 - resolved
             if not result.target.same_repository(stored):
                 text = _repository_text(
@@ -148,7 +165,7 @@ class IntakeHandler:
         else:
             references = story_references(issue, REPOSITORY_FIELD if self._field else None)
             result = await self._resolver.resolve(references)
-            await self._unless_resolved(request, issue.key, result)
+            await self._unless_resolved(job, request, issue.key, result)
             assert result.repository_id and result.profile_version_id  # noqa: S101 - resolved
             await self._changes.assign_repository(
                 request_id, result.repository_id, result.profile_version_id, target=result.target
@@ -157,16 +174,28 @@ class IntakeHandler:
         await self._start(attempt.id)
 
     async def _unless_resolved(
-        self, request: CodeChangeRequest, issue_key: str, result: ResolutionResult
+        self, job: Job, request: CodeChangeRequest, issue_key: str, result: ResolutionResult
     ) -> None:
-        """A rate limit or an outage retries the job (the worker honours the provider's wait);
-        any other failure refuses the Story once with its fixed code and what to fix."""
+        """A rate limit or an outage retries the job: it is rescheduled through the queue after
+        the provider's wait (never waited out in the worker slot), within the job's attempts
+        (JOB_MAX_ATTEMPTS). On the last attempt the Story is refused with that code and when the
+        limit resets. Any other failure refuses the Story once with its fixed code and what to
+        fix."""
         if result.resolved:
             return
         code = result.failure_code
         if result.retryable:
-            _log.warning("repository_check_retryable", code=code)
-            raise JobRetryableError(code, retry_after_seconds=result.retry_after_seconds)
+            _log.warning(
+                "repository_check_retryable",
+                code=code,
+                attempt=job.attempts,
+                max_attempts=job.max_attempts,
+                retry_after_seconds=result.retry_after_seconds,
+            )
+            if job.attempts < job.max_attempts:
+                raise JobRetryableError(code, retry_after_seconds=result.retry_after_seconds)
+            text = _retries_exhausted_text(issue_key, code, result, job.attempts)
+            raise await self._refused(request, code, issue_key, text)
         text = _repository_text(issue_key, code, result.detail, result.advice)
         raise await self._refused(request, code, issue_key, text)
 
@@ -278,6 +307,28 @@ def _repository_text(issue_key: str, code: str, detail: str, advice: str | None)
     )
 
 
+def _retries_exhausted_text(
+    issue_key: str, code: str, result: ResolutionResult, attempts: int
+) -> str:
+    """The Jira report of a repository check that failed for a temporary cause on every attempt:
+    what happened, when GitHub's rate limit resets (when known) and what to do."""
+    if result.reset_at is not None:
+        when = result.reset_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
+        reason = (
+            f"GitHub's API rate limit for ACCA's token was still exhausted after {attempts} "
+            f"attempts; it resets at {when}"
+        )
+    else:
+        reason = f"GitHub's API was still unavailable or rate limited after {attempts} attempts"
+    return (
+        f"AI Code Change Agent could not start {issue_key}.\nReason: {code} ({result.detail}): "
+        f"{reason}.\nFix: {result.advice or 'wait, then file the Story again'} File a new Story "
+        "after that time (this one will not start again). If this repeats, run fewer Stories at "
+        "once or lower ACCA_GITHUB_MAX_REQUESTS_PER_JOB.\n"
+        "Retryable: not automatically; its automatic retries were used up."
+    )
+
+
 def _not_started(
     issue_key: str, reason: str, *, advice: str = "no, the cause must be fixed first"
 ) -> str:
@@ -317,7 +368,10 @@ class ChildHandler:
                 return
         parent, _ = await store.load(child.parent_id)
         attempt = await self._changes.start_repository_attempt(
-            parent.request_id, child.repository_id, child.profile_version_id
+            parent.request_id,
+            child.repository_id,
+            child.profile_version_id,
+            target=child.target,  # authorised at start; re-checked live before every use
         )
         await store.update_child(
             child.id,

@@ -12,14 +12,23 @@ A Story declares repositories with explicit markers only (free text is never rea
       Depends on: backend-api
 
 An optional "Dependencies:" section may add edges as lines "- <a> depends on <b>[, <c>]".
-A single `Repository:` marker keeps the single-repository path unchanged. Declarations only
-NAME repositories; the registry still authorises each one (ACTIVE, project mapping, profile)."""
+Each repository is written as `Repository: owner/repo` on its own line (the same strict form as a
+single-repository Story: no URL, no clone address, no '.git'). One distinct repository keeps the
+single-repository path; two or more distinct ones (compared case-insensitively, so a repeated or
+re-cased line names one repository) make a multi-repository Story. Declarations only NAME
+repositories: the coordinator authorises every one with the same live check of the access token
+before any child exists (application/repositories/live_resolver.py), all or nothing."""
 
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 
-from ai_code_change_agent.domain.repositories.selection import LEGACY_REFERENCE, MARKER_KEYWORD
+from ai_code_change_agent.domain.repositories.selection import (
+    LEGACY_REFERENCE,
+    MARKER_KEYWORD,
+    RepositorySelectionError,
+    parse_reference,
+)
 
 _REF = LEGACY_REFERENCE
 _MARKER = re.compile(rf"^\s*(?:[-*\d.)]+\s*)?{MARKER_KEYWORD}\s*:\s*({_REF})\s*$", re.I)
@@ -50,7 +59,18 @@ class RepositoryDeclaration:
 
 
 def _clean_ref(value: str) -> str:
+    """A dependency NAME (`Depends on: backend-api`), trimmed of trailing punctuation."""
     return value.strip().rstrip(".,:;/-")
+
+
+def reference_key(reference: str) -> str:
+    """The case-insensitive identity of a declared repository: its validated owner/name when the
+    reference is valid (so a trailing full stop or another casing names the same repository),
+    else the lower-cased text (refused later, never authorised)."""
+    try:
+        return parse_reference(reference).key
+    except RepositorySelectionError:
+        return reference.strip().lower()
 
 
 def _split_refs(value: str) -> list[str]:
@@ -70,7 +90,7 @@ def _parse(text: str) -> tuple[list[RepositoryDeclaration], list[tuple[str, list
         if not line.strip():
             continue
         if m := _MARKER.match(line):
-            current = RepositoryDeclaration(_clean_ref(m.group(1)))
+            current = RepositoryDeclaration(m.group(1).strip())  # validated by the coordinator
             out.append(current)
             in_dependencies = False
             continue
@@ -95,7 +115,7 @@ def _parse(text: str) -> tuple[list[RepositoryDeclaration], list[tuple[str, list
             current, in_dependencies = None, False
     merged: dict[str, RepositoryDeclaration] = {}
     for d in out:
-        key = d.reference.lower()
+        key = reference_key(d.reference)
         if key in merged:
             prev = merged[key]
             prev.role = prev.role or d.role
@@ -108,9 +128,9 @@ def _parse(text: str) -> tuple[list[RepositoryDeclaration], list[tuple[str, list
 
 def parse_story(text: str) -> list[RepositoryDeclaration]:
     declarations, edges = _parse(text)
-    by_ref = {d.reference.lower(): d for d in declarations}
+    by_ref = {reference_key(d.reference): d for d in declarations}
     for source, targets in edges:
-        target = by_ref.get(source.lower()) or _match_name(source, declarations)
+        target = by_ref.get(reference_key(source)) or _match_name(source, declarations)
         if target is None:
             raise DeclarationError("dependency_unknown_repository", source)
         target.depends_on.extend(t for t in targets if t not in target.depends_on)

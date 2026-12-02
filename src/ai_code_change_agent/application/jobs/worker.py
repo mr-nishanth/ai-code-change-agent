@@ -99,8 +99,12 @@ class Worker:
         periodic: Sequence[Periodic] = (),
         shutdown_grace_seconds: float = 30.0,
         maintenance_budget_seconds: float = 60.0,
+        job_context: Callable[[Job], contextlib.AbstractContextManager[Any]] | None = None,
     ) -> None:
         self._queue = queue
+        # entered around each handler run (inside its task): per-job limits such as a request
+        # budget for an external API, set by the composition root
+        self._job_context = job_context
         self._handlers = dict(handlers)
         # per kind, run once for every job that ends DEAD (a refusal, the last attempt, or a
         # crashed worker's last attempt found by a claim), to end what the job leaves behind
@@ -271,8 +275,15 @@ class Worker:
             work.cancel()
             raise _ShutdownCancelled
 
+    async def _within(self, handler: Handler, job: Job) -> None:
+        if self._job_context is None:
+            await handler(job)
+            return
+        with self._job_context(job):
+            await handler(job)
+
     async def _run(self, job: Job, handler: Handler, stop: asyncio.Event | None = None) -> None:
-        work = asyncio.create_task(handler(job))
+        work = asyncio.create_task(self._within(handler, job))
         beat = asyncio.create_task(self._heartbeat(job, work))
         watch = asyncio.create_task(self._shutdown(stop, job, work)) if stop is not None else None
         try:

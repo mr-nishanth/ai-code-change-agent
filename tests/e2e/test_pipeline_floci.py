@@ -93,7 +93,7 @@ from tests.e2e.world import PLAN as PLAN_DOC
 from tests.e2e.world import REPORT as REPORT_DOC
 from tests.support import jira_rest
 from tests.support.apigw import post
-from tests.support.fake_github import FAKE_PAT, FakeGitHub
+from tests.support.fake_github import FAKE_PAT, FakeGitHub, Fault
 from tests.support.github_repos import commit
 from tests.support.jira import body_bytes, headers
 from tests.support.models import ScriptedChatModel
@@ -622,6 +622,61 @@ async def test_a_grant_revoked_before_publishing_stops_without_any_write(
     assert hub.calls.count(("GET", "/repos/acme/shop-service")) == 1  # only the intake check
     assert all(p.startswith(("/repos/acme/shop-service", f"/repositories/{REPO_ID}"))
                for _, p in hub.calls)  # fmt: skip
+    assert_token_never_stored(rig)
+
+
+# ---- GitHub rate limit at intake: rescheduled, then resolved once ------------------------------
+async def test_a_rate_limited_repository_check_reschedules_the_intake_and_succeeds_once(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GitHub answers the intake's live check with 429 Retry-After. The wait is over the inline
+    cap (0 here), so the worker frees its slot: the intake job is rescheduled through the queue's
+    retry path (JobRetryableError github_rate_limited, delay >= the hint) and nothing is stored.
+    The next delivery resolves the repository, and there is still one request, one attempt and one
+    intake job (no duplicate processing)."""
+    settings = rig.settings.model_copy(update={"github_rate_limit_inline_wait_seconds": 0})
+    changes = build_change_service(settings, rig.inspect)
+    model = ScriptedChatModel(script=small_planning_script(1))
+    model.profile = {"max_input_tokens": settings.llm_context_tokens}
+    hub = rig.world.hub
+    install(World(settings, hub, rig.world.jira, model), monkeypatch.setattr)
+    hub.faults.append(
+        Fault("GET", r"^/repos/acme/shop-service$", status=429, headers={"retry-after": "2"},
+              body={"message": "API rate limit exceeded"})
+    )  # fmt: skip
+    body = body_bytes(key=ISSUE_KEY, project=PROJECT, issue_id="10001", summary="Say goodbye")
+    first, _ = await deliver_twice(settings, body)
+    assert first[1]["status"] == "accepted"
+    intake = rig.job("code_change.intake")
+    request_id = uuid.UUID(json.loads(intake["payload_json"]["S"])["code_change_request_id"])
+
+    async with running_worker(settings):
+
+        async def rescheduled() -> bool:
+            item = rig.job_by_id(intake["id"]["S"])
+            return bool(item.get("last_error", {}).get("S") == "github_rate_limited")
+
+        await until(rescheduled, "the intake rescheduled on the rate limit", 60)
+        between = await changes.get_request(request_id)
+        assert between.target is None and between.current_attempt_id is None  # nothing stored
+        assert await changes.recent_attempts(10) == []
+
+        async def planned() -> Any:
+            listed = await changes.recent_attempts(10)
+            ok = listed and listed[0].attempt.status is AttemptStatus.AWAITING_PLAN_APPROVAL
+            return listed[0].attempt if ok else None
+
+        attempt = await until(planned, "the retried intake resolved and planned", 180)
+        rig.attempts.append(attempt.id)
+    item = rig.job_by_id(intake["id"]["S"])
+    assert (item["status"]["S"], item["attempts"]["N"]) == ("SUCCEEDED", "2")
+    assert [j["id"]["S"] for j in rig.jobs() if j["kind"]["S"] == "code_change.intake"] == [
+        intake["id"]["S"]
+    ]
+    assert len(await changes.recent_attempts(10)) == 1  # one attempt, no duplicate
+    assert attempt.target is not None and attempt.target.full_name == "acme/shop-service"
+    assert hub.calls.count(("GET", "/repos/acme/shop-service")) == 2  # limited, then resolved
+    assert hub.writes() == []
     assert_token_never_stored(rig)
 
 

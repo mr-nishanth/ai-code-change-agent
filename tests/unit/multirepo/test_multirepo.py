@@ -1,5 +1,6 @@
 """Multi-repository Stories: declarations, dependency order and the coordinator (fakes only)."""
 
+import hashlib
 import json
 import os
 import uuid
@@ -17,7 +18,7 @@ from ai_code_change_agent.application.artifacts.service import ArtifactService
 from ai_code_change_agent.application.errors import ArtifactIntegrityError
 from ai_code_change_agent.application.jira.models import JiraRichText
 from ai_code_change_agent.application.jira.reports import DurableJiraReporter
-from ai_code_change_agent.application.jobs.queue import Job, JobFailedError
+from ai_code_change_agent.application.jobs.queue import Job, JobFailedError, JobRetryableError
 from ai_code_change_agent.application.multirepo.coordinator import (
     CHILD_JOB,
     REPORT_JOB,
@@ -34,6 +35,7 @@ from ai_code_change_agent.application.multirepo.models import (
     ReportClaim,
     ReportState,
 )
+from ai_code_change_agent.application.repositories.live_resolver import LiveRepositoryResolver
 from ai_code_change_agent.domain.changes.errors import InvalidTransitionError
 from ai_code_change_agent.domain.changes.models import (
     AUTOMATIC_ACTOR,
@@ -52,6 +54,7 @@ from ai_code_change_agent.domain.repositories.resolution import (
     ResolutionOutcome,
     ResolutionResult,
 )
+from ai_code_change_agent.domain.repositories.target import RepositoryTarget
 from ai_code_change_agent.integrations.jira.reporting import CommentResult, CommentStatus
 from ai_code_change_agent.orchestration.intake import ChildHandler, IntakeHandler, ResumeHandler
 from ai_code_change_agent.orchestration.langgraph.graph import build_graph
@@ -62,6 +65,7 @@ from ai_code_change_agent.orchestration.langgraph.runner import (
 from ai_code_change_agent.orchestration.steps import CodeChangeSteps
 from tests.support.changes import MemoryChanges
 from tests.support.jira_reports import MemoryReportStore
+from tests.support.live_repos import ScriptedAccess, repo_state
 from tests.support.local_artifact_store import LocalFilesystemArtifactStore
 from tests.support.workflow import FakeJira, make_rig
 
@@ -230,19 +234,42 @@ class Queue:
         return True
 
 
+def target_of(ref: str) -> RepositoryTarget:
+    """The authorised target a live check would return for `owner/name` (a stable fake id)."""
+    owner, name = ref.split("/", 1)
+    number = int(hashlib.sha256(ref.lower().encode()).hexdigest()[:8], 16) + 1
+    return RepositoryTarget("github", owner, name, str(number), "main", datetime.now(UTC))
+
+
 class Resolver:
-    def __init__(self, denied: set[str] | None = None) -> None:
+    """Stands in for the LiveRepositoryResolver: `denied` references are refused as the token
+    would refuse them, `limited` ones are rate limited (retryable)."""
+
+    def __init__(self, denied: set[str] | None = None, limited: set[str] | None = None) -> None:
         self.denied = denied or set()
+        self.limited = limited or set()
+        self.calls: list[str] = []
 
     async def resolve(self, req: Any) -> ResolutionResult:
         ref = req.references[0]
+        self.calls.append(ref)
         key = ref.rsplit("/", 1)[-1]
+        if ref in self.limited:
+            return ResolutionResult(
+                ResolutionOutcome.PROVIDER_UNAVAILABLE, ref, code="github_rate_limited",
+                retryable=True, retry_after_seconds=120.0, advice="retried",
+                reset_at=datetime(2026, 12, 2, 13, 0, tzinfo=UTC),
+            )  # fmt: skip
         if ref in self.denied:
-            return ResolutionResult(ResolutionOutcome.PROJECT_NOT_AUTHORISED, "no_active_mapping")
-        rid = uuid.uuid5(uuid.NAMESPACE_URL, key)
+            return ResolutionResult(
+                ResolutionOutcome.ACCESS_REFUSED, ref, code="github_repository_inaccessible",
+                advice="grant it to the token",
+            )  # fmt: skip
+        target = target_of(ref)
         return ResolutionResult(
-            ResolutionOutcome.RESOLVED, "ok", rid, key, uuid.uuid4(), 1, "0" * 64
-        )
+            ResolutionOutcome.RESOLVED, "ok", target.repository_id, key, uuid.uuid4(), 1,
+            "0" * 64, target=target,
+        )  # fmt: skip
 
 
 class Reporter:
@@ -376,7 +403,7 @@ async def test_a_rerun_of_a_blocked_start_is_refused_again_with_the_stored_probl
         await coordinator.start(rid, "SHOP-100", "SHOP", parse_story(STORY))
     with pytest.raises(MultiRepoBlockedError) as again:  # a replayed intake: same refusal
         await coordinator.start(rid, "SHOP-100", "SHOP", parse_story(STORY))
-    assert again.value.code == "multi_repository_blocked"
+    assert again.value.code == "github_repository_inaccessible"  # the refused reference's code
     assert again.value.report == first.value.report and "acme/web-app" in again.value.report
     assert len(store.parents) == 1 and queue.jobs == {}
 
@@ -414,7 +441,7 @@ async def test_a_blocked_multi_repository_intake_is_reported_once() -> None:
         payload = {"code_change_request_id": str(req.id)}
         intake = Job(uuid.uuid4(), "code_change.intake", payload, 1, 3)
         for _ in range(2):
-            with pytest.raises(JobFailedError, match=r"^multi_repository_blocked$"):
+            with pytest.raises(JobFailedError, match=r"^github_repository_inaccessible$"):
                 await handler(intake)
         assert len(comments.texts) == 1 and "acme/web-app" in comments.texts[0]
         assert (await changes.service().get_request(req.id)).status == "BLOCKED"
@@ -1234,9 +1261,16 @@ class HandlerChanges:
         return self.attempts[attempt_id]
 
     async def start_repository_attempt(
-        self, request_id: uuid.UUID, repository_id: uuid.UUID, profile_version_id: uuid.UUID
+        self,
+        request_id: uuid.UUID,
+        repository_id: uuid.UUID,
+        profile_version_id: uuid.UUID,
+        *,
+        target: RepositoryTarget | None = None,
     ) -> CodeChangeAttempt:
-        attempt = CodeChangeAttempt(uuid.uuid4(), request_id, 1, repository_id, profile_version_id)
+        attempt = CodeChangeAttempt(
+            uuid.uuid4(), request_id, 1, repository_id, profile_version_id, target=target
+        )
         self.attempts[attempt.id] = attempt
         return attempt
 
@@ -1696,3 +1730,197 @@ async def test_the_parent_projection_follows_a_report_the_durable_retry_posts_la
     refreshed = store.parents[parent.id]
     assert refreshed.jira_report == "SUCCEEDED" and refreshed.jira_comment_id == "10001"
     assert len(reporter.texts) == 1
+
+
+# ---- live authorisation of every declared repository (no registry) ---------------------------
+
+
+def live_coordinator(
+    access: ScriptedAccess, max_repositories: int = 5, artifacts: Path | None = None
+) -> tuple[Coordinator, MemStore, Queue]:
+    store, queue = MemStore(), Queue()
+    coordinator = Coordinator(
+        store=store, changes=Changes(), queue=queue,  # type: ignore[arg-type]
+        artifacts=artifact_service(artifacts) if artifacts else None,
+        resolver=LiveRepositoryResolver(access), reporter=durable(Reporter()),
+        max_repositories=max_repositories, max_job_attempts=3,
+    )  # fmt: skip
+    return coordinator, store, queue
+
+
+LIVE_TWO = "Repository: acme/backend-api\nRepository: acme/web-app\n  Depends on: backend-api\n"
+
+
+async def test_every_child_carries_the_target_the_live_check_authorised() -> None:
+    access = ScriptedAccess(
+        repo_state("Acme", "Backend-API", repo_id=11), repo_state("acme", "web-app", repo_id=22)
+    )
+    coordinator, store, queue = live_coordinator(access)
+    await coordinator.start(uuid.uuid4(), "SHOP-1", "SHOP", parse_story(LIVE_TWO))
+    children = sorted(store.children.values(), key=lambda c: c.position)
+    assert [c.repository_key for c in children] == ["Acme/Backend-API", "acme/web-app"]
+    assert [c.target.provider_repository_id for c in children if c.target] == ["11", "22"]
+    assert all(c.target and c.repository_id == c.target.repository_id for c in children)
+    assert children[1].depends_on == ("Acme/Backend-API",)  # canonical casing, deterministic
+    assert access.calls == [("acme", "backend-api"), ("acme", "web-app")]  # one GET each
+    assert len(queue.jobs) == 1  # only the upstream starts
+
+
+async def test_the_child_job_stores_the_childs_target_on_its_attempt(tmp_path: Path) -> None:
+    access = ScriptedAccess(repo_state("acme", "backend-api", repo_id=11))
+    access.set("acme/web-app", repo_state("acme", "web-app", repo_id=22))
+    coordinator, store, queue = live_coordinator(access, artifacts=tmp_path / "artifacts")
+    await coordinator.start(uuid.uuid4(), "SHOP-1", "SHOP", parse_story(LIVE_TWO))
+    changes = HandlerChanges(store)
+    handler = ChildHandler(coordinator=coordinator, changes=changes, start=changes.launch)  # type: ignore[arg-type]
+    (payload,) = queue.jobs.values()
+    await handler(Job(uuid.uuid4(), CHILD_JOB, payload, 1, 3))
+    (attempt,) = changes.attempts.values()
+    assert attempt.target is not None and attempt.target.full_name == "acme/backend-api"
+    assert attempt.target.repository_id == attempt.repository_id
+
+
+@pytest.mark.parametrize(
+    ("story", "code", "named"),
+    [
+        ("Repository: acme/backend-api\nRepository: https://github.com/acme/web-app\n",
+         "repository_reference_invalid", "repository #2"),
+        ("Repository: acme/backend-api\nRepository: acme/private-one\n",
+         "github_repository_inaccessible", "acme/private-one"),
+        ("Repository: acme/backend-api\nRepository: acme/node-app\n",
+         "repository_profile_unsupported", "acme/node-app"),
+        ("Repository: acme/backend-api\nRepository: acme/old-one\n",
+         "repository_archived", "acme/old-one"),
+    ],
+    ids=["invalid", "inaccessible", "unsupported", "archived"],
+)  # fmt: skip
+async def test_one_bad_reference_fails_the_whole_story_before_any_child(
+    story: str, code: str, named: str
+) -> None:
+    access = ScriptedAccess(
+        repo_state("acme", "backend-api", repo_id=11),
+        repo_state("acme", "node-app", repo_id=33, language="TypeScript"),
+        repo_state("acme", "old-one", repo_id=44, archived=True),
+    )
+    coordinator, store, queue = live_coordinator(access)
+    with pytest.raises(MultiRepoBlockedError) as err:
+        await coordinator.start(uuid.uuid4(), "SHOP-1", "SHOP", parse_story(story))
+    assert err.value.code == code and named in err.value.report and code in err.value.report
+    assert "https://" not in err.value.report  # an invalid value is never echoed
+    assert store.children == {} and queue.jobs == {}
+    (parent,) = store.parents.values()
+    assert parent.status is ParentStatus.BLOCKED and parent.declaration["code"] == code
+
+
+async def test_a_rate_limited_reference_stores_nothing_and_retries_the_intake_job() -> None:
+    """All or nothing: the first temporary failure stops the checks (no more requests), creates
+    no parent, and the intake job is rescheduled with the provider's wait; on its last attempt
+    the Story is refused with github_rate_limited and when the limit resets."""
+    resolver = Resolver(limited={"acme/web-app"})
+    store, queue = MemStore(), Queue()
+    coordinator = Coordinator(
+        store=store, changes=Changes(), queue=queue, artifacts=None,  # type: ignore[arg-type]
+        resolver=resolver, reporter=durable(Reporter()), max_repositories=5, max_job_attempts=3,
+    )  # fmt: skip
+    story = "Repository: acme/web-app\nRepository: acme/backend-api\n"
+
+    class StoryJira(FakeJira):
+        async def get_issue(self, issue_ref: str) -> Any:
+            issue = await super().get_issue(issue_ref)
+            return issue.model_copy(update={"description": JiraRichText(text=story)})
+
+    class Comments:
+        def __init__(self) -> None:
+            self.texts: list[str] = []
+
+        async def report(self, key: str, text: str, *, report_id: str | None = None) -> str:
+            self.texts.append(text)
+            return "POSTED"
+
+    changes, comments = MemoryChanges(), Comments()
+    req = changes.add_request()
+    handler = IntakeHandler(
+        changes=changes.service(), jira=StoryJira(), resolver=Resolver(),  # type: ignore[arg-type]
+        start=_never, repository_field_configured=False, reporter=comments,
+        coordinator=coordinator,
+    )  # fmt: skip
+    payload = {"code_change_request_id": str(req.id)}
+    with pytest.raises(JobRetryableError) as retry:
+        await handler(Job(uuid.uuid4(), "code_change.intake", payload, 1, 3))
+    assert retry.value.code == "github_rate_limited" and retry.value.retry_after_seconds == 120.0
+    assert store.parents == {} and queue.jobs == {} and comments.texts == []
+    assert resolver.calls == ["acme/web-app"]  # stopped at the first temporary failure
+    with pytest.raises(JobFailedError, match=r"^github_rate_limited$"):
+        await handler(Job(uuid.uuid4(), "code_change.intake", payload, 3, 3))
+    (text,) = comments.texts
+    assert "github_rate_limited" in text and "resets at 2026-12-02 13:00 UTC" in text
+    assert "acme/web-app" in text and store.parents == {}
+    assert (await changes.service().get_request(req.id)).status == "BLOCKED"
+
+
+@pytest.mark.parametrize(
+    "story",
+    [
+        "Repository: acme/backend-api\nRepo: ACME/Backend-Api\n",
+        "Repository: acme/backend-api\nRepository: acme/backend-api.\n",
+        "Repository: acme/backend-api\nRepository: acme/backend-api\n",
+    ],
+    ids=["case", "full-stop", "repeated"],
+)
+def test_references_that_differ_only_in_case_or_repeat_name_one_repository(story: str) -> None:
+    (declaration,) = parse_story(story)
+    assert declaration.reference.lower().rstrip(".") == "acme/backend-api"
+
+
+async def test_without_multi_repository_support_two_repositories_are_ambiguous() -> None:
+    class StoryJira(FakeJira):
+        async def get_issue(self, issue_ref: str) -> Any:
+            issue = await super().get_issue(issue_ref)
+            return issue.model_copy(update={"description": JiraRichText(text=LIVE_TWO)})
+
+    class Comments:
+        def __init__(self) -> None:
+            self.texts: list[str] = []
+
+        async def report(self, key: str, text: str, *, report_id: str | None = None) -> str:
+            self.texts.append(text)
+            return "POSTED"
+
+    changes, comments = MemoryChanges(), Comments()
+    req = changes.add_request()
+    handler = IntakeHandler(
+        changes=changes.service(), jira=StoryJira(), resolver=Resolver(),  # type: ignore[arg-type]
+        start=_never, repository_field_configured=False, reporter=comments, coordinator=None,
+    )  # fmt: skip
+    payload = {"code_change_request_id": str(req.id)}
+    with pytest.raises(JobFailedError, match=r"^repository_selection_ambiguous$"):
+        await handler(Job(uuid.uuid4(), "code_change.intake", payload, 1, 3))
+    assert "repository_selection_ambiguous" in comments.texts[0]
+
+
+async def test_the_order_of_children_is_deterministic_whatever_the_declaration_order() -> None:
+    access = ScriptedAccess(
+        repo_state("acme", "a-lib", repo_id=1), repo_state("acme", "b-api", repo_id=2),
+        repo_state("acme", "c-web", repo_id=3),
+    )  # fmt: skip
+    stories = [
+        "Repository: acme/c-web\n  Depends on: b-api\nRepository: acme/a-lib\nRepository: acme/b-api\n",
+        "Repository: acme/b-api\nRepository: acme/a-lib\nRepository: acme/c-web\n  Depends on: b-api\n",
+    ]
+    orders = []
+    for story in stories:
+        coordinator, store, _ = live_coordinator(access)
+        await coordinator.start(uuid.uuid4(), "SHOP-1", "SHOP", parse_story(story))
+        orders.append(
+            [c.repository_key for c in sorted(store.children.values(), key=lambda c: c.position)]
+        )
+    assert orders[0] == orders[1] == ["acme/a-lib", "acme/b-api", "acme/c-web"]
+
+
+async def test_more_repositories_than_the_limit_are_refused_without_extra_requests() -> None:
+    access = ScriptedAccess(*(repo_state("acme", f"r{i}", repo_id=i + 1) for i in range(3)))
+    coordinator, _, _ = live_coordinator(access, max_repositories=2)
+    story = "".join(f"Repository: acme/r{i}\n" for i in range(3))
+    with pytest.raises(MultiRepoBlockedError) as err:
+        await coordinator.start(uuid.uuid4(), "SHOP-1", "SHOP", parse_story(story))
+    assert err.value.code == "multi_repository_too_many" and len(access.calls) == 2

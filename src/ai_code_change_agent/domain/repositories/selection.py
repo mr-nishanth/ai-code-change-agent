@@ -30,8 +30,11 @@ REPOSITORY_SELECTION_REQUIRED = "repository_selection_required"
 REPOSITORY_SELECTION_AMBIGUOUS = "repository_selection_ambiguous"
 REPOSITORY_REFERENCE_INVALID = "repository_reference_invalid"
 REPOSITORY_PROFILE_UNSUPPORTED = "repository_profile_unsupported"
-# A retried intake re-checks the identity it stored: the host now answers with another repository.
+# A retried intake re-checks the identity it stored: the host now answers with another repository
+# (or the name is redirected after a rename or transfer, which is never followed).
 REPOSITORY_IDENTITY_CHANGED = "repository_identity_changed"
+REPOSITORY_ARCHIVED = "repository_archived"  # read-only on the Git host: never a target
+REPOSITORY_DISABLED = "repository_disabled"  # disabled by the Git host: never a target
 
 # The marker keyword, shared by every Story parser (the legacy registry resolver and the
 # multi-repository declarations build their own patterns from it).

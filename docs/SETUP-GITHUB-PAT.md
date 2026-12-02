@@ -35,7 +35,7 @@ Why each permission is needed (GitHub REST docs, "Permissions required for fine-
 ## How the platform uses the token
 
 1. **Headers.** Every call goes to the fixed host `https://api.github.com` with `Authorization: Bearer <token>`, `Accept: application/vnd.github+json` and `X-GitHub-Api-Version: 2022-11-28`. The token is never put in a URL, a query string, a git remote, git config, a subprocess, a log, an exception, an artifact, DynamoDB, S3, a Jira comment or a PR body, and never reaches the Docker sandbox. There is no git CLI: all Git operations are REST (Git Database API).
-2. **Access check per operation** (see "Live authorisation" below). Every baseline read and every delivery starts by re-reading the repository (`GET /repositories/{id}` or `GET /repos/{owner}/{repo}`): a repository removed from the token's selection answers 404 and is refused (`repository_operation_not_authorized`). The publisher checks again immediately before creating the draft pull request. A write refused with 403 stops the attempt with `github_required_permission_missing` and names the missing permission (Contents or Pull requests read and write); write access is never probed with a test branch or pull request. A 401 (invalid, expired or revoked token) fails at once with `github_token_invalid` and is not retried. Rate limits, timeouts and 5xx keep their existing handling.
+2. **Access check per operation** (see "Live authorisation" below). Every baseline read and every delivery starts by re-reading the repository (`GET /repositories/{id}` or `GET /repos/{owner}/{repo}`): a repository removed from the token's selection answers 404 and is refused (`repository_operation_not_authorized`). The publisher checks again immediately before creating the draft pull request. A write refused with 403 stops the attempt with `github_required_permission_missing` and names the missing permission (Contents or Pull requests read and write); write access is never probed with a test branch or pull request. A 401 (invalid, expired or revoked token) fails at once with `github_token_invalid` and is not retried. Rate limits, timeouts and 5xx: see "Rate limits and edge cases" below.
 3. **Baseline.** The default branch stored on the authorised target is pinned to one commit. The tree is read and verified, and the tarball is fetched from `codeload.github.com` without the bearer token, then verified file by file.
 4. **Publishing.** Only after the final approval, and only with `CODE_CHANGE_DELIVERY_ENABLED=true` and `GITHUB_PR_CREATE_ENABLED=true`:
    - create blobs, the tree and the commit, plus the branch ref (create-only);
@@ -99,3 +99,50 @@ uv run ai-code-change --json github verify     # one JSON document (login, expir
 ```
 
 `github verify` and its `--strict` registry check are legacy-registry aware only; they do not prove a repository is selectable for a Story. `github verify` issues GET requests only and never prints the token. It exits 0 when the token is valid and 1 with a fixed code (`github_token_invalid`, `github_access_forbidden`, `provider_*`) otherwise; with `--strict` it exits 2 when any ACTIVE registry repository is not readable (404, 403, or moved). A registry repository that answers 3xx is reported as `moved (301)` with a hint to update its registry entry (renamed or transferred; redirects are never followed). The registry section is skipped with a message when DynamoDB is not reachable. GitHub lists every public repository a fine-grained token can read, and its `permissions` object is the user's role, so neither proves the token's repository selection or write grants. The legacy `repositories register --from-provider` command (not needed for single-repository Stories) is a read-only identity lookup plus a local DISABLED registry row with the standard profile and the access reference `secret:github-pat` (a name, never the token). Repositories registered under the App keep their old `app-installation:<id>` access reference: it is an opaque label that the baseline reader and the publisher do not use, so they keep working.
+
+
+## Rate limits and edge cases
+
+Every `api.github.com` request of the worker goes through one request policy per process (`integrations/github/http.py`). It is shared by the live check, the baseline reader and the publisher.
+
+**Rate limits**
+
+- **Detection.** A 429, or a 403 that reports a limit, is a rate limit:
+  - the primary limit: `x-ratelimit-remaining: 0`;
+  - the secondary or abuse limit: the message says so;
+  - any response with `Retry-After`.
+
+  A plain 403 is never a rate limit.
+- **Wait time.** In order of preference:
+  1. `Retry-After`, given in seconds or as an HTTP date;
+  2. the time until `x-ratelimit-reset`, measured against GitHub's own `Date` header, so a skewed local clock does not matter;
+  3. otherwise, 60 seconds.
+
+  Malformed headers are ignored. Each wait is capped at one hour and gets random jitter.
+- **Short waits.** A read whose wait is within `ACCA_GITHUB_RATE_LIMIT_INLINE_WAIT_SECONDS` (default 30) waits once, inline.
+- **Longer waits.** A longer wait raises a transient error that carries the delay. The job is rescheduled through the queue's retry path, and the worker slot is free in the meantime.
+- **Retries exhausted.** After `JOB_MAX_ATTEMPTS` attempts, the Story fails with `github_rate_limited`. The Jira note says when the limit resets.
+- **No thundering herd.** A rate limit closes a gate for the whole process until the reset. No other job sends a request into it.
+- **Request budget.** Each job may send at most `ACCA_GITHUB_MAX_REQUESTS_PER_JOB` requests (default 300). Going over gives `github_request_budget_exceeded`, which is terminal.
+
+**Writes**
+
+- **Never re-sent.** A rate-limited or failed write is never re-sent inline.
+- **Reconciled on the next run.** Before any write, the publisher re-reads the branch and looks for an open pull request. A retry therefore never creates a duplicate pull request, and branch creation is idempotent (a 422 "already exists" reuses the branch when it points at our commit).
+
+**Other errors**
+
+| Case | Code |
+|---|---|
+| 401 | `github_authentication_failed` / `github_token_invalid` (terminal) |
+| 403 SAML SSO or organisation approval | `github_access_denied` (authorise the token for the organisation) |
+| 403 "Resource not accessible by personal access token" | `github_required_permission_missing` |
+| 404, 410, 451 | `github_repository_inaccessible` |
+| 301, 302 or 307 (renamed or transferred) | `repository_identity_changed`. The redirect is never followed; the new name is shown only as a hint. |
+| Canonical name differs from the request | `repository_identity_changed`. Casing differences are fine: the comparison is by repository id. |
+| Empty repository (no default branch) | `repository_empty` |
+| Archived | `repository_archived` |
+| Disabled | `repository_disabled` |
+| Forks | Allowed; the fork itself is the target. |
+| Network, DNS or TLS failure; 5xx | `github_unavailable`. Reads are retried with jittered backoff, then the job is retried. |
+| Non-JSON, truncated or oversized body; unexpected schema; 422 on a read | `provider_response_unexpected` (terminal) |

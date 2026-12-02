@@ -15,9 +15,16 @@ OPERATION_NOT_AUTHORIZED = "repository_operation_not_authorized"
 class DeliveryError(WorkflowError):
     code = "delivery_error"
 
-    def __init__(self, code: str | None = None, *, operation: str | None = None) -> None:
+    def __init__(
+        self,
+        code: str | None = None,
+        *,
+        operation: str | None = None,
+        retry_after_seconds: float | None = None,
+    ) -> None:
         super().__init__(code)
         self.operation = operation  # a fixed word (PERMISSION_OPERATIONS) or None
+        self.retry_after_seconds = retry_after_seconds  # a rate limit's wait (job backoff)
 
 
 # Failures where a remote write may have happened: never retried automatically; the next delivery

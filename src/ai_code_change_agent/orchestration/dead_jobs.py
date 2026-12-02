@@ -6,7 +6,8 @@ kind's hook (`Worker`, `JobQueue.dead_pending`), which ends the work the job own
 existing transitions, idempotently (every write is a compare-and-set; a duplicate run changes
 nothing and reports nothing new):
 
-* an attempt that is not terminal becomes FAILED with `job_attempts_exhausted` (its active guard is
+* an attempt that is not terminal becomes FAILED with `job_attempts_exhausted` (or
+  `github_rate_limited` when the last failure was GitHub's rate limit; its active guard is
   released with it), or COMPLETED through the report step when it was REPORTING (its pull request
   exists). One that died in DELIVERING is reported as delivered when its delivery result says the
   pull request was created (REPORTING, then the report step), else FAILED with
@@ -32,7 +33,12 @@ from ai_code_change_agent.application.multirepo.models import ChildStatus
 from ai_code_change_agent.core.logging import get_logger
 from ai_code_change_agent.domain.changes.errors import InvalidTransitionError
 from ai_code_change_agent.domain.changes.states import AttemptStatus
-from ai_code_change_agent.orchestration.steps import DELIVERY_UNKNOWN, JOB_ATTEMPTS_EXHAUSTED
+from ai_code_change_agent.orchestration.steps import (
+    DELIVERY_UNKNOWN,
+    GITHUB_RATE_LIMITED,
+    JOB_ATTEMPTS_EXHAUSTED,
+    RATE_LIMIT_CODES,
+)
 
 DEAD_JOB_CODE = JOB_ATTEMPTS_EXHAUSTED
 Launch = Callable[[uuid.UUID], Awaitable[Any]]
@@ -68,7 +74,8 @@ class AttemptRecovery:
         if not attempt.terminal:
             _log.warning("attempt_abandoned_by_dead_job", attempt_id=str(attempt_id),
                          status=attempt.status.value, reason=reason)  # fmt: skip
-            code = DEAD_JOB_CODE
+            # retries ran out on GitHub's rate limit: say so (the report explains when it resets)
+            code = GITHUB_RATE_LIMITED if reason in RATE_LIMIT_CODES else DEAD_JOB_CODE
             if attempt.status is AttemptStatus.DELIVERING:
                 if await self._pull_request_created(attempt_id):
                     with contextlib.suppress(InvalidTransitionError):

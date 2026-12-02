@@ -21,6 +21,7 @@ from ai_code_change_agent.domain.repositories.templates import (
     BUILTIN_PROFILE_SHA256,
     BUILTIN_PROFILE_VERSION_ID,
 )
+from ai_code_change_agent.integrations.github.http import GitHubRequestPolicy
 from ai_code_change_agent.integrations.github.repositories import (
     GitHubRepositoryClient,
     retry_after_seconds,
@@ -54,8 +55,19 @@ def rig(answer: Answer) -> tuple[LiveRepositoryResolver, list[httpx.Request]]:
         seen.append(request)
         return answer(request)
 
-    client = GitHubRepositoryClient(auth=pat_auth(), transport=httpx.MockTransport(handler))
+    client = GitHubRepositoryClient(
+        auth=pat_auth(), transport=httpx.MockTransport(handler), policy=no_wait_policy()
+    )
     return LiveRepositoryResolver(client, clock=lambda: NOW), seen
+
+
+async def _no_sleep(_: float) -> None:
+    return None
+
+
+def no_wait_policy() -> GitHubRequestPolicy:
+    """No inline waits (every rate limit reschedules the job), no real sleeps, no jitter."""
+    return GitHubRequestPolicy(inline_wait_cap_seconds=0, sleep=_no_sleep, rand=lambda: 0.0)
 
 
 async def resolve(answer: Answer, reference: str = "acme/shop-service") -> ResolutionResult:
@@ -110,21 +122,21 @@ LIMIT = {"x-ratelimit-remaining": "0", "retry-after": "30"}
         (lambda _: httpx.Response(404, json={"message": "Not Found"}),
          "github_repository_inaccessible", ResolutionOutcome.ACCESS_REFUSED, False),
         (lambda _: httpx.Response(301, headers={"location": "https://api.github.com/x"}),
-         "github_repository_inaccessible", ResolutionOutcome.ACCESS_REFUSED, False),
+         "repository_identity_changed", ResolutionOutcome.ACCESS_REFUSED, False),
         (lambda _: httpx.Response(500), "github_unavailable",
          ResolutionOutcome.PROVIDER_UNAVAILABLE, True),
         (lambda _: httpx.Response(503), "github_unavailable",
          ResolutionOutcome.PROVIDER_UNAVAILABLE, True),
         (_timeout, "github_unavailable", ResolutionOutcome.PROVIDER_UNAVAILABLE, True),
         (_connect, "github_unavailable", ResolutionOutcome.PROVIDER_UNAVAILABLE, True),
-        (lambda _: httpx.Response(200, text="<html>maintenance</html>"), "github_unavailable",
-         ResolutionOutcome.PROVIDER_UNAVAILABLE, True),
+        (lambda _: httpx.Response(200, text="<html>maintenance</html>"),
+         "provider_response_unexpected", ResolutionOutcome.ACCESS_REFUSED, False),
         (lambda _: httpx.Response(200, json=body(full_name="other/shop-service")),
-         "github_repository_inaccessible", ResolutionOutcome.ACCESS_REFUSED, False),
+         "repository_identity_changed", ResolutionOutcome.ACCESS_REFUSED, False),
         (lambda _: httpx.Response(200, json=body(archived=True)),
-         "repository_profile_unsupported", ResolutionOutcome.PROFILE_UNSUPPORTED, False),
+         "repository_archived", ResolutionOutcome.PROFILE_UNSUPPORTED, False),
         (lambda _: httpx.Response(200, json=body(disabled=True)),
-         "repository_profile_unsupported", ResolutionOutcome.PROFILE_UNSUPPORTED, False),
+         "repository_disabled", ResolutionOutcome.PROFILE_UNSUPPORTED, False),
         (lambda _: httpx.Response(200, json=body(language="JavaScript")),
          "repository_profile_unsupported", ResolutionOutcome.PROFILE_UNSUPPORTED, False),
     ],
@@ -240,9 +252,9 @@ async def test_a_superscript_retry_after_is_a_rate_limit_not_an_exception() -> N
         {"default_branch": "a@{b"},
     ],
 )
-async def test_a_malformed_provider_id_or_branch_is_unavailable(over: dict[str, Any]) -> None:
+async def test_a_malformed_provider_id_or_branch_is_unexpected(over: dict[str, Any]) -> None:
     result = await resolve(lambda _: httpx.Response(200, json=body(**over)))
-    assert result.code == "github_unavailable"
+    assert result.code == "provider_response_unexpected" and not result.retryable
 
 
 async def test_a_stale_builtin_profile_id_is_actionable() -> None:

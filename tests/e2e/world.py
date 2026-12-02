@@ -302,17 +302,22 @@ def install(world: World, setattr_: Callable[[Any, str, Any], None]) -> None:
             max_comments=settings.jira_max_comments,
         )
 
-    def baselines(registry: Any, auth: Any) -> RegistryBaselineProvider:
-        reader = GitHubBaselineReader(auth=auth, transport=hub.transport())
+    def baselines(registry: Any, auth: Any, policy: Any = None) -> RegistryBaselineProvider:
+        reader = GitHubBaselineReader(auth=auth, transport=hub.transport(), policy=policy)
         return RegistryBaselineProvider(registry, BaselineReaders({"github": reader}))
 
-    def live_resolver(auth: Any) -> LiveRepositoryResolver:
-        # the intake's live repository check reaches the fake GitHub, never api.github.com
-        return LiveRepositoryResolver(GitHubRepositoryClient(auth=auth, transport=hub.transport()))
+    def live_resolver(
+        auth: Any, settings: Settings | None = None, policy: Any = None
+    ) -> LiveRepositoryResolver:
+        # the intake's live repository check reaches the fake GitHub, never api.github.com; the
+        # worker's one shared request policy (rate limits, retries, budget) still applies
+        client = GitHubRepositoryClient(auth=auth, transport=hub.transport(), policy=policy)
+        return LiveRepositoryResolver(client)
 
-    def publishers(settings: Settings, auth: Any) -> DeliveryPublishers:
+    def publishers(settings: Settings, auth: Any, policy: Any = None) -> DeliveryPublishers:
         assert settings.github_pr_create_enabled and auth is not None
-        return DeliveryPublishers({"github": GitHubPublisher(auth=auth, transport=hub.transport())})
+        publisher = GitHubPublisher(auth=auth, transport=hub.transport(), policy=policy)
+        return DeliveryPublishers({"github": publisher})
 
     def job_queue(settings: Settings, aws: Any) -> DynamoSqsJobQueue:
         return DynamoSqsJobQueue(

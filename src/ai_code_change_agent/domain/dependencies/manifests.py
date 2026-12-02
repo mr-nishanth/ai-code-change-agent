@@ -1416,7 +1416,9 @@ def _discover(
     runtime_list: list[DependencyRequest] = []
     test_dev_list: list[DependencyRequest] = []
     constraints: list[DependencyRequest] = []
-    index_url = expected_index_url or "https://pypi.org/simple"
+    # the configured index (DEPENDENCY_INDEX_URL, passed by the caller); without one, any
+    # requirements-file index option is refused rather than assumed
+    index_url = expected_index_url
 
     runtime_files: tuple[str, ...] = _REQUIREMENTS_RUNTIME_FILES
     if not any(reader.exists_regular(f) for f in runtime_files):
