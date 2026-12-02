@@ -100,12 +100,22 @@ class FakeAgent:
         self.edits: list[dict[str, bytes]] = [{"app/greeting.py": GOOD}]
         self.feedback: list[str | None] = []
         self.threads: list[str] = []
+        self.stories: list[StoryContext] = []  # the story each run received
+        self.browsers: list[Any] = []  # the browser port each run received (None: no browser)
 
     async def plan(
-        self, story: StoryContext, sandbox: Any, *, thread_id: str, checkpointer: Any = None
+        self,
+        story: StoryContext,
+        sandbox: Any,
+        *,
+        thread_id: str,
+        checkpointer: Any = None,
+        browser: Any = None,
     ) -> ImplementationPlan:
         assert not sandbox.writable and story.base_commit_sha == BASE
         self.threads.append(thread_id)
+        self.stories.append(story)
+        self.browsers.append(browser)
         return self.plan_result or PLAN
 
     async def implement(
@@ -117,9 +127,12 @@ class FakeAgent:
         thread_id: str,
         feedback: str | None = None,
         checkpointer: Any = None,
+        browser: Any = None,
     ) -> ImplementationReport:
         assert sandbox.writable
         self.threads.append(thread_id)
+        self.stories.append(story)
+        self.browsers.append(browser)
         self.feedback.append(feedback)
         edits = self.edits.pop(0) if len(self.edits) > 1 else self.edits[0]
         for path, data in edits.items():

@@ -42,8 +42,6 @@ import httpx
 import pytest
 
 from ai_code_change_agent import composition
-from ai_code_change_agent.agents.coding.agent import CodingAgent
-from ai_code_change_agent.agents.coding.configuration import AgentPhase
 from ai_code_change_agent.application.jobs.queue import JobStatus
 from ai_code_change_agent.application.multirepo.models import ChildStatus, ParentStatus
 from ai_code_change_agent.cli.main import main as cli_main
@@ -55,20 +53,17 @@ from ai_code_change_agent.composition import (
 )
 from ai_code_change_agent.core.config import Settings, get_settings
 from ai_code_change_agent.domain.changes.states import AttemptStatus
-from ai_code_change_agent.execution.docker.sandbox import DockerSandbox, SandboxLimits
 from ai_code_change_agent.ingress.lambda_handler import WebhookHandler
 from ai_code_change_agent.integrations.aws import AwsClients
 from ai_code_change_agent.integrations.jira.reporting import JiraOutcomeReporter
 from ai_code_change_agent.orchestration.langgraph.checkpointer import (
     CHECKPOINT_S3_PREFIX,
-    dynamodb_checkpointer,
 )
 from ai_code_change_agent.persistence.dynamodb.multirepo_store import DynamoMultiRepoStore
 from ai_code_change_agent.persistence.dynamodb.usage_store import DynamoUsageStore
 from tests.e2e import capacity
 from tests.e2e.conftest import Resources, docker
 from tests.e2e.world import (
-    BIG,
     CHANGED,
     ISSUE_KEY,
     LEDGER_PROVIDER,
@@ -438,30 +433,17 @@ async def test_the_whole_pipeline_survives_a_crash_a_lost_message_and_a_large_ch
     hashes = {m["sha256"] for m in metas}
     assert attempt.plan_sha256 in hashes and attempt.manifest_sha256 in hashes
 
-    # checkpoints: the parent workflow and every agent run are in the checkpoint table
+    # checkpoints: only the parent workflow is persisted. Agent runs are built without a
+    # checkpointer (screenshots must not persist), so no agent-thread checkpoint row exists.
     threads = await changes.agent_threads(attempt.id)
     planning = [t for t in threads if ":planning:" in t]
     implementation = [t for t in threads if ":implementation:" in t]
     assert len(planning) == 1 and len(implementation) == 2  # the crashed run and its re-run
     pks = {i["PK"]["S"] for i in scan(rig.inspect, rig.res.checkpoint_table)}
     assert f"CHECKPOINT_attempt:{attempt.id}" in pks
-    assert {f"CHECKPOINT_{t}" for t in [planning[0], implementation[1]]} <= pks
-    # the planning checkpoint (> 400 KB) was offloaded to S3 and a fresh saver reads it back intact
+    assert not any(t in pk for t in threads for pk in pks)
     offloaded = [o for p in s3.get_paginator("list_objects_v2").paginate(Bucket=rig.res.bucket, Prefix=CHECKPOINT_S3_PREFIX) for o in p.get("Contents", [])]  # fmt: skip
-    assert any(o["Size"] > OFFLOAD_THRESHOLD and planning[0] in o["Key"] for o in offloaded)
-    # The agent's history is rebuilt from the checkpoint table plus the offloaded payload: a fresh
-    # saver (another process's view) hands the planning graph its state back, big message included.
-    fresh = dynamodb_checkpointer(AwsClients(settings), settings)
-    graph = CodingAgent(ScriptedChatModel(script=[])).build(
-        AgentPhase.PLANNING,
-        DockerSandbox(name="aica-sbx-00000000-000000000000", work=rig.res.root, writable=False,
-                      limits=SandboxLimits(), uid=1, gid=1),
-        fresh,
-        planning[0],
-    )  # fmt: skip
-    state = await graph.aget_state({"configurable": {"thread_id": planning[0]}})
-    contents = [m.content for m in state.values["messages"]]
-    assert BIG in contents and state.values["structured_response"].summary == "Return Goodbye"
+    assert not any(t in o["Key"] for t in threads for o in offloaded)
 
     # usage ledger: one row per answered model call, provider "fake" (the killed call never answered)
     rows = await DynamoUsageStore(app_table(settings, rig.inspect)).rows(issue_keys=[ISSUE_KEY])

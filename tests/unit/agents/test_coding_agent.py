@@ -1,6 +1,5 @@
 """The coding agent: phase/sandbox pairing, structured output and error mapping (scripted model)."""
 
-import asyncio
 import gc
 import re
 import uuid
@@ -507,61 +506,72 @@ async def test_a_provider_timeout_is_retried_then_transient(
     assert not failed.succeeded and failed.cost_usd is None
 
 
-async def test_cancelling_planning_keeps_the_call_count_for_the_same_thread(
-    tmp_path: Path,
+async def test_agent_is_built_without_a_checkpointer_and_the_signature_has_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A kill during planning must not replay the completed model call or reset its cap.
+    """Screenshots and attachment images must never reach a checkpoint (S2138, option A)."""
+    import inspect
 
-    The first call returns before the tool blocks. Cancel lands in that tool. Resume uses the
-    same checkpointer and thread, so the cap still counts the call that already finished.
-    """
-    from langgraph.checkpoint.memory import MemorySaver
+    import deepagents
 
-    from ai_code_change_agent.agents.coding.configuration import CodingAgentConfig
+    from ai_code_change_agent.agents.coding import agent as agent_module
 
-    started = asyncio.Event()
-    hits = {"n": 0}
+    seen: dict[str, Any] = {}
+    real = deepagents.create_deep_agent
+
+    def spy(**kwargs: Any) -> Any:
+        seen.update(kwargs)
+        return real(**kwargs)
+
+    monkeypatch.setattr(agent_module, "create_deep_agent", spy)
+    CodingAgent(ScriptedChatModel(script=[])).build(
+        AgentPhase.PLANNING, sandbox(tmp_path, False), "t"
+    )
+    assert seen["checkpointer"] is None
+    for method in (CodingAgent.build, CodingAgent.plan, CodingAgent.implement):
+        assert "checkpointer" not in inspect.signature(method).parameters
+
+
+async def test_an_image_tool_result_is_not_written_to_any_saver(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from langchain_core.messages.content import create_image_block, create_text_block
+    from langgraph.checkpoint.base import BaseCheckpointSaver
+
+    writes: list[str] = []
+    for name in ("put", "aput", "put_writes", "aput_writes"):
+        monkeypatch.setattr(
+            BaseCheckpointSaver,
+            name,
+            lambda *_a, _n=name, **_k: writes.append(_n),
+            raising=True,
+        )
 
     @tool
-    async def note(text: str) -> str:
-        """Record one planning note."""
-        hits["n"] += 1
-        if hits["n"] == 1:
-            started.set()
-            await asyncio.sleep(30)
-        return "noted"
+    def browser_screenshot() -> list[Any]:
+        """Return one screenshot."""
+        return [
+            create_text_block(text="Evidence saved"),
+            create_image_block(base64="iVBORw0KGgo=", mime_type="image/png"),
+        ]
 
-    plan_args = PLAN.model_dump()
     model = ScriptedChatModel(
         script=[
-            call("note", {"text": "look"}, 1),
-            call("note", {"text": "again"}, 2),
-            call("ImplementationPlan", plan_args, 3),
+            call("browser_screenshot", {}, 1),
+            call("ImplementationPlan", PLAN.model_dump(), 2),
         ]
     )
-    saver = MemorySaver()
-    thread = f"attempt:{uuid.uuid4()}:planning"
-    agent = CodingAgent(model, CodingAgentConfig(max_model_calls=2), tools=lambda _thread: [note])
-    task = asyncio.create_task(
-        agent.plan(STORY, sandbox(tmp_path, False), thread_id=thread, checkpointer=saver)
-    )
-    await asyncio.wait_for(started.wait(), 10)
-    prompts_before = [list(prompt) for prompt in model.seen if prompt]
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    assert hits["n"] == 1 and len(prompts_before) == 1
-    with pytest.raises(AgentRunError, match=r"^agent_model_call_limit$"):
-        await agent.plan(STORY, sandbox(tmp_path, False), thread_id=thread, checkpointer=saver)
-    assert model.script and model.script[0].tool_calls[0]["name"] == "ImplementationPlan"
-    followups = [prompt for prompt in model.seen if prompt]
-    assert len(followups) > len(prompts_before)
-    assert followups[0] == prompts_before[0]  # the paid call was not issued again
-    other = f"attempt:{uuid.uuid4()}:planning"  # a new attempt is a new thread and a new cap
-    finished = await agent.plan(
-        STORY, sandbox(tmp_path, False), thread_id=other, checkpointer=saver
-    )
-    assert finished.summary == PLAN.summary
+    agent = CodingAgent(model, tools=lambda _thread: [browser_screenshot])
+    plan = await agent.plan(STORY, sandbox(tmp_path, False), thread_id=f"t:{uuid.uuid4()}")
+    assert plan.summary == PLAN.summary
+    assert any(
+        isinstance(block, dict) and block.get("type") == "image"
+        for prompt in model.seen
+        for m in prompt
+        if isinstance(m.content, list)
+        for block in m.content
+    )  # the image did reach the next model turn from memory
+    assert writes == []
 
 
 async def test_a_tool_that_raises_fails_the_run_with_a_fixed_code_and_no_internals(

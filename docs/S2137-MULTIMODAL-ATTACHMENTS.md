@@ -27,7 +27,10 @@ attachment collector:
      images 3.75 MB and at most 8000 px per side (`too_large_for_model`, `image_too_large_for_model`),
      PDFs 4.5 MB. These hold whatever is configured, so a file that passes is never refused by the
      provider for its size;
-   - a per-Story total (`JIRA_ATTACHMENT_MAX_TOTAL_BYTES`, default 20 MiB);
+   - a per-Story total (`JIRA_ATTACHMENT_MAX_TOTAL_BYTES`, default 15 MiB, at most 24 MiB: raw bytes are base64-encoded, about 1.33x, and Messages requests are capped at 32 MB);
+   - at most 5 PDFs per request (Bedrock; `too_many_documents`) and at most 100 pages per PDF
+     (`pdf_too_many_pages`; best-effort count of `/Type /Page` objects, so pages inside compressed
+     object streams are not seen);
    - a count limit (`JIRA_ATTACHMENT_MAX_COUNT`, default 5);
    - structure: PDFs need `%PDF-` and `%%EOF`; PNG, GIF, JPEG and WebP need complete headers.
 

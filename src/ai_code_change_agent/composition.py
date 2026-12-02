@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from langchain_core.tools import BaseTool
 
@@ -27,6 +28,8 @@ from ai_code_change_agent.application.attachments.collector import (
     AttachmentCollector,
     model_supports_attachments,
 )
+from ai_code_change_agent.application.browser.credentials import CredentialError, load_credentials
+from ai_code_change_agent.application.browser.ports import BrowserProvider
 from ai_code_change_agent.application.changes.opening import open_change_service
 from ai_code_change_agent.application.changes.service import CodeChangeService
 from ai_code_change_agent.application.costs.pricing import PriceTable
@@ -51,8 +54,17 @@ from ai_code_change_agent.core.errors import ConfigurationError
 from ai_code_change_agent.core.logging import get_logger
 from ai_code_change_agent.core.tracing import configure_tracing, flush_traces
 from ai_code_change_agent.domain.attachments import Limits
+from ai_code_change_agent.domain.browser.destinations import (
+    DestinationPolicy,
+    canonical_host,
+    endpoint_denials,
+    parse_ip,
+)
 from ai_code_change_agent.domain.dependencies.policy import DependencyPolicyError
 from ai_code_change_agent.domain.repositories.command_policy import CommandPolicy
+from ai_code_change_agent.execution.browser import protocol as browser_protocol
+from ai_code_change_agent.execution.browser.adapter import DockerBrowserProvider
+from ai_code_change_agent.execution.browser.session import BrowserLimits, reap_orphans
 from ai_code_change_agent.execution.docker.dependencies import DockerDependencyPreparer
 from ai_code_change_agent.execution.docker.metadata_verifier import MetadataVerifier
 from ai_code_change_agent.execution.docker.process import SubprocessRunner
@@ -176,6 +188,67 @@ def build_jira_reader(settings: Settings) -> JiraCloudIssueReader | None:
         comment_page_size=settings.jira_comment_page_size,
         max_comments=settings.jira_max_comments,
     )
+
+
+def build_browser_provider(
+    settings: Settings, artifacts: ScopedArtifacts | None = None
+) -> BrowserProvider | None:
+    """The disposable-browser provider, or None when BROWSER_ENABLED is off (then no Story ever
+    starts a browser). The hard-deny policy is the platform's plus the owner's additions plus ACCA's
+    own configured endpoints; there is no list of permitted websites."""
+    if not settings.browser_enabled:
+        return None
+    own_hosts, own_ports, own_ips = endpoint_denials(
+        [settings.aws_endpoint_url or "", settings.bedrock_endpoint_url or ""]
+    )
+    extra_hosts = own_hosts | settings.browser_deny_hosts
+    names = frozenset(h for h in extra_hosts if parse_ip(h) is None)
+    ips = frozenset(h for h in extra_hosts if parse_ip(h) is not None) | own_ips
+    ports = (own_ports - {80, 443}) | settings.browser_deny_ports  # never all web browsing
+    jira_host = urlsplit(settings.jira_base_url).hostname if settings.jira_base_url else None
+    if settings.langsmith_tracing and not (
+        settings.langsmith_hide_inputs and settings.langsmith_hide_outputs
+    ):  # tool outputs carry page snapshots and screenshots
+        _log.warning("browser_page_content_reaches_langsmith_traces")
+    if (
+        settings.browser_credentials_file is not None
+        and settings.langsmith_tracing
+        and not (settings.langsmith_hide_inputs and settings.langsmith_hide_outputs)
+    ):  # a logged-in page would be sent to a third party
+        msg = "BROWSER_CREDENTIALS_FILE needs LANGSMITH_HIDE_INPUTS and LANGSMITH_HIDE_OUTPUTS"
+        raise ConfigurationError(msg)
+    credentials = None
+    if settings.browser_credentials_file is not None:
+        try:  # a configured file that cannot be trusted stops the worker at start-up
+            credentials = load_credentials(settings.browser_credentials_file)
+        except CredentialError as exc:
+            msg = f"BROWSER_CREDENTIALS_FILE is not usable: {exc.code}"
+            raise ConfigurationError(msg) from None
+    return DockerBrowserProvider(
+        runner=SubprocessRunner(),
+        image=settings.browser_image or browser_protocol.DEFAULT_IMAGE,
+        limits=BrowserLimits(lifetime_seconds=settings.browser_session_timeout_seconds),
+        policy=DestinationPolicy().with_additions(
+            ports=ports, hosts=names, ips=ips, networks=settings.browser_deny_cidrs
+        ),
+        ignore_hosts=frozenset({canonical_host(jira_host)}) if jira_host else frozenset(),
+        ignore_https_errors=settings.browser_ignore_https_errors,
+        deny_hosts=tuple(sorted(names)),
+        deny_ports=tuple(sorted(ports)),
+        deny_ips=tuple(sorted(ips)),
+        deny_cidrs=tuple(sorted(settings.browser_deny_cidrs)),
+        credentials=credentials,
+        artifacts=artifacts,
+        screenshots_enabled=settings.browser_screenshot_enabled,
+        screenshot_max_bytes=settings.browser_screenshot_max_bytes,
+        max_screenshots=settings.browser_max_screenshots_per_attempt,
+    )
+
+
+async def _reap_browser_orphans() -> None:
+    """Best-effort startup cleanup of browser resources a dead worker on this host left."""
+    with contextlib.suppress(OSError, TimeoutError, Exception):
+        await asyncio.wait_for(reap_orphans(SubprocessRunner()), timeout=15.0)
 
 
 def build_attachment_collector(
@@ -542,6 +615,9 @@ async def worker_app(settings: Settings, aws: AwsClients | None = None) -> Async
         )
         preparer = build_dependency_preparer(settings)
         await _reap_dependency_orphans(preparer)
+        browser = build_browser_provider(settings, artifacts)
+        if browser is not None:
+            await _reap_browser_orphans()
         deps = StepDependencies(
             changes=changes,
             registry_uow=registry,
@@ -557,6 +633,11 @@ async def worker_app(settings: Settings, aws: AwsClients | None = None) -> Async
                     clear_tool_outputs_tokens=settings.llm_context_tokens // 2,
                     max_model_calls=settings.deep_agent_max_model_calls,
                     max_phase_cost_usd=settings.llm_max_cost_per_phase_usd,
+                    browser_max_actions=settings.browser_max_actions,
+                    browser_navigation_timeout_ms=settings.browser_navigation_timeout_ms,
+                    browser_action_timeout_ms=settings.browser_action_timeout_ms,
+                    browser_max_screenshots=settings.browser_max_screenshots_per_attempt,
+                    browser_screenshots=settings.browser_screenshot_enabled,
                 ),
                 build_reference_tools(settings, usage),
                 usage.handlers,
@@ -569,7 +650,6 @@ async def worker_app(settings: Settings, aws: AwsClients | None = None) -> Async
             delivery_enabled=settings.code_change_delivery_enabled,
             pr_create_enabled=settings.github_pr_create_enabled,
             max_repairs=settings.max_repair_attempts,
-            agent_checkpointer=saver,
             dependencies=preparer,
             approval_mode=settings.workflow_approval_mode,
             manual_final_approval=settings.manual_final_approval_required(),
@@ -578,6 +658,7 @@ async def worker_app(settings: Settings, aws: AwsClients | None = None) -> Async
             multirepo=coordinator,
             toolchains=frozenset(execution_images(settings)),
             attachments=build_attachment_collector(settings, jira, artifacts),
+            browser=browser,
         )
         steps = CodeChangeSteps(deps)
         runner = WorkflowRunner(build_graph(steps, saver))

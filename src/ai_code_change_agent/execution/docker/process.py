@@ -8,7 +8,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
-_ENV_PASSTHROUGH = ("PATH", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG")
+ENV_PASSTHROUGH = ("PATH", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG")
 
 
 @dataclass(frozen=True)
@@ -42,7 +42,7 @@ class SubprocessRunner:
     """Starts the docker client with a minimal environment: application secrets are not passed."""
 
     async def run(self, argv: Sequence[str], *, deadline: float, max_output: int) -> ProcessResult:
-        env = {k: os.environ[k] for k in _ENV_PASSTHROUGH if k in os.environ}
+        env = {k: os.environ[k] for k in ENV_PASSTHROUGH if k in os.environ}
         proc = await asyncio.create_subprocess_exec(
             *argv,
             stdin=asyncio.subprocess.DEVNULL,
@@ -70,6 +70,9 @@ class SubprocessRunner:
             self._kill(proc)
             for task in (out_task, err_task):
                 task.cancel()
+            # Reap the killed client so no zombie is left; SIGKILL makes this return at once.
+            with contextlib.suppress(BaseException):
+                await asyncio.shield(proc.wait())
             raise
 
     @staticmethod

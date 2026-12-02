@@ -26,6 +26,8 @@ class ArtifactKind(StrEnum):
     CROSS_REPO_CONTRACT = "cross_repo_contract"  # an upstream child's published interface
     JIRA_ATTACHMENT = "jira_attachment"  # a validated Story attachment, untrusted bytes, verbatim
     JIRA_ATTACHMENTS = "jira_attachments"  # manifest: attachment ids, hashes, artifact ids, skips
+    BROWSER_SCREENSHOT = "browser_screenshot"  # validated PNG of an app page, binary, verbatim
+    BROWSER_EVIDENCE = "browser_evidence"  # JSON metadata of one screenshot (no page content)
 
 
 @dataclass(frozen=True)

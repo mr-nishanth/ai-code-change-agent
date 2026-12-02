@@ -81,7 +81,9 @@ def test_there_is_exactly_one_agent_and_it_holds_no_credentials() -> None:
             ), (p, name)
     text = (SRC / "agents" / "coding" / "agent.py").read_text()
     # only the SDK's sandbox-backed tools plus the injected harness-side factory (ADR-011)
-    assert "tools=list(self._tools(thread_id)) if self._tools else []" in text
+    # (S2138: the browser tools are added to the same agent, never a second one)
+    assert "tools=[*(self._tools(thread_id) if self._tools else ()), *browser_tools]" in text
+    assert text.count("create_deep_agent(") == 1
     for p in files("agents"):
         assert not any(i.startswith(("httpx", "socket", "requests", "urllib")) for i in imports(p))
 

@@ -50,7 +50,7 @@ code, not AWS behaviour.
 | SQS (+ DLQ) | Job delivery (`persistence/dynamodb/job_queue.py`) | **In use**: standard queue, `maxReceiveCount` 20 to the DLQ, relay and sweep in the worker | Queue and DLQ in the account, DLQ depth alarm, IAM |
 | S3 | Artifacts (`execution/s3_artifacts.py`) and checkpoint offload | **In use**: `artifacts/` (write-once) and `checkpoints/` (lifecycle expiry) | Bucket with Block Public Access and encryption, IAM (no delete on `artifacts/`), decision on cleaning orphan blobs |
 | Bedrock Runtime | LLM provider (`providers/llm/factory.py`) | Anthropic (dev/test); `bedrock` via the Floci proxy (dev/test); real Bedrock (staging/production) | Model access, a real model or inference-profile id, `LLM_PRICING_FILE` with Bedrock prices, streaming/caching review |
-| ECS / Fargate (or Lambda) | Docker sandbox (`execution/docker/*`) | `docker run` on the worker's host daemon | Security re-review of the sandbox (ADR C2, ADR-010): no network, read-only root, limits, no credentials |
+| EC2 with Docker (not Fargate, not Lambda) | Docker sandbox and browser (`execution/docker/*`, `execution/browser/*`) | `docker run` on the worker's host daemon | Security re-review of the sandbox (ADR C2, ADR-010): no network, read-only root, limits, no credentials |
 | ECR | Execution image `execution-python` | Built locally with `docker build` | Only relevant once sandboxes run outside the worker host |
 | Secrets Manager | GitHub fine-grained PAT (`GITHUB_PAT_TOKEN`), Jira token, webhook secret, LangSmith key | `.env` read by the worker | Inject `GITHUB_PAT_TOKEN` into the worker environment from one secret; worker role `secretsmanager:GetSecretValue` on that secret ARN only (plus `kms:Decrypt` for a customer-managed key); the ingress never gets it ([SETUP-GITHUB-PAT.md](../SETUP-GITHUB-PAT.md)). Not built yet; not approved |
 | CloudWatch Logs / Metrics | Worker and webhook Lambda logs, metrics | structlog JSON to stdout | A handler or agent sidecar; not approved |
@@ -65,11 +65,11 @@ code, not AWS behaviour.
    the deployment milestone).
 2. **IAM roles** per process as in [SECURITY.md](../SECURITY.md#aws-access-iam): the webhook Lambda only on
    intake items of the application table (defined in `infra/terraform/webhook-ingress`); the worker on both tables, the queue and the bucket, including
-   `s3:GetLifecycleConfiguration`/`s3:PutLifecycleConfiguration` for the checkpoint saver and no
+   `s3:PutObjectTagging` on `checkpoints/*` and `s3:GetLifecycleConfiguration`/`s3:PutLifecycleConfiguration` for the checkpoint saver and no
    `s3:DeleteObject` on `artifacts/`.
 3. **Real Bedrock:** model access, the model or inference-profile id and its prices (`LLM_PRICING_FILE`).
    Streaming, prompt caching and error mapping through Bedrock are unverified.
-4. **ECS (or Lambda) replacing the Docker sandbox** (security re-review of ADR C2 controls).
+4. **EC2 with Docker for the worker host process** (it drives the local Docker daemon for the sandbox and the browser). Fargate and Lambda cannot run it (no privileged mode, no host container runtime), and ECS on EC2 would need the Docker socket mounted into the worker, which the architecture forbids. Security re-review of the ADR C2 controls still applies. See [S2138 AWS deployment notes](../S2138-DYNAMIC-BROWSER-ARCHITECTURE.md#aws-deployment-notes-browser).
 5. **Secrets Manager as the source for GitHub/Jira/webhook secrets.**
 6. **CloudWatch as a log/metric sink**, including the DLQ depth alarm.
 7. **Production table settings:** deletion protection on both tables, PITR on the application table (optional on the checkpoint table), encryption at rest, the
@@ -88,7 +88,7 @@ monitoring and a cost estimate. None of these can be proven on Floci.
 DynamoDB on-demand, `STANDARD` table class, three sparse GSIs with minimal projections. Hot items stay under
 1 KB (one write unit). Idle cost per worker with the default intervals (relay 30 s, sweep 300 s) is about
 1,872 read request units a day plus SQS long polls (about 4,320 `ReceiveMessage` per claim slot a day).
-TTLs: terminal jobs 90 days, Jira delivery records 30 days, checkpoints 30 days (item TTL plus S3 lifecycle).
+TTLs: terminal jobs 90 days, Jira delivery records 30 days, workflow checkpoints 30 days (item TTL plus S3 lifecycle; the coding agent is not checkpointed). Screenshot artifacts under `artifacts/` have no lifecycle rule yet (open owner decision).
 The full reasoning, with request-unit counts instead of prices, is in
 [DYNAMODB-DATA-MODEL.md](DYNAMODB-DATA-MODEL.md) section 13.
 

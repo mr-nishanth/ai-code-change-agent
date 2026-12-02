@@ -5,6 +5,7 @@ fine-grained PAT, Jira and model keys...) are SecretStr and never logged.
 Production-like environments fail fast when required configuration is missing.
 """
 
+import ipaddress
 import re
 from decimal import Decimal
 from functools import lru_cache
@@ -18,6 +19,11 @@ from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 from ai_code_change_agent.core.errors import ConfigurationError
 from ai_code_change_agent.core.reference_hosts import DEFAULT_SOURCES_FILE, load_reference_sources
 from ai_code_change_agent.domain.attachments import SUPPORTED_TYPES as ATTACHMENT_SUPPORTED_TYPES
+from ai_code_change_agent.domain.browser.destinations import (
+    canonical_host,
+    parse_ip,
+    valid_host_name,
+)
 
 Environment = Literal["development", "test", "staging", "production"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
@@ -34,6 +40,7 @@ GITHUB_PAT_RE = re.compile(r"github_pat_[A-Za-z0-9_]{20,250}")
 _IMAGE = re.compile(r"[a-z0-9][a-z0-9._/-]{0,199}(:[A-Za-z0-9._-]{1,128})?(@sha256:[0-9a-f]{64})?")
 _EMPTY_IS_UNSET = (
     "jira_base_url",
+    "browser_credentials_file",
     "jira_email",
     "jira_api_token",
     "jira_webhook_secret",
@@ -130,7 +137,8 @@ class Settings(BaseSettings):
         {"image/png", "image/jpeg", "image/gif", "image/webp", "application/pdf"}
     )
     jira_attachment_max_bytes: int = Field(default=5_242_880, ge=1024, le=52_428_800)
-    jira_attachment_max_total_bytes: int = Field(default=20_971_520, ge=1024, le=104_857_600)
+    # Raw bytes are base64-encoded in the request (x1.33) and Messages requests are capped at 32 MB.
+    jira_attachment_max_total_bytes: int = Field(default=15_728_640, ge=1024, le=25_165_824)
     jira_attachment_max_count: int = Field(default=5, ge=1, le=20)
 
     # ---- GitHub (fine-grained personal access token; worker only) -------------------------------
@@ -221,6 +229,25 @@ class Settings(BaseSettings):
     reference_max_bytes: int = Field(default=1_048_576, ge=1024, le=16 * 1024 * 1024)
     reference_timeout_seconds: float = Field(default=20.0, gt=0, le=120)
 
+    # ---- dynamic browser access (S2138; worker only; off by default) ---------------------------
+    # There is no list of permitted websites: the Jira Story names the target. These settings only
+    # add infrastructure to the platform's hard-deny policy and bound the session.
+    browser_enabled: bool = False
+    browser_image: str | None = None  # default: the image shipped in docker/browser
+    browser_session_timeout_seconds: int = Field(default=1800, ge=60, le=3600)
+    browser_navigation_timeout_ms: int = Field(default=20_000, ge=1000, le=60_000)
+    browser_action_timeout_ms: int = Field(default=8_000, ge=500, le=60_000)
+    browser_max_actions: int = Field(default=40, ge=1, le=200)  # per agent phase
+    browser_ignore_https_errors: bool = False  # internal sites with a private CA
+    browser_deny_hosts: Annotated[frozenset[str], NoDecode] = frozenset()  # additions only
+    browser_deny_ports: Annotated[frozenset[int], NoDecode] = frozenset()  # additions only
+    browser_deny_cidrs: Annotated[frozenset[str], NoDecode] = frozenset()  # additions only
+    # Host-bound website credentials (a local 0600 JSON file); unset: the agent cannot log in.
+    browser_credentials_file: Path | None = None
+    browser_screenshot_enabled: bool = True
+    browser_screenshot_max_bytes: int = Field(default=3_750_000, ge=10_000, le=3_750_000)
+    browser_max_screenshots_per_attempt: int = Field(default=10, ge=1, le=50)
+
     # ---- LangSmith tracing (worker only; off by default) ---------------------------------------
     # Story text and repository content appear in traces unless the hide flags are set.
     langsmith_tracing: bool = False
@@ -284,6 +311,9 @@ class Settings(BaseSettings):
         "jira_story_issue_types",
         "approval_authorized_actors",
         "jira_attachment_allowed_types",
+        "browser_deny_hosts",
+        "browser_deny_ports",
+        "browser_deny_cidrs",
         mode="before",
     )
     @classmethod
@@ -301,6 +331,48 @@ class Settings(BaseSettings):
             )
             raise ValueError(msg)
         return lowered
+
+    @field_validator("browser_credentials_file")
+    @classmethod
+    def _browser_credentials_file(cls, value: Path | None) -> Path | None:
+        if value is not None and (not value.is_absolute() or ".." in value.parts):
+            msg = "BROWSER_CREDENTIALS_FILE must be an absolute path without '..'"
+            raise ValueError(msg)
+        return value
+
+    @field_validator("browser_image")
+    @classmethod
+    def _browser_image(cls, value: str | None) -> str | None:
+        if value is not None and not _IMAGE.fullmatch(value):
+            msg = "BROWSER_IMAGE must be a plain image reference"
+            raise ValueError(msg)
+        return value
+
+    @field_validator("browser_deny_hosts")
+    @classmethod
+    def _browser_deny_hosts(cls, value: frozenset[str]) -> frozenset[str]:
+        out = frozenset(canonical_host(v) for v in value)
+        if any(parse_ip(h) is None and not valid_host_name(h) for h in out):
+            msg = "BROWSER_DENY_HOSTS entries must be host names or IP addresses"
+            raise ValueError(msg)
+        return out
+
+    @field_validator("browser_deny_cidrs")
+    @classmethod
+    def _browser_deny_cidrs(cls, value: frozenset[str]) -> frozenset[str]:
+        try:
+            return frozenset(str(ipaddress.ip_network(v, strict=False)) for v in value)
+        except ValueError:
+            msg = "BROWSER_DENY_CIDRS entries must be IP networks such as 10.5.0.0/16"
+            raise ValueError(msg) from None
+
+    @field_validator("browser_deny_ports")
+    @classmethod
+    def _browser_deny_ports(cls, value: frozenset[int]) -> frozenset[int]:
+        if any(not 1 <= p <= 65_535 for p in value):
+            msg = "BROWSER_DENY_PORTS entries must be ports from 1 to 65535"
+            raise ValueError(msg)
+        return value
 
     @field_validator("jira_project_keys")
     @classmethod

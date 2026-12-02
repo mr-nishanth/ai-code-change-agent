@@ -39,7 +39,7 @@ from ai_code_change_agent.application.workspaces.models import WorkspaceHandle
 from ai_code_change_agent.application.workspaces.paths import validate_relative_path
 from ai_code_change_agent.execution import fs
 from ai_code_change_agent.execution.docker.dependency_mount import dependency_args
-from ai_code_change_agent.execution.docker.process import ProcessRunner
+from ai_code_change_agent.execution.docker.process import ENV_PASSTHROUGH, ProcessRunner
 
 MOUNT_POINT = "/workspace"
 # Flat file names inside the container's own /tmp tmpfs (never a host path).
@@ -134,12 +134,13 @@ def sandbox_run_argv(
     ]
     for key, value in FIXED_ENV.items():
         argv += ["--env", f"{key}={value}"]
-    return [*argv, image, "sleep", str(limits.lifetime_seconds)]
+    # --init: PID 1 reaps orphaned `docker exec` grandchildren so they cannot fill --pids-limit.
+    return [*argv, "--init", image, "sleep", str(limits.lifetime_seconds)]
 
 
 def _run_capped(argv: list[str], timeout: float, cap: int) -> tuple[int | None, bytes, bool]:
     """Run the docker client, keeping at most `cap` bytes of combined output."""
-    env = {k: os.environ[k] for k in ("PATH", "DOCKER_HOST", "DOCKER_CONTEXT") if k in os.environ}
+    env = {k: os.environ[k] for k in ENV_PASSTHROUGH if k in os.environ}
     proc = subprocess.Popen(  # noqa: S603 - fixed docker argv
         argv,
         stdin=subprocess.DEVNULL,
@@ -262,9 +263,7 @@ class DockerSandbox(BaseSandbox):
             "sh",
             path,
         ]
-        env = {
-            k: os.environ[k] for k in ("PATH", "DOCKER_HOST", "DOCKER_CONTEXT") if k in os.environ
-        }
+        env = {k: os.environ[k] for k in ENV_PASSTHROUGH if k in os.environ}
         done = subprocess.run(  # noqa: S603 - fixed docker argv; data on stdin
             argv, input=data, capture_output=True, timeout=60, env=env, check=False
         )

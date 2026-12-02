@@ -25,3 +25,8 @@ node_modules/
 *.tfstate.*
 *.tfplan
 crash.log
+
+# Browser credentials (S2138): never commit; see config/browser-credentials.example.json
+.secrets/
+config/browser-credentials*.json
+!config/browser-credentials.example.json

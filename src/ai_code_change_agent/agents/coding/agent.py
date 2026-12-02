@@ -12,8 +12,9 @@ task) all operate on the `DockerSandbox` backend. The only other tools are the i
 harness-side research tools: `fetch_reference` (allow-listed documentation over https, executed
 by the worker, ADR-011) and `search_docs` (injected only with the Anthropic provider and
 REFERENCE_SEARCH_ENABLED). There is no Git, GitHub or Jira access and the sandbox has no network.
-The agent's own graph checkpoints under its own thread id (it does not share
-the parent workflow's checkpoint).
+The agent's own graph has no checkpointer: screenshots and attachment images stay in
+memory and are never written to DynamoDB or S3. Every phase run uses a fresh thread id and
+nothing resumes an agent thread; only the parent workflow graph is checkpointed.
 """
 
 import asyncio
@@ -40,9 +41,9 @@ from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import BaseTool
-from langgraph.checkpoint.base import BaseCheckpointSaver
 from pydantic import BaseModel, ValidationError
 
+from ai_code_change_agent.agents.coding.browser_tools import build_browser_tools
 from ai_code_change_agent.agents.coding.configuration import (
     AgentPhase,
     CodingAgentConfig,
@@ -50,12 +51,14 @@ from ai_code_change_agent.agents.coding.configuration import (
     StoryContext,
 )
 from ai_code_change_agent.agents.coding.prompts import (
+    BROWSER_RULES,
     IMPLEMENTATION_SYSTEM,
     PLANNING_SYSTEM,
     implementation_task,
     planning_task,
 )
 from ai_code_change_agent.agents.coding.schemas import ImplementationPlan, ImplementationReport
+from ai_code_change_agent.application.browser.ports import BrowserPort
 from ai_code_change_agent.application.errors import WorkflowError
 from ai_code_change_agent.execution.docker.sandbox import DockerSandbox
 
@@ -158,8 +161,8 @@ class CodingAgent:
         self,
         phase: AgentPhase,
         sandbox: DockerSandbox,
-        checkpointer: BaseCheckpointSaver[Any] | None = None,
         thread_id: str = "",
+        browser_tools: Sequence[BaseTool] = (),
     ) -> Any:
         planning = phase is AgentPhase.PLANNING
         if planning == sandbox.writable:
@@ -180,9 +183,8 @@ class CodingAgent:
         middleware: list[AgentMiddleware[Any, Any, Any]] = [
             trim_old_tool_outputs,
             BoundStructuredOutputRetries(),
-            # `run_limit` is not checkpointed (the SDK marks it untracked). `thread_limit`
-            # is the same cap and is stored with the thread, so a restarted worker cannot
-            # spend another full cap on the same planning or implementation thread.
+            # With no checkpointer both limits count within this one run; a crashed phase
+            # re-runs on a fresh thread and gets a fresh cap.
             ModelCallLimitMiddleware(
                 run_limit=self._config.max_model_calls,
                 thread_limit=self._config.max_model_calls,
@@ -191,16 +193,21 @@ class CodingAgent:
         ]
         if not planning:
             middleware.append(TodoListMiddleware())
+        system = PLANNING_SYSTEM if planning else IMPLEMENTATION_SYSTEM
         return create_deep_agent(
             model=self._model,
-            tools=list(self._tools(thread_id)) if self._tools else [],
-            system_prompt=PLANNING_SYSTEM if planning else IMPLEMENTATION_SYSTEM,
+            tools=[*(self._tools(thread_id) if self._tools else ()), *browser_tools],
+            # the browser tools (one session for this phase, only for a Story with a website
+            # target) are added to the same agent; there is no separate browser agent
+            system_prompt=system + BROWSER_RULES if browser_tools else system,
             backend=backend,
             # implementation is long and multi-step: give it the built-in todo list; planning
             # already returns a structured TODO list in its plan.
             middleware=middleware,
             response_format=ImplementationPlan if planning else ImplementationReport,
-            checkpointer=checkpointer,
+            # no checkpointer on purpose: tool results hold raw screenshot base64 and the
+            # Story's attachments, which must not be persisted in checkpoints
+            checkpointer=None,
             name=f"coding-agent-{phase.value}",
         )
 
@@ -251,15 +258,36 @@ class CodingAgent:
         except ValidationError as exc:
             raise AgentRunError("agent_output_invalid") from exc
 
+    def _browser_tools(
+        self, story: StoryContext, browser: BrowserPort | None, thread_id: str
+    ) -> list[BaseTool]:
+        """Browser tools only when the worker opened a session AND the Story names a website."""
+        if browser is None or not story.browser_targets:
+            return []
+        return build_browser_tools(
+            browser,
+            target_urls=[t.url for t in story.browser_targets],
+            max_calls=self._config.browser_max_actions,
+            navigation_timeout_ms=self._config.browser_navigation_timeout_ms,
+            action_timeout_ms=self._config.browser_action_timeout_ms,
+            thread_id=thread_id,
+            credentials=story.browser_credentials,
+            max_screenshots=self._config.browser_max_screenshots,
+            screenshots=self._config.browser_screenshots,
+        )
+
     async def plan(
         self,
         story: StoryContext,
         sandbox: DockerSandbox,
         *,
         thread_id: str,
-        checkpointer: BaseCheckpointSaver[Any] | None = None,
+        browser: BrowserPort | None = None,
     ) -> ImplementationPlan:
-        agent = self.build(AgentPhase.PLANNING, sandbox, checkpointer, thread_id)
+        agent = self.build(
+            AgentPhase.PLANNING, sandbox, thread_id,
+            self._browser_tools(story, browser, thread_id),
+        )  # fmt: skip
         return await self._run(
             agent, planning_task(story), thread_id, ImplementationPlan, story.attachments
         )
@@ -272,8 +300,11 @@ class CodingAgent:
         *,
         thread_id: str,
         feedback: str | None = None,
-        checkpointer: BaseCheckpointSaver[Any] | None = None,
+        browser: BrowserPort | None = None,
     ) -> ImplementationReport:
-        agent = self.build(AgentPhase.IMPLEMENTATION, sandbox, checkpointer, thread_id)
+        agent = self.build(
+            AgentPhase.IMPLEMENTATION, sandbox, thread_id,
+            self._browser_tools(story, browser, thread_id),
+        )  # fmt: skip
         task = implementation_task(story, plan, feedback)
         return await self._run(agent, task, thread_id, ImplementationReport, story.attachments)

@@ -1,0 +1,4 @@
+# The browser image's only Python dependency: the Playwright client matching the browsers that ship in
+# the base image (v1.64.1 -> chromium-1248). Keep this pin equal to the image tag in the Dockerfile.
+# Compile with: uv pip compile requirements.in --generate-hashes --universal --python-version 3.12 -o requirements.txt
+playwright==1.64.1

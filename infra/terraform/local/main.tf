@@ -8,6 +8,8 @@ locals {
 # SQS: job queue with a dead-letter queue (lease 300 s, long polling 20 s, maxReceiveCount 20).
 resource "aws_sqs_queue" "jobs_dlq" {
   name = "${local.prefix}-local-jobs-dlq"
+  # 14 days: longer than the job queue, since expiry counts from the original enqueue time.
+  message_retention_seconds = 1209600
 }
 
 resource "aws_sqs_queue" "jobs" {

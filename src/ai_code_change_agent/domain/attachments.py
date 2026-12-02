@@ -27,8 +27,14 @@ SUPPORTED_TYPES = frozenset(EXTENSIONS)
 MODEL_MAX_IMAGE_BYTES = 3_750_000
 MODEL_MAX_DOCUMENT_BYTES = 4_500_000
 MODEL_MAX_IMAGE_SIDE = 8000
+# Bedrock: at most 5 documents per request; Claude: at most 100 PDF pages per request (a larger
+# one is a non-retryable 400 that would fail the whole phase).
+MODEL_MAX_DOCUMENTS = 5
+MODEL_MAX_PDF_PAGES = 100
 IMAGE_TYPES = frozenset(t for t in SUPPORTED_TYPES if t.startswith("image/"))
 _SAFE_NAME = re.compile(r"[^A-Za-z0-9._-]+")
+# A page object is "/Type /Page"; the page tree nodes are "/Type /Pages" and must not count.
+_PDF_PAGE = re.compile(rb"/Type\s*/Page(?![A-Za-z])")
 
 
 class Rejection(StrEnum):
@@ -43,6 +49,8 @@ class Rejection(StrEnum):
     SIZE_MISMATCH = "size_mismatch"
     SIGNATURE_MISMATCH = "signature_mismatch"
     CORRUPT = "corrupt"
+    PDF_TOO_MANY_PAGES = "pdf_too_many_pages"
+    TOO_MANY_DOCUMENTS = "too_many_documents"
 
 
 @dataclass(frozen=True)
@@ -166,8 +174,12 @@ def select(
     chosen: list[Candidate] = []
     rejected: dict[str, Rejection] = {}
     total = 0
+    documents = 0
     for candidate in candidates:
         reason = check_metadata(candidate, limits)
+        is_pdf = normalized_type(candidate.mime_type) == "application/pdf"
+        if reason is None and is_pdf and documents >= MODEL_MAX_DOCUMENTS:
+            reason = Rejection.TOO_MANY_DOCUMENTS
         if reason is None and len(chosen) >= limits.max_count:
             reason = Rejection.TOO_MANY
         if reason is None and total + candidate.size > limits.max_total_bytes:
@@ -177,6 +189,7 @@ def select(
             continue
         chosen.append(candidate)
         total += candidate.size
+        documents += is_pdf
     return chosen, rejected
 
 
@@ -215,7 +228,8 @@ def _structure_ok(mime: str, content: bytes) -> bool:
 
 
 def check_content(candidate: Candidate, content: bytes) -> Rejection | None:
-    """The downloaded bytes: present, the size Jira declared, the declared type's signature and
+    """The downloaded bytes (a PDF's page count is best effort: pages inside compressed object
+    streams are not seen): present, the size Jira declared, the declared type's signature and
     structure. Never trusts the MIME type or the filename alone."""
     if not content:
         return Rejection.EMPTY
@@ -226,6 +240,8 @@ def check_content(candidate: Candidate, content: bytes) -> Rejection | None:
         return Rejection.SIGNATURE_MISMATCH
     if not _structure_ok(mime, content):
         return Rejection.CORRUPT
+    if mime == "application/pdf" and len(_PDF_PAGE.findall(content)) > MODEL_MAX_PDF_PAGES:
+        return Rejection.PDF_TOO_MANY_PAGES
     if mime in IMAGE_TYPES:
         size = image_size(mime, content)
         if size is None or 0 in size:

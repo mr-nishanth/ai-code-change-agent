@@ -112,6 +112,20 @@ Sandbox network is `--network none` in code (there is no `WORKSPACE_NETWORK_POLI
 | `REFERENCE_MAX_REDIRECTS` | `3` |  | worker | Redirects `fetch_reference` follows (0..10), each hop re-checked. |
 | `REFERENCE_MAX_BYTES` | `1048576` |  | worker | Largest `fetch_reference` response (1 MiB). |
 | `REFERENCE_TIMEOUT_SECONDS` | `20` |  | worker | Time limit of one `fetch_reference` request. |
+| `BROWSER_ENABLED` | `false` |  | worker | Browser tools for Stories that name a website (S2138). Off: no browser is ever started. There is no list of permitted sites; the Story names the target. |
+| `BROWSER_IMAGE` | (built-in image) |  | worker | Browser image, a plain image reference; empty uses the image built from `docker/browser`. |
+| `BROWSER_SESSION_TIMEOUT_SECONDS` | `1800` |  | worker | Longest life of one browser session (60..3600). |
+| `BROWSER_NAVIGATION_TIMEOUT_MS` | `20000` |  | worker | Page navigation timeout in milliseconds (1000..60000). |
+| `BROWSER_ACTION_TIMEOUT_MS` | `8000` |  | worker | Click, fill and select timeout in milliseconds (500..60000). |
+| `BROWSER_MAX_ACTIONS` | `40` |  | worker | Browser tool calls per agent phase (1..200). |
+| `BROWSER_IGNORE_HTTPS_ERRORS` | `false` |  | worker | Accept untrusted TLS certificates (internal sites with a private CA). |
+| `BROWSER_DENY_HOSTS` | (none) |  | worker | Extra host names or IPs the browser may never reach, comma-separated; added to the built-in deny rules (metadata, loopback, link-local, Docker gateways, Floci, Docker daemon). |
+| `BROWSER_DENY_PORTS` | (none) |  | worker | Extra destination ports the browser may never reach, comma-separated; added to the built-in ones. |
+| `BROWSER_DENY_CIDRS` | (none) |  | worker | Extra IP networks (CIDR) the browser may never reach, comma-separated (for example a management subnet); added to the built-in rules. Names in `BROWSER_DENY_HOSTS` also deny their subdomains. |
+| `BROWSER_CREDENTIALS_FILE` | (none) |  | worker | Local JSON file of host-bound website credentials: mode `0600`, a regular file (one hard link) owned by you in a directory only you can use, usernames and passwords of at least 3 characters (for example `.secrets/browser-credentials.json`, git-ignored; shape in `config/browser-credentials.example.json`). Each reference names a username, a password and the host names it may be used on; the agent only sees reference names for the Story's own hosts. Unset: no login. An untrustworthy file stops the worker at start-up. |
+| `BROWSER_SCREENSHOT_ENABLED` | `true` |  | worker | `browser_screenshot` returns the page as an image the model can see and saves it as a `browser_screenshot` artifact with a `browser_evidence` record. |
+| `BROWSER_SCREENSHOT_MAX_BYTES` | `3750000` |  | worker | Largest screenshot (10000..3750000, the model input limit of one image); larger or malformed ones are refused. |
+| `BROWSER_MAX_SCREENSHOTS_PER_ATTEMPT` | `10` |  | worker | Distinct screenshots saved per attempt and shown to the model per agent phase run (1..50); an identical image is stored and sent once. |
 
 
 ## Jira REST
@@ -132,7 +146,7 @@ Sandbox network is `--network none` in code (there is no `WORKSPACE_NETWORK_POLI
 | `JIRA_ATTACHMENTS_ENABLED` | `true` |  | worker | Give the coding agent the Story's validated image and PDF attachments ([S2137-MULTIMODAL-ATTACHMENTS.md](S2137-MULTIMODAL-ATTACHMENTS.md)). Off: Story text only, as before. |
 | `JIRA_ATTACHMENT_ALLOWED_TYPES` | `image/png,image/jpeg,image/gif,image/webp,application/pdf` |  | worker | Accepted MIME types (comma-separated subset of these five); content must also match the type's file signature. |
 | `JIRA_ATTACHMENT_MAX_BYTES` | `5242880` |  | worker | Largest single attachment (1024..52428800); never above `ARTIFACT_MAX_BYTES`. The model input limits apply on top of it: images 3.75 MB and at most 8000 px per side, PDFs 4.5 MB. |
-| `JIRA_ATTACHMENT_MAX_TOTAL_BYTES` | `20971520` |  | worker | Largest total of attachments per Story (1024..104857600). |
+| `JIRA_ATTACHMENT_MAX_TOTAL_BYTES` | `15728640` |  | worker | Largest total of attachments per Story, in raw bytes (1024..25165824); they are base64-encoded in the request (x1.33) and Messages requests are capped at 32 MB. At most 5 PDFs and 100 pages per PDF are used regardless. |
 | `JIRA_ATTACHMENT_MAX_COUNT` | `5` |  | worker | Most attachments per Story (1..20); the rest are listed to the agent as skipped. |
 
 
@@ -177,7 +191,7 @@ These variables carry the `ACCA_` prefix so the standard `AWS_*` variables of a 
 | `ACCA_DYNAMODB_CHECKPOINT_TABLE_NAME` | `acca-local-checkpoints` |  | worker | LangGraph checkpoint table. Used through `DynamoDBSaver`. |
 | `ACCA_SQS_JOB_QUEUE_NAME` | `acca-local-jobs` |  | worker, CLI | Job queue (standard queue with a DLQ). Its URL is resolved once with `GetQueueUrl`. |
 | `ACCA_S3_BUCKET_NAME` | `acca-local-artifacts` |  | worker, CLI | Artifact bucket (`artifacts/` and offloaded `checkpoints/`). `checkpoints/` holds checkpoint payloads over 358,400 bytes. |
-| `ACCA_CHECKPOINT_TTL_DAYS` | `30` |  | worker | Checkpoint retention (DynamoDB TTL and S3 lifecycle, 1..365). An attempt left at an approval gate longer than this cannot resume: approving it fails the attempt with `checkpoint_expired` (job DEAD, active guard released, one Jira failure comment; a multi-repository child is reported in its parent's comment instead), so start a new attempt. |
+| `ACCA_CHECKPOINT_TTL_DAYS` | `30` |  | worker | Workflow checkpoint retention (DynamoDB TTL and S3 lifecycle, 1..365); the coding agent itself is not checkpointed, so screenshots and attachment images never land here. An attempt left at an approval gate longer than this cannot resume: approving it fails the attempt with `checkpoint_expired` (job DEAD, active guard released, one Jira failure comment; a multi-repository child is reported in its parent's comment instead), so start a new attempt. |
 
 
 ## LangSmith tracing (worker only)

@@ -28,6 +28,7 @@ All variables are described in [CONFIGURATION.md](CONFIGURATION.md).
 docker compose -f infra/docker-compose.yml up -d --wait   # Floci: DynamoDB, SQS, S3 on 127.0.0.1:4566
 sh infra/floci/init/bootstrap.sh                     # tables, job queue + DLQ, bucket (idempotent)
 docker build -t ai-code-change-agent/execution-python:0.2.0 docker/execution
+docker build -t ai-code-change-agent/browser:0.2.0 docker/browser       # restricted browser image (S2138; optional until browser access is enabled)
 mkdir -p -m 700 var/workspaces var/artifacts
 uv run python scripts/deploy_webhook_lambda_floci.py # webhook Lambda + HTTP API on Floci (section 10)
 ```

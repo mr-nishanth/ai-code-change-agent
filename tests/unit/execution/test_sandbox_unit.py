@@ -39,6 +39,7 @@ async def test_the_container_argv_is_fixed_and_hardened(tmp_path: Path) -> None:
         for flag in (
             "--network none",
             "--read-only",
+            "--init",
             "--cap-drop ALL",
             "--security-opt no-new-privileges",
             "--pull never",

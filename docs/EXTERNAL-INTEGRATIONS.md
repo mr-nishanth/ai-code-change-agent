@@ -9,6 +9,7 @@
 | PyPI (`DEPENDENCY_INDEX_URL`) | Hash-locked wheels for dependency bundles (resolver container only) | `DEPENDENCY_*` | Live: one bundle |
 | Documentation sites | `search_docs` / `fetch_reference`, run in the worker | `config/reference_sources.yaml`, `REFERENCE_*` | Search live; fetch mock-tested |
 | Docker | Sandboxes and validation containers (offline, hardened) | `WORKSPACE_*` | Docker integration tests |
+| Websites named by a Story (optional, off by default) | Disposable Playwright browser behind a policy proxy: read-only browsing, one narrow login, screenshots the model can see, evidence artifacts ([ADR-018](decisions/ADR-018-browser-credentials-login-and-screenshot-evidence.md), [S2138](S2138-DYNAMIC-BROWSER-ARCHITECTURE.md)) | `BROWSER_*`, `BROWSER_CREDENTIALS_FILE` | Real-Docker browser tests; no real site, no real Story yet |
 | AWS DynamoDB, SQS, S3 (locally Floci) | All state, job state and delivery, checkpoints, cost ledger, artifacts ([ADR-015](decisions/ADR-015-dynamodb-sqs-s3-persistence.md)) | `ACCA_*` ([CONFIGURATION.md](CONFIGURATION.md#aws-services-dynamodb-sqs-s3)) | Floci integration tests; real AWS not yet |
 | LangSmith (optional) | Tracing (off by default) | `LANGSMITH_*` | Configuration tests |
 

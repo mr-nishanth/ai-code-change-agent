@@ -159,3 +159,40 @@ def test_document_names_are_unique_and_bedrock_safe() -> None:
     name = rules.document_name("10002")
     assert name == "attachment-10002"
     assert re.fullmatch(r"[A-Za-z0-9 ()\[\]-]+", name)
+
+
+def _pdf_with_pages(pages: int) -> bytes:
+    body = b"1 0 obj << /Type /Pages /Count %d >> endobj\n" % pages
+    body += b"".join(b"%d 0 obj << /Type /Page >> endobj\n" % (i + 2) for i in range(pages))
+    return b"%PDF-1.4\n" + body + b"%%EOF\n"
+
+
+def test_pdf_over_100_pages_is_skipped_but_the_pages_tree_is_not_counted() -> None:
+    ok = _pdf_with_pages(100)
+    too_many = _pdf_with_pages(101)
+    assert rules.check_content(_cand("application/pdf", "a.pdf", len(ok)), ok) is None
+    assert (
+        rules.check_content(_cand("application/pdf", "b.pdf", len(too_many)), too_many)
+        is Rejection.PDF_TOO_MANY_PAGES
+    )
+
+
+def test_at_most_five_pdfs_are_selected_whatever_the_count_limit() -> None:
+    limits = Limits(rules.SUPPORTED_TYPES, max_bytes=1_000, max_total_bytes=100_000, max_count=20)
+    cands = [_cand("application/pdf", f"{i}.pdf", 100, str(i)) for i in range(7)]
+    cands.append(_cand("image/png", "x.png", 100, "img"))
+    chosen, rejected = rules.select(cands, limits)
+    assert [c.attachment_id for c in chosen] == ["0", "1", "2", "3", "4", "img"]
+    assert rejected == {"5": Rejection.TOO_MANY_DOCUMENTS, "6": Rejection.TOO_MANY_DOCUMENTS}
+
+
+def test_total_bytes_setting_keeps_the_base64_request_under_32_mb() -> None:
+    from pydantic import ValidationError
+
+    from ai_code_change_agent.core.config import Settings
+
+    default = Settings.model_fields["jira_attachment_max_total_bytes"].default
+    assert default * 4 / 3 < 32 * 1024 * 1024
+    with pytest.raises(ValidationError):
+        Settings(jira_attachment_max_total_bytes=25_165_825)
+    assert Settings(jira_attachment_max_total_bytes=25_165_824)

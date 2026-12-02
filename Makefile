@@ -47,8 +47,8 @@ help: ## list targets
 # ---- general ---------------------------------------------------------------------------------
 
 .PHONY: install status check lint typecheck test env-check github-verify
-install: ## install the locked Python dependencies (uv sync)
-	$(UV) sync
+install: ## install the locked Python dependencies (uv sync --locked)
+	$(UV) sync --locked
 status: local-status ## alias of local-status
 check: lint typecheck test ## lint + typecheck + tests
 lint: ## ruff lint + format check

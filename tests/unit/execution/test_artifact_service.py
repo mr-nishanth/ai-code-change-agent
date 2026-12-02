@@ -95,9 +95,8 @@ def test_every_artifact_kind_has_exactly_one_policy() -> None:
     assert set(K) == REFUSE_ON_SECRET | REDACT_ON_SECRET | STORE_VERBATIM
     assert not REFUSE_ON_SECRET & REDACT_ON_SECRET
     assert not STORE_VERBATIM & (REFUSE_ON_SECRET | REDACT_ON_SECRET)
-    assert {
-        K.JIRA_ATTACHMENT
-    } == STORE_VERBATIM  # only untrusted input bytes, nothing platform-made
+    # only untrusted input bytes, nothing platform-made: Story attachments and page screenshots
+    assert {K.JIRA_ATTACHMENT, K.BROWSER_SCREENSHOT} == STORE_VERBATIM
 
 
 async def test_attachment_bytes_are_stored_verbatim_and_never_decoded(

@@ -65,6 +65,10 @@ Details: [MULTI-REPOSITORY.md](MULTI-REPOSITORY.md).
   - per phase run there are hard caps on model calls and USD, and bounded retries;
   - reports are available per stage, attempt, repository, Story and worker session.
 
+## Optional: investigate a website the Story names
+
+When the Story text names a website (a labelled or lone URL) and `BROWSER_ENABLED=true`, each agent phase run gets a fresh, disposable browser behind a policy proxy; otherwise nothing starts and the flow is unchanged. The agent can open that site's pages, read their accessibility snapshot, interact read-only and take screenshots it can actually see (saved as `browser_screenshot` and `browser_evidence` artifacts of the attempt). If the Story's host has a credential reference in `BROWSER_CREDENTIALS_FILE`, `browser_login` signs in with it without the agent ever seeing the values; the login form's single POST is the only write the browser can make. Details and limits: [S2138-DYNAMIC-BROWSER-ARCHITECTURE.md](S2138-DYNAMIC-BROWSER-ARCHITECTURE.md), [SECURITY.md](SECURITY.md).
+
 ## Where to go next
 
 - **Set up and run:** [GETTING-STARTED.md](GETTING-STARTED.md); local POC commands and test levels: [LOCAL-POC.md](LOCAL-POC.md).

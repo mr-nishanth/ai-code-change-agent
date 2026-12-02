@@ -32,6 +32,7 @@ from ai_code_change_agent.application.artifacts.errors import (
 from ai_code_change_agent.application.artifacts.hashing import load_verified, store_model
 from ai_code_change_agent.application.artifacts.models import ArtifactKind, ArtifactScope
 from ai_code_change_agent.application.artifacts.ports import ScopedArtifacts
+from ai_code_change_agent.application.browser.evidence import BrowserEvidenceContext
 from ai_code_change_agent.application.changes.service import CodeChangeService
 from ai_code_change_agent.application.delivery.manifest import DeliveryManifest
 from ai_code_change_agent.application.delivery.naming import branch_name, commit_message
@@ -90,6 +91,7 @@ from ai_code_change_agent.domain.repositories.command_policy import CommandKind
 from ai_code_change_agent.domain.repositories.models import MappingStatus, RepositoryStatus
 from ai_code_change_agent.domain.repositories.profile import RepositoryProfile
 from ai_code_change_agent.domain.webhooks.models import PersistenceError
+from ai_code_change_agent.orchestration.browser import browser_for_phase, with_browser_targets
 from ai_code_change_agent.orchestration.langgraph.ports import (
     GateState,
     StepResult,
@@ -128,7 +130,12 @@ class Runtime(Protocol):  # the parts of DockerWorkspaceRuntime the steps use
 
 class Agent(Protocol):
     async def plan(
-        self, story: StoryContext, sandbox: Any, *, thread_id: str, checkpointer: Any = None
+        self,
+        story: StoryContext,
+        sandbox: Any,
+        *,
+        thread_id: str,
+        browser: Any = None,
     ) -> ImplementationPlan: ...
     async def implement(
         self,
@@ -138,7 +145,7 @@ class Agent(Protocol):
         *,
         thread_id: str,
         feedback: str | None = None,
-        checkpointer: Any = None,
+        browser: Any = None,
     ) -> ImplementationReport: ...
 
 
@@ -338,7 +345,6 @@ class StepDependencies:
     pr_create_enabled: bool = False
     max_repairs: int = 1
     toolchains: frozenset[str] = frozenset({"python"})  # families with an execution image
-    agent_checkpointer: Any = None
     max_changed_file_bytes: int = 1024 * 1024
     dependencies: DependencyPreparer | None = None
     approval_mode: str = "manual"  # composition passes WORKFLOW_APPROVAL_MODE (default automatic)
@@ -349,6 +355,7 @@ class StepDependencies:
     multirepo: Any = None  # Coordinator: child context and parent-level Jira reporting
     infra_retry_delays: tuple[float, ...] = (2.0, 8.0)  # transient Git host failures
     attachments: Any = None  # AttachmentCollector: validated Story attachments for the agent
+    browser: Any = None  # BrowserProvider (S2138): None = browser disabled, never started
 
 
 def dependency_preparation(profile: RepositoryProfile, toolchains: frozenset[str]) -> str | None:
@@ -500,6 +507,10 @@ class CodeChangeSteps:
             _log.warning("agent_thread_not_indexed", attempt_id=str(attempt_id), code=_code(exc))
         return thread_id
 
+    def _evidence(self, a: CodeChangeAttempt, story: StoryContext) -> BrowserEvidenceContext:
+        """Where this phase run's browser screenshots are stored: this attempt's artifacts."""
+        return BrowserEvidenceContext(self._scope(a), story.issue_key, "")
+
     async def _story(self, a: CodeChangeAttempt) -> StoryContext:
         request = await self._d.changes.get_request(a.request_id)
         issue = await self._d.jira.get_issue(request.jira_issue_key)
@@ -531,17 +542,20 @@ class CodeChangeSteps:
                         (c.repository_key, c.sha256, c.text) for c in ctx.upstream_contracts
                     ),
                 )
-        return StoryContext(
-            issue_key=request.jira_issue_key,  # regex-validated, unlike the key Jira returned
-            summary=story.summary,
-            description=story.description,
-            acceptance_criteria=story.acceptance_criteria,
-            repository_key=loaded.profile.repository_key,
-            base_commit_sha=a.base_commit_sha,
-            validation_commands=tuple(" ".join(c.argv) for c in loaded.profile.commands),
-            multi_repo=brief,
-            attachments=attachments,
-            unavailable_attachments=unavailable,
+        return with_browser_targets(
+            StoryContext(
+                issue_key=request.jira_issue_key,  # regex-validated, unlike the key Jira returned
+                summary=story.summary,
+                description=story.description,
+                acceptance_criteria=story.acceptance_criteria,
+                repository_key=loaded.profile.repository_key,
+                base_commit_sha=a.base_commit_sha,
+                validation_commands=tuple(" ".join(c.argv) for c in loaded.profile.commands),
+                multi_repo=brief,
+                attachments=attachments,
+                unavailable_attachments=unavailable,
+            ),
+            self._d.browser,
         )
 
     @asynccontextmanager
@@ -647,14 +661,19 @@ class CodeChangeSteps:
                             r.requirement() for r in discovered.provisioned
                         ),
                     )
-                plan = await self._d.agent.plan(
-                    story,
-                    sandbox,
-                    thread_id=await self._agent_thread(  # fresh per run
-                        a.id, f"attempt:{a.id}:planning:{uuid.uuid4().hex[:8]}"
-                    ),
-                    checkpointer=self._d.agent_checkpointer,
-                )
+                # one fresh browser session for this run, only for a Story naming a website
+                async with browser_for_phase(self._d.browser, story, self._evidence(a, story)) as (
+                    run_story,
+                    browser,
+                ):
+                    plan = await self._d.agent.plan(
+                        run_story,
+                        sandbox,
+                        thread_id=await self._agent_thread(  # fresh per run
+                            a.id, f"attempt:{a.id}:planning:{uuid.uuid4().hex[:8]}"
+                        ),
+                        browser=browser,
+                    )
                 if not plan.needs_clarification:
                     baseline = await self._d.runtime.manifest(handle, "baseline")
                     plan = complete_plan_scope(plan, baseline.paths)
@@ -824,17 +843,21 @@ class CodeChangeSteps:
             async with self._workspace(
                 a, writable=True, dependency_dir=bundle.site_dir if bundle else None
             ) as (handle, sandbox):
-                report = await self._d.agent.implement(
-                    story,
-                    plan,
-                    sandbox,
-                    feedback=feedback,
-                    thread_id=await self._agent_thread(  # a re-run after a crash starts clean
-                        a.id,
-                        f"attempt:{a.id}:implementation:{a.repair_count}:{uuid.uuid4().hex[:8]}",
-                    ),
-                    checkpointer=self._d.agent_checkpointer,
-                )
+                async with browser_for_phase(self._d.browser, story, self._evidence(a, story)) as (
+                    run_story,
+                    browser,
+                ):
+                    report = await self._d.agent.implement(
+                        run_story,
+                        plan,
+                        sandbox,
+                        feedback=feedback,
+                        thread_id=await self._agent_thread(  # a re-run after a crash starts clean
+                            a.id,
+                            f"attempt:{a.id}:implementation:{a.repair_count}:{uuid.uuid4().hex[:8]}",
+                        ),
+                        browser=browser,
+                    )
                 if sandbox.disk_limit_exceeded:
                     raise WorkspaceLimitError
                 ops = changed_paths(

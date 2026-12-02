@@ -54,6 +54,7 @@ These are OS-level guarantees and stronger than tool-level rules. Real-Docker te
 | Decision | As implemented |
 |---|---|
 | [ADR-017](decisions/ADR-017-multimodal-jira-attachments.md): **validated Jira image/PDF attachments are multimodal input for the existing coding agent**; downloaded by id through the authenticated read-only client, checked by allowlist, extension, signature, structure and limits, stored as verbatim attempt-scoped S3 artifacts with a manifest, sent as standard content blocks and framed as untrusted evidence. No new service or agent. | `domain/attachments.py`, `application/attachments/collector.py`, `integrations/jira/{issues,client,mapper}.py`, `agents/coding/{agent,prompts,configuration}.py`, `orchestration/steps.py` |
+| [ADR-018](decisions/ADR-018-browser-credentials-login-and-screenshot-evidence.md): **host-bound browser credentials in a local 0600 file, one single-use login POST owned by the runner, screenshots delivered as real image content blocks, and browser evidence stored through the existing artifact service.** No secret manager, no new service or agent. | `application/browser/{credentials,evidence}.py`, `execution/browser/{adapter,runner}.py`, `agents/coding/browser_tools.py`, `execution/docker/browser_proxy.py` |
 
 ## Persistence on DynamoDB, SQS and S3 (2026-11-27)
 

@@ -21,6 +21,13 @@ class CodingAgentConfig:
     # recursion limit counts graph steps, not paid calls) and a USD budget per phase run.
     max_model_calls: int = 80
     max_phase_cost_usd: float | None = 2.0
+    # Browser tools (only injected for a Story with a website target): actions per phase and the
+    # per-command timeouts passed to the runner.
+    browser_max_actions: int = 40
+    browser_navigation_timeout_ms: int = 20_000
+    browser_action_timeout_ms: int = 8_000
+    browser_max_screenshots: int = 10  # distinct screenshots shown to the model per phase run
+    browser_screenshots: bool = True
 
 
 @dataclass(frozen=True)
@@ -58,6 +65,14 @@ class StoryAttachmentNote:
 
 
 @dataclass(frozen=True)
+class StoryBrowserTarget:
+    """A website the Story names (extracted by the platform; the text is untrusted)."""
+
+    url: str
+    label: str = ""
+
+
+@dataclass(frozen=True)
 class StoryContext:
     """Verified inputs for one run: Story text (untrusted) and platform-resolved identifiers."""
 
@@ -72,3 +87,10 @@ class StoryContext:
     repository_dependencies: tuple[str, ...] = ()
     attachments: tuple[StoryAttachment, ...] = ()
     unavailable_attachments: tuple[StoryAttachmentNote, ...] = ()
+    # Websites the agent may inspect with the browser tools (empty: no browser for this Story) and
+    # platform notes about them (an ambiguous or unavailable target).
+    browser_targets: tuple[StoryBrowserTarget, ...] = ()
+    browser_notes: tuple[str, ...] = ()
+    # Credential REFERENCE names bound to the target hosts (never values): the agent may log in
+    # with one of these through browser_login.
+    browser_credentials: tuple[str, ...] = ()

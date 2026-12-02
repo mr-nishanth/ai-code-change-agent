@@ -46,11 +46,13 @@ REDACT_ON_SECRET: frozenset[ArtifactKind] = frozenset(
         K.AUTOMATIC_DECISION,
         K.JIRA_REPORT,
         K.JIRA_ATTACHMENTS,
+        K.BROWSER_EVIDENCE,  # JSON metadata about a screenshot: never page text or form values
     }
 )
 # Untrusted input stored exactly as received (binary): never decoded, scanned or altered, never
 # delivered anywhere; only the coding agent sees it, framed as evidence.
-STORE_VERBATIM: frozenset[ArtifactKind] = frozenset({K.JIRA_ATTACHMENT})
+# BROWSER_SCREENSHOT is a PNG of an untrusted page, kept as captured (validated before storage).
+STORE_VERBATIM: frozenset[ArtifactKind] = frozenset({K.JIRA_ATTACHMENT, K.BROWSER_SCREENSHOT})
 
 
 def prepare_for_storage(kind: ArtifactKind, content: bytes) -> tuple[bytes, int]:
