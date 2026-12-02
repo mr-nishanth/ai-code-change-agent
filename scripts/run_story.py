@@ -11,7 +11,8 @@ Steps, all through the existing components:
     Docker up, Floci reachable, webhook Lambda Active with its route, job queue idle;
  2. preflight (read-only): fetch the real Story (scripts/jira_webhook_simulator), check project and
     issue type, refuse a Story already accepted (its per-Story guard exists), resolve the target
-    repository with the worker's resolver, read the campaign budget from its ledger;
+    repository exactly as the worker does (the same strict extractor and one read-only
+    GET /repos/{owner}/{name} with the PAT; no registry), read the campaign budget from its ledger;
  3. print the execution summary: Story, repository and base branch, model, budget, and whether the
     configuration lets the worker open a draft PR and post a Jira comment;
  4. --dry-run stops here and sends nothing. Otherwise the requested issue key is the target: no
@@ -58,16 +59,15 @@ from ai_code_change_agent.application.attachments.collector import (  # noqa: E4
 from ai_code_change_agent.application.delivery.pull_request import pull_request_title  # noqa: E402
 from ai_code_change_agent.application.jira.errors import JiraIntegrationError  # noqa: E402
 from ai_code_change_agent.application.repositories.diagnostics import (  # noqa: E402
-    registration_guidance,
+    live_guidance,
 )
-from ai_code_change_agent.application.repositories.resolver import (  # noqa: E402
-    build_resolution_request,
+from ai_code_change_agent.application.repositories.live_resolver import (  # noqa: E402
+    story_references,
 )
 from ai_code_change_agent.cli.stores import CliStores  # noqa: E402
 from ai_code_change_agent.core.config import Settings  # noqa: E402
 from ai_code_change_agent.domain import attachments as rules  # noqa: E402
 from ai_code_change_agent.domain.changes.states import AttemptStatus  # noqa: E402
-from ai_code_change_agent.domain.repositories.resolution import ResolutionOutcome  # noqa: E402
 from ai_code_change_agent.integrations.jira.mapper import map_issue  # noqa: E402
 from ai_code_change_agent.orchestration.intake import REPOSITORY_FIELD  # noqa: E402
 from ai_code_change_agent.persistence.dynamodb import keys  # noqa: E402
@@ -77,10 +77,6 @@ from scripts.jira_webhook_simulator import cli as sim  # noqa: E402
 from scripts.send_test_webhook import local_url  # noqa: E402
 
 EXIT_OK, EXIT_FAILED, EXIT_REFUSED = 0, 1, 2
-GITHUB_ACCESS_HINT = (
-    "Check the GitHub token (GITHUB_PAT_TOKEN) can read the repository: "
-    "uv run ai-code-change github verify"
-)
 CAMPAIGN_UNIT = Decimal("1E-10")  # persistence/dynamodb/campaign_store.py _UNIT
 TERMINAL = frozenset(
     {
@@ -177,27 +173,14 @@ async def preflight(settings: Settings, stores: CliStores, raw: dict[str, Any]) 
             "would be a duplicate. Create a new Story.",
         )
     field = REPOSITORY_FIELD if settings.jira_repository_field else None
-    result = await stores.resolver().resolve(build_resolution_request(issue, field))
-    if not result.resolved or result.repository_id is None:
+    result = await stores.live_resolver().resolve(story_references(issue, field))
+    target = result.target
+    if not result.resolved or target is None:
         raise StopRun(
             EXIT_REFUSED,
-            f"repository not resolved: {result.outcome.value} ({result.detail}).\n"
-            + "\n".join(
-                f"  {line}"
-                for line in (
-                    *registration_guidance(result, issue.project.key if issue.project else None),
-                    *(
-                        (GITHUB_ACCESS_HINT,)
-                        if result.outcome is ResolutionOutcome.UNKNOWN_REPOSITORY
-                        else ()
-                    ),
-                )
-            ),
+            f"repository not resolved: {result.failure_code} ({result.detail}).\n"
+            + "\n".join(f"  {line}" for line in live_guidance(result)),
         )
-    async with stores.registry_uow() as uow:
-        repo = await uow.store.get_repository_by_id(result.repository_id)
-    if repo is None:
-        raise StopRun(EXIT_REFUSED, "resolved repository vanished from the registry")
     spent_item = await stores.table.get(keys.campaign_spent(settings.llm_campaign_id))
     spent = Decimal(str((spent_item or {}).get("spent_units", 0))) * CAMPAIGN_UNIT
     plan = Plan(
@@ -205,8 +188,8 @@ async def preflight(settings: Settings, stores: CliStores, raw: dict[str, Any]) 
         issue_id=issue.id,
         summary=sim.printable(issue.summary),
         project=issue.project.key if issue.project and issue.project.key else "",
-        repository=f"{repo.owner}/{repo.name}",
-        base_branch=repo.default_branch,
+        repository=target.full_name,
+        base_branch=target.default_branch,
         provider=str(settings.llm_provider),
         model=str(settings.llm_model),
         campaign=settings.llm_campaign_id,

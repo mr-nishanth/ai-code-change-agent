@@ -21,11 +21,11 @@ Rules for any coding agent working in this repository. Product: **AI Code Change
   Persistence is AWS-native (ADR-015): DynamoDB is the only database (application table + checkpoint table), job state lives in DynamoDB and SQS (standard queue + DLQ) only delivers job ids, artifacts are write-once S3 objects, LangGraph checkpoints use `DynamoDBSaver` with S3 offload. The webhook Lambda never calls SQS or S3. Do not add another database, cache or queue service. Locally all of it runs on Floci (ADR-014, ADR-015).
 
 ## Security invariants
-- The Jira payload never grants access. Repository access requires both:
-  - the GitHub fine-grained PAT's repository selection (re-checked by reading the repository at the start of every operation);
-  - the registry: ACTIVE repository, project mapping and published profile. Never hard-code a repository, project or owner in code; onboarding is `ai-code-change repositories register --from-provider <owner>/<repo> --project <KEY> --enable`.
+- The Jira payload never grants access. The Story only *names* one repository (`Repository: owner/repo`, parsed by the strict extractor in `domain/repositories/selection.py`); the authority is the GitHub fine-grained PAT's repository selection ("Only select repositories"), checked live:
+  - at intake (`LiveRepositoryResolver`, one `GET /repos/{owner}/{repo}`), again at the start of every baseline read (`GET /repositories/{id}`), before the first push and immediately before the draft-PR POST;
+  - the authorised target (provider, canonical owner/name, immutable provider repository id, default branch) is stored on the request and attempt and reused by every retry, which re-checks it live; the agent and its tools never receive a repository argument.
 
-  There is no static allowlist and no automatic registration.
+  The registry (`repositories register`, ACTIVE state, project mapping, published profile) is **legacy**: it is not used to resolve or authorise a single-repository Story, and nothing needs to be registered for one. It is still read by multi-repository Stories, `make run-story` preflight and the `repositories` CLI. Never hard-code a repository, project or owner in code. There is no static allowlist and no automatic registration: the PAT's repository selection is the dynamic authority. Jira project scope is only the webhook's `JIRA_PROJECT_KEYS` filter.
 - **Sandbox hardening is fixed in code** (`execution/docker/sandbox.py`):
   - no network, non-root user, read-only root filesystem, all capabilities dropped, `no-new-privileges`, default seccomp;
   - resource limits; no Docker socket, host paths or credentials.

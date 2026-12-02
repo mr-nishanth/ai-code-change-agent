@@ -7,6 +7,11 @@ text). Every object GitHub creates is compared with a locally computed expectati
 calls are POST to git/blobs, git/trees, git/commits, git/refs (create only) and pulls. There is no
 ref update, no force, no merge, no delete and no write to the default branch. Remote state is
 re-read before every write so a retry after an unknown outcome reconciles instead of duplicating.
+The repository is re-checked live (id, default branch, archived, access) before the first write
+and again immediately before the pull request is created: a grant revoked in between stops the
+delivery (`repository_operation_not_authorized`). A write refused with 403 is
+`github_required_permission_missing` with the operation whose permission is missing
+(`contents` or `pull_requests`); write access is never probed with a test branch or PR.
 Every request carries the worker's fine-grained PAT (`GitHubTokenAuth`); a 401 means the token is
 invalid, expired or revoked and fails at once (a write that got a 401 was not applied).
 """
@@ -19,7 +24,12 @@ from typing import Any
 
 import httpx
 
-from ai_code_change_agent.application.delivery.errors import UNKNOWN_OUTCOME_CODE, DeliveryError
+from ai_code_change_agent.application.delivery.errors import (
+    OPERATION_NOT_AUTHORIZED,
+    REQUIRED_PERMISSION_MISSING,
+    UNKNOWN_OUTCOME_CODE,
+    DeliveryError,
+)
 from ai_code_change_agent.application.delivery.naming import BRANCH
 from ai_code_change_agent.application.git_providers.delivery import (
     DeliveryOutcome,
@@ -138,6 +148,7 @@ class GitHubPublisher:
                 branch=request.branch if branch_exists else None,
                 failure_code=exc.code,
                 progress=tuple(steps),
+                failure_operation=exc.operation,
             )
 
     def _preflight(self, request: DeliveryRequest) -> None:
@@ -231,7 +242,7 @@ class GitHubPublisher:
         t = request.target
         response = await api.call("GET", repo)
         if response.status_code in (403, 404):
-            raise DeliveryError("repository_inaccessible")
+            raise DeliveryError(OPERATION_NOT_AUTHORIZED)  # the token's grant was removed
         if response.status_code != 200:
             raise DeliveryError(UNEXPECTED_RESPONSE)
         body = _json(response)
@@ -305,8 +316,11 @@ class GitHubPublisher:
             if exc.code == UNKNOWN_OUTCOME_CODE:
                 steps.append(DeliveryStep(name, "UNKNOWN"))
             raise
-        if response.status_code == 403:
-            raise DeliveryError("permission_missing")
+        if response.status_code == 403:  # not applied: the token lacks this write permission
+            raise DeliveryError(
+                REQUIRED_PERMISSION_MISSING,
+                operation="pull_requests" if name == "pull_request" else "contents",
+            )
         return response
 
     async def _write_objects(
@@ -415,6 +429,10 @@ class GitHubPublisher:
                 "per_page": "100",
             },
         )
+        if response.status_code == 404:  # the repository itself is no longer readable
+            raise DeliveryError(OPERATION_NOT_AUTHORIZED)
+        if response.status_code == 403:  # no Pull requests read permission
+            raise DeliveryError(REQUIRED_PERMISSION_MISSING, operation="pull_requests")
         if response.status_code != 200:
             raise DeliveryError(UNEXPECTED_RESPONSE)
         found = [p for p in _json(response) if (p.get("head") or {}).get("ref") == request.branch]
@@ -451,6 +469,9 @@ class GitHubPublisher:
         number = await self._find_pull_request(api, repo, request, commit)
         created = False
         if number is None:
+            # A fresh live check immediately before the pull request is created: access revoked
+            # (or the repository changed) since the branch was written stops here, before the POST.
+            await self._verify_repository(api, repo, request)
             response = await self._write(
                 api,
                 "pull_request",

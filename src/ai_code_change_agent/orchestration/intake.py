@@ -1,8 +1,11 @@
 """Job handlers: intake of an accepted Jira Story, and resuming a paused workflow.
 
-Intake never trusts the webhook payload: it re-reads the Story from Jira, resolves the
-repository deterministically through the registry (no automatic registration), assigns it,
-creates (or re-uses) the single active attempt and starts the parent workflow."""
+Intake never trusts the webhook payload: it re-reads the Story from Jira, selects the Story's one
+`owner/repo` deterministically and authorises it with a live check of the worker's access token
+(application/repositories/live_resolver.py; no registry, no project mapping, no default), stores
+the canonical target on the request, creates (or re-uses) the single active attempt and starts the
+parent workflow. A retried intake reuses the stored target (never re-extracts it from a possibly
+edited Story) and only re-checks it live."""
 
 import contextlib
 import uuid
@@ -25,15 +28,17 @@ from ai_code_change_agent.application.multirepo.coordinator import (
     ReportRetryableError,
 )
 from ai_code_change_agent.application.multirepo.models import ChildStatus, ReportState
-from ai_code_change_agent.application.repositories.resolver import (
-    RepositoryResolver,
-    build_resolution_request,
+from ai_code_change_agent.application.repositories.live_resolver import (
+    LiveRepositoryResolver,
+    story_references,
 )
 from ai_code_change_agent.core.logging import get_logger
 from ai_code_change_agent.domain.changes.errors import ChangeNotFoundError, InvalidTransitionError
 from ai_code_change_agent.domain.changes.models import CodeChangeRequest
 from ai_code_change_agent.domain.changes.multirepo import DeclarationError, parse_story
 from ai_code_change_agent.domain.changes.states import AttemptStatus
+from ai_code_change_agent.domain.repositories.resolution import ResolutionResult
+from ai_code_change_agent.domain.repositories.selection import REPOSITORY_IDENTITY_CHANGED
 from ai_code_change_agent.orchestration.langgraph.runner import CheckpointExpiredError
 
 INTAKE = "code_change.intake"
@@ -61,7 +66,7 @@ class IntakeHandler:
         *,
         changes: CodeChangeService,
         jira: JiraIssueReader,
-        resolver: RepositoryResolver,
+        resolver: LiveRepositoryResolver,
         start: Launch,
         repository_field_configured: bool,
         reporter: Any = None,  # DurableJiraReporter: one comment when no attempt can start
@@ -123,25 +128,47 @@ class IntakeHandler:
             except MultiRepoBlockedError as exc:
                 raise await self._refused(request, exc.code, issue.key, exc.report) from None
             return
-        resolution = build_resolution_request(issue, REPOSITORY_FIELD if self._field else None)
-        result = await self._resolver.resolve(resolution)
-        if not result.resolved:
-            code = f"repository_{result.outcome.value.lower()}"
-            text = (
-                f"AI Code Change Agent could not start {issue.key}.\n"
-                f"Reason: {code} ({result.detail}).\n"
-                "Name the target repository in the description, for example "
-                "'Repository: owner/name'. It must be granted to ACCA's GitHub token, registered, "
-                "ACTIVE and mapped to this Jira project by an operator.\n"
-                "Retryable: no, the cause must be fixed first."
+        stored = request.target
+        if stored is not None:
+            # A retry after the target was stored but before the attempt started: the stored
+            # identity is reused (the Story is not read for a repository again) and re-checked
+            # live; the provider's immutable id must still be the one stored.
+            result = await self._resolver.recheck(stored)
+            await self._unless_resolved(request, issue.key, result)
+            assert result.target is not None  # noqa: S101 - resolved
+            if not result.target.same_repository(stored):
+                text = _repository_text(
+                    issue.key,
+                    REPOSITORY_IDENTITY_CHANGED,
+                    stored.full_name,
+                    f"{stored.full_name} now names another repository than the one this Story "
+                    "was started for; file a new Story to work on it.",
+                )
+                raise await self._refused(request, REPOSITORY_IDENTITY_CHANGED, issue.key, text)
+        else:
+            references = story_references(issue, REPOSITORY_FIELD if self._field else None)
+            result = await self._resolver.resolve(references)
+            await self._unless_resolved(request, issue.key, result)
+            assert result.repository_id and result.profile_version_id  # noqa: S101 - resolved
+            await self._changes.assign_repository(
+                request_id, result.repository_id, result.profile_version_id, target=result.target
             )
-            raise await self._refused(request, code, issue.key, text)
-        assert result.repository_id and result.profile_version_id  # noqa: S101 - resolved
-        await self._changes.assign_repository(
-            request_id, result.repository_id, result.profile_version_id
-        )
         attempt = await self._changes.start_attempt(request_id)
         await self._start(attempt.id)
+
+    async def _unless_resolved(
+        self, request: CodeChangeRequest, issue_key: str, result: ResolutionResult
+    ) -> None:
+        """A rate limit or an outage retries the job (the worker honours the provider's wait);
+        any other failure refuses the Story once with its fixed code and what to fix."""
+        if result.resolved:
+            return
+        code = result.failure_code
+        if result.retryable:
+            _log.warning("repository_check_retryable", code=code)
+            raise JobRetryableError(code, retry_after_seconds=result.retry_after_seconds)
+        text = _repository_text(issue_key, code, result.detail, result.advice)
+        raise await self._refused(request, code, issue_key, text)
 
     async def on_dead(self, job: Job) -> None:
         """The worker's hook for an intake job that ended DEAD by any path (a refusal, a transient
@@ -238,6 +265,17 @@ class IntakeHandler:
 def intake_report_id(request_id: uuid.UUID) -> str:
     """The one report a Story gets when no attempt starts from its intake (refusal or DEAD job)."""
     return f"intake-{request_id}"
+
+
+def _repository_text(issue_key: str, code: str, detail: str, advice: str | None) -> str:
+    """The Jira report of a refused repository selection: the fixed code, the (validated) detail
+    and what to fix. Never Story text that failed validation, never a token."""
+    reason = f"{code} ({detail})" if detail and detail != code else code
+    return (
+        f"AI Code Change Agent could not start {issue_key}.\nReason: {reason}.\n"
+        f"Fix: {advice or 'name exactly one repository as Repository: owner/repo'}\n"
+        "Retryable: no, the cause must be fixed first."
+    )
 
 
 def _not_started(

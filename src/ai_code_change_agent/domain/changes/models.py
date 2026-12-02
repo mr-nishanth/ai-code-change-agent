@@ -26,6 +26,7 @@ from ai_code_change_agent.domain.changes.errors import (
     StaleApprovalError,
 )
 from ai_code_change_agent.domain.changes.states import TERMINAL, AttemptStatus, can_transition
+from ai_code_change_agent.domain.repositories.target import RepositoryTarget
 
 SHA256 = re.compile(r"[0-9a-f]{64}")
 COMMIT_SHA = re.compile(r"[0-9a-f]{40}")
@@ -100,6 +101,9 @@ class CodeChangeRequest:
     profile_version_id: uuid.UUID | None = None
     current_attempt_id: uuid.UUID | None = None
     status: str = "RECEIVED"  # projection of the current attempt
+    # The live-resolved target (canonical identity, never a credential); None for requests
+    # assigned through the legacy registry and for multi-repository parents.
+    target: RepositoryTarget | None = None
 
 
 @dataclass(frozen=True)
@@ -118,6 +122,7 @@ class CodeChangeAttempt:
     repair_count: int = 0
     failure_code: str | None = None
     row_version: int = 1
+    target: RepositoryTarget | None = None  # copied from the request; never changes
 
     @property
     def terminal(self) -> bool:

@@ -29,6 +29,7 @@ from ai_code_change_agent.domain.changes.models import (
     CodeChangeRequest,
 )
 from ai_code_change_agent.domain.changes.states import AttemptStatus
+from ai_code_change_agent.domain.repositories.target import RepositoryTarget
 
 UowFactory = Callable[[], ChangeUnitOfWork]
 S = AttemptStatus
@@ -89,10 +90,19 @@ class CodeChangeService:
 
     @retry_concurrent
     async def assign_repository(
-        self, request_id: uuid.UUID, repository_id: uuid.UUID, profile_version_id: uuid.UUID
+        self,
+        request_id: uuid.UUID,
+        repository_id: uuid.UUID,
+        profile_version_id: uuid.UUID,
+        *,
+        target: RepositoryTarget | None = None,
     ) -> CodeChangeRequest:
         """Set from the resolver's result. Another repository is always refused; a different
-        profile version of the same repository only when no attempt is active."""
+        profile version of the same repository only when no attempt is active. A live-resolved
+        `target` (its `repository_id` must match) is stored with it, once: a stored target is
+        never replaced, so retries keep the identity resolved first."""
+        if target is not None and target.repository_id != repository_id:
+            raise ChangeValidationError("repository_target_mismatch")
         async with self._uow() as uow:
             req = await uow.store.lock_request(request_id)
             if req is None:
@@ -101,20 +111,17 @@ class CodeChangeService:
                 if req.repository_id != repository_id:
                     raise ImmutableAssignmentError("repository_already_assigned")
                 if req.profile_version_id == profile_version_id:
-                    return req
-                # A newer published profile of the same repository may replace a stale one, but
-                # only between attempts: a running attempt keeps the profile it was pinned to.
-                if any(not a.terminal for a in await uow.store.list_attempts(request_id)):
+                    if req.target is not None or target is None:
+                        return req  # idempotent; a stored target is never replaced
+                elif any(not a.terminal for a in await uow.store.list_attempts(request_id)):
+                    # A newer published profile of the same repository may replace a stale one,
+                    # but only between attempts: a running attempt keeps its pinned profile.
                     raise ImmutableAssignmentError("repository_already_assigned")
-            req = CodeChangeRequest(
-                req.id,
-                req.jira_issue_id,
-                req.jira_issue_key,
-                req.jira_project_key,
-                repository_id,
-                profile_version_id,
-                req.current_attempt_id,
-                req.status,
+            req = replace(
+                req,
+                repository_id=repository_id,
+                profile_version_id=profile_version_id,
+                target=req.target or target,
             )
             await uow.store.update_request(req)
             await uow.commit()
@@ -155,6 +162,7 @@ class CodeChangeService:
                 number=len(attempts) + 1,
                 repository_id=req.repository_id,
                 profile_version_id=req.profile_version_id,
+                target=req.target,
             )
             await uow.store.add_attempt(attempt)
             await self._project(uow, req, attempt)
@@ -214,16 +222,7 @@ class CodeChangeService:
         if req.repository_id is None:  # multi-repository: the parent execution owns the status
             return
         await uow.store.update_request(
-            CodeChangeRequest(
-                req.id,
-                req.jira_issue_id,
-                req.jira_issue_key,
-                req.jira_project_key,
-                req.repository_id,
-                req.profile_version_id,
-                att.id,
-                att.status.value,
-            )
+            replace(req, current_attempt_id=att.id, status=att.status.value)
         )
 
     async def transition(

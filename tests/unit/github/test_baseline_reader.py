@@ -99,7 +99,7 @@ async def test_every_operation_rechecks_repository_access(tmp_path: Path) -> Non
     by_id = ("GET", "/repositories/424242")
     assert rig.hub.calls.count(by_id) == 2  # the repository is re-read by each operation
     rig.hub.accessible = set()  # removed from the token's selected repositories
-    await fails(rig, "repository_inaccessible")
+    await fails(rig, "repository_operation_not_authorized")
 
 
 async def test_a_truncated_listing_is_completed_by_a_bounded_walk(tmp_path: Path) -> None:
@@ -123,8 +123,8 @@ async def test_the_walk_is_bounded(tmp_path: Path, monkeypatch: pytest.MonkeyPat
 @pytest.mark.parametrize(
     ("setup", "identity", "code"),
     [
-        (lambda h: setattr(h, "accessible", set()), {}, "repository_inaccessible"),
-        (lambda h: None, {"provider_repository_id": "999"}, "repository_inaccessible"),
+        (lambda h: setattr(h, "accessible", set()), {}, "repository_operation_not_authorized"),
+        (lambda h: None, {"provider_repository_id": "999"}, "repository_operation_not_authorized"),
         (lambda h: setattr(h, "token_valid", False), {}, "github_token_invalid"),
         (lambda h: setattr(h, "token", "github_pat_" + "X" * 40), {}, "github_token_invalid"),
         (lambda h: h.granted.update(contents="none"), {}, "provider_response_unexpected"),
@@ -500,7 +500,7 @@ async def test_an_unauthorised_answer_fails_at_once_without_a_retry(tmp_path: Pa
 async def test_unexpected_statuses_are_typed_failures(tmp_path: Path) -> None:
     rig = reader_rig(tmp_path)
     rig.hub.faults.append(Fault("GET", r"/repositories/", status=404))
-    await fails(rig, "repository_inaccessible")
+    await fails(rig, "repository_operation_not_authorized")
     rig.hub.faults.append(Fault("GET", r"/repositories/", status=418))
     await fails(rig, "provider_response_unexpected")  # a definite answer: never retried
     rig.hub.faults.append(Fault("GET", r"/repositories/", status=200, body={"id": 1}))
@@ -536,7 +536,7 @@ async def test_no_token_or_key_material_reaches_logs_errors_or_repr(
     rig = reader_rig(tmp_path)
     await rig.reader.read(IDENTITY, rig.sha)
     rig.hub.accessible = set()
-    await fails(rig, "repository_inaccessible")
+    await fails(rig, "repository_operation_not_authorized")
     rig.hub.token_valid = False
     await fails(rig, "github_token_invalid")
     text = caplog.text + repr(rig.reader) + repr(rig.auth) + str(vars(rig.reader))

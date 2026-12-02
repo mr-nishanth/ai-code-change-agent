@@ -6,14 +6,14 @@ Related: [../ARCHITECTURE.md](../ARCHITECTURE.md) (short architecture summary), 
 
 ## 1. Purpose
 
-The system turns a Jira Story into a draft GitHub pull request for one registered Python repository (or several, for a multi-repository Story). One coding agent plans and implements the change inside an offline Docker sandbox; an independent, non-AI validation engine checks the result; approval gates bind each step to the exact plan and change hashes; and the outcome is reported back to Jira as one comment.
+The system turns a Jira Story into a draft GitHub pull request for one Python repository named in the Story and authorised by the GitHub token's repository selection (or several registered ones, for a legacy multi-repository Story). One coding agent plans and implements the change inside an offline Docker sandbox; an independent, non-AI validation engine checks the result; approval gates bind each step to the exact plan and change hashes; and the outcome is reported back to Jira as one comment.
 
 ## 2. Scope
 
 In scope (implemented on `main`):
 
 - Jira Cloud webhook intake for newly created Stories in configured projects.
-- Deterministic repository resolution against an operator-maintained registry (no automatic registration).
+- Deterministic repository extraction (`Repository: owner/repo`) and live authorisation by the fine-grained PAT's repository selection; no registration and no static allowlist (the registry is legacy, used for multi-repository only).
 - One LangGraph workflow per attempt, with one Deep Agent used in two phases (planning, implementation) and a bounded repair loop.
 - Independent validation in fresh, network-less containers.
 - Delivery as a draft pull request through the GitHub REST API with a fine-grained personal access token (create-only branch, never merge).
@@ -28,7 +28,7 @@ Out of scope: non-Python toolchains, automatic merging, Jira transitions or fiel
 | Aspect | Description |
 |---|---|
 | Trigger | Jira webhook `POST /webhooks/jira`, event `jira:issue_created` (configurable), signed with HMAC-SHA256 |
-| Inputs | The Story (re-read from Jira REST by the worker; the webhook payload is not trusted), the repository registry and published repository profile, the repository's default-branch commit read through the GitHub API |
+| Inputs | The Story (re-read from Jira REST by the worker; the webhook payload is not trusted), the repository named in the Story (checked live against the PAT) with the built-in default Python profile, the repository's default-branch commit read through the GitHub API |
 | Processing | Intake job, then the LangGraph workflow: prepare, plan, plan gate, implement, validate (with repair), final gate, deliver, report, cleanup |
 | Outputs | A draft pull request on a new `aica/...` branch; write-once artifacts in S3 (plan, changeset, reports, manifest); one Jira comment per outcome; an LLM cost ledger in DynamoDB |
 | External dependencies | Jira Cloud (webhook + REST), GitHub (REST API with a fine-grained PAT, codeload tarball), the model provider (Anthropic API locally or AWS Bedrock), optional LangSmith tracing, the Python package index (dependency resolution only), allow-listed documentation hosts (reference fetch/search) |
@@ -45,7 +45,7 @@ Actors and systems around the agent:
 - **Jira Cloud** sends the webhook, is read through REST (read-only) and optionally receives one comment per outcome.
 - **GitHub** is reached only with one fine-grained personal access token (`GITHUB_PAT_TOKEN`; Metadata read, Contents read/write, Pull requests read/write) held by the worker. Its repository selection is the external access boundary; every operation re-reads the repository first. Writes exist only in the publisher, at delivery.
 - **Model provider**: Anthropic (`ChatAnthropic`) for local development and tests, AWS Bedrock (`ChatBedrockConverse`) required in staging and production.
-- **Operator** uses the `ai-code-change` CLI to register repositories, approve or reject in manual mode, inspect reports, jobs and costs.
+- **Operator** uses the `ai-code-change` CLI to approve or reject in manual mode, inspect reports, jobs and costs.
 - **AWS** DynamoDB, SQS and S3 hold all state. Locally these are emulated by Floci.
 
 ## 5. Container and runtime architecture
@@ -75,14 +75,14 @@ Source: [diagrams/end-to-end-workflow.html](diagrams/end-to-end-workflow.html)
 2. **Record.** In one DynamoDB transaction the Lambda writes the delivery record, a permanent per-issue guard, the request (`RECEIVED`), a job dedupe guard and an intake job in the outbox. It answers 200 at once. Duplicate deliveries and duplicate Stories are detected by the conditional writes.
 3. **Relay.** The worker queries the outbox and sends `{"job_id": ...}` to SQS. DynamoDB holds the job's state; SQS only delivers the id.
 4. **Claim.** A worker receives the message and claims the job with a conditional update (lease, attempt count). A heartbeat extends the lease.
-5. **Intake.** The worker re-reads the Story from Jira, parses repository declarations and resolves the repository deterministically against the registry. One repository starts one attempt; several start a multi-repository parent with child jobs.
+5. **Intake.** The worker re-reads the Story from Jira, extracts one `owner/repo` and authorises it live with the PAT (stored on the request and attempt; retries keep that identity). One repository starts one attempt; several start a multi-repository parent with child jobs.
 6. **Prepare.** Checks that the profile's toolchain has an execution image and needs no network; pins the default-branch commit.
 7. **Plan.** The Deep Agent runs in a read-only sandbox and returns a structured implementation plan. The plan is stored as an artifact and its hash recorded.
 8. **Plan gate.** Automatic mode (default) decides by deterministic policy; manual mode pauses the workflow until an operator approves the exact plan hash.
 9. **Implement.** The same Deep Agent, in a new thread, edits a writable copy of the workspace in an offline sandbox. The platform, not the agent, extracts the changeset.
 10. **Validate.** The validation engine rebuilds a fresh workspace from the pinned baseline, applies the changeset, proves the result, runs the profile's commands in network-less containers and checks protected paths, test-harness control files and secrets. Pytest in those containers runs with plugin autoload disabled. A code failure can go back to implementation up to `MAX_REPAIR_ATTEMPTS` times (default 1). That repair budget is not a job retry.
 11. **Final gate.** Bound to the delivery manifest hash. In development and test, `WORKFLOW_APPROVAL_MODE` decides it. In staging and production, when both delivery flags are on, a person must approve. See 6.1.
-12. **Deliver.** Only when both `CODE_CHANGE_DELIVERY_ENABLED` and `GITHUB_PR_CREATE_ENABLED` are true, and the delivery step's own check allows it: the worker re-checks the registry, mints a write token for that one repository, creates blobs, tree, commit, a new branch and a draft pull request through the GitHub REST API. The FINAL check runs again here, before any GitHub write.
+12. **Deliver.** Only when both `CODE_CHANGE_DELIVERY_ENABLED` and `GITHUB_PR_CREATE_ENABLED` are true, and the delivery step's own check allows it: the worker re-checks the token's access to the stored repository (before the first write and again before the PR), creates blobs, tree, commit, a new branch and a draft pull request through the GitHub REST API. The FINAL check runs again here, before any GitHub write.
 13. **Report.** One Jira comment per attempt outcome, through a durable, deduplicated report (only when `JIRA_REPORTING_ENABLED=true`).
 14. **Cleanup.** Sandboxes and workspaces are removed; a failed or rejected attempt is reported once.
 

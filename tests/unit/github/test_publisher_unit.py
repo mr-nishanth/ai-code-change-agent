@@ -135,7 +135,7 @@ async def test_a_repository_removed_from_the_token_is_refused(tmp_path: Path) ->
     x = publish_rig(tmp_path)
     x.hub.accessible = set()
     receipt = await x.publish()
-    assert receipt.failure_code == "repository_inaccessible" and x.hub.pulls == {}
+    assert receipt.failure_code == "repository_operation_not_authorized" and x.hub.pulls == {}
     assert x.hub.writes() == []
 
 
@@ -143,7 +143,8 @@ async def test_a_token_without_write_permission_creates_nothing(tmp_path: Path) 
     x = publish_rig(tmp_path)
     x.hub.granted["contents"] = "read"
     receipt = await x.publish()
-    assert receipt.failure_code == "permission_missing" and receipt.branch is None
+    assert receipt.failure_code == "github_required_permission_missing" and receipt.branch is None
+    assert receipt.failure_operation == "contents"
     assert x.hub.ref(x.request.branch) is None and x.hub.pulls == {}
 
 
@@ -175,7 +176,8 @@ async def test_a_forbidden_write_is_a_permission_failure(tmp_path: Path) -> None
     x = publish_rig(tmp_path)
     x.hub.faults.append(Fault("POST", r"/git/blobs$", status=403))
     receipt = await x.publish()
-    assert receipt.failure_code == "permission_missing"
+    assert receipt.failure_code == "github_required_permission_missing"
+    assert receipt.failure_operation == "contents"
 
 
 async def test_an_unexpected_status_on_a_read_is_a_definite_failure_not_an_outage(
@@ -350,7 +352,7 @@ async def test_a_repository_that_cannot_be_found_is_refused_before_any_write(
     x.hub.faults.append(Fault("GET", r"^/repos/acme/shop-service$", status=status))
     receipt = await x.publish()
     assert receipt.outcome.value == "DELIVERY_FAILED"
-    assert receipt.failure_code == "repository_inaccessible" and receipt.branch is None
+    assert receipt.failure_code == "repository_operation_not_authorized" and receipt.branch is None
     assert posts(x, r".") == [] and receipt.progress == ()
 
 
@@ -366,3 +368,62 @@ async def test_a_pull_request_rejected_by_validation_is_not_claimed(tmp_path: Pa
     assert receipt.pr_url is None and x.hub.pulls == {}
     assert x.hub.ref(x.request.branch) is not None and len(posts(x, r"/pulls$")) == 1
     assert ("ref", "CREATED") in [(s.name, s.status) for s in receipt.progress]
+
+
+# ---- fresh authorisation at the write boundary (simplified PAT repository resolution) --------
+REPO_GET = ("GET", "/repos/acme/shop-service")
+
+
+async def test_the_repository_is_rechecked_immediately_before_the_pull_request_post(
+    tmp_path: Path,
+) -> None:
+    x = publish_rig(tmp_path)
+    receipt = await x.publish()
+    assert receipt.outcome.value == "PULL_REQUEST_CREATED"
+    assert x.hub.calls.count(REPO_GET) == 2  # before the first write and before the PR POST
+    pr_post = x.hub.calls.index(("POST", "/repos/acme/shop-service/pulls"))
+    assert x.hub.calls[pr_post - 1] == REPO_GET  # nothing between the check and the POST
+    mark = len(x.hub.calls)
+    await x.publish()  # a reused branch and pull request: one check only, nothing written
+    assert x.hub.calls[mark:].count(REPO_GET) == 1
+    assert [c for c in x.hub.calls[mark:] if c[0] != "GET"] == []
+
+
+async def test_access_revoked_after_the_branch_stops_before_the_pull_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    x = publish_rig(tmp_path)
+    create_ref = x.publisher._create_ref
+
+    async def then_revoked(*args: Any, **kwargs: Any) -> None:
+        await create_ref(*args, **kwargs)
+        # the token's grant is removed between the branch write and the pull request
+        x.hub.faults.append(Fault("GET", r"^/repos/acme/shop-service$", status=404))
+
+    monkeypatch.setattr(x.publisher, "_create_ref", then_revoked)
+    receipt = await x.publish()
+    assert receipt.outcome.value == "GITHUB_BRANCH_PUBLISHED"  # never reported as delivered
+    assert receipt.failure_code == "repository_operation_not_authorized"
+    assert receipt.pr_number is None and posts(x, r"/pulls$") == [] and x.hub.pulls == {}
+
+
+async def test_a_token_without_pull_request_write_names_the_missing_operation(
+    tmp_path: Path,
+) -> None:
+    x = publish_rig(tmp_path)
+    x.hub.granted["pull_requests"] = "read"
+    receipt = await x.publish()
+    assert receipt.outcome.value == "GITHUB_BRANCH_PUBLISHED" and receipt.pr_number is None
+    assert receipt.failure_code == "github_required_permission_missing"
+    assert receipt.failure_operation == "pull_requests" and x.hub.pulls == {}
+    assert transient_cause(DeliveryError(receipt.failure_code)) is None  # terminal
+
+
+async def test_a_token_without_pull_request_read_names_the_missing_operation(
+    tmp_path: Path,
+) -> None:
+    x = publish_rig(tmp_path)
+    x.hub.granted["pull_requests"] = "none"
+    receipt = await x.publish()
+    assert receipt.failure_code == "github_required_permission_missing"
+    assert receipt.failure_operation == "pull_requests" and posts(x, r"/pulls$") == []

@@ -96,6 +96,9 @@ class DeliveryReceipt:
     pr_head_sha: str | None = None
     base_branch: str | None = None
     progress: tuple[DeliveryStep, ...] = ()
+    # The operation whose permission is missing ("contents" or "pull_requests") for
+    # github_required_permission_missing; a fixed word, never a response body.
+    failure_operation: str | None = None
 
 
 class DeliveryPublisher(Protocol):

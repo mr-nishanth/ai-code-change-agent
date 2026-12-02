@@ -56,6 +56,12 @@ These are OS-level guarantees and stronger than tool-level rules. Real-Docker te
 | [ADR-017](decisions/ADR-017-multimodal-jira-attachments.md): **validated Jira image/PDF attachments are multimodal input for the existing coding agent**; downloaded by id through the authenticated read-only client, checked by allowlist, extension, signature, structure and limits, stored as verbatim attempt-scoped S3 artifacts with a manifest, sent as standard content blocks and framed as untrusted evidence. No new service or agent. | `domain/attachments.py`, `application/attachments/collector.py`, `integrations/jira/{issues,client,mapper}.py`, `agents/coding/{agent,prompts,configuration}.py`, `orchestration/steps.py` |
 | [ADR-018](decisions/ADR-018-browser-credentials-login-and-screenshot-evidence.md): **host-bound browser credentials in a local 0600 file, one single-use login POST owned by the runner, screenshots delivered as real image content blocks, and browser evidence stored through the existing artifact service.** No secret manager, no new service or agent. | `application/browser/{credentials,evidence}.py`, `execution/browser/{adapter,runner}.py`, `agents/coding/browser_tools.py`, `execution/docker/browser_proxy.py` |
 
+## Simplified repository resolution (2026-12-02)
+
+| Decision | As implemented |
+|---|---|
+| [ADR-019](decisions/ADR-019-live-pat-repository-resolution.md): **a Story names one `owner/repo`; the fine-grained PAT's selected repositories authorise it live; the registry leaves the single-repository runtime path.** Strict extractor, one live read at intake, authorised target stored on request and attempt, re-checks at baseline, before push and before the PR; no probing writes; no static allowlist, no Jira-project guard beyond the webhook filter. | `domain/repositories/{selection,target}.py`, `application/repositories/live_resolver.py`, `integrations/github/{repositories,baseline,publisher}.py`, `orchestration/{intake,steps,transient}.py` |
+
 ## Persistence on DynamoDB, SQS and S3 (2026-11-27)
 
 | Decision | As implemented |

@@ -12,7 +12,7 @@ make install                             # uv sync --locked
 cp .env.example .env && chmod 600 .env   # fill in values (section 2); never commit .env
 make infra-up infra-bootstrap            # Floci, then tables, queue + DLQ, bucket (idempotent); `make local-prepare` also deploys the webhook Lambda
 make image-build                         # execution image; skipped when the tag exists, FORCE=1 rebuilds; behind TLS inspection see "Corporate CA" below
-uv run ai-code-change repositories register --from-provider <owner>/<repo> --project <JIRA_KEY> --enable
+# no registration step: grant the repository to the GitHub PAT ("Only select repositories") and name it in the Story as `Repository: owner/repo`
 make worker-start                        # optional: make run-story starts the worker itself when none runs
 make run-story ISSUE=KAN-123 DRY_RUN=1   # checks + read-only preflight; sends nothing
 make run-story ISSUE=KAN-123             # sends the signed event; no terminal prompt, no retyped key
@@ -24,19 +24,52 @@ Notes:
 - **Storage paths.** `WORKSPACE_ROOT` and `ARTIFACT_ROOT` take an absolute path, `~/...` or an explicit `./...` relative to the checkout (not to the current directory). `.env.example` ships `./var/workspaces` and `./var/artifacts`, so a fresh clone needs no edit. A bare `var/x`, `..` and `~otheruser` are refused. `REFERENCE_SOURCES_FILE` and `LLM_PRICING_FILE` also resolve relative to the checkout. `BROWSER_CREDENTIALS_FILE` stays absolute only. An absolute path copied from another laptop fails with `storage_root_parent_missing`; use the `./var/...` form.
 - **`make run-story` and external writes.** It no longer asks you to retype the key: `ISSUE=` is the target and `DRY_RUN=1` is the way to inspect first. If `CODE_CHANGE_DELIVERY_ENABLED`, `GITHUB_PR_CREATE_ENABLED` or `JIRA_REPORTING_ENABLED` are true, the worker **opens a real draft PR and posts a real Jira comment**; the summary prints "External writes enabled by configuration" first. Set those flags to `false` to run without external writes. The workflow's own approval gates and budget still apply.
 
-### Repository registration and its diagnostics
+### Naming the repository in a Story
 
-A Story is accepted only for a registered, enabled repository with an active profile and a Jira-project mapping. `make run-story` resolves the repository read-only and, when it fails, prints the fix for the outcome. Nothing is registered automatically.
+A single-repository Story needs no registration. The Story names **one** repository, and the GitHub fine-grained PAT decides whether ACCA may touch it (setup: [SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md)).
 
-| Outcome | Meaning | Fix |
+Put one line in the Story summary or description:
+
+```text
+Repository: acme/shop-service
+```
+
+`Repo: acme/shop-service` also works. Alternatively set `JIRA_REPOSITORY_FIELD` to a Jira custom field id (text, option or multi-select) whose value is exactly `owner/repo`. Example Story:
+
+```text
+Summary: Reject negative quantities in the cart API
+Description:
+Repository: acme/shop-service
+Adding a negative quantity to the cart must return HTTP 422 instead of silently clamping it.
+Acceptance: a test in tests/test_cart.py covers it; existing tests still pass.
+```
+
+Extraction rules (`domain/repositories/selection.py`; deterministic, no model, no network, no project-mapping fallback and no default repository):
+
+- Only an explicit `Repository:` or `Repo:` marker (case-insensitive) or the configured field is read. Prose such as "use other/repo" selects nothing.
+- The value must be exactly `owner/repo`. Owner: letters, digits and single hyphens, at most 39 characters. Repository: `[A-Za-z0-9._-]`, 1 to 100 characters, never `.`, `..` or a `.git` suffix. One pair of wrapping punctuation (backticks, quotes, brackets, a trailing full stop or comma) is ignored.
+- Rejected as `repository_reference_invalid`: URLs (`https://github.com/o/r`), clone and SSH addresses, `.git`, extra path segments, spaces, shell characters, non-ASCII characters. The invalid value is never echoed into Jira.
+- More than one distinct repository (compared case-insensitively, whether from markers or the field) is `repository_selection_ambiguous`. One repository per Story. Two or more line-anchored `Repository:` declarations are the separate multi-repository format (registry-based, see [MULTI-REPOSITORY.md](MULTI-REPOSITORY.md)); with multi-repository off that is refused as `multi_repository_disabled`.
+- The canonical owner/name casing and the immutable GitHub repository id come from GitHub, not from the Story.
+
+If intake cannot start, the Jira comment says `Reason: <code> (<owner/repo>)`, `Fix: ...` and `Retryable: no`. Codes and fixes:
+
+| Code | Cause | Fix |
 |---|---|---|
-| `UNKNOWN_REPOSITORY` | not registered | `uv run ai-code-change repositories register --from-provider OWNER/NAME --project KEY --enable` |
-| `DISABLED_REPOSITORY` | registered, not ACTIVE | `uv run ai-code-change repositories enable <repository-key>` |
-| `PROJECT_NOT_AUTHORISED` | no active mapping to the Jira project | `uv run ai-code-change repositories map-project <JIRA_KEY> <repository-key>` |
-| `PROFILE_MISSING` | no active profile version | `uv run ai-code-change repositories init-profile <repository-key>` |
-| GitHub authentication or access failure | the PAT cannot read the repository | check `GITHUB_PAT_TOKEN` and its repository selection: `make github-verify` (read-only) |
+| `repository_selection_required` | no marker and no field value | add `Repository: owner/repo` to the Story, then create a new Story |
+| `repository_selection_ambiguous` | several distinct repositories named | keep exactly one; make the field (if set) name the same one |
+| `repository_reference_invalid` | URL, `.git`, bad characters or shape | write `owner/repo` only |
+| `github_repository_inaccessible` | GitHub answered 404 (or another refusal): misspelt, deleted, or **not selected in the PAT** | fix the name; add the repository to the token's "Only select repositories" |
+| `github_access_denied` | 403 | check the token's selection and permissions; an organisation may need to approve the token |
+| `github_authentication_failed` | 401: expired, revoked or mistyped token | issue a new token, set `GITHUB_PAT_TOKEN`, restart the worker |
+| `github_rate_limited` | 429, or 403 with a rate-limit signal | **retried automatically**; `Retry-After` / `x-ratelimit-reset` honoured (cap 900 s) |
+| `github_unavailable` | 5xx, timeout, transport error, unusable body | **retried automatically** |
+| `repository_profile_unsupported` | repository archived, or its primary language is reported as not Python | unarchive it or name a Python repository (a repository reporting no language is accepted) |
+| `repository_identity_changed` | a retry found the stored name now answering with another repository id | file a new Story |
 
-Verify with `uv run ai-code-change repositories list`, `repositories show <repository-key>`, `repositories mappings` and `repositories resolve --project <JIRA_KEY> --reference <owner>/<repo>` (read-only). Registering the same key twice fails with `repository_already_registered` before anything is written; repair a half-finished onboarding with `enable`, `map-project` and `init-profile`.
+Retries (`JOB_MAX_ATTEMPTS`, default 3) re-check live but keep the stored identity (provider, owner/name, GitHub repository id, default branch). A Story that is edited to another repository after intake does not change the target. The terminal codes `repository_operation_not_authorized`, `github_required_permission_missing`, `github_token_invalid`, `repository_identity_changed` and `repository_archived` can also appear later, from the baseline read or delivery; see [SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md#diagnosing-github-permission-errors).
+
+**Legacy registry.** `ai-code-change repositories register|enable|map-project|init-profile|list|show|mappings|resolve` and the `UNKNOWN_REPOSITORY` / `DISABLED_REPOSITORY` / `PROJECT_NOT_AUTHORISED` / `PROFILE_MISSING` outcomes belong to the legacy registry. It is not read for a single-repository Story. It is still required for multi-repository Stories. **Known gap:** the `make run-story` preflight (`scripts/run_story.py`) still resolves through the registry, so a `DRY_RUN=1` or a real `make run-story` can refuse an unregistered repository with `UNKNOWN_REPOSITORY` even though the worker would accept the Story. Register the repository for that helper only, or send the Story through a real Jira webhook.
 
 ### Corporate CA and TLS inspection (Netskope and similar)
 
@@ -111,13 +144,11 @@ In Jira, go to Settings → System → WebHooks:
 
 Details are in [SETUP-JIRA-WEBHOOK.md](SETUP-JIRA-WEBHOOK.md).
 
-## 5. Onboard repositories (one command each)
+## 5. Choose repositories (no registration)
 
-```bash
-uv run ai-code-change repositories register --from-provider <owner>/<repo> --project <JIRA_KEY> --enable
-#   --test-command "..." via init-profile to override
-uv run ai-code-change repositories list
-```
+1. Create the fine-grained PAT with **Only select repositories** and add the repository to it ([SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md)). Granting it is the whole onboarding step for a single-repository Story.
+2. Name the repository in each Story with `Repository: owner/repo` (see "Naming the repository in a Story" above). The built-in default Python profile is used (a custom per-repository profile, test command or limits need the legacy registry and are not read for single-repository Stories).
+3. Check the token read-only: `make github-verify`.
 
 ## 6. Run the worker
 

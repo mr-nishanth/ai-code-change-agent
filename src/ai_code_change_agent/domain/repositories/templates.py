@@ -4,6 +4,9 @@ Operators onboard a repository with `ai-code-change repositories init-profile <k
 hand-writing a profile. The result is an ordinary profile document: it is still validated by the
 ProfileValidator and the platform command policy, stored as an immutable version and auditable."""
 
+import hashlib
+import json
+import uuid
 from typing import Any
 
 from ai_code_change_agent.domain.repositories.profile import CommandSpec, RepositoryProfile
@@ -76,3 +79,27 @@ def with_default_test_command(profile: RepositoryProfile) -> RepositoryProfile:
             "capabilities": capabilities,
         }
     )
+
+
+# The built-in default profile every live-resolved repository runs with (no registry): the
+# standard Python profile. Its version id is derived from its content, so the id an attempt stores
+# always names exactly this document; a changed default gets a new id (and an attempt that stored
+# the old one fails closed with default_profile_changed_rerun_the_story, never silently switches).
+BUILTIN_PROFILE_KEY = "default-python"
+BUILTIN_PROFILE_LANGUAGE = DEFAULT_LANGUAGES["python"]  # the primary language it supports
+BUILTIN_PROFILE_VERSION = 1
+_BUILTIN_NAMESPACE = uuid.UUID("0b6f2a4d-3c1e-5f7a-8d9b-2e4c6a8f1b3d")
+
+
+def builtin_profile_document() -> dict[str, Any]:
+    return standard_profile(BUILTIN_PROFILE_KEY, "python")
+
+
+BUILTIN_PROFILE_SHA256 = hashlib.sha256(
+    json.dumps(builtin_profile_document(), sort_keys=True, separators=(",", ":")).encode()
+).hexdigest()
+BUILTIN_PROFILE_VERSION_ID = uuid.uuid5(_BUILTIN_NAMESPACE, f"profile:{BUILTIN_PROFILE_SHA256}")
+
+
+def builtin_profile() -> RepositoryProfile:
+    return RepositoryProfile.model_validate(builtin_profile_document())

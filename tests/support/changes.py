@@ -14,6 +14,7 @@ from ai_code_change_agent.domain.changes.models import (
     CodeChangeAttempt,
     CodeChangeRequest,
 )
+from ai_code_change_agent.domain.repositories.target import RepositoryTarget
 
 
 class _State:
@@ -141,9 +142,10 @@ class MemoryChanges:
         profile_version_id: uuid.UUID | None = None,
         key: str = "SHOP-1",
         project: str = "SHOP",
+        target: RepositoryTarget | None = None,
     ) -> CodeChangeRequest:
         req = CodeChangeRequest(
-            uuid.uuid4(), "10001", key, project, repository_id, profile_version_id
+            uuid.uuid4(), "10001", key, project, repository_id, profile_version_id, target=target
         )
         self.state.requests[req.id] = req
         return req

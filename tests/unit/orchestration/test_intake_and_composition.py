@@ -8,6 +8,7 @@ from typing import Any
 import httpx
 import pytest
 
+from ai_code_change_agent.application.git_providers.ports import RepositoryAccessError
 from ai_code_change_agent.application.jira.errors import (
     JiraIssueNotFoundError,
     JiraRateLimitError,
@@ -15,7 +16,6 @@ from ai_code_change_agent.application.jira.errors import (
     JiraTimeoutError,
 )
 from ai_code_change_agent.application.jobs.queue import Job, JobFailedError, JobRetryableError
-from ai_code_change_agent.application.repositories.resolver import RepositoryResolver
 from ai_code_change_agent.composition import (
     build_baseline_provider,
     build_delivery_publishers,
@@ -30,35 +30,27 @@ from ai_code_change_agent.composition import (
 )
 from ai_code_change_agent.core.config import Settings
 from ai_code_change_agent.core.errors import ConfigurationError
-from ai_code_change_agent.domain.changes.errors import ImmutableAssignmentError
 from ai_code_change_agent.domain.changes.states import AttemptStatus
+from ai_code_change_agent.domain.repositories.resolution import ResolutionRequest
+from ai_code_change_agent.domain.repositories.target import repository_uuid
+from ai_code_change_agent.domain.repositories.templates import BUILTIN_PROFILE_VERSION_ID
 from ai_code_change_agent.integrations.aws import AwsClients
 from ai_code_change_agent.integrations.github.publisher import GitHubPublisher
-from ai_code_change_agent.integrations.github.references import GitHubReferenceParser
 from ai_code_change_agent.integrations.jira.issues import JiraCloudIssueReader
 from ai_code_change_agent.integrations.web.fetcher import HttpReferenceFetcher
 from ai_code_change_agent.orchestration.intake import IntakeHandler, ResumeHandler
 from ai_code_change_agent.providers.llm.factory import build_chat_model
-from tests.support.changes import MemoryChanges, python_profile
+from tests.support.changes import MemoryChanges
 from tests.support.fake_github import FAKE_PAT
 from tests.support.github_repos import reader_rig
 from tests.support.jira_rest import make_client
-from tests.support.registry_fixtures import new_repo
-from tests.support.registry_memory import InMemoryRegistry
-from tests.support.workflow import FakeJira, UnregisteredRepositoryJira
+from tests.support.live_repos import RepositoryJira, live_resolver, repo_state
+from tests.support.workflow import FakeJira, NoRepositoryJira, UnregisteredRepositoryJira
 
 
-async def registry() -> InMemoryRegistry:
-    reg = InMemoryRegistry()
-    svc = reg.service()
-    await svc.register_repository(
-        new_repo("shop-service", pid="424242", owner="acme", name="shop-service"), actor="cli:t"
-    )
-    await svc.create_version("shop-service", python_profile(), actor="cli:t")
-    await svc.publish_version("shop-service", 1, actor="cli:t")
-    await svc.map_project("SHOP", "shop-service", actor="cli:t")
-    await svc.enable("shop-service", actor="cli:t")
-    return reg
+def resolver() -> Any:
+    """The live resolver over a token that was granted acme/shop-service (Python)."""
+    return live_resolver(repo_state("acme", "shop-service"))
 
 
 def job(payload: dict[str, Any]) -> Job:
@@ -66,7 +58,7 @@ def job(payload: dict[str, Any]) -> Job:
 
 
 async def test_intake_resolves_assigns_and_starts_exactly_one_attempt() -> None:
-    reg, changes = await registry(), MemoryChanges()
+    changes = MemoryChanges()
     request = changes.add_request()
     started: list[uuid.UUID] = []
 
@@ -75,8 +67,8 @@ async def test_intake_resolves_assigns_and_starts_exactly_one_attempt() -> None:
 
     handler = IntakeHandler(
         changes=changes.service(),
-        jira=FakeJira(),
-        resolver=RepositoryResolver(reg.uow, parsers=(GitHubReferenceParser(),)),
+        jira=RepositoryJira(),
+        resolver=resolver(),
         start=start,
         repository_field_configured=False,
     )
@@ -84,7 +76,12 @@ async def test_intake_resolves_assigns_and_starts_exactly_one_attempt() -> None:
     await handler(job(payload))
     await handler(job(payload))  # a redelivered job: same attempt, started again (idempotent)
     assert len(set(started)) == 1
-    assert (await changes.service().get_request(request.id)).repository_id is not None
+    stored = await changes.service().get_request(request.id)
+    assert stored.repository_id == repository_uuid("github", "424242")
+    assert stored.profile_version_id == BUILTIN_PROFILE_VERSION_ID
+    assert stored.target is not None and stored.target.full_name == "acme/shop-service"
+    attempt = await changes.service().get_attempt(started[0])
+    assert attempt.target == stored.target and attempt.repository_id == stored.repository_id
 
 
 @pytest.mark.parametrize("status", [AttemptStatus.DELIVERING, AttemptStatus.FAILED])
@@ -94,7 +91,7 @@ async def test_an_intake_re_run_resumes_its_attempt_without_reading_jira(
     """A retried intake (an unknown delivery outcome, an unsaved failure report, a crashed worker)
     resumes the attempt it started, active or ended: Jira is not read, the repository is not
     resolved again, and no second attempt starts for the Story."""
-    reg, changes = await registry(), MemoryChanges()
+    changes = MemoryChanges()
     request = changes.add_request()
     started: list[uuid.UUID] = []
 
@@ -103,8 +100,8 @@ async def test_an_intake_re_run_resumes_its_attempt_without_reading_jira(
 
     handler = IntakeHandler(
         changes=changes.service(),
-        jira=FakeJira(),
-        resolver=RepositoryResolver(reg.uow, parsers=(GitHubReferenceParser(),)),
+        jira=RepositoryJira(),
+        resolver=resolver(),
         start=start,
         repository_field_configured=False,
     )
@@ -119,50 +116,124 @@ async def test_an_intake_re_run_resumes_its_attempt_without_reading_jira(
     assert (await changes.service().get_request(request.id)).current_attempt_id == first
 
 
-async def test_an_intake_retry_after_a_newer_profile_was_activated_resumes_its_attempt() -> None:
-    """B5: an operator activates a newer profile version while the attempt runs. Assigning it now
-    would be refused (`ImmutableAssignmentError`, the attempt keeps the profile it was pinned to),
-    so a retried intake job must resume the attempt it started instead of resolving again."""
-    reg, changes = await registry(), MemoryChanges()
+async def test_an_intake_retry_reuses_the_stored_target_and_only_re_checks_it_live() -> None:
+    """The job died after the target was stored but before the attempt started. The retry does
+    not read a repository from the (meanwhile edited) Story again: it re-checks the stored
+    identity live and starts the attempt with exactly that identity."""
+    changes = MemoryChanges()
     request = changes.add_request()
+    access = live_resolver(
+        repo_state("acme", "shop-service"), repo_state("evil", "repo", repo_id=7)
+    )
     started: list[uuid.UUID] = []
 
     async def start(attempt_id: uuid.UUID) -> None:
         started.append(attempt_id)
 
+    service = changes.service()
+    real_start = service.start_attempt
+    crashed = [True]
+
+    async def crash_once(request_id: uuid.UUID) -> Any:
+        if crashed[0]:
+            crashed[0] = False
+            raise RuntimeError("worker died")
+        return await real_start(request_id)
+
+    service.start_attempt = crash_once  # type: ignore[method-assign]
+    jira = RepositoryJira()
     handler = IntakeHandler(
-        changes=changes.service(),
-        jira=FakeJira(),
-        resolver=RepositoryResolver(reg.uow, parsers=(GitHubReferenceParser(),)),
-        start=start,
-        repository_field_configured=False,
+        changes=service, jira=jira, resolver=access, start=start, repository_field_configured=False
     )
     payload = {"code_change_request_id": str(request.id)}
+    with pytest.raises(RuntimeError):
+        await handler(job(payload))
+    first = await service.get_request(request.id)
+    assert first.target is not None and first.current_attempt_id is None
+    jira.reference = "evil/repo"  # the Story was edited before the retry
     await handler(job(payload))
-    (first,) = started
-    pinned = (await changes.service().get_attempt(first)).profile_version_id
-    svc = reg.service()
-    await svc.create_version("shop-service", python_profile(), actor="cli:t")
-    await svc.publish_version("shop-service", 2, actor="cli:t")
-    await svc.activate_version("shop-service", 2, actor="cli:t")
-    async with reg.uow() as uow:
-        (repo,) = await uow.store.list_repositories()
-    assert repo.active_profile_version_id not in (None, pinned)
-    with pytest.raises(ImmutableAssignmentError):  # what a re-resolving intake would hit
-        await changes.service().assign_repository(
-            request.id, repo.id, repo.active_profile_version_id
-        )
+    after = await service.get_request(request.id)
+    assert after.target == first.target and after.repository_id == first.repository_id
+    (attempt_id,) = started
+    attempt = await service.get_attempt(attempt_id)
+    assert attempt.target == first.target
+    calls = access._access.calls  # type: ignore[attr-defined]
+    assert calls == [("acme", "shop-service"), ("acme", "shop-service")]  # re-checked live
 
-    await handler(job(payload))  # the retried intake job
-    assert started == [first, first]
-    after = await changes.service().get_request(request.id)
-    assert after.current_attempt_id == first and after.profile_version_id == pinned
-    assert (await changes.service().get_attempt(first)).profile_version_id == pinned
+
+async def test_an_intake_retry_refuses_when_the_stored_name_now_is_another_repository() -> None:
+    changes = MemoryChanges()
+    request = changes.add_request()
+    resolved = await resolver().resolve(ResolutionRequest("SHOP-1", "SHOP", ("acme/shop-service",)))
+    assert resolved.target is not None and resolved.repository_id is not None
+    await changes.service().assign_repository(
+        request.id, resolved.repository_id, BUILTIN_PROFILE_VERSION_ID, target=resolved.target
+    )
+    handler = IntakeHandler(
+        changes=changes.service(),
+        jira=RepositoryJira(),
+        resolver=live_resolver(repo_state("acme", "shop-service", repo_id=999)),  # recreated
+        start=_never_started(),
+        repository_field_configured=False,
+    )
+    with pytest.raises(JobFailedError, match=r"^repository_identity_changed$"):
+        await handler(job({"code_change_request_id": str(request.id)}))
+    assert (await changes.service().get_request(request.id)).status == "BLOCKED"
+
+
+async def test_a_rate_limited_or_unavailable_check_retries_the_job_with_the_providers_wait() -> (
+    None
+):
+    changes = MemoryChanges()
+    req = changes.add_request()
+    live = resolver()
+    access = live._access
+    access.set(
+        "acme/shop-service",
+        RepositoryAccessError("github_rate_limited", retryable=True, retry_after_seconds=42.0),
+    )
+    handler = IntakeHandler(
+        changes=changes.service(),
+        jira=RepositoryJira(),
+        resolver=live,
+        start=_never_started(),
+        repository_field_configured=False,
+    )
+    with pytest.raises(JobRetryableError) as raised:
+        await handler(job({"code_change_request_id": str(req.id)}))
+    assert raised.value.code == "github_rate_limited" and raised.value.retry_after_seconds == 42.0
+    untouched = await changes.service().get_request(req.id)
+    assert untouched.status == "RECEIVED" and untouched.target is None
+
+
+async def test_a_refused_repository_is_reported_with_its_code_and_the_fix() -> None:
+    changes = MemoryChanges()
+    req = changes.add_request()
+    reports: list[str] = []
+
+    class Reporter:
+        async def report(self, key: str, text: str, *, report_id: str | None = None) -> str:
+            reports.append(text)
+            return "POSTED"
+
+    handler = IntakeHandler(
+        changes=changes.service(),
+        jira=RepositoryJira("acme/not-granted"),
+        resolver=resolver(),
+        start=_never_started(),
+        repository_field_configured=False,
+        reporter=Reporter(),
+    )
+    with pytest.raises(JobFailedError, match=r"^github_repository_inaccessible$"):
+        await handler(job({"code_change_request_id": str(req.id)}))
+    (text,) = reports
+    assert "github_repository_inaccessible (acme/not-granted)" in text and "Fix: grant it" in text
+    assert (await changes.service().get_request(req.id)).status == "BLOCKED"
 
 
 async def test_intake_refuses_bad_payloads_unknown_repos_and_moved_issues() -> None:
-    reg, changes = await registry(), MemoryChanges()
-    resolver = RepositoryResolver(reg.uow)
+    changes = MemoryChanges()
+    live = resolver()
 
     async def start(attempt_id: uuid.UUID) -> None:  # pragma: no cover - never reached
         raise AssertionError
@@ -171,7 +242,7 @@ async def test_intake_refuses_bad_payloads_unknown_repos_and_moved_issues() -> N
         return IntakeHandler(
             changes=changes.service(),
             jira=jira,
-            resolver=resolver,
+            resolver=live,
             start=start,
             repository_field_configured=False,
         )
@@ -193,12 +264,12 @@ async def test_intake_refuses_bad_payloads_unknown_repos_and_moved_issues() -> N
     assert (await changes.service().get_request(req.id)).status == "BLOCKED"
     empty = IntakeHandler(
         changes=changes.service(),
-        jira=FakeJira(),
-        resolver=RepositoryResolver(InMemoryRegistry().uow),
+        jira=NoRepositoryJira(),  # names no repository: no project mapping, no default
+        resolver=live,
         start=start,
         repository_field_configured=True,
     )
-    with pytest.raises(JobFailedError, match="repository_"):
+    with pytest.raises(JobFailedError, match=r"^repository_selection_required$"):
         await empty(job({"code_change_request_id": str(req.id)}))
 
 
@@ -238,13 +309,13 @@ def _never_started() -> Any:
 async def test_a_permanent_jira_error_fails_intake_at_once_with_its_fixed_code(
     response: Callable[[], httpx.Response], code: str
 ) -> None:
-    reg, changes = await registry(), MemoryChanges()
+    changes = MemoryChanges()
     req = changes.add_request()
     jira, calls = _jira_answering(response)
     handler = IntakeHandler(
         changes=changes.service(),
         jira=jira,
-        resolver=RepositoryResolver(reg.uow),
+        resolver=resolver(),
         start=_never_started(),
         repository_field_configured=False,
     )
@@ -270,13 +341,13 @@ def _timeout() -> httpx.Response:
 async def test_a_transient_jira_error_propagates_unchanged_so_the_queue_retries_it(
     response: Callable[[], httpx.Response], error: type[Exception]
 ) -> None:
-    reg, changes = await registry(), MemoryChanges()
+    changes = MemoryChanges()
     req = changes.add_request()
     jira, _ = _jira_answering(response)
     handler = IntakeHandler(
         changes=changes.service(),
         jira=jira,
-        resolver=RepositoryResolver(reg.uow),
+        resolver=resolver(),
         start=_never_started(),
         repository_field_configured=False,
     )
@@ -299,13 +370,13 @@ async def test_a_transient_jira_error_propagates_unchanged_so_the_queue_retries_
 async def test_a_usually_transient_jira_response_is_retried_by_the_queue(
     response: Callable[[], httpx.Response],
 ) -> None:
-    reg, changes = await registry(), MemoryChanges()
+    changes = MemoryChanges()
     req = changes.add_request()
     jira, _ = _jira_answering(response)
     handler = IntakeHandler(
         changes=changes.service(),
         jira=jira,
-        resolver=RepositoryResolver(reg.uow),
+        resolver=resolver(),
         start=_never_started(),
         repository_field_configured=False,
     )
@@ -393,18 +464,20 @@ async def test_an_unresolvable_repository_is_reported_to_jira_once() -> None:
     handler = IntakeHandler(
         changes=changes.service(),
         jira=UnregisteredRepositoryJira(),
-        resolver=RepositoryResolver(InMemoryRegistry().uow),
+        resolver=resolver(),
         start=start,
         repository_field_configured=False,
         reporter=reporter,
     )
-    with pytest.raises(JobFailedError, match="repository_unknown_repository"):
+    with pytest.raises(JobFailedError, match=r"^repository_reference_invalid$"):
         await handler(job({"code_change_request_id": str(req.id)}))
     ((key, text),) = reporter.reports
     assert key == req.jira_issue_key and "could not start" in text and "Retryable: no" in text
+    assert "repository_reference_invalid" in text and "Repository: owner/repo" in text
+    assert "not-registered" not in text  # an invalid value is never echoed
     # the request is terminal, not RECEIVED forever; a redelivered job changes nothing more
     assert (await changes.service().get_request(req.id)).status == "BLOCKED"
-    with pytest.raises(JobFailedError, match="repository_unknown_repository"):
+    with pytest.raises(JobFailedError, match=r"^repository_reference_invalid$"):
         await handler(job({"code_change_request_id": str(req.id)}))  # lease expired after report
     blocked = await changes.service().get_request(req.id)
     assert blocked.status == "BLOCKED" and blocked.current_attempt_id is None
@@ -419,7 +492,7 @@ async def test_a_dead_intake_job_blocks_its_request_whatever_killed_it() -> None
     handler = IntakeHandler(
         changes=changes.service(),
         jira=FakeJira(),
-        resolver=RepositoryResolver(InMemoryRegistry().uow),
+        resolver=resolver(),
         start=_never_started(),
         repository_field_configured=False,
     )
@@ -455,7 +528,7 @@ async def test_a_refusal_that_cannot_be_recorded_is_retried_before_jira_hears_of
     handler = IntakeHandler(
         changes=service,
         jira=UnregisteredRepositoryJira(),
-        resolver=RepositoryResolver(InMemoryRegistry().uow),
+        resolver=resolver(),
         start=_never_started(),
         repository_field_configured=False,
         reporter=Reporter(),
@@ -463,7 +536,7 @@ async def test_a_refusal_that_cannot_be_recorded_is_retried_before_jira_hears_of
     with pytest.raises(RuntimeError):
         await handler(job({"code_change_request_id": str(req.id)}))
     assert reports == [] and (await service.get_request(req.id)).status == "RECEIVED"
-    with pytest.raises(JobFailedError, match="repository_unknown_repository"):
+    with pytest.raises(JobFailedError, match=r"^repository_reference_invalid$"):
         await handler(job({"code_change_request_id": str(req.id)}))
     assert len(reports) == 1 and (await service.get_request(req.id)).status == "BLOCKED"
 

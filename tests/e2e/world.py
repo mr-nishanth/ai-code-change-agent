@@ -5,8 +5,9 @@ and Docker, replaced by deterministic fakes (no network, no real model).
 job queue, coordinator, steps, graph, handlers, worker) runs unchanged:
 
 - `build_jira_reader`: the real `JiraCloudIssueReader` over a mock transport serving one synthetic Story;
-- `build_baseline_provider` / `build_delivery_publishers`: the real GitHub reader and publisher over
-  `FakeGitHub` (a real bare Git repository on disk);
+- `build_baseline_provider` / `build_delivery_publishers` / `build_live_repository_resolver`: the
+  real GitHub reader, publisher and live repository check over `FakeGitHub` (a real bare Git
+  repository on disk);
 - `build_chat_model`: a scripted tool-calling model; its ledger rows carry provider `fake`
   (`UsageTracker`), so they can never be mistaken for spend;
 - `build_job_queue`: the real `DynamoSqsJobQueue`, with a 1 s long poll and a 2 s sweep grace so the
@@ -29,10 +30,12 @@ from ai_code_change_agent import composition
 from ai_code_change_agent.application.costs.usage import UsageTracker
 from ai_code_change_agent.application.git_providers.baseline import BaselineReaders
 from ai_code_change_agent.application.git_providers.delivery import DeliveryPublishers
+from ai_code_change_agent.application.repositories.live_resolver import LiveRepositoryResolver
 from ai_code_change_agent.application.workspaces.registry_baseline import RegistryBaselineProvider
 from ai_code_change_agent.core.config import Settings
 from ai_code_change_agent.integrations.github.baseline import GitHubBaselineReader
 from ai_code_change_agent.integrations.github.publisher import GitHubPublisher
+from ai_code_change_agent.integrations.github.repositories import GitHubRepositoryClient
 from ai_code_change_agent.integrations.jira.issues import JiraCloudIssueReader
 from ai_code_change_agent.persistence.dynamodb.job_queue import DynamoSqsJobQueue
 from tests.support import jira_rest
@@ -188,7 +191,14 @@ def implementation_script() -> list[AIMessage]:
     ]
 
 
-DESCRIPTION = ("Change the greeting.", "Acceptance criteria:", "- greet returns Goodbye")
+# The Story names its repository: the intake authorises it live (GET /repos/acme/shop-service on the
+# fake GitHub with the fake PAT) and stores the target; nothing is seeded in the registry.
+DESCRIPTION = (
+    "Change the greeting.",
+    "Repository: acme/shop-service",
+    "Acceptance criteria:",
+    "- greet returns Goodbye",
+)
 
 
 REPORTER_ACCOUNT = "acc-reporting-bot"  # the reporting account (/myself)
@@ -296,6 +306,10 @@ def install(world: World, setattr_: Callable[[Any, str, Any], None]) -> None:
         reader = GitHubBaselineReader(auth=auth, transport=hub.transport())
         return RegistryBaselineProvider(registry, BaselineReaders({"github": reader}))
 
+    def live_resolver(auth: Any) -> LiveRepositoryResolver:
+        # the intake's live repository check reaches the fake GitHub, never api.github.com
+        return LiveRepositoryResolver(GitHubRepositoryClient(auth=auth, transport=hub.transport()))
+
     def publishers(settings: Settings, auth: Any) -> DeliveryPublishers:
         assert settings.github_pr_create_enabled and auth is not None
         return DeliveryPublishers({"github": GitHubPublisher(auth=auth, transport=hub.transport())})
@@ -315,6 +329,7 @@ def install(world: World, setattr_: Callable[[Any, str, Any], None]) -> None:
     setattr_(composition, "build_jira_reader", jira_reader)
     setattr_(composition, "build_baseline_provider", baselines)
     setattr_(composition, "build_delivery_publishers", publishers)
+    setattr_(composition, "build_live_repository_resolver", live_resolver)
     setattr_(composition, "build_chat_model", lambda _settings: world.model)
     setattr_(composition, "build_job_queue", job_queue)
     setattr_(composition, "UsageTracker", usage_tracker)

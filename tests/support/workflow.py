@@ -4,6 +4,7 @@ validation engine (scripted docker client), scripted coding agent, recording pub
 import hashlib
 import uuid
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -24,9 +25,15 @@ from ai_code_change_agent.application.git_providers.delivery import (
     DeliveryRequest,
 )
 from ai_code_change_agent.application.jira.models import JiraIssue, JiraProject, JiraRichText
-from ai_code_change_agent.application.repositories.profile_reader import ProfileReader
+from ai_code_change_agent.application.repositories.profile_reader import (
+    LoadedProfile,
+    ProfileReader,
+)
 from ai_code_change_agent.application.workspaces.models import BaselineFile, WorkspaceHandle
 from ai_code_change_agent.application.workspaces.registry_baseline import RegistryBaselineProvider
+from ai_code_change_agent.domain.repositories.profile import RepositoryProfile
+from ai_code_change_agent.domain.repositories.target import RepositoryTarget
+from ai_code_change_agent.domain.repositories.templates import with_default_test_command
 from ai_code_change_agent.execution import fs
 from ai_code_change_agent.orchestration.langgraph.graph import build_graph
 from ai_code_change_agent.orchestration.langgraph.runner import WorkflowRunner
@@ -34,11 +41,20 @@ from ai_code_change_agent.orchestration.steps import CodeChangeSteps, StepDepend
 from ai_code_change_agent.validation.engine import ValidationEngine
 from tests.support.changes import MemoryChanges, python_profile
 from tests.support.local_artifact_store import LocalFilesystemArtifactStore
-from tests.support.registry_fixtures import new_repo
 from tests.support.registry_memory import InMemoryRegistry
 from tests.unit.execution.fakes import make_runtime
 
 BASE = "c" * 40
+# The Story's authorised repository (what the live check at intake stores on the request).
+TARGET = RepositoryTarget(
+    provider="github",
+    owner="acme",
+    name="shop-service",
+    provider_repository_id="424242",
+    default_branch="main",
+    resolved_at=datetime(2026, 1, 1, tzinfo=UTC),
+)
+STORY_TEXT = "Repository: acme/shop-service\nAcceptance criteria:\n- greet returns Goodbye"
 FILES = {"app/greeting.py": b"def greet():\n    return 'Hello'\n", "README.md": b"# Shop\n"}
 PLAN = ImplementationPlan.model_validate(
     {
@@ -54,12 +70,15 @@ GOOD = b"def greet():\n    return 'Goodbye'\n"
 class StubReader:
     def __init__(self) -> None:
         self.pins = 0
+        self.repositories: list[ProviderRepository] = []  # every repository pinned or read
 
     async def pin(self, repository: ProviderRepository) -> str:
         self.pins += 1
+        self.repositories.append(repository)
         return BASE
 
     async def read(self, repository: ProviderRepository, commit_sha: str) -> VerifiedBaseline:
+        self.repositories.append(repository)
         return VerifiedBaseline(
             commit_sha, tuple(BaselineFile(p, c) for p, c in sorted(FILES.items()))
         )
@@ -150,7 +169,7 @@ class FakeJira:
             id="10001",
             key="SHOP-1",
             summary="Say goodbye",
-            description=JiraRichText(text="Acceptance criteria:\n- greet returns Goodbye"),
+            description=JiraRichText(text=STORY_TEXT),
             project=JiraProject(key="SHOP"),
         )
 
@@ -158,14 +177,40 @@ class FakeJira:
         raise NotImplementedError
 
 
+class NoRepositoryJira(FakeJira):
+    """A Story that names no repository (`repository_selection_required`)."""
+
+    async def get_issue(self, issue_ref: str) -> JiraIssue:
+        issue = await super().get_issue(issue_ref)
+        text = "Acceptance criteria:\n- greet returns Goodbye"
+        return issue.model_copy(update={"description": JiraRichText(text=text)})
+
+
 class UnregisteredRepositoryJira(FakeJira):
-    """A Story naming a repository the registry does not hold (`repository_unknown_repository`)."""
+    """A Story whose repository line is not `owner/repo` (`repository_reference_invalid`)."""
 
     async def get_issue(self, issue_ref: str) -> JiraIssue:
         issue = await super().get_issue(issue_ref)
         return issue.model_copy(
             update={"description": JiraRichText(text="Repository: not-registered\nSay goodbye")}
         )
+
+
+class StaticProfiles(ProfileReader):
+    """The rig's profile, by its version id, without a registry (a test may pass its own)."""
+
+    def __init__(self, version_id: uuid.UUID, document: dict[str, Any]) -> None:
+        self._loaded = LoadedProfile(
+            version_id,
+            1,
+            hashlib.sha256(repr(sorted(document.items())).encode()).hexdigest(),
+            with_default_test_command(RepositoryProfile.model_validate(document)),
+        )
+
+    async def get(self, version_id: uuid.UUID) -> LoadedProfile:
+        if version_id != self._loaded.version_id:
+            raise AssertionError("unexpected profile version")
+        return self._loaded
 
 
 class RecordingPublisher:
@@ -205,6 +250,7 @@ class Rig:
     artifacts: ArtifactService
     deps: StepDependencies
     commands: list[list[str]] = field(default_factory=list)
+    reader: Any = None  # the baseline reader (a StubReader unless the test passed its own)
 
 
 async def make_rig(
@@ -216,21 +262,18 @@ async def make_rig(
     approval_mode: str = "manual",
     manual_final_approval: bool = False,
     dependencies: Any = None,
+    reader: Any = None,
 ) -> Rig:
+    # No registry seeding: the attempt carries the authorised target (as a live-resolved intake
+    # stores it) and every step must work from it. The registry stays empty, so a step that still
+    # looked a repository up there would fail.
     registry = InMemoryRegistry()
-    svc = registry.service()
-    await svc.register_repository(
-        new_repo("shop-service", pid="424242", owner="acme", name="shop-service"), actor="cli:t"
-    )
-    await svc.create_version("shop-service", profile or python_profile(), actor="cli:t")
-    await svc.publish_version("shop-service", 1, actor="cli:t")
-    await svc.map_project("SHOP", "shop-service", actor="cli:t")
-    await svc.enable("shop-service", actor="cli:t")
-    async with registry.uow() as uow:
-        (repo,) = await uow.store.list_repositories()
-        (version,) = await uow.store.list_profile_versions(repo.id)
+    reader = reader or StubReader()
+    version_id = uuid.uuid5(TARGET.repository_id, "profile")
     changes = MemoryChanges()
-    request = changes.add_request(repository_id=repo.id, profile_version_id=version.id)
+    request = changes.add_request(
+        repository_id=TARGET.repository_id, profile_version_id=version_id, target=TARGET
+    )
     attempt = await changes.service(max_repairs=max_repairs).start_attempt(request.id)
     runtime, runner = make_runtime(tmp_path, dependency_root=tmp_path / "deps")
     artifacts = ArtifactService(
@@ -247,8 +290,8 @@ async def make_rig(
     deps = StepDependencies(
         changes=changes.service(max_repairs=max_repairs),
         registry_uow=registry.uow,
-        profiles=ProfileReader(registry.uow),
-        baselines=RegistryBaselineProvider(registry.uow, BaselineReaders({"github": StubReader()})),
+        profiles=StaticProfiles(version_id, profile or python_profile()),
+        baselines=RegistryBaselineProvider(registry.uow, BaselineReaders({"github": reader})),
         runtime=runtime,
         sandboxes=sandboxes,
         agent=agent,
@@ -276,6 +319,7 @@ async def make_rig(
         artifacts,
         deps,
         runner.calls,
+        reader,
     )
 
 

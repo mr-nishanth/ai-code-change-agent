@@ -176,14 +176,21 @@ Responses: 200 `{"status": "accepted" | "ignored" | "duplicate", "deliveryId", "
 1. Re-read the Story from Jira REST (`:87`). Not found: refuse `jira_issue_not_found`. Transient (`unexpected_content_type`, `malformed_json`, 408, 425): `JobRetryableError`. Other non-retryable errors: refuse with their code. Retryable errors re-raise for backoff (`:45-55`, `:86-98`).
 2. Project changed: refuse `jira_project_changed` (`:99-100`).
 3. `parse_story` declarations; `DeclarationError` refuses (`:101-106`). More than one declaration: `Coordinator.start` (or refuse `multi_repository_disabled`) (`:107-116`).
-4. Single repository: `build_resolution_request` then `RepositoryResolver.resolve`; unresolved refuses `repository_<outcome lower>` (`:117-129`).
-5. Resolved: `assign_repository`, `start_attempt`, start the workflow (`:130-135`).
+4. Single repository, no stored target: `story_references` (field value plus explicit marker values, raw) then `LiveRepositoryResolver.resolve` (section 3.4). Stored target and no attempt (a retry after `assign_repository`): no re-extraction; `recheck(stored)` live and the provider id must equal the stored id, else `repository_identity_changed`. Unresolved: a retryable result (`github_rate_limited`, `github_unavailable`) raises `JobRetryableError(code, retry_after_seconds)`; any other refuses once with its fixed code and a Jira text `Reason / Fix / Retryable: no`.
+5. Resolved: `assign_repository(..., target=)` (stored once, never replaced), `start_attempt` (copies the target), start the workflow.
 
 Refusal (`_refused`, `:199-226`): set the request `BLOCKED` and raise `JobFailedError(code)` so the job ends `DEAD`. A Jira comment is sent only when the refusal carries a text and reporting is enabled: then the report `intake-<rid>` is stored before `BLOCKED` is written and posted after it. Refusals with a text: invalid declarations (`:103-106`), a blocked multi-repository start (`:114-115`) and an unresolved repository (`:118-129`). Refusals without a text, so no comment: `jira_issue_not_found` (`:89`), a non-retryable Jira error (`:97`), `jira_project_changed` (`:100`) and `multi_repository_disabled` (`:109`); the dead hook does not comment either, because the request is no longer `RECEIVED` (`:165-166`).
 
 Dead hook (`:137-181`): an attempt exists: `AttemptRecovery.end_attempt` (`FAILED`, `job_attempts_exhausted`); a multi-repo parent exists: advance it; still `RECEIVED`: one "could not start" report and request `BLOCKED`.
 
-### 3.4 Repository resolution (deterministic, no model, no network)
+### 3.4 Repository resolution (live, PAT-authorised; no model)
+
+- Extractor (`domain/repositories/selection.py`, pure): explicit `Repository:` / `Repo:` markers in summary and description plus the optional `JIRA_REPOSITORY_FIELD` value; exactly `owner/repo` (owner `[A-Za-z0-9-]`, at most 39, repo `[A-Za-z0-9._-]{1,100}`, no `.`/`..`/`.git`); none `repository_selection_required`, several distinct (case-insensitive) `repository_selection_ambiguous`, any malformed value `repository_reference_invalid`.
+- `LiveRepositoryResolver` (`application/repositories/live_resolver.py`) reads the repository through the `RepositoryAccess` port (`GitHubRepositoryClient.read_repository`, `GET /repos/{owner}/{repo}`): 401 `github_authentication_failed`, 403 `github_access_denied`, 429 or rate-limited 403 `github_rate_limited` (retryable, `Retry-After`/`x-ratelimit-reset`, cap 900 s), 404 and other refusals `github_repository_inaccessible`, 5xx/timeout/transport `github_unavailable` (retryable). Archived or primary language not Python: `repository_profile_unsupported`. Result: `RepositoryTarget(provider, owner, name, provider_repository_id, default_branch, resolved_at)`; `repository_id = uuid5(provider:id)`; profile = built-in default Python profile.
+- The target is stored as the `repository_target` map on the REQUEST and ATTEMPT items; baseline (`RegistryBaselineProvider`, with a target: no registry read), publisher and prompts use it. Every baseline read re-reads by id; the publisher re-checks before the first write and before `POST pulls`. Transient mapping: `github_rate_limited`/`github_unavailable` retry; the rest is terminal.
+- The legacy registry resolver below is used only for multi-repository children (`target=None`), `scripts/run_story.py` preflight and `repositories resolve`.
+
+#### 3.4.1 Legacy registry resolution (deterministic, no model, no network)
 
 - References: marker regex `(repository|repo)\s*:\s*<ref>` in summary and description (up to 10), plus the optional `JIRA_REPOSITORY_FIELD` custom field (text/option/options) (`application/repositories/resolver.py:34-81`).
 - More than one distinct reference: `AMBIGUOUS_REFERENCE`. Registry key syntax: alias lookup; else provider parsers produce a locator (`github:<owner>/<name>`, lower-cased, never fetched; `integrations/github/references.py:1-42`). No reference: the project's ACTIVE mappings decide (0: `MISSING_REFERENCE`, more than 1: `AMBIGUOUS_REFERENCE`) (`resolver.py:112-139`).
@@ -539,8 +546,8 @@ The worker is a host process that controls the Docker daemon; it is not a contai
 
 ## 8. GitHub integration
 
-- **Authentication** (`integrations/github/authentication.py`): one fine-grained PAT, `GITHUB_PAT_TOKEN` (`SecretStr`, must match `github_pat_[A-Za-z0-9_]{20,250}`, `core/config.py` `GITHUB_PAT_RE`). `GitHubTokenAuth.headers()` gives `Authorization: Bearer <token>`, `Accept: application/vnd.github+json`, `X-GitHub-Api-Version: 2022-11-28`. Its `repr` hides the token and it refuses pickling. One `GitHubTokenAuth` per process (`composition.build_github_auth`), None without the token; the worker refuses to start without it. Required token permissions: Metadata read, Contents read/write, Pull requests read/write. A 401 is `github_token_invalid` (not retried, not transient); 403/404 on the repository read is `repository_inaccessible`; rate limits, timeouts and 5xx keep their codes and retries. No git CLI: every Git operation is REST.
-- **Registration** (CLI only): `repositories register --from-provider OWNER/NAME --project KEY --enable` reads id, owner, name and default branch with `GET /repos/{owner}/{name}` (access reference `secret:github-pat`), creates the repository `DISABLED`, publishes the standard python profile, maps the project, then enables it (`cli/main.py:92-114`, `:211-230`, `:371-416`). Every registry write is audited (`AUDIT#` items).
+- **Authentication** (`integrations/github/authentication.py`): one fine-grained PAT, `GITHUB_PAT_TOKEN` (`SecretStr`, must match `github_pat_[A-Za-z0-9_]{20,250}`, `core/config.py` `GITHUB_PAT_RE`). `GitHubTokenAuth.headers()` gives `Authorization: Bearer <token>`, `Accept: application/vnd.github+json`, `X-GitHub-Api-Version: 2022-11-28`. Its `repr` hides the token and it refuses pickling. One `GitHubTokenAuth` per process (`composition.build_github_auth`), None without the token; the worker refuses to start without it. Required token permissions: Metadata read, Contents read/write, Pull requests read/write. A 401 is `github_token_invalid` (not retried, not transient); 403/404 on a repository re-check after authorisation is `repository_operation_not_authorized` (the publisher re-checks before its first write and again immediately before the draft PR POST); a 403 on a write is `github_required_permission_missing` with the operation (`contents` or `pull_requests`) recorded on the delivery result; rate limits, timeouts and 5xx keep their codes and retries. No git CLI: every Git operation is REST.
+- **Registration** (legacy registry, CLI only; not used by single-repository Stories): `repositories register --from-provider OWNER/NAME --project KEY --enable` reads id, owner, name and default branch with `GET /repos/{owner}/{name}` (access reference `secret:github-pat`), creates the repository `DISABLED`, publishes the standard python profile, maps the project, then enables it (`cli/main.py:92-114`, `:211-230`, `:371-416`). Every registry write is audited (`AUDIT#` items).
 - **Publishing** (`integrations/github/publisher.py:1-10`, `:266-496`): Git Database REST API only: `git/blobs`, `git/trees`, `git/commits`, `git/refs` (create only), `pulls`. No ref update, force, merge, delete or default-branch write. Remote state is re-read before writes for reconciliation.
 - **Naming** (`application/delivery/naming.py:5-32`): branch `aica/<issue-key lower>-a<n>-<changeset sha[:12]>`; commit message contains identifiers and hashes only.
 - **Pull request**: `PullRequestSpec(draft=True)`; the body states it is never merged automatically (`application/delivery/pull_request.py:28-59`).
@@ -761,7 +768,7 @@ Env names are case-insensitive. No values of secrets are shown; secrets are `Sec
 | `JIRA_STORY_ISSUE_TYPES` | `Story` | no | no | L | accepted issue types (:111) |
 | `JIRA_WEBHOOK_EVENT` | `jira:issue_created` | no | no | L | accepted event (:112) |
 | `JIRA_WEBHOOK_MAX_BODY_BYTES` | `1048576` | no | no | L | body cap, 1 KiB to 10 MiB (:113) |
-| `JIRA_REPOSITORY_FIELD` | none | no | no | W | custom field holding the repository reference (:114) |
+| `JIRA_REPOSITORY_FIELD` | none | no | no | W | custom field whose value is exactly `owner/repo` (read with the Story's `Repository:` markers; unset: markers only, never a project-mapping fallback) (:114) |
 | `JIRA_CONNECT_TIMEOUT_SECONDS` | `5.0` | no | no | W | REST connect timeout (:115) |
 | `JIRA_READ_TIMEOUT_SECONDS` | `20.0` | no | no | W | REST read timeout (:116) |
 | `JIRA_MAX_RETRIES` | `3` | no | no | W | REST retries (:117) |
@@ -893,8 +900,8 @@ Program `ai-code-change`, global `--json` (`cli/main.py:65-73`). There is no HTT
 | `changes approve <attempt> --gate PLAN or FINAL --sha256 H` | record a hash-bound approval and enqueue a resume job | `cli/operations.py:75-85`, `:210-223` |
 | `changes reject <attempt> --gate PLAN or FINAL --sha256 H [--reason R]` | record a rejection; the reason is refused if it looks like a secret | `cli/operations.py:75-96` |
 | `changes retry-child <child>` | re-run a failed, rejected or blocked child | `cli/operations.py:68-72`, `:189-192` |
-| `repositories register --from-provider OWNER/NAME --project KEY --enable` | register a GitHub repository | `cli/main.py:92-114` |
-| `repositories validate-profile`, `toolchains`, `list`, `show`, `init-profile`, `create-version`, `publish`, `activate-version`, `enable`, `disable`, `alias-add`, `map-project`, `unmap-project`, `mappings`, `audit`, `resolve` | registry management (every write audited) | `cli/main.py:75-162` |
+| `repositories register --from-provider OWNER/NAME --project KEY --enable` | register a GitHub repository (legacy; multi-repository and `make run-story` preflight only) | `cli/main.py:92-114` |
+| `repositories validate-profile`, `toolchains`, `list`, `show`, `init-profile`, `create-version`, `publish`, `activate-version`, `enable`, `disable`, `alias-add`, `map-project`, `unmap-project`, `mappings`, `audit`, `resolve` | legacy registry management (every write audited; not read for single-repository Stories) | `cli/main.py:75-162` |
 
 ## 14. Observability
 

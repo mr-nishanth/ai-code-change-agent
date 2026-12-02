@@ -45,6 +45,7 @@ from ai_code_change_agent.domain.changes.models import (
     CodeChangeRequest,
 )
 from ai_code_change_agent.domain.changes.states import TERMINAL, AttemptStatus
+from ai_code_change_agent.domain.repositories.target import RepositoryTarget
 from ai_code_change_agent.persistence.dynamodb import keys
 from ai_code_change_agent.persistence.dynamodb.clock import Clock, SystemClock
 from ai_code_change_agent.persistence.dynamodb.codec import (
@@ -93,6 +94,40 @@ def _set_optional(item: Item, name: str, value: object) -> None:
         item[name] = str(value)
 
 
+TARGET = "repository_target"  # map attribute on REQUEST and ATTEMPT items (never a credential)
+_TARGET_FIELDS = ("provider", "owner", "name", "provider_repository_id", "default_branch")
+
+
+def _encode_target(target: RepositoryTarget) -> dict[str, str]:
+    encoded = {name: str(getattr(target, name)) for name in _TARGET_FIELDS}
+    encoded["resolved_at"] = encode_timestamp(target.resolved_at)
+    return encoded
+
+
+def _target(item: Item) -> RepositoryTarget | None:
+    raw = item.get(TARGET)
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or not all(
+        isinstance(raw.get(name), str) for name in _TARGET_FIELDS
+    ):
+        raise CorruptItemError(TARGET)
+    try:
+        return RepositoryTarget(
+            **{name: raw[name] for name in _TARGET_FIELDS},
+            resolved_at=decode_timestamp(raw.get("resolved_at"), TARGET),
+        )
+    except ValueError:
+        raise CorruptItemError(TARGET) from None
+
+
+def _set_target(item: Item, target: RepositoryTarget | None) -> None:
+    if target is None:
+        item.pop(TARGET, None)
+    else:
+        item[TARGET] = _encode_target(target)
+
+
 def _request(item: Item) -> CodeChangeRequest:
     return CodeChangeRequest(
         id=decode_uuid(item.get("id"), "id"),
@@ -103,6 +138,7 @@ def _request(item: Item) -> CodeChangeRequest:
         profile_version_id=_opt_uuid(item, "profile_version_id"),
         current_attempt_id=_opt_uuid(item, "current_attempt_id"),
         status=_str(item, "status"),
+        target=_target(item),
     )
 
 
@@ -122,6 +158,7 @@ def _attempt(item: Item) -> CodeChangeAttempt:
         repair_count=decode_int(item.get("repair_count"), "repair_count"),
         failure_code=_opt_str(item, "failure_code"),
         row_version=decode_int(item.get(VERSION), VERSION),
+        target=_target(item),
     )
 
 
@@ -175,6 +212,7 @@ def request_item(request: CodeChangeRequest, *, created_at: datetime) -> Item:
     _set_optional(item, "repository_id", request.repository_id)
     _set_optional(item, "profile_version_id", request.profile_version_id)
     _set_optional(item, "current_attempt_id", request.current_attempt_id)
+    _set_target(item, request.target)
     return item
 
 
@@ -242,6 +280,7 @@ class DynamoChangeStore:
         _set_optional(item, "repository_id", request.repository_id)
         _set_optional(item, "profile_version_id", request.profile_version_id)
         _set_optional(item, "current_attempt_id", request.current_attempt_id)
+        _set_target(item, request.target)
         item["status"] = request.status
         item["updated_at"] = self._now()
         self._u.replace(item)
@@ -303,6 +342,7 @@ class DynamoChangeStore:
             "updated_at": now,
         }
         _write_attempt_fields(item, attempt)
+        _set_target(item, attempt.target)  # immutable: written once, with the attempt
         self._u.create(item, on_exists=ConcurrentModificationError())
         self._u.create(
             {

@@ -34,6 +34,11 @@ from ai_code_change_agent.application.artifacts.models import ArtifactKind, Arti
 from ai_code_change_agent.application.artifacts.ports import ScopedArtifacts
 from ai_code_change_agent.application.browser.evidence import BrowserEvidenceContext
 from ai_code_change_agent.application.changes.service import CodeChangeService
+from ai_code_change_agent.application.delivery.errors import (
+    OPERATION_NOT_AUTHORIZED,
+    PERMISSION_OPERATIONS,
+    REQUIRED_PERMISSION_MISSING,
+)
 from ai_code_change_agent.application.delivery.manifest import DeliveryManifest
 from ai_code_change_agent.application.delivery.naming import branch_name, commit_message
 from ai_code_change_agent.application.delivery.pull_request import build_pull_request
@@ -277,6 +282,43 @@ _CODE_ADVICE = {
         "network. " + _NEW_STORY
     ),
 }
+# Git host refusals after the Story's repository was authorised (terminal; retrying cannot help).
+_PAT = "ACCA's fine-grained personal access token (GITHUB_PAT_TOKEN)"
+_CODE_ADVICE.update(
+    {
+        REQUIRED_PERMISSION_MISSING: (
+            f"no, fix the cause first: GitHub refused a write because {_PAT} lacks the permission "
+            "named above for this repository; grant it under the token's Repository permissions "
+            "(write access is never probed with a test branch or pull request). " + _NEW_STORY
+        ),
+        OPERATION_NOT_AUTHORIZED: (
+            f"no, fix the cause first: GitHub no longer lets {_PAT} access this repository (it was "
+            "removed from the token's 'Only select repositories', the token's access was revoked "
+            "or the repository was deleted); restore the grant. " + _NEW_STORY
+        ),
+        "github_token_invalid": (
+            "no, fix the cause first: GitHub rejected ACCA's access token (expired, revoked or "
+            "mistyped); an operator must issue a new fine-grained personal access token and set "
+            "GITHUB_PAT_TOKEN. " + _NEW_STORY
+        ),
+        "repository_identity_changed": (
+            "no, fix the cause first: the repository was renamed, transferred or replaced after "
+            "it was authorised; ACCA never follows it to another name. " + _NEW_STORY
+        ),
+        "repository_archived": (
+            "no, fix the cause first: the repository was archived after it was authorised; "
+            "unarchive it. " + _NEW_STORY
+        ),
+    }
+)
+_PERMISSION_LINES = {
+    "contents": (
+        "Missing token permission: Contents: Read and write (writing the branch and commit)"
+    ),
+    "pull_requests": (
+        "Missing token permission: Pull requests: Read and write (opening the draft pull request)"
+    ),
+}
 # A dead job ended the attempt (dead_jobs.DEAD_JOB_CODE): its automatic retries ran out.
 JOB_ATTEMPTS_EXHAUSTED = "job_attempts_exhausted"
 _EXHAUSTED_ADVICE = (
@@ -286,6 +328,8 @@ _EXHAUSTED_ADVICE = (
 DELIVERY_UNKNOWN = "delivery_outcome_unknown"  # a dead job left the attempt in DELIVERING
 FAILURE_REPORT_UNSAVED = "failure_report_unsaved"
 _STAGES = (
+    ("github_required_permission", "delivery"),
+    ("github", "repository access"),
     ("dependency", "dependency preparation"),
     ("agent", "agent"),
     ("validation", "validation"),
@@ -336,6 +380,7 @@ class DeliveryResultDoc(BaseModel):
     pr_number: int | None = None
     commit_sha: str | None = None
     failure_code: str | None = None
+    failure_operation: str | None = None  # "contents" / "pull_requests" for a missing permission
 
 
 @dataclass
@@ -559,7 +604,9 @@ class CodeChangeSteps:
                 summary=story.summary,
                 description=story.description,
                 acceptance_criteria=story.acceptance_criteria,
-                repository_key=loaded.profile.repository_key,
+                # the authorised target's canonical owner/name (a label only: the agent cannot
+                # choose or change the repository); the profile key for a legacy attempt
+                repository_key=a.target.full_name if a.target else loaded.profile.repository_key,
                 base_commit_sha=a.base_commit_sha,
                 validation_commands=tuple(" ".join(c.argv) for c in loaded.profile.commands),
                 multi_repo=brief,
@@ -574,10 +621,11 @@ class CodeChangeSteps:
         self, a: CodeChangeAttempt, *, writable: bool, dependency_dir: str | None = None
     ) -> AsyncIterator[Any]:
         assert a.base_commit_sha is not None  # noqa: S101
-        source = await self._d.baselines.baseline_for(
+        source = await self._d.baselines.baseline_for(  # the authorised target, re-checked live
             repository_id=a.repository_id,
             profile_version_id=a.profile_version_id,
             base_commit_sha=a.base_commit_sha,
+            target=a.target,
         )
         spec = WorkspaceSpec(
             a.request_id,
@@ -644,7 +692,9 @@ class CodeChangeSteps:
                 return StepResult(a.status.value, failure_code=blocked)
             if a.base_commit_sha is None:
                 sha = await self._d.baselines.pin(
-                    repository_id=a.repository_id, profile_version_id=a.profile_version_id
+                    repository_id=a.repository_id,
+                    profile_version_id=a.profile_version_id,
+                    target=a.target,
                 )
                 await self._d.changes.pin_baseline(attempt_id, sha)
             a = await self._d.changes.transition(attempt_id, S.PLANNING)
@@ -932,6 +982,7 @@ class CodeChangeSteps:
                             repository_id=a.repository_id,
                             profile_version_id=a.profile_version_id,
                             base_commit_sha=commit,
+                            target=a.target,
                         )
                     except Exception as exc:
                         if delay is None or _code(exc) not in INFRA_CODES:
@@ -1003,6 +1054,7 @@ class CodeChangeSteps:
             repository_id=a.repository_id,
             profile_version_id=a.profile_version_id,
             base_commit_sha=a.base_commit_sha,
+            target=a.target,
         )
         result_hash = expected_manifest(_tree(baseline), changes).tree_hash
         return DeliveryManifest(
@@ -1069,35 +1121,24 @@ class CodeChangeSteps:
             manifest.changeset_sha256,
             ChangesetDocument,
         )
-        request = await self._d.changes.get_request(a.request_id)
-        async with self._d.registry_uow() as uow:
-            repo = await uow.store.get_repository_by_id(a.repository_id)
-            mappings = await uow.store.list_mappings(
-                jira_project_key=request.jira_project_key,
-                repository_id=a.repository_id,
-                status=MappingStatus.ACTIVE,
-            )
-        if repo is None or repo.status is not RepositoryStatus.ACTIVE or not mappings:
+        target = await self._delivery_target(a)
+        if target is None:
             return await self._fail(a.id, "repository_not_authorised")
         baseline = await self._d.baselines.read(  # re-verified (and repository access re-checked)
             repository_id=a.repository_id,
             profile_version_id=a.profile_version_id,
             base_commit_sha=manifest.base_commit_sha,
+            target=a.target,
         )
-        publisher = self._d.publishers.get(repo.git_provider)
+        publisher = self._d.publishers.get(target.git_provider)
         if publisher is None:
-            return await self._fail(a.id, "publisher_unavailable")
+            return await self._fail(a.id, "publisher_unavailable")  # never another provider's
         await self._d.changes.authorize_delivery(a.id, a.manifest_sha256)
+        # The publisher re-checks the repository live before its first write and again right
+        # before the pull request is created (integrations/github/publisher.py).
         receipt = await publisher.publish(
             DeliveryRequest(
-                target=DeliveryTarget(
-                    repo.id,
-                    repo.git_provider,
-                    repo.provider_repository_id,
-                    repo.owner,
-                    repo.name,
-                    repo.default_branch,
-                ),
+                target=target,
                 base_commit_sha=manifest.base_commit_sha,
                 baseline_tree_hash=baseline.tree_hash,
                 result_tree_hash=manifest.result_tree_hash,
@@ -1123,6 +1164,7 @@ class CodeChangeSteps:
                 pr_number=receipt.pr_number,
                 commit_sha=receipt.commit_sha,
                 failure_code=receipt.failure_code,
+                failure_operation=_operation(receipt.failure_operation),
             ),
         )
         if receipt.outcome is DeliveryOutcome.PULL_REQUEST_CREATED:
@@ -1208,7 +1250,39 @@ class CodeChangeSteps:
                 raise FailureReportError from exc
         _log.info("workflow_finished", attempt_id=str(attempt_id))
 
+    async def _delivery_target(self, a: CodeChangeAttempt) -> DeliveryTarget | None:
+        """Where the approved change may be published: the authorised target stored on the attempt
+        (never re-derived from the Story, the registry or agent output). A legacy or
+        multi-repository attempt without a stored target still needs its ACTIVE registry row and
+        active Jira project mapping. None: not authorised (no fallback to another repository)."""
+        if a.target is not None:
+            t = a.target
+            if t.repository_id != a.repository_id:
+                return None
+            return DeliveryTarget(
+                t.repository_id, t.provider, t.provider_repository_id, t.owner, t.name,
+                t.default_branch,
+            )  # fmt: skip
+        request = await self._d.changes.get_request(a.request_id)
+        async with self._d.registry_uow() as uow:
+            repo = await uow.store.get_repository_by_id(a.repository_id)
+            mappings = await uow.store.list_mappings(
+                jira_project_key=request.jira_project_key,
+                repository_id=a.repository_id,
+                status=MappingStatus.ACTIVE,
+            )
+        if repo is None or repo.status is not RepositoryStatus.ACTIVE or not mappings:
+            return None
+        return DeliveryTarget(
+            repo.id, repo.git_provider, repo.provider_repository_id, repo.owner, repo.name,
+            repo.default_branch,
+        )  # fmt: skip
+
     async def _repository_name(self, a: CodeChangeAttempt) -> str:
+        """The repository named in Jira reports: the stored target's owner/name (registry row for
+        a legacy attempt). Never a profile key or a placeholder."""
+        if a.target is not None:
+            return a.target.full_name
         async with self._d.registry_uow() as uow:
             repo = await uow.store.get_repository_by_id(a.repository_id)
         return f"{repo.owner}/{repo.name}" if repo else str(a.repository_id)
@@ -1302,6 +1376,8 @@ class CodeChangeSteps:
         other outcome."""
         if (a.failure_code or "").startswith("validation"):
             return await self._validation_detail(a)
+        if a.failure_code == REQUIRED_PERMISSION_MISSING:
+            return await self._permission_detail(a)
         if a.failure_code != "story_needs_clarification":
             return ""
         latest = await self._latest_optional(a, ArtifactKind.IMPLEMENTATION_PLAN)
@@ -1311,6 +1387,24 @@ class CodeChangeSteps:
             self._d.artifacts, self._scope(a), latest[0], latest[1], ImplementationPlan
         )
         return clarification_detail(plan)
+
+    async def _permission_detail(self, a: CodeChangeAttempt) -> str:
+        """Which fine-grained token permission a refused write needed (a fixed line)."""
+        latest = await self._latest_optional(a, ArtifactKind.DELIVERY_RESULT)
+        doc = (
+            await load_verified(
+                self._d.artifacts, self._scope(a), latest[0], latest[1], DeliveryResultDoc
+            )
+            if latest is not None
+            else None
+        )
+        line = _PERMISSION_LINES.get(doc.failure_operation or "") if doc else None
+        return (
+            f"{line}\n"
+            if line
+            else "Missing token permission: Contents: Read and write, or Pull requests: Read and "
+            "write\n"
+        )
 
     async def _validation_detail(self, a: CodeChangeAttempt) -> str:
         latest = await self._latest_optional(a, ArtifactKind.VALIDATION_REPORT)
@@ -1350,6 +1444,11 @@ class CodeChangeSteps:
                 ArtifactKind.JIRA_REPORT,
                 JiraReportDoc(status=a.status.value, outcome=str(outcome)),
             )
+
+
+def _operation(value: str | None) -> str | None:
+    """Only a known operation word is ever stored (never free text from an adapter)."""
+    return value if value in PERMISSION_OPERATIONS else None
 
 
 def _permanent_read_error(exc: BaseException) -> bool:

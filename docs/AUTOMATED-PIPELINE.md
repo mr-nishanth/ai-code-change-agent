@@ -6,8 +6,8 @@ An Ops user creates a Jira Story that names a repository. The platform plans, pr
 
 ```
 Jira issue_created ─► API (HMAC, dedupe) ─► intake job (DynamoDB + SQS)
-   ─► Jira GET issue ─► resolve "Repository: <name|owner/name>" ─► registry: registered, ACTIVE,
-      mapped to the project, published profile (newer profile adopted between attempts)
+   ─► Jira GET issue ─► resolve "Repository: owner/repo" ─► live GET with the PAT (its selected
+      repositories are the authority; active Python repo; built-in profile; no registry)
       └─ not resolvable ─► Jira comment "could not start" (no attempt)
    ─► attempt: pin default-branch commit (repository re-read with the GitHub PAT = access check)
    ─► PLAN  (Deep Agent, read-only sandbox, may fetch allow-listed docs)
@@ -98,22 +98,16 @@ MAX_REPAIR_ATTEMPTS=1
 
 Keep delivery and reporting **false** when evaluating a new model or repository. The pipeline then stops before publishing, with the attempt waiting at the FINAL gate.
 
-## Onboarding a repository (operator, no redeploy)
+## Onboarding a repository (no registration, no redeploy)
 
-Grant the repository to the GitHub fine-grained PAT (Only select repositories), then run:
+The GitHub fine-grained PAT's **Only select repositories** list is the one authority ([ADR-019](decisions/ADR-019-live-pat-repository-resolution.md)). To onboard a repository:
 
-```bash
-# one command: register (identity read from GitHub), standard profile, Jira mapping, enable
-uv run ai-code-change repositories register --from-provider <owner>/<repo> --project <JIRA KEY> --enable
-```
+1. Add it to the PAT's selected repositories (Metadata read, Contents read and write, Pull requests read and write).
+2. Name it in the Story with exactly one line `Repository: <owner>/<repo>`.
 
-- **Key, name, access:** the key is derived from the repository name (`My_Repo` → `my-repo`), the display name defaults to the repository name and the access reference to `secret:github-pat` (a name, never the token). Override with `--key`, `--display-name`, `--access-ref`.
-- **Profile:** the standard profile for `--toolchain` (default `python`) is created and published, with its test command (`python -m pytest -q`). Use `--no-profile` to supply your own (`create-version` + `publish`), or `init-profile <key> --test-command "..."` later to replace it.
-- **Test command fallback:** a profile without a test command still gets its toolchain's standard test command at runtime, so no repository needs per-repository configuration.
+The worker reads it live (`GET /repos/{owner}/{name}` with the PAT), refuses an archived or non-Python repository and uses the built-in Python profile (default test command `python -m pytest -q`). Nothing is registered, mapped or enabled, so there is no `repositories register` step and no redeploy. `make run-story ISSUE=KAN-123 [DRY_RUN=1]` runs the same extractor and the same read-only live check in its preflight and prints the canonical `owner/repo`, the default branch and, on refusal, the fix per code (`repository_selection_required`: add the Story line; `github_repository_inaccessible`: add the repository to the PAT's selected repositories; `github_authentication_failed`: check `GITHUB_PAT_TOKEN`).
 
-Stories then name it with a line `Repository: <key>` or `Repository: <owner>/<repo>`.
-
-Nothing in the code is specific to a repository: repositories, profiles and project mappings are registry data, so adding a repository never needs a code change or redeploy. The PLAN gate still rejects a plan when the effective profile has no test command (`profile_defines_no_test_command`), which can only happen for a toolchain without a standard command.
+The registry (`repositories register`, profiles, project mappings) is **legacy**: its code, tables and CLI remain and are not read by single-repository Stories; only the multi-repository path still uses them. The PLAN gate still rejects a plan when the effective profile has no test command (`profile_defines_no_test_command`).
 
 ## Several repositories in one Story
 

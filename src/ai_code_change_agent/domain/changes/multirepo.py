@@ -19,8 +19,10 @@ import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 
-_REF = r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,199}"
-_MARKER = re.compile(rf"^\s*(?:[-*\d.)]+\s*)?(?:repository|repo)\s*:\s*({_REF})\s*$", re.I)
+from ai_code_change_agent.domain.repositories.selection import LEGACY_REFERENCE, MARKER_KEYWORD
+
+_REF = LEGACY_REFERENCE
+_MARKER = re.compile(rf"^\s*(?:[-*\d.)]+\s*)?{MARKER_KEYWORD}\s*:\s*({_REF})\s*$", re.I)
 _FIELD = re.compile(
     r"^\s*(?:[-*]\s*)?(role|responsibility|depends\s*on|depends_on|requirements?)\s*:\s*(.*)$",
     re.I,

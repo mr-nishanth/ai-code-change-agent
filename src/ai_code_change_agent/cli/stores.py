@@ -10,12 +10,22 @@ import json
 
 from ai_code_change_agent.application.artifacts.service import ArtifactService
 from ai_code_change_agent.application.changes.opening import open_change_service
-from ai_code_change_agent.application.git_providers.ports import GitProviderRegistry
+from ai_code_change_agent.application.git_providers.ports import (
+    GitProviderRegistry,
+    ProviderRepositoryState,
+    RepositoryAccessError,
+)
 from ai_code_change_agent.application.jira.reports import DurableJiraReporter
 from ai_code_change_agent.application.multirepo.coordinator import Coordinator
+from ai_code_change_agent.application.repositories.live_resolver import LiveRepositoryResolver
 from ai_code_change_agent.application.repositories.resolver import RepositoryResolver
 from ai_code_change_agent.application.repositories.service import RepositoryRegistryService
-from ai_code_change_agent.composition import build_coordinator, build_jira_reporter
+from ai_code_change_agent.composition import (
+    build_coordinator,
+    build_github_auth,
+    build_jira_reporter,
+    build_live_repository_resolver,
+)
 from ai_code_change_agent.core.config import Settings
 from ai_code_change_agent.execution.s3_artifacts import S3ArtifactStore
 from ai_code_change_agent.integrations.aws import AwsClients
@@ -27,6 +37,15 @@ from ai_code_change_agent.persistence.dynamodb.job_queue import DynamoSqsJobQueu
 from ai_code_change_agent.persistence.dynamodb.multirepo_store import DynamoMultiRepoStore
 from ai_code_change_agent.persistence.dynamodb.registry_store import DynamoRegistryUnitOfWork
 from ai_code_change_agent.persistence.dynamodb.usage_store import DynamoUsageStore
+
+
+class _NoToken:
+    """The live check without GITHUB_PAT_TOKEN: the same fixed failure the host would give."""
+
+    async def read_repository(self, *, owner: str, name: str) -> ProviderRepositoryState:
+        raise RepositoryAccessError(
+            "github_authentication_failed", advice="GITHUB_PAT_TOKEN is not set."
+        )
 
 
 class CliStores:
@@ -49,6 +68,16 @@ class CliStores:
 
     def resolver(self) -> RepositoryResolver:
         return RepositoryResolver(self.registry_uow, parsers=(GitHubReferenceParser(),))
+
+    def live_resolver(self) -> LiveRepositoryResolver:
+        """The worker's own resolver (same extractor, same GET /repos/{owner}/{name} with the PAT);
+        read-only. Without a token every check fails as github_authentication_failed."""
+        auth = build_github_auth(self.settings)
+        return (
+            build_live_repository_resolver(auth)
+            if auth is not None
+            else LiveRepositoryResolver(_NoToken())
+        )
 
     def job_queue(self) -> DynamoSqsJobQueue:
         return DynamoSqsJobQueue(self.table, self.aws.sqs, self.aws.queue_url)

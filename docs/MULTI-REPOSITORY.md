@@ -25,7 +25,7 @@ Dependencies:            (optional, same meaning as "Depends on")
   - one `Repository:` marker keeps the single-repository flow unchanged;
   - two or more create a parent;
   - at most `MULTI_REPO_MAX_REPOSITORIES` (default 5).
-- **What markers can name:** a repository key, `owner/name` or a URL. They only *name* repositories. Every repository is resolved through the registry, which checks that it is ACTIVE, mapped to the Story's Jira project and has a published profile.
+- **What markers can name:** a repository key, `owner/name` or a URL. They only *name* repositories. This multi-repository path is **legacy and registry-based**: a single-repository Story (one `Repository: owner/repo`) does not use the registry and is authorised live by the PAT. Here every repository is resolved through the registry, which checks that it is ACTIVE, mapped to the Story's Jira project and has a published profile.
 - **Dependencies:** they name declared repositories (key or repository name). They must form a DAG.
 - **Nothing is hard-coded:** the parser reads only these markers and never names a repository, owner, role or project.
 

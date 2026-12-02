@@ -2,8 +2,6 @@
 webhook send, worker start and monitoring, with every external system faked (no Floci, Jira,
 GitHub, Docker or model)."""
 
-import uuid
-from contextlib import asynccontextmanager
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,13 +14,16 @@ from scripts import local_status, run_story
 from scripts.deploy_webhook_lambda_floci import DeployError
 from scripts.jira_webhook_simulator import cli as sim
 
+from ai_code_change_agent.application.git_providers.ports import (
+    ProviderRepositoryState,
+    RepositoryAccessError,
+)
+from ai_code_change_agent.application.repositories.live_resolver import LiveRepositoryResolver
 from ai_code_change_agent.core.config import Settings
 from ai_code_change_agent.domain.changes.states import AttemptStatus
-from ai_code_change_agent.domain.repositories.resolution import ResolutionOutcome, ResolutionResult
 from ai_code_change_agent.persistence.dynamodb import keys
 from tests.support import jira
 
-REPO_ID = uuid.uuid4()
 MAKEFILE = Path(__file__).resolve().parents[2] / "Makefile"
 
 
@@ -44,14 +45,28 @@ def _settings(**overrides: object) -> Settings:
     return Settings(**values)  # type: ignore[arg-type]
 
 
-def _raw(key: str = "KAN-123", issue_id: str = "10123") -> dict[str, Any]:
+def _adf(text: str | None) -> dict[str, Any] | None:
+    if text is None:
+        return None
+    return {
+        "type": "doc",
+        "version": 1,
+        "content": [{"type": "paragraph", "content": [{"type": "text", "text": text}]}],
+    }
+
+
+def _raw(
+    key: str = "KAN-123",
+    issue_id: str = "10123",
+    description: str | None = "Repository: MR-Nishanth/Automate_Connector",
+) -> dict[str, Any]:
     return {
         "id": issue_id,
         "key": key,
         "self": f"https://example.atlassian.net/rest/api/3/issue/{issue_id}",
         "fields": {
             "summary": "Add VIN checksum validation",
-            "description": None,
+            "description": _adf(description),
             "project": {"id": "1", "key": "KAN", "name": "KAN"},
             "issuetype": {"id": "1", "name": "Story"},
             "status": {"name": "To Do"},
@@ -69,30 +84,33 @@ class _Table:
         return self.items.get((key.pk, key.sk))
 
 
-def _stores(
-    table: _Table | None = None, result: ResolutionResult | None = None, repo: Any = "default"
-) -> Any:
-    resolved = result or ResolutionResult(
-        ResolutionOutcome.RESOLVED, "ok", repository_id=REPO_ID, repository_key="automate-connector"
-    )
-    repository = (
-        SimpleNamespace(owner="mr-nishanth", name="automate_connector", default_branch="main")
-        if repo == "default"
-        else repo
-    )
+class _Github:
+    """A mocked GitHub: the live check's one read, recorded; never a network call."""
 
-    class _Resolver:
-        async def resolve(self, request: Any) -> ResolutionResult:
-            return resolved
+    def __init__(self, error: RepositoryAccessError | None = None, **state: Any) -> None:
+        self.error = error
+        self.calls: list[tuple[str, str]] = []
+        self.state = {
+            "provider": "github",
+            "provider_repository_id": "4242",
+            "owner": "mr-nishanth",
+            "name": "automate_connector",
+            "default_branch": "main",
+            "archived": False,
+            "primary_language": "Python",
+            **state,
+        }
 
-    @asynccontextmanager
-    async def uow() -> Any:
-        async def get_repository_by_id(repository_id: uuid.UUID) -> Any:
-            return repository
+    async def read_repository(self, *, owner: str, name: str) -> ProviderRepositoryState:
+        self.calls.append((owner, name))
+        if self.error is not None:
+            raise self.error
+        return ProviderRepositoryState(**self.state)
 
-        yield SimpleNamespace(store=SimpleNamespace(get_repository_by_id=get_repository_by_id))
 
-    return SimpleNamespace(table=table or _Table(), resolver=_Resolver, registry_uow=uow)
+def _stores(table: _Table | None = None, github: _Github | None = None) -> Any:
+    live = LiveRepositoryResolver(github or _Github())
+    return SimpleNamespace(table=table or _Table(), live_resolver=lambda: live)
 
 
 def _spent(units: int) -> _Table:
@@ -160,7 +178,7 @@ def test_environment_reports_missing_jira_configuration() -> None:
 # ---- preflight -----------------------------------------------------------------------------------
 
 
-async def test_preflight_builds_the_plan_from_registry_and_ledger() -> None:
+async def test_preflight_builds_the_plan_from_the_live_check_and_ledger() -> None:
     plan = await run_story.preflight(_settings(), _stores(table=_spent(372_347_250)), _raw())
     assert (plan.issue_key, plan.issue_id, plan.repository, plan.base_branch) == (
         "KAN-123",
@@ -180,20 +198,86 @@ async def test_preflight_refuses_a_story_that_was_already_accepted() -> None:
     assert raised.value.code == run_story.EXIT_REFUSED
 
 
+def _denied(code: str) -> RepositoryAccessError:
+    return RepositoryAccessError(code, advice="x")
+
+
 @pytest.mark.parametrize(
-    ("outcome", "detail"),
+    ("description", "github", "code", "fix"),
     [
-        (ResolutionOutcome.MISSING_REFERENCE, "no_reference_and_no_project_mapping"),
-        (ResolutionOutcome.UNKNOWN_REPOSITORY, "reference_not_registered"),
-        (ResolutionOutcome.AMBIGUOUS_REFERENCE, "multiple_references"),
+        (None, _Github(), "repository_selection_required", "Repository: owner/repo"),
+        (
+            "Repository: a/b and Repository: c/d",
+            _Github(),
+            "repository_selection_ambiguous",
+            "exactly one",
+        ),
+        (
+            "Repository: https://github.com/a/b",
+            _Github(),
+            "repository_reference_invalid",
+            "no URL",
+        ),
+        (
+            "Repository: a/b",
+            _Github(_denied("github_repository_inaccessible")),
+            "github_repository_inaccessible",
+            "Only select repositories",
+        ),
+        (
+            "Repository: a/b",
+            _Github(_denied("github_authentication_failed")),
+            "github_authentication_failed",
+            "GITHUB_PAT_TOKEN",
+        ),
+        (
+            "Repository: a/b",
+            _Github(_denied("github_access_denied")),
+            "github_access_denied",
+            "Only select repositories",
+        ),
+        (
+            "Repository: a/b",
+            _Github(RepositoryAccessError("github_rate_limited", retryable=True, advice="x")),
+            "github_rate_limited",
+            "run again",
+        ),
+        (
+            "Repository: a/b",
+            _Github(primary_language="Go"),
+            "repository_profile_unsupported",
+            "Python",
+        ),
     ],
 )
-async def test_preflight_refuses_an_unresolved_repository(
-    outcome: ResolutionOutcome, detail: str
+async def test_preflight_refuses_with_the_live_fix_and_never_the_registry(
+    description: str | None, github: _Github, code: str, fix: str
 ) -> None:
-    stores = _stores(result=ResolutionResult(outcome, detail))
-    with pytest.raises(run_story.StopRun, match=detail):
-        await run_story.preflight(_settings(), stores, _raw())
+    with pytest.raises(run_story.StopRun) as raised:
+        await run_story.preflight(
+            _settings(), _stores(github=github), _raw(description=description)
+        )
+    message = str(raised.value)
+    assert code in message and fix in message
+    assert "repositories register" not in message and "map-project" not in message
+    assert raised.value.code == run_story.EXIT_REFUSED
+
+
+async def test_preflight_resolves_an_unregistered_repository_read_only() -> None:
+    github = _Github()
+    plan = await run_story.preflight(_settings(), _stores(github=github), _raw())
+    assert github.calls == [("MR-Nishanth", "Automate_Connector")]  # one GET, the Story's name
+    assert plan.repository == "mr-nishanth/automate_connector"  # the canonical name from GitHub
+
+
+async def test_preflight_reads_the_configured_repository_field() -> None:
+    raw = _raw(description=None)
+    raw["fields"]["customfield_10050"] = "acme/shop"
+    github = _Github()
+    await run_story.preflight(
+        _settings(jira_repository_field="customfield_10050"), _stores(github=github), raw
+    )
+    assert github.calls == [("acme", "shop")]
 
 
 async def test_preflight_refuses_an_exhausted_budget() -> None:

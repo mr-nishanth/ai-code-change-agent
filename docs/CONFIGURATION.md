@@ -49,7 +49,7 @@ The Lambda builds its webhook service from these variables plus `APP_ENV`, `LOG_
 | Variable | Default | Secret | Read by | Purpose |
 |---|---|---|---|---|
 | `JIRA_WEBHOOK_SECRET` | - | **yes** | Lambda | Required: for the Lambda (in staging/production it refuses to start without it); never by the worker or CLI. HMAC secret configured on the Jira webhook; without it (or JIRA_PROJECT_KEYS) the Lambda answers 503 webhook_not_configured. The Lambda holds only this secret. |
-| `JIRA_PROJECT_KEYS` | (empty) |  | Lambda | Required: for the Lambda (in staging/production it refuses to start without it); never by the worker or CLI. Comma-separated Jira project keys the webhook accepts (scope only; the repository registry mapping authorises). |
+| `JIRA_PROJECT_KEYS` | (empty) |  | Lambda | Required: for the Lambda (in staging/production it refuses to start without it); never by the worker or CLI. Comma-separated Jira project keys the webhook accepts (the only Jira-side scope: there is no Jira-project guard on repositories; the PAT's selected repositories authorise them). |
 | `JIRA_STORY_ISSUE_TYPES` | `Story` |  | Lambda | Comma-separated issue types the webhook accepts. |
 | `JIRA_WEBHOOK_EVENT` | `jira:issue_created` |  | Lambda | The one webhook event accepted; any other is ignored. |
 | `JIRA_WEBHOOK_MAX_BODY_BYTES` | `1048576` |  | Lambda | Largest webhook body (1024..10485760); larger is 413 payload_too_large. |
@@ -136,7 +136,7 @@ Sandbox network is `--network none` in code (there is no `WORKSPACE_NETWORK_POLI
 | `JIRA_BASE_URL` | - |  | worker, CLI | **Required**. Jira Cloud site origin (https, no path). |
 | `JIRA_EMAIL` | - |  | worker, CLI | **Required**. Account email for the API token. |
 | `JIRA_API_TOKEN` | - | **yes** | worker, CLI | **Required**. Atlassian API token (read; it also writes the outcome comment when reporting is on). |
-| `JIRA_REPOSITORY_FIELD` | - |  | worker | Optional custom field id holding the repository reference; unset, the project mapping decides. |
+| `JIRA_REPOSITORY_FIELD` | - |  | worker | Optional custom field id whose value is exactly `owner/repo`; read together with the Story's `Repository:` lines (several distinct repositories are refused). Unset: only the markers are read. There is no project-mapping fallback. |
 | `JIRA_CONNECT_TIMEOUT_SECONDS` | `5` |  | worker | REST connect timeout. |
 | `JIRA_READ_TIMEOUT_SECONDS` | `20` |  | worker, CLI | REST read timeout (also the outcome-comment timeout). |
 | `JIRA_MAX_RETRIES` | `3` |  | worker | REST retries (0..10). |
@@ -155,7 +155,7 @@ Sandbox network is `--network none` in code (there is no `WORKSPACE_NETWORK_POLI
 
 | Variable | Default | Secret | Read by | Purpose |
 |---|---|---|---|---|
-| `GITHUB_PAT_TOKEN` | - | **yes** | worker, CLI | **Required**. Fine-grained personal access token for GitHub REST reads and draft PR writes (`github_pat_...`; a classic `ghp_` token is refused). Repository access "Only select repositories"; permissions Contents read/write, Pull requests read/write, Metadata read-only. Read by the worker and the CLI (`github verify`, `repositories register --from-provider`); check it with `uv run ai-code-change github verify`. Staging/production inject it into the worker environment from AWS Secrets Manager ([SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md)). Never given to the Lambda or a sandbox. |
+| `GITHUB_PAT_TOKEN` | - | **yes** | worker, CLI | **Required**. Fine-grained personal access token for GitHub REST reads and draft PR writes (`github_pat_...`; a classic `ghp_` token is refused). Repository access "Only select repositories" (the live repository authorisation; no registry entry needed); permissions Contents read/write, Pull requests read/write, Metadata read-only. Read by the worker and the CLI (`github verify`, legacy `repositories register --from-provider`); check it with `uv run ai-code-change github verify`. Staging/production inject it into the worker environment from AWS Secrets Manager ([SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md)). Never given to the Lambda or a sandbox. |
 | `GITHUB_PR_CREATE_ENABLED` | `false` |  | worker | Delivery switch 2 of 2: both this and CODE_CHANGE_DELIVERY_ENABLED must be true to open a draft PR. |
 
 

@@ -1,8 +1,9 @@
 """S2116 Task 18: the whole pipeline, locally and deterministically, on Floci and Docker.
 
 Signed synthetic Jira webhook -> Lambda handler (API Gateway HTTP API v2 events) -> DynamoDB (delivery, request, job +
-outbox) -> dispatcher relay -> SQS -> worker claim -> intake with fake Jira REST -> resolver on a
-registry seeded in DynamoDB -> workflow with a scripted tool-calling model (planning in a read-only
+outbox) -> dispatcher relay -> SQS -> worker claim -> intake with fake Jira REST -> the Story's
+'Repository: acme/shop-service' line authorised live against the fake GitHub (no registry) and
+stored on the request and attempt -> workflow with a scripted tool-calling model (planning in a read-only
 Docker sandbox) -> plan gate interrupt -> CLI approve -> resume job -> implementation in a writable
 Docker sandbox on a real (local, bare) Git repository -> independent validation (pytest in the
 execution image) -> final gate -> CLI approve -> delivery to the real GitHub publisher over FakeGitHub.
@@ -14,7 +15,12 @@ deleted out of band and the sweep re-sends it; the planning run's checkpoint is 
 offloaded to S3 and read back intact by a fresh saver. A second test sends poison messages to the DLQ.
 A third runs a two-repository Story in manual approval mode: both children pause at their plan gates,
 are approved through the CLI, finish through their RESUME jobs, and the parent completes with one
-aggregated Jira comment (two repositories behind one fake PAT, `MultiHub`).
+aggregated Jira comment (two repositories behind one fake PAT, `MultiHub`; multi-repository
+orchestration still resolves through the registry, which that test seeds).
+Repository authorisation (simplified PAT resolution): a Story without a repository line and one naming
+a repository the token cannot read are refused at intake with no attempt and no workspace; a grant
+revoked between the final approval and publishing stops the attempt before any write; the fake PAT
+never appears in a DynamoDB item, an S3 object, an SQS message or the captured logs.
 A fourth (S2119) kills the intake job's only attempt and dead-letters its message: the sweep and the
 claim record it DEAD, its on_dead hook blocks the request, and the durable Jira report survives
 three 503s and a worker restart to be posted exactly once; a redriven DLQ message changes nothing.
@@ -87,7 +93,7 @@ from tests.e2e.world import PLAN as PLAN_DOC
 from tests.e2e.world import REPORT as REPORT_DOC
 from tests.support import jira_rest
 from tests.support.apigw import post
-from tests.support.fake_github import FakeGitHub
+from tests.support.fake_github import FAKE_PAT, FakeGitHub
 from tests.support.github_repos import commit
 from tests.support.jira import body_bytes, headers
 from tests.support.models import ScriptedChatModel
@@ -272,13 +278,54 @@ def sandboxes_of(attempt_id: uuid.UUID) -> list[str]:
 
 
 # ---- the pipeline -------------------------------------------------------------------------------
+def all_s3_objects(rig: Rig) -> list[bytes]:
+    s3 = rig.inspect.s3
+    pages = s3.get_paginator("list_objects_v2").paginate(Bucket=rig.res.bucket)
+    return [
+        s3.get_object(Bucket=rig.res.bucket, Key=o["Key"])["Body"].read()
+        for p in pages
+        for o in p.get("Contents", [])
+    ]
+
+
+def assert_token_never_stored(rig: Rig, *texts: str) -> None:
+    """The PAT is in no DynamoDB item (application and checkpoint tables), no S3 object (artifacts,
+    offloaded checkpoints) and none of the given texts (SQS bodies, captured logs)."""
+    for table in (rig.res.table, rig.res.checkpoint_table):
+        for item in scan(rig.inspect, table):
+            assert FAKE_PAT not in json.dumps(item, default=str), table
+    for blob in all_s3_objects(rig):
+        assert FAKE_PAT.encode() not in blob
+    for text in texts:
+        assert FAKE_PAT not in text
+
+
+TARGET_ITEM = {
+    "provider": "github",
+    "owner": "acme",
+    "name": "shop-service",
+    "provider_repository_id": str(REPO_ID),
+    "default_branch": "main",
+}
+
+
+def stored_target(item: dict[str, Any]) -> dict[str, str]:
+    """The authorised target map on a REQUEST or ATTEMPT item (without resolved_at)."""
+    found = item["repository_target"]["M"]
+    return {k: v["S"] for k, v in found.items() if k != "resolved_at"}
+
+
+def change_items(rig: Rig, request_id: uuid.UUID) -> list[dict[str, Any]]:
+    return [i for i in scan(rig.inspect, rig.res.table) if i["PK"]["S"] == f"REQ#{request_id}"]
+
+
 async def test_the_whole_pipeline_survives_a_crash_a_lost_message_and_a_large_checkpoint(
-    rig: Rig,
+    rig: Rig, capfd: pytest.CaptureFixture[str]
 ) -> None:
     started = time.monotonic()
     settings = rig.settings
     changes = build_change_service(settings, rig.inspect)
-    await seed_registry(rig)
+    sqs_bodies: list[str] = []  # nothing seeded: the Story's repository line is the only source
 
     # 1. Webhook -> Lambda handler -> one DynamoDB transaction (delivery, request, job + outbox entry).
     body = body_bytes(key=ISSUE_KEY, project=PROJECT, issue_id="10001", summary="Say goodbye")
@@ -316,6 +363,30 @@ async def test_the_whole_pipeline_survives_a_crash_a_lost_message_and_a_large_ch
     assert intake_item["attempts"]["N"] == "1"  # the duplicate message never started a second run
     assert len(rig.world.model.script) == 2  # planning consumed exactly its two turns
     assert attempt.plan_sha256 and attempt.base_commit_sha
+
+    # the Story's repository was authorised live (one GET with the PAT) and its canonical target
+    # stored on the request and the attempt before the workflow ran; the workspace baseline is
+    # that repository's default branch head, read by its numeric id and archive
+    hub = rig.world.hub
+    assert hub.calls[0] == ("GET", "/repos/acme/shop-service")
+    assert hub.calls.count(("GET", "/repos/acme/shop-service")) == 1
+    request_item, attempt_item = (
+        next(i for i in change_items(rig, request_id) if i["SK"]["S"] == sk)
+        for sk in ("REQUEST", f"ATT#{attempt.id}")
+    )
+    assert stored_target(request_item) == stored_target(attempt_item) == TARGET_ITEM
+    assert attempt.target is not None and attempt.target.full_name == "acme/shop-service"
+    assert attempt.repository_id == attempt.target.repository_id
+    assert attempt.base_commit_sha == hub.ref("main")
+    assert ("GET", f"/repositories/{REPO_ID}") in hub.calls
+    assert hub.downloads and all(
+        "/acme/shop-service/" in d.url.path and attempt.base_commit_sha in d.url.path
+        for d in hub.downloads
+    )
+    assert all(
+        p.startswith(("/repos/acme/shop-service", f"/repositories/{REPO_ID}")) for _, p in hub.calls
+    )  # no other repository was ever touched
+    by_id_before_crash = hub.calls.count(("GET", f"/repositories/{REPO_ID}"))
 
     # 3. CLI approve PLAN -> resume job (the CLI writes the job and sends it to SQS itself).
     shown = json.loads(await cli("changes", "show", str(attempt.id)))
@@ -355,6 +426,10 @@ async def test_the_whole_pipeline_survives_a_crash_a_lost_message_and_a_large_ch
         await until(resumed, "the reclaimed resume job")
     done = rig.job_by_id(resume_plan["id"]["S"])
     assert (done["status"]["S"], done["attempts"]["N"]) == ("SUCCEEDED", "2")
+    # the retried job kept the stored identity and re-authorised live (fresh GETs by id)
+    assert attempt.target is not None and attempt.target.provider_repository_id == str(REPO_ID)
+    assert hub.calls.count(("GET", f"/repositories/{REPO_ID}")) > by_id_before_crash
+    assert hub.calls.count(("GET", "/repos/acme/shop-service")) == 1  # intake never re-ran
     assert sandboxes_of(attempt.id) == []  # crash recovery removed the orphan with its workspace
     assert rig.world.model.script == []
     assert attempt.manifest_sha256
@@ -374,6 +449,7 @@ async def test_the_whole_pipeline_survives_a_crash_a_lost_message_and_a_large_ch
         QueueUrl=rig.res.queue_url, MaxNumberOfMessages=1, WaitTimeSeconds=5
     )["Messages"]
     assert json.loads(got[0]["Body"]) == {"job_id": resume_final["id"]["S"]}
+    sqs_bodies.extend(m["Body"] for m in got)
     rig.inspect.sqs.delete_message(
         QueueUrl=rig.res.queue_url, ReceiptHandle=got[0]["ReceiptHandle"]
     )
@@ -402,7 +478,6 @@ async def test_the_whole_pipeline_survives_a_crash_a_lost_message_and_a_large_ch
     assert [a.attempt.id for a in await changes.recent_attempts(10)] == [attempt.id]
 
     # delivery: exactly one draft PR whose commit holds the validated change
-    hub = rig.world.hub
     assert len(hub.pulls) == 1
     (pr,) = hub.pulls.values()
     assert pr["draft"] is True and pr["base"]["ref"] == "main"
@@ -458,6 +533,96 @@ async def test_the_whole_pipeline_survives_a_crash_a_lost_message_and_a_large_ch
     print(rig.tally.table())
     assert summary["wru"] > 0 and summary["rru"] > 0
     assert elapsed < 600
+
+    # the token never left the worker's memory: not stored, not queued, not logged
+    logs = capfd.readouterr()
+    assert "attempt_" in logs.out + logs.err or "job_" in logs.out + logs.err  # logs were captured
+    assert_token_never_stored(rig, *sqs_bodies, logs.out, logs.err, crashed.stdout, crashed.stderr)
+
+
+# ---- repository authorisation at intake: refusals ---------------------------------------------
+async def refused_at_intake(rig: Rig, jira: FakeJira, code: str) -> uuid.UUID:
+    """Webhook -> intake; the intake job ends DEAD with `code`, the request BLOCKED, and nothing
+    else ran: no attempt, no workspace, no model call."""
+    rig.world.jira.description = jira.description
+    settings = rig.settings
+    changes = build_change_service(settings, rig.inspect)
+    body = body_bytes(key=ISSUE_KEY, project=PROJECT, issue_id="10001", summary="Say goodbye")
+    first, _ = await deliver_twice(settings, body)
+    assert first[1]["status"] == "accepted"
+    intake = rig.job("code_change.intake")
+    request_id = uuid.UUID(json.loads(intake["payload_json"]["S"])["code_change_request_id"])
+    async with running_worker(settings):
+
+        async def dead() -> bool:
+            return bool(rig.job_by_id(intake["id"]["S"])["status"]["S"] == "DEAD")
+
+        await until(dead, f"the intake job DEAD with {code}", 60)
+    item = rig.job_by_id(intake["id"]["S"])
+    assert (item["last_error"]["S"], item["attempts"]["N"]) == (code, "1")  # terminal, no retry
+    request = await changes.get_request(request_id)
+    assert request.status == "BLOCKED" and request.current_attempt_id is None
+    assert request.target is None and request.repository_id is None
+    assert await changes.recent_attempts(10) == []
+    assert rig.world.hub.downloads == [] and rig.world.hub.writes() == []
+    assert len(rig.world.model.script) == 4  # the model was never called
+    assert not any("repository_target" in i for i in change_items(rig, request_id))
+    assert_token_never_stored(rig)
+    return request_id
+
+
+async def test_a_story_without_a_repository_line_is_refused_without_a_workspace(rig: Rig) -> None:
+    no_line = FakeJira(description=("Change the greeting.", "- greet returns Goodbye"))
+    await refused_at_intake(rig, no_line, "repository_selection_required")
+    assert rig.world.hub.calls == []  # nothing was looked up, nothing guessed
+
+
+async def test_a_repository_the_token_cannot_read_is_refused_with_no_fallback(rig: Rig) -> None:
+    rig.world.hub.accessible = set()  # not in the token's selected repositories: GitHub says 404
+    await refused_at_intake(rig, FakeJira(), "github_repository_inaccessible")
+    assert rig.world.hub.calls == [("GET", "/repos/acme/shop-service")]  # one check, no other repo
+
+
+# ---- repository authorisation: a grant revoked before publishing ------------------------------
+async def test_a_grant_revoked_before_publishing_stops_without_any_write(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Authorised at intake, planned, implemented and validated against the repository; the token's
+    grant is then removed. The FINAL approval resumes delivery: the live re-check by id refuses,
+    the attempt ends FAILED repository_operation_not_authorized and no write reaches GitHub."""
+    settings = rig.settings
+    changes = build_change_service(settings, rig.inspect)
+    model = ScriptedChatModel(script=small_planning_script(1) + child_implementation_script(1))
+    model.profile = {"max_input_tokens": settings.llm_context_tokens}
+    hub = rig.world.hub
+    install(World(settings, hub, rig.world.jira, model), monkeypatch.setattr)
+    body = body_bytes(key=ISSUE_KEY, project=PROJECT, issue_id="10001", summary="Say goodbye")
+    first, _ = await deliver_twice(settings, body)
+    assert first[1]["status"] == "accepted"
+
+    async def attempt_in(status: AttemptStatus) -> Any:
+        listed = await changes.recent_attempts(10)
+        return listed[0].attempt if listed and listed[0].attempt.status is status else None
+
+    async with running_worker(settings):
+        attempt = await until(lambda: attempt_in(AttemptStatus.AWAITING_PLAN_APPROVAL), "plan")
+        rig.attempts.append(attempt.id)
+        await cli("changes", "approve", str(attempt.id), "--gate", "PLAN",
+                  "--sha256", attempt.plan_sha256)  # fmt: skip
+        attempt = await until(
+            lambda: attempt_in(AttemptStatus.AWAITING_FINAL_APPROVAL), "the final gate", 240
+        )
+        assert attempt.target is not None and attempt.target.full_name == "acme/shop-service"
+        hub.accessible = set()  # the grant is removed between validation and publishing
+        await cli("changes", "approve", str(attempt.id), "--gate", "FINAL",
+                  "--sha256", attempt.manifest_sha256)  # fmt: skip
+        attempt = await until(lambda: attempt_in(AttemptStatus.FAILED), "the refusal", 120)
+    assert attempt.failure_code == "repository_operation_not_authorized"
+    assert hub.writes() == [] and hub.pulls == {}  # no blob, tree, commit, branch or PR
+    assert hub.calls.count(("GET", "/repos/acme/shop-service")) == 1  # only the intake check
+    assert all(p.startswith(("/repos/acme/shop-service", f"/repositories/{REPO_ID}"))
+               for _, p in hub.calls)  # fmt: skip
+    assert_token_never_stored(rig)
 
 
 # ---- poison messages ----------------------------------------------------------------------------

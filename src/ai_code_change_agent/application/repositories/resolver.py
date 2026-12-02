@@ -30,14 +30,15 @@ from ai_code_change_agent.domain.repositories.resolution import (
     ResolutionRequest,
     ResolutionResult,
 )
+from ai_code_change_agent.domain.repositories.selection import LEGACY_REFERENCE, MARKER_KEYWORD
 
 # An explicit marker in the Story summary or description, e.g. "Repository: shop-api" or
 # "Repo: owner/name". Free-form mentions without the marker are never read. A marker only NAMES a
 # repository; the resolver still requires registration, ACTIVE status, an active mapping to the
 # Story's project and a valid profile, and every Git host operation re-checks the provider's access.
+# (Legacy registry syntax; the runtime intake uses domain/repositories/selection.py instead.)
 _MARKER = re.compile(
-    r"(?<![A-Za-z0-9_])(?:repository|repo)[ \t]*:[ \t]*([A-Za-z0-9][A-Za-z0-9_.:/-]{0,199})",
-    re.IGNORECASE,
+    rf"(?<![A-Za-z0-9_]){MARKER_KEYWORD}[ \t]*:[ \t]*({LEGACY_REFERENCE})", re.IGNORECASE
 )
 _MAX_MARKERS = 10
 

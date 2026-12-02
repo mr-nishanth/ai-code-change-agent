@@ -45,6 +45,7 @@ from ai_code_change_agent.application.jobs.worker import Worker
 from ai_code_change_agent.application.multirepo.coordinator import Coordinator
 from ai_code_change_agent.application.multirepo.models import MultiRepoStore
 from ai_code_change_agent.application.references.ports import SearchResult
+from ai_code_change_agent.application.repositories.live_resolver import LiveRepositoryResolver
 from ai_code_change_agent.application.repositories.ports import RegistryUnitOfWork
 from ai_code_change_agent.application.repositories.profile_reader import ProfileReader
 from ai_code_change_agent.application.repositories.resolver import RepositoryResolver
@@ -296,6 +297,12 @@ def build_repository_resolver(settings: Settings, aws: AwsClients) -> Repository
     return RepositoryResolver(
         registry_uow_factory(settings, aws), parsers=(GitHubReferenceParser(),)
     )
+
+
+def build_live_repository_resolver(github_auth: GitHubTokenAuth) -> LiveRepositoryResolver:
+    """The intake's resolver: the Story's one owner/repo, authorised by a live GET with the PAT
+    (no registry read). The registry resolver stays for the operator CLI and multi-repo children."""
+    return LiveRepositoryResolver(GitHubRepositoryClient(auth=github_auth))
 
 
 def build_github_auth(settings: Settings) -> GitHubTokenAuth | None:
@@ -698,7 +705,7 @@ async def worker_app(settings: Settings, aws: AwsClients | None = None) -> Async
         intake = IntakeHandler(
             changes=changes,
             jira=jira,
-            resolver=resolver,
+            resolver=build_live_repository_resolver(auth),
             start=costs.around(runner.start),
             repository_field_configured=settings.jira_repository_field is not None,
             reporter=deps.reporter,

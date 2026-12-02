@@ -201,7 +201,7 @@ class GitHubBaselineReader:
     ) -> None:
         response = await s.get(f"/repositories/{repository.provider_repository_id}")
         if response.status_code in (403, 404):
-            raise BaselineError("repository_inaccessible")
+            raise BaselineError("repository_operation_not_authorized")  # the grant was removed
         if response.status_code != 200:
             raise BaselineError(UNEXPECTED_RESPONSE)
         body = _json(response)

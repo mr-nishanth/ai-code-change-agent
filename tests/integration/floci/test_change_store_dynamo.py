@@ -12,7 +12,6 @@ import pytest
 
 from ai_code_change_agent.application.changes.service import CodeChangeService
 from ai_code_change_agent.application.jobs.queue import Job, JobFailedError
-from ai_code_change_agent.application.repositories.resolver import RepositoryResolver
 from ai_code_change_agent.domain.changes.errors import (
     ChangeConflictError,
     ChangeNotFoundError,
@@ -35,7 +34,7 @@ from ai_code_change_agent.persistence.dynamodb.change_store import (
     DynamoChangeUnitOfWork,
     request_item,
 )
-from tests.support.registry_memory import InMemoryRegistry
+from tests.support.live_repos import live_resolver
 from tests.support.workflow import UnregisteredRepositoryJira
 
 pytestmark = [pytest.mark.floci, pytest.mark.integration]
@@ -101,6 +100,39 @@ async def test_the_store_round_trips_the_lifecycle(app_table: Table) -> None:
     assert request.status == "IMPLEMENTING" and request.current_attempt_id == aid
     (guard,) = await collection(app_table, attempt.request_id, keys.SK_ACTIVE)
     assert guard["attempt_id"] == str(aid)
+
+
+async def test_the_live_resolved_target_round_trips_on_request_and_attempt(
+    app_table: Table,
+) -> None:
+    """The canonical identity is stored before the first attempt (request item) and copied to the
+    attempt item; never a credential. A second assignment never replaces it."""
+    from ai_code_change_agent.domain.repositories.target import RepositoryTarget
+    from ai_code_change_agent.domain.repositories.templates import BUILTIN_PROFILE_VERSION_ID
+
+    svc = service(app_table)
+    rid = await seed_request(app_table)
+    target = RepositoryTarget(
+        "github", "Acme", "Shop-Service", "424242", "main", datetime(2026, 12, 2, tzinfo=UTC)
+    )
+    await svc.assign_repository(
+        rid, target.repository_id, BUILTIN_PROFILE_VERSION_ID, target=target
+    )
+    later = RepositoryTarget("github", "acme", "shop-service", "424242", "dev", datetime.now(UTC))
+    await svc.assign_repository(rid, later.repository_id, BUILTIN_PROFILE_VERSION_ID, target=later)
+    attempt = await svc.start_attempt(rid)
+    assert (await svc.get_request(rid)).target == target
+    assert (await svc.get_attempt(attempt.id)).target == target
+    item = await app_table.get(keys.request(rid), consistent=True)
+    assert item is not None and item["repository_target"] == {
+        "provider": "github",
+        "owner": "Acme",
+        "name": "Shop-Service",
+        "provider_repository_id": "424242",
+        "default_branch": "main",
+        "resolved_at": "2026-12-02T00:00:00.000000Z",
+    }
+    assert "github_pat_" not in repr(item)
 
 
 async def test_assignment_of_another_repository_is_refused(app_table: Table) -> None:
@@ -191,8 +223,8 @@ async def test_a_rejection_reason_round_trips_and_an_old_item_without_one_reads_
 
 
 async def test_a_refused_intake_leaves_the_request_item_blocked(app_table: Table) -> None:
-    """Intake of a Story whose repository is not registered: the job is DEAD with
-    `repository_unknown_repository` and the request item is terminal, not RECEIVED forever."""
+    """Intake of a Story whose repository line is not owner/repo: the job is DEAD with
+    `repository_reference_invalid` and the request item is terminal, not RECEIVED forever."""
     svc = service(app_table)
     rid = await seed_request(app_table)
 
@@ -202,13 +234,13 @@ async def test_a_refused_intake_leaves_the_request_item_blocked(app_table: Table
     handler = IntakeHandler(
         changes=svc,
         jira=UnregisteredRepositoryJira(),
-        resolver=RepositoryResolver(InMemoryRegistry().uow),
+        resolver=live_resolver(),
         start=never,
         repository_field_configured=False,
     )
     intake = Job(uuid.uuid4(), "code_change.intake", {"code_change_request_id": str(rid)}, 1, 3)
     for _ in range(2):  # the second run is a redelivery: same outcome, no further write
-        with pytest.raises(JobFailedError, match=r"^repository_unknown_repository$"):
+        with pytest.raises(JobFailedError, match=r"^repository_reference_invalid$"):
             await handler(intake)
         item = await app_table.get(keys.request(rid), consistent=True)
         assert item is not None
