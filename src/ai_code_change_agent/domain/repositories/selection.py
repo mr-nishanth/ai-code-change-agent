@@ -1,6 +1,6 @@
 """Selecting the one target repository of a Story: a pure, deterministic extractor.
 
-No LLM, no network, no registry, no project-mapping fallback and no default repository. A Story
+No LLM, no network, no project-mapping fallback and no default repository. A Story
 names its repository with an explicit marker in the summary or description, for example
 
     Repository: acme/shop-service      (or "Repo: acme/shop-service")
@@ -36,12 +36,10 @@ REPOSITORY_IDENTITY_CHANGED = "repository_identity_changed"
 REPOSITORY_ARCHIVED = "repository_archived"  # read-only on the Git host: never a target
 REPOSITORY_DISABLED = "repository_disabled"  # disabled by the Git host: never a target
 
-# The marker keyword, shared by every Story parser (the legacy registry resolver and the
-# multi-repository declarations build their own patterns from it).
+# The marker keyword, shared by every Story parser (the multi-repository declarations build their
+# own patterns from it).
 MAX_MARKERS = 10  # more repository markers than this is ambiguous, never read on
 MARKER_KEYWORD = r"(?:repository|repo)"
-# The legacy (registry) reference token: bare keys, owner/name and web URLs. Not used here.
-LEGACY_REFERENCE = r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,199}"
 # An inline marker followed by one whitespace-free value. The value is captured WHOLE (up to the
 # next whitespace) and then validated, so "acme/shop;rm" is refused rather than cut to "acme/shop".
 MARKER = re.compile(rf"(?<![A-Za-z0-9_]){MARKER_KEYWORD}[ \t]*:[ \t]*(\S+)", re.IGNORECASE)

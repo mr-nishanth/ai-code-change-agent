@@ -31,7 +31,7 @@ from ai_code_change_agent.application.costs.usage import UsageTracker
 from ai_code_change_agent.application.git_providers.baseline import BaselineReaders
 from ai_code_change_agent.application.git_providers.delivery import DeliveryPublishers
 from ai_code_change_agent.application.repositories.live_resolver import LiveRepositoryResolver
-from ai_code_change_agent.application.workspaces.registry_baseline import RegistryBaselineProvider
+from ai_code_change_agent.application.workspaces.target_baseline import TargetBaselineProvider
 from ai_code_change_agent.core.config import Settings
 from ai_code_change_agent.integrations.github.baseline import GitHubBaselineReader
 from ai_code_change_agent.integrations.github.publisher import GitHubPublisher
@@ -58,19 +58,6 @@ REPO_FILES: dict[str, bytes] = {
     ),
 }
 CHANGED = b"def greet():\n    return 'Goodbye'\n"
-PROFILE: dict[str, Any] = {
-    "schema_version": 1,
-    "repository_key": "shop-service",
-    "languages": ["Python"],
-    "toolchains": ["python"],
-    "capabilities": ["test_run"],
-    "command_policy": "default-v1",
-    "validation_policy": "standard",
-    "commands": [
-        {"id": "test", "kind": "test", "toolchain": "python", "network": "none",
-         "argv": ["python", "-m", "pytest", "-q"], "timeout_seconds": 120},
-    ],
-}  # fmt: skip
 PLAN: dict[str, Any] = {
     "summary": "Return Goodbye",
     "acceptance_criteria": ["greet returns Goodbye"],
@@ -192,7 +179,7 @@ def implementation_script() -> list[AIMessage]:
 
 
 # The Story names its repository: the intake authorises it live (GET /repos/acme/shop-service on the
-# fake GitHub with the fake PAT) and stores the target; nothing is seeded in the registry.
+# fake GitHub with the fake PAT) and stores the target.
 DESCRIPTION = (
     "Change the greeting.",
     "Repository: acme/shop-service",
@@ -302,9 +289,9 @@ def install(world: World, setattr_: Callable[[Any, str, Any], None]) -> None:
             max_comments=settings.jira_max_comments,
         )
 
-    def baselines(registry: Any, auth: Any, policy: Any = None) -> RegistryBaselineProvider:
+    def baselines(auth: Any, policy: Any = None) -> TargetBaselineProvider:
         reader = GitHubBaselineReader(auth=auth, transport=hub.transport(), policy=policy)
-        return RegistryBaselineProvider(registry, BaselineReaders({"github": reader}))
+        return TargetBaselineProvider(BaselineReaders({"github": reader}))
 
     def live_resolver(
         auth: Any, settings: Settings | None = None, policy: Any = None

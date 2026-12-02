@@ -16,7 +16,7 @@ U2-U4 `rows`: the ledger copies of one attempt (U2, consistent query per attempt
 (U4, consistent query), or the attempts of a Story (U3: GSI1 `ISSUEKEY#<key>` -> request ids from
 the index keys alone (GSI1 projects keys only), then a consistent query of each request's `ATT#`
 items). Each row is joined to its attempt (C4: number, current status and the repository's
-owner/name from the attempt's own `repository_target`, never a registry item) and request (C1:
+owner/name from the attempt's own `repository_target`) and request (C1:
 Jira issue key) with batched, strongly consistent `BatchGetItem` reads, each item read at most
 once per call. Filters combine with AND,
 rows come back ordered by (created_at, call id), as the SQL query did. U5 (no filter, the whole

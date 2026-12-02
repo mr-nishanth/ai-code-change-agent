@@ -1,7 +1,7 @@
 """GitHub publisher: verified branch, commit and draft pull request through the Git Database
 and Pulls REST APIs, behind the existing DeliveryPublisher port.
 
-Only verified inputs arrive here (registered identity, approved base commit, the patch's file
+Only verified inputs arrive here (the stored target identity, approved base commit, the patch's file
 changes, the pinned snapshot, the deterministic branch and commit message, platform-generated PR
 text). Every object GitHub creates is compared with a locally computed expectation. The only write
 calls are POST to git/blobs, git/trees, git/commits, git/refs (create only) and pulls. There is no
@@ -44,6 +44,7 @@ from ai_code_change_agent.application.workspaces.paths import (
     tree_hash,
     validate_relative_path,
 )
+from ai_code_change_agent.domain.repositories.target import valid_default_branch
 from ai_code_change_agent.integrations.github.authentication import (
     API_BASE,
     INVALID_TOKEN,
@@ -199,7 +200,7 @@ class GitHubPublisher:
             raise DeliveryError("target_identity_invalid")  # no silent provider fallback
         if not (_OWNER_NAME.fullmatch(t.owner) and _OWNER_NAME.fullmatch(t.name)):
             raise DeliveryError("target_identity_invalid")
-        if not t.provider_repository_id.isdigit() or not _OWNER_NAME.fullmatch(t.default_branch):
+        if not t.provider_repository_id.isdigit() or not valid_default_branch(t.default_branch):
             raise DeliveryError("target_identity_invalid")
         if not BRANCH.fullmatch(request.branch) or not _SHA1.fullmatch(request.base_commit_sha):
             raise DeliveryError("delivery_request_invalid")
@@ -301,7 +302,7 @@ class GitHubPublisher:
         if body.get("disabled") is True:
             raise DeliveryError("repository_disabled")
         if body.get("default_branch") != t.default_branch:
-            raise DeliveryError("base_branch_not_allowed")  # only the registered default branch
+            raise DeliveryError("base_branch_not_allowed")  # only the stored default branch
 
     async def _verify_base(
         self, api: _Api, repo: str, request: DeliveryRequest

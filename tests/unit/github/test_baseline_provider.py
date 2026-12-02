@@ -1,8 +1,8 @@
-"""Gate D.2: registry-backed baselines, the pinned codebase view and model-content safety."""
+"""Gate D.2: target-backed baselines, the pinned codebase view and model-content safety."""
 
 import uuid
+from dataclasses import replace
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -13,14 +13,13 @@ from ai_code_change_agent.application.git_providers.baseline import (
 )
 from ai_code_change_agent.application.workspaces.errors import BaselineError
 from ai_code_change_agent.application.workspaces.models import BaselineFile
-from ai_code_change_agent.application.workspaces.registry_baseline import RegistryBaselineProvider
-from ai_code_change_agent.domain.repositories.models import RepositoryStatus
+from ai_code_change_agent.application.workspaces.target_baseline import TargetBaselineProvider
 from tests.support.github_repos import FILES, reader_rig
-from tests.support.registry_fixtures import django_service, new_repo
-from tests.support.registry_memory import InMemoryRegistry
+from tests.support.workflow import TARGET
 
-GITHUB = {"provider": "github", "pid": "424242", "owner": "acme", "name": "shop-service"}
 SHA = "a" * 40
+RID = TARGET.repository_id
+PVID = uuid.uuid4()  # the provider never reads profiles: any id is passed through
 
 
 class StubReader:
@@ -39,87 +38,67 @@ class StubReader:
         return VerifiedBaseline(self.commit or commit_sha, self.files)
 
 
-class _Chg:
-    def __init__(self, registry: InMemoryRegistry) -> None:
-        self.registry = registry
+def provider(reader: object, key: str = "github") -> TargetBaselineProvider:
+    return TargetBaselineProvider(BaselineReaders({key: reader}))  # type: ignore[dict-item]
 
 
-async def setup(reader: Any, key: str = "github") -> tuple[_Chg, Any, Any, Any]:
-    reg = InMemoryRegistry()
-    svc = reg.service()
-    await svc.register_repository(
-        new_repo("shop-service", pid="424242", owner="acme", name="shop-service"), actor="cli:t"
-    )
-    await svc.create_version(
-        "shop-service", django_service() | {"repository_key": "shop-service"}, actor="cli:t"
-    )
-    await svc.publish_version("shop-service", 1, actor="cli:t")
-    await svc.map_project("SHOP", "shop-service", actor="cli:t")
-    await svc.enable("shop-service", actor="cli:t")
-    async with reg.uow() as uow:
-        (repo,) = await uow.store.list_repositories()
-        (version,) = await uow.store.list_profile_versions(repo.id)
-    provider = RegistryBaselineProvider(reg.uow, BaselineReaders({key: reader}))
-    return _Chg(reg), provider, repo, version
-
-
-async def test_the_registered_identity_is_read_at_the_given_commit() -> None:
+async def test_the_stored_target_is_read_at_the_given_commit() -> None:
     reader = StubReader((BaselineFile("a.txt", b"a"),))
-    _chg, provider, repo, version = await setup(reader)
-    source = await provider.baseline_for(
-        repository_id=repo.id, profile_version_id=version.id, base_commit_sha=SHA
+    p = provider(reader)
+    source = await p.baseline_for(
+        repository_id=RID, profile_version_id=PVID, base_commit_sha=SHA, target=TARGET
     )
     assert [f.path async for f in source.files()] == ["a.txt"]
     ((target, sha),) = reader.reads
     assert sha == SHA and target == ProviderRepository(
         "github", "424242", "acme", "shop-service", "main"
     )
-    assert await provider.pin(repository_id=repo.id, profile_version_id=version.id) == SHA
+    assert await p.pin(repository_id=RID, profile_version_id=PVID, target=TARGET) == SHA
 
 
-async def test_a_disabled_repository_is_never_read() -> None:
+async def test_an_attempt_without_a_stored_target_fails_closed() -> None:
     reader = StubReader()
-    chg, provider, repo, version = await setup(reader)
-    async with chg.registry.uow() as uow:
-        await uow.store.set_status(repo.id, RepositoryStatus.DISABLED)
-        await uow.commit()
     with pytest.raises(BaselineError) as err:
-        await provider.pin(repository_id=repo.id, profile_version_id=version.id)
-    assert err.value.code == "repository_not_authorised" and reader.pins == []
+        await provider(reader).pin(repository_id=RID, profile_version_id=PVID)
+    assert err.value.code == "repository_target_missing" and reader.pins == []
 
 
-async def test_an_unknown_repository_or_foreign_profile_is_refused() -> None:
+async def test_a_target_that_is_not_the_attempts_repository_is_refused() -> None:
     reader = StubReader()
-    _chg, provider, repo, version = await setup(reader)
     with pytest.raises(BaselineError) as err:
-        await provider.pin(repository_id=uuid.uuid4(), profile_version_id=version.id)
-    assert err.value.code == "repository_not_authorised"
-    with pytest.raises(BaselineError) as err:
-        await provider.pin(repository_id=repo.id, profile_version_id=uuid.uuid4())
-    assert err.value.code == "profile_invalid" and reader.pins == []
+        await provider(reader).pin(
+            repository_id=uuid.uuid4(), profile_version_id=PVID, target=TARGET
+        )
+    assert err.value.code == "target_identity_invalid" and reader.pins == []
 
 
 async def test_there_is_no_fallback_to_another_provider() -> None:
-    _chg, provider, repo, version = await setup(StubReader(), key="gitlab")
     with pytest.raises(BaselineError) as err:
-        await provider.pin(repository_id=repo.id, profile_version_id=version.id)
+        await provider(StubReader(), key="gitlab").pin(
+            repository_id=RID, profile_version_id=PVID, target=TARGET
+        )
+    assert err.value.code == "baseline_provider_unavailable"
+    other = replace(TARGET, provider="gitlab")
+    with pytest.raises(BaselineError) as err:
+        await provider(StubReader()).pin(
+            repository_id=other.repository_id, profile_version_id=PVID, target=other
+        )
     assert err.value.code == "baseline_provider_unavailable"
 
 
 async def test_a_reader_returning_another_commit_is_refused() -> None:
-    _chg, provider, repo, version = await setup(StubReader(commit="b" * 40))
     with pytest.raises(BaselineError) as err:
-        await provider.read(
-            repository_id=repo.id, profile_version_id=version.id, base_commit_sha=SHA
+        await provider(StubReader(commit="b" * 40)).read(
+            repository_id=RID, profile_version_id=PVID, base_commit_sha=SHA, target=TARGET
         )
     assert err.value.code == "baseline_mismatch"
 
 
-async def test_the_real_reader_behind_the_registry(tmp_path: Path) -> None:
+async def test_the_real_reader_behind_the_stored_target(tmp_path: Path) -> None:
     rig = reader_rig(tmp_path)
-    _chg, provider, repo, version = await setup(rig.reader)
-    sha = await provider.pin(repository_id=repo.id, profile_version_id=version.id)
-    baseline = await provider.read(
-        repository_id=repo.id, profile_version_id=version.id, base_commit_sha=sha
+    p = provider(rig.reader)
+    sha = await p.pin(repository_id=RID, profile_version_id=PVID, target=TARGET)
+    baseline = await p.read(
+        repository_id=RID, profile_version_id=PVID, base_commit_sha=sha, target=TARGET
     )
     assert sha == rig.sha and {f.path for f in baseline.files} == set(FILES)

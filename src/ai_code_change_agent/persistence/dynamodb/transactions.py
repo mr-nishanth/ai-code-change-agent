@@ -11,7 +11,7 @@ writes nothing; the first `ConditionalCheckFailed` reason is mapped by its item 
 
 The pattern Tasks 4-8 follow: `DynamoUnitOfWork`
 -------------------------------------------------
-An adapter's unit of work (`DynamoRegistryUnitOfWork`, `DynamoChangeUnitOfWork`, ...) subclasses
+An adapter's unit of work (`DynamoChangeUnitOfWork`, `DynamoMultiRepoStore`, ...) subclasses
 `DynamoUnitOfWork` and keeps the port it implements (`async with uow: ...; await uow.commit()`;
 leaving the block without `commit()` discards everything, like the SQL adapters' rollback).
 

@@ -1,14 +1,12 @@
 """Read-only repository checks with the worker's fine-grained PAT: `GET /repos/{owner}/{name}`.
 
-* `read_repository` is the runtime live check (the RepositoryAccess port): the intake resolves a
-  Story's `owner/repo` through it. GitHub answers 404 when the token was not granted that
-  repository, so the token's selected repositories are the authorisation. Status mapping:
-  401 GITHUB_AUTHENTICATION_FAILED, 403 GITHUB_ACCESS_DENIED, 429 or a rate-limited 403
-  GITHUB_RATE_LIMITED (retryable, Retry-After honoured), 404 and any other refusal
-  GITHUB_REPOSITORY_INACCESSIBLE, 5xx, timeouts, transport failures and unusable bodies
-  GITHUB_UNAVAILABLE (retryable).
-* `describe_repository` is the operator registration helper (`repositories register
-  --from-provider`, legacy codes). It never activates, maps or profiles anything.
+`read_repository` is the runtime live check (the RepositoryAccess port): the intake resolves a
+Story's `owner/repo` through it. GitHub answers 404 when the token was not granted that
+repository, so the token's selected repositories are the authorisation. Status mapping:
+401 GITHUB_AUTHENTICATION_FAILED, 403 GITHUB_ACCESS_DENIED, 429 or a rate-limited 403
+GITHUB_RATE_LIMITED (retryable, Retry-After honoured), 404 and any other refusal
+GITHUB_REPOSITORY_INACCESSIBLE, 5xx, timeouts, transport failures and unusable bodies
+GITHUB_UNAVAILABLE (retryable).
 
 Every error is a fixed code: never the token, a header or a response body.
 """
@@ -21,11 +19,9 @@ from datetime import datetime
 import httpx
 
 from ai_code_change_agent.application.git_providers.ports import (
-    ProviderRepositoryInfo,
     ProviderRepositoryState,
     RepositoryAccessError,
 )
-from ai_code_change_agent.domain.repositories.errors import ProviderMismatchError
 from ai_code_change_agent.domain.repositories.selection import (
     REPOSITORY_IDENTITY_CHANGED,
     RepositorySelectionError,
@@ -33,12 +29,9 @@ from ai_code_change_agent.domain.repositories.selection import (
 )
 from ai_code_change_agent.domain.repositories.target import valid_default_branch
 from ai_code_change_agent.integrations.github.authentication import (
-    ACCESS_REFERENCE,
     API_BASE,
-    INVALID_TOKEN,
     UNEXPECTED_RESPONSE,
     GitHubTokenAuth,
-    rate_limited,
 )
 from ai_code_change_agent.integrations.github.http import (
     GITHUB_REQUEST_BUDGET_EXCEEDED,
@@ -187,11 +180,6 @@ class GitHubRepositoryClient:
             follow_redirects=False,
         )
 
-    async def _get(self, owner: str, name: str) -> httpx.Response:
-        """One `GET /repos/{owner}/{name}` (no redirects followed); httpx errors propagate."""
-        async with self._client() as client:
-            return await client.get(f"/repos/{owner}/{name}", headers=self._auth.headers())
-
     async def read_repository(self, *, owner: str, name: str) -> ProviderRepositoryState:
         """The live check (RepositoryAccess port). Owner and name must already be validated
         Story references; checked again here because they become a URL path."""
@@ -258,45 +246,6 @@ class GitHubRepositoryClient:
         except (ValueError, UnicodeDecodeError):
             return ""
         return _safe_name(body.get("full_name") if isinstance(body, dict) else None)
-
-    async def describe_repository(
-        self, *, owner: str, name: str, access_reference: str
-    ) -> ProviderRepositoryInfo:
-        if access_reference != ACCESS_REFERENCE:
-            raise ProviderMismatchError("access_reference_not_this_credential")
-        if not (_OWNER_NAME.fullmatch(owner) and _OWNER_NAME.fullmatch(name)):
-            raise ProviderMismatchError("provider_identity_mismatch")
-        try:
-            response = await self._get(owner, name)
-        except httpx.TimeoutException:
-            raise ProviderMismatchError("provider_timeout") from None
-        except httpx.HTTPError:
-            raise ProviderMismatchError("provider_unavailable") from None
-        if response.status_code == 401:
-            raise ProviderMismatchError(INVALID_TOKEN)
-        if rate_limited(response):
-            raise ProviderMismatchError("provider_rate_limited")
-        if response.status_code >= 500:
-            raise ProviderMismatchError("provider_unavailable")
-        if response.status_code != 200:
-            raise ProviderMismatchError("repository_inaccessible")
-        try:
-            body = response.json()
-            full_owner, full_name = str(body["full_name"]).split("/", 1)
-            info = ProviderRepositoryInfo(
-                provider_repository_id=str(int(body["id"])),
-                owner=full_owner,
-                name=full_name,
-                default_branch=str(body["default_branch"]),
-            )
-            archived = body.get("archived") is not False or body.get("disabled") is True
-        except (ValueError, KeyError, TypeError, AttributeError):
-            raise ProviderMismatchError("provider_response_invalid") from None
-        if info.owner.lower() != owner.lower() or info.name.lower() != name.lower():
-            raise ProviderMismatchError("provider_identity_mismatch")  # other account or renamed
-        if archived:
-            raise ProviderMismatchError("repository_archived")
-        return info
 
 
 def _safe_name(value: object) -> str:

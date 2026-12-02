@@ -30,10 +30,9 @@ from ai_code_change_agent.application.repositories.profile_reader import (
     ProfileReader,
 )
 from ai_code_change_agent.application.workspaces.models import BaselineFile, WorkspaceHandle
-from ai_code_change_agent.application.workspaces.registry_baseline import RegistryBaselineProvider
+from ai_code_change_agent.application.workspaces.target_baseline import TargetBaselineProvider
 from ai_code_change_agent.domain.repositories.profile import RepositoryProfile
 from ai_code_change_agent.domain.repositories.target import RepositoryTarget
-from ai_code_change_agent.domain.repositories.templates import with_default_test_command
 from ai_code_change_agent.execution import fs
 from ai_code_change_agent.orchestration.langgraph.graph import build_graph
 from ai_code_change_agent.orchestration.langgraph.runner import WorkflowRunner
@@ -41,7 +40,6 @@ from ai_code_change_agent.orchestration.steps import CodeChangeSteps, StepDepend
 from ai_code_change_agent.validation.engine import ValidationEngine
 from tests.support.changes import MemoryChanges, python_profile
 from tests.support.local_artifact_store import LocalFilesystemArtifactStore
-from tests.support.registry_memory import InMemoryRegistry
 from tests.unit.execution.fakes import make_runtime
 
 BASE = "c" * 40
@@ -197,14 +195,14 @@ class UnregisteredRepositoryJira(FakeJira):
 
 
 class StaticProfiles(ProfileReader):
-    """The rig's profile, by its version id, without a registry (a test may pass its own)."""
+    """The rig's profile, by its version id (a test may pass its own)."""
 
     def __init__(self, version_id: uuid.UUID, document: dict[str, Any]) -> None:
         self._loaded = LoadedProfile(
             version_id,
             1,
             hashlib.sha256(repr(sorted(document.items())).encode()).hexdigest(),
-            with_default_test_command(RepositoryProfile.model_validate(document)),
+            RepositoryProfile.model_validate(document),
         )
 
     async def get(self, version_id: uuid.UUID) -> LoadedProfile:
@@ -264,10 +262,8 @@ async def make_rig(
     dependencies: Any = None,
     reader: Any = None,
 ) -> Rig:
-    # No registry seeding: the attempt carries the authorised target (as a live-resolved intake
-    # stores it) and every step must work from it. The registry stays empty, so a step that still
-    # looked a repository up there would fail.
-    registry = InMemoryRegistry()
+    # The attempt carries the authorised target (as a live-resolved intake stores it) and every
+    # step must work from it.
     reader = reader or StubReader()
     version_id = uuid.uuid5(TARGET.repository_id, "profile")
     changes = MemoryChanges()
@@ -289,9 +285,8 @@ async def make_rig(
     )
     deps = StepDependencies(
         changes=changes.service(max_repairs=max_repairs),
-        registry_uow=registry.uow,
         profiles=StaticProfiles(version_id, profile or python_profile()),
-        baselines=RegistryBaselineProvider(registry.uow, BaselineReaders({"github": reader})),
+        baselines=TargetBaselineProvider(BaselineReaders({"github": reader})),
         runtime=runtime,
         sandboxes=sandboxes,
         agent=agent,

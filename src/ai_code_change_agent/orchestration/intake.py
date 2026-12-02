@@ -2,7 +2,7 @@
 
 Intake never trusts the webhook payload: it re-reads the Story from Jira, selects the Story's one
 `owner/repo` deterministically and authorises it with a live check of the worker's access token
-(application/repositories/live_resolver.py; no registry, no project mapping, no default), stores
+(application/repositories/live_resolver.py; no project mapping, no default), stores
 the canonical target on the request, creates (or re-uses) the single active attempt and starts the
 parent workflow. A retried intake reuses the stored target (never re-extracts it from a possibly
 edited Story) and only re-checks it live."""
@@ -118,35 +118,51 @@ class IntakeHandler:
             raise
         if issue.project is None or issue.project.key != request.jira_project_key:
             raise await self._refused(request, "jira_project_changed")
-        story_text = f"{issue.summary or ''}\n{issue.description.text if issue.description else ''}"
-        try:
-            declarations = parse_story(story_text)
-        except DeclarationError as exc:
-            text = _not_started(issue.key, f"invalid repository declarations: {exc}")
-            raise await self._refused(request, exc.code, issue.key, text) from None
-        if len(declarations) > 1:
-            # Two or more distinct repositories, each on its own 'Repository:' line: the
-            # multi-repository contract (docs/MULTI-REPOSITORY.md). Without a coordinator the
-            # Story names more than one repository for a single-repository run: ambiguous.
-            if self._coordinator is None:
-                text = _repository_text(
-                    issue.key,
-                    REPOSITORY_SELECTION_AMBIGUOUS,
-                    f"{len(declarations)} repositories",
-                    SELECTION_ADVICE[REPOSITORY_SELECTION_AMBIGUOUS],
-                )
-                raise await self._refused(request, REPOSITORY_SELECTION_AMBIGUOUS, issue.key, text)
-            try:
-                await self._coordinator.start(
-                    request_id, issue.key, request.jira_project_key, declarations
-                )
-            except ResolutionRetryableError as exc:  # nothing was stored: retry the whole check
-                await self._unless_resolved(job, request, issue.key, exc.result)
-            except MultiRepoBlockedError as exc:
-                raise await self._refused(request, exc.code, issue.key, exc.report) from None
-            return
         stored = request.target
-        if stored is not None:
+        if stored is None and request.repository_id is not None:
+            # assigned by an earlier release, before targets were stored: no identity to re-check,
+            # and the Story is never read again to pick one
+            raise await self._refused(request, "repository_target_missing", issue.key)
+        if stored is None:
+            story_text = (
+                f"{issue.summary or ''}\n{issue.description.text if issue.description else ''}"
+            )
+            try:
+                declarations = parse_story(story_text)
+            except DeclarationError as exc:
+                text = _not_started(issue.key, f"invalid repository declarations: {exc}")
+                raise await self._refused(request, exc.code, issue.key, text) from None
+            if len(declarations) > 1:
+                # Two or more distinct repositories, each on its own 'Repository:' line: the
+                # multi-repository contract (docs/MULTI-REPOSITORY.md). Without a coordinator the
+                # Story names more than one repository for a single-repository run: ambiguous.
+                if self._coordinator is None:
+                    text = _repository_text(
+                        issue.key,
+                        REPOSITORY_SELECTION_AMBIGUOUS,
+                        f"{len(declarations)} repositories",
+                        SELECTION_ADVICE[REPOSITORY_SELECTION_AMBIGUOUS],
+                    )
+                    raise await self._refused(
+                        request, REPOSITORY_SELECTION_AMBIGUOUS, issue.key, text
+                    )
+                try:
+                    await self._coordinator.start(
+                        request_id, issue.key, request.jira_project_key, declarations
+                    )
+                except ResolutionRetryableError as exc:  # nothing was stored: retry the whole check
+                    await self._unless_resolved(job, request, issue.key, exc.result)
+                except MultiRepoBlockedError as exc:
+                    raise await self._refused(request, exc.code, issue.key, exc.report) from None
+                return
+            references = story_references(issue, REPOSITORY_FIELD if self._field else None)
+            result = await self._resolver.resolve(references)
+            await self._unless_resolved(job, request, issue.key, result)
+            assert result.repository_id and result.profile_version_id  # noqa: S101 - resolved
+            await self._changes.assign_repository(
+                request_id, result.repository_id, result.profile_version_id, target=result.target
+            )
+        else:
             # A retry after the target was stored but before the attempt started: the stored
             # identity is reused (the Story is not read for a repository again) and re-checked
             # live; the provider's immutable id must still be the one stored.
@@ -162,14 +178,6 @@ class IntakeHandler:
                     "was started for; file a new Story to work on it.",
                 )
                 raise await self._refused(request, REPOSITORY_IDENTITY_CHANGED, issue.key, text)
-        else:
-            references = story_references(issue, REPOSITORY_FIELD if self._field else None)
-            result = await self._resolver.resolve(references)
-            await self._unless_resolved(job, request, issue.key, result)
-            assert result.repository_id and result.profile_version_id  # noqa: S101 - resolved
-            await self._changes.assign_repository(
-                request_id, result.repository_id, result.profile_version_id, target=result.target
-            )
         attempt = await self._changes.start_attempt(request_id)
         await self._start(attempt.id)
 

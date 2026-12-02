@@ -19,11 +19,9 @@ from ai_code_change_agent.composition import (
     build_artifact_service,
     build_change_service,
     build_job_queue,
-    build_repository_resolver,
     build_usage_store,
     build_webhook_service,
     note_manual_final_approval,
-    registry_uow_factory,
     require_tables,
     worker_app,
 )
@@ -42,12 +40,10 @@ from ai_code_change_agent.orchestration.intake import (
 )
 from ai_code_change_agent.orchestration.steps import CodeChangeSteps
 from ai_code_change_agent.persistence.dynamodb.job_queue import DynamoSqsJobQueue
-from ai_code_change_agent.persistence.dynamodb.registry_store import DynamoRegistryUnitOfWork
 from ai_code_change_agent.persistence.dynamodb.usage_store import DynamoUsageStore
 from ai_code_change_agent.persistence.dynamodb.webhook_repository import DynamoWebhookRepository
 from tests.support.fake_github import FAKE_PAT
 from tests.support.jira import PROJECT, SECRET
-from tests.support.registry_factory import build_registry_service
 
 ROOT = Path(__file__).resolve().parents[2]
 LOCAL = "http://127.0.0.1:4566"
@@ -83,10 +79,6 @@ def test_every_builder_wires_dynamodb_sqs_and_s3_from_aws_clients() -> None:
     s = floci_settings()
     aws = AwsClients(s)
     assert app_table(s, aws).name == TABLE
-    uow = registry_uow_factory(s, aws)()
-    assert isinstance(uow, DynamoRegistryUnitOfWork)
-    assert build_registry_service(s, aws) is not None
-    assert build_repository_resolver(s, aws) is not None
     assert build_change_service(s, aws) is not None
     assert isinstance(build_usage_store(s, aws), DynamoUsageStore)
     queue = build_job_queue(s, aws)

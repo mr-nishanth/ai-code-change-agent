@@ -17,6 +17,17 @@ from ai_code_change_agent.domain.changes.models import (
 from ai_code_change_agent.domain.repositories.target import RepositoryTarget
 
 
+def _default_target() -> RepositoryTarget:
+    return RepositoryTarget(
+        provider="github",
+        owner="acme",
+        name="shop-service",
+        provider_repository_id="424242",
+        default_branch="main",
+        resolved_at=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+
+
 class _State:
     def __init__(self) -> None:
         self.requests: dict[uuid.UUID, CodeChangeRequest] = {}
@@ -144,6 +155,8 @@ class MemoryChanges:
         project: str = "SHOP",
         target: RepositoryTarget | None = None,
     ) -> CodeChangeRequest:
+        if target is None and repository_id is not None:
+            target = _default_target()  # an assigned request always carries its live-checked target
         req = CodeChangeRequest(
             uuid.uuid4(), "10001", key, project, repository_id, profile_version_id, target=target
         )

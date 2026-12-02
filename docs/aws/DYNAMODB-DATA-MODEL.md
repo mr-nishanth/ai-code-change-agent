@@ -14,7 +14,7 @@ stays; no extra datastore or cache, no agent roles, no static repository allowli
 
 | Resource | Name (setting) | Purpose |
 |---|---|---|
-| DynamoDB table | locally `acca-local-app` (`ACCA_DYNAMODB_TABLE_NAME`); called `acca-app` below | All domain state, registry, usage ledger, job state, uniqueness guards, outbox |
+| DynamoDB table | locally `acca-local-app` (`ACCA_DYNAMODB_TABLE_NAME`); called `acca-app` below | All domain state, usage ledger, job state, uniqueness guards, outbox |
 | DynamoDB table | locally `acca-local-checkpoints` (`ACCA_DYNAMODB_CHECKPOINT_TABLE_NAME`); called `acca-checkpoints` below | LangGraph checkpoints, schema owned by `langgraph-checkpoint-aws` (`PK`/`SK` strings, TTL attribute `ttl`) |
 | SQS standard queue | locally `acca-local-jobs` (`ACCA_SQS_JOB_QUEUE_NAME`) | Job delivery: body `{"job_id": "<uuid>"}` only |
 | SQS standard queue | `<job queue name>-dlq`; locally `acca-local-jobs-dlq` | Poison messages (`maxReceiveCount` 20) |
@@ -34,7 +34,7 @@ are write-once by `If-None-Match: *`). See [AWS-DEPLOYMENT-READINESS.md](AWS-DEP
   together under one optimistic lock, which is cheapest and strongly consistent when it is one item
   collection.
 - **One application table** holds every entity the application owns. Transactions span entities
-  (webhook delivery + request + job; registry change + audit event; usage record + its uniqueness
+  (webhook delivery + request + job; usage record + its uniqueness
   guards), key prefixes keep entities apart, and one TTL attribute (`expires_at`) is set only on
   items meant to expire. Write volume is small (tens of writes per attempt), so isolation by table
   buys nothing.
@@ -52,7 +52,7 @@ are write-once by `If-None-Match: *`). See [AWS-DEPLOYMENT-READINESS.md](AWS-DEP
   (`2026-11-27T09:29:17.162000Z`), so they sort as strings. `expires_at` is epoch seconds (N).
 - Mutable entities carry `row_version` (N), incremented by every write. It is the optimistic lock
   (section 5).
-- JSON documents (profile `content`, parent `declaration`, audit `metadata`, job `payload`) are stored
+- JSON documents (parent `declaration`, job `payload`) are stored
   as **compact JSON strings**, not DynamoDB maps. A map would turn numbers into `Decimal` and could
   change the bytes behind `content_sha256`. Money (`cost_usd`) is a decimal string. Token counts are N.
 - Time comes from an injected clock in the application (DynamoDB has no `now()`). This affects
@@ -62,7 +62,7 @@ are write-once by `If-None-Match: *`). See [AWS-DEPLOYMENT-READINESS.md](AWS-DEP
 ## 4. Entity-to-key mapping (table `acca-app`)
 
 `<rid>` request id, `<aid>` attempt id, `<pid>` parent id, `<cid>` child id, `<repo>` repository id,
-`<vid>` profile version id, `<jid>` job id.
+`<jid>` job id.
 
 | Entity | PK | SK | GSIs | Notes / example |
 |---|---|---|---|---|
@@ -81,15 +81,6 @@ are write-once by `If-None-Match: *`). See [AWS-DEPLOYMENT-READINESS.md](AWS-DEP
 | Multi-repo child | `REQ#<rid>` | `CHILD#<cid>` | - | `position`, `repository_id`, `depends_on` (string set or JSON list), status, ... |
 | Child pointer | `CHILD#<cid>` | `PTR` | - | `request_id` |
 | Child-attempt link | `CHILDATT#<aid>` | `PTR` | - | `request_id`, `child_id`; verified against `child.attempt_id` on read |
-| Repository | `REPO#<repo>` | `REPO` | GSI2 `LIST#REPOSITORY` / `<repository_key>` | `row_version`, `last_profile_version` counter |
-| Alias / key (global namespace) | `ALIAS#<alias>` | `ALIAS` | - | `kind` KEY or ALIAS, `repository_id` |
-| Alias reverse copy | `REPO#<repo>` | `ALIAS#<alias>` | - | For `list_aliases` |
-| Locator guard | `LOCATOR#<canonical_locator>` | `GUARD` | - | `LOCATOR#github:octo/service-a` (stored format) |
-| Provider identity guard | `PROVIDERREPO#<git_provider>#<provider_repository_id>` | `GUARD` | - | `PROVIDERREPO#github#812345678` |
-| Profile version | `REPO#<repo>` | `PV#<version:06d>` | - | `PV#000003`; `content_json`, `content_sha256`, `published_at` |
-| Profile version pointer | `PROFILEVERSION#<vid>` | `PTR` | - | `repository_id`, `version` |
-| Project mapping | `PROJECT#<jira_project_key>` | `MAP#<repo>` | GSI1 `REPOMAPS#<repo>` / `<jira_project_key>`; GSI2 `LIST#MAPPING` / `<project>#<created_at>#<mapping_id>` | The key is the unique pair |
-| Registry audit event | `AUDIT#<entity_type>#<entity_id or ->` | `EV#<occurred_at>#<event_id>` | GSI2 `LIST#AUDIT` / `<occurred_at>#<event_id>` | Append-only |
 | Usage, attempt copy | `USAGE#ATT#<aid>` | `<created_at>#<call_id>` | - | Immutable copy of the ledger row |
 | Usage, session copy | `USAGE#SES#<session_id>` | `<created_at>#<call_id>` | - | Second immutable copy (both written in one transaction) |
 | LLM call guard | `LLMCALL#<call_id>` | `GUARD` | - | Uniqueness of the call (run) id |
@@ -107,42 +98,38 @@ its attempts, approvals, active guards, parent and children (tens of items, one 
 | Invariant | DynamoDB mechanism |
 |---|---|
 | Serialised read-modify-write of an aggregate | Optimistic lock: consistent read records `row_version`; the commit transaction conditions every item it depends on (`Update` with `row_version = :seen`, or `ConditionCheck`). On `TransactionCanceledException` with `ConditionalCheckFailed` or `TransactionConflict`, the service method is retried (bounded, jittered; section 5.1) |
-| Uniqueness of `delivery_id`, `jira_issue_id`, `dedupe_key`, call id, `provider_message_id`, `canonical_locator`, `(git_provider, provider_repository_id)`, aliases and keys | A guard item keyed by the unique value, written with `attribute_not_exists(PK)` in the same transaction as the entity |
+| Uniqueness of `delivery_id`, `jira_issue_id`, `dedupe_key`, call id, `provider_message_id` | A guard item keyed by the unique value, written with `attribute_not_exists(PK)` in the same transaction as the entity |
 | One attempt number per `(request, number)` | Numbers are allocated only in a transaction that conditions on the request's `row_version`; the attempt item is keyed by id |
 | One non-terminal attempt per `(request, repository)` | `ACTIVE#<repo>` guard: `Put` with `attribute_not_exists` on create, `Delete` in the transaction that makes the attempt terminal |
 | Base commit immutable once set; terminal attempts immutable | Every attempt `Update` carries `NOT #status IN (:COMPLETED, :BLOCKED, :FAILED, :CANCELLED, :REJECTED) AND (attribute_not_exists(base_commit_sha) OR base_commit_sha = :new)` |
-| Profile versions: drafts may only be published, published versions immutable, no deletes | The only `Update` on a PV item is `SET published_at` with `attribute_not_exists(published_at)`; content attributes appear in no update expression |
-| The active profile version belongs to the same repository | `ConditionCheck` on the PV item (`repository_id = :repo AND attribute_exists(published_at)`) in the activation transaction |
-| ACTIVE requires an active profile version | `attribute_exists(active_profile_version_id)` on the status update |
-| Append-only / never-delete entities (approvals, audit, usage, attempts, parents, children, repositories) | No update or delete code path. The code deletes only the `ACTIVE#<repo>` guard (partition `REQ#<rid>`) and a superseded `CHILDATT#<aid>` link; production IAM allows `DeleteItem` only on partitions `REQ#*` and `CHILDATT#*` and denies it on `APRX#*` and `APRU#*` (`access_policy.py`). `LeadingKeys` constrains only the partition key, so `REQ#*` still cannot tell the guard from other items of the Story. Revocation and consumption are not on `REQ#`. `JOB#` items expire by TTL and the outbox is cleared by `UpdateItem`, so neither needs `DeleteItem`. Floci does not enforce IAM by default, so this is checked only in AWS |
+| Append-only / never-delete entities (approvals, usage, attempts, parents, children) | No update or delete code path. The code deletes only the `ACTIVE#<repo>` guard (partition `REQ#<rid>`) and a superseded `CHILDATT#<aid>` link; production IAM allows `DeleteItem` only on partitions `REQ#*` and `CHILDATT#*` and denies it on `APRX#*` and `APRU#*` (`access_policy.py`). `LeadingKeys` constrains only the partition key, so `REQ#*` still cannot tell the guard from other items of the Story. Revocation and consumption are not on `REQ#`. `JOB#` items expire by TTL and the outbox is cleared by `UpdateItem`, so neither needs `DeleteItem`. Floci does not enforce IAM by default, so this is checked only in AWS |
 | Status enums, hex formats, ranges | Domain models and Pydantic already validate; the adapter re-validates enums on read |
 | Referential integrity | Nothing is deleted, and writes are created by services that hold the parent |
 
 ### 5.1 Unit of work
 
-`ChangeUnitOfWork` and `RegistryUnitOfWork` keep their ports. The DynamoDB implementations:
+`ChangeUnitOfWork` keeps its port. The DynamoDB implementations:
 
 1. read immediately (consistent) and remember `row_version` of every item read through a `lock_*` or
    `get_*` call that a decision depends on;
-2. buffer writes and serve **read-your-writes** from an in-memory overlay (`add_repository` then audit,
-   `mark_published` then `set_active_version`, `_bump` returning the new row);
+2. buffer writes and serve **read-your-writes** from an in-memory overlay (a write followed by a
+   read of the same item in one unit of work);
 3. on `commit()`, send one `TransactWriteItems` (at most 100 items; the largest is the multi-repo create
    at 42) with a `ClientRequestToken`, so an SDK retry of the same commit is idempotent (verified on
    Floci, section 10.1);
 4. map cancellation reasons by item index to the existing domain errors and codes
-   (`ChangeConflictError`, `ConflictError(<code>)`), never exposing driver text.
+   (`ChangeConflictError` and its codes), never exposing driver text.
 
-The error `ConcurrentModificationError`, a subclass of the conflict errors, marks a lost
-optimistic race. `CodeChangeService` and `RepositoryRegistryService` retry the whole method up to
-5 times with jitter. Genuine conflicts (`alias_taken`,
-`attempt_changed_concurrently` on a stale caller) are not retried.
+The error `ConcurrentModificationError`, a subclass of `ChangeConflictError`, marks a lost
+optimistic race. `CodeChangeService` retries the whole method up to 5 times with jitter.
+Genuine conflicts (`attempt_changed_concurrently` on a stale caller) are not retried.
 
 ## 6. Indexes
 
 | Index | Keys | Projection | Items | Used by | Consistency note |
 |---|---|---|---|---|---|
-| GSI1 | `GSI1PK`, `GSI1SK` | KEYS_ONLY | Request (`ISSUEKEY#`), mapping (`REPOMAPS#`) | U3 issue -> request ids (from the index keys alone); R17 by repository (display: keys, then an eventual `BatchGetItem`) | Eventual. Requests exist long before a cost query; display only for mappings. Authorisation never uses a GSI |
-| GSI2 | `GSI2PK`, `GSI2SK` | INCLUDE `entity_type`, `entity_id` | `LIST#REPOSITORY`, `LIST#MAPPING`, `LIST#AUDIT`, `LIST#ATTEMPT` | R5, R17 (no filter), R19 (filters on the two projected attributes), the attempt list; keys, then an eventual `BatchGetItem` | Eventual; operator and attempt listings |
+| GSI1 | `GSI1PK`, `GSI1SK` | KEYS_ONLY | Request (`ISSUEKEY#`) | U3 issue -> request ids (from the index keys alone) | Eventual. Requests exist long before a cost query. Authorisation never uses a GSI |
+| GSI2 | `GSI2PK`, `GSI2SK` | INCLUDE `entity_type`, `entity_id` | `LIST#ATTEMPT`, `LIST#JIRAREPORT` | the attempt and Jira report lists; keys, then an eventual `BatchGetItem` | Eventual; operator and attempt listings |
 | GSI3 | `GSI3PK`, `GSI3SK` | KEYS_ONLY | Non-terminal jobs: `DISPATCH` (outbox, not sent) or `SWEEP` (sent) / `<due_at>#<jid>`; DEAD jobs whose hook has not run: `DEADHOOK`; unsettled Jira reports: `REPORTDUE` / `<due_at>#<report_id>` | Relay (`DISPATCH`), sweep (`SWEEP`) (J8), dead-job hooks (`DEADHOOK`, 8.5), report retries (`REPORTDUE`, 8.6) | Eventual; each hit is re-checked with a consistent read before anything is done |
 
 No LSIs (they would cap item collections at 10 GB and must be created with the table). No index projects
@@ -153,21 +140,20 @@ ALL: an index stores (and is written for) only what a listing needs to find its 
 **TTL.** Attribute `expires_at` on `acca-app`. Set on terminal job items (`SUCCEEDED`/`DEAD`;
 retention 90 days), on settled Jira reports (POSTED / FAILED_PERMANENT, 90 days) and on Jira delivery records (`ACCA_JIRA_DELIVERY_RETENTION_DAYS`, default 30
 days: Jira redelivers within hours, and the permanent Story guard keeps a late redelivery from creating
-anything). Never set on domain records, the usage ledger, the audit log or dedupe guards
+anything). Never set on domain records, the usage ledger or dedupe guards
 (`JIRAISSUE#`, `JOBKEY#`, `LLMCALL#`, `LLMMSG#` stay forever). The checkpoint table uses the
 library's `ttl` attribute (`ACCA_CHECKPOINT_TTL_DAYS`, default 30 days, owner cost request; the
 saver installs the matching S3 lifecycle rule for offloaded payloads). TTL deletion is lazy, "within a few days" on AWS and about 60 s on Floci
 (`dynamodb.md:151-155`). Correctness never depends on it.
 
 **Item size (400 KB).** Enforced by Floci (probe: a 410 KB item was rejected with
-`ValidationException: Item size has exceeded the maximum allowed size`). Measured maxima: profile
-content 593 bytes, parent declaration 1,302 bytes. Bounded maxima: a declaration of 20 repositories is
+`ValidationException: Item size has exceeded the maximum allowed size`). Measured maxima: parent declaration 1,302 bytes. Bounded maxima: a declaration of 20 repositories is
 under 30 KB; usage rows are under 1 KB. The adapter refuses JSON documents over 300 KB with a domain
 error instead of a raw `ValidationException`. Checkpoints (1.2 MB measured) go to `acca-checkpoints`
 with S3 offload. Artifacts go to S3.
 
 **Hot partitions.** Writes per partition per second stay far below 1,000 WCU and 3,000 RCU. Watch these:
-`LIST#*` GSI2 partitions (one write per registry change or attempt creation; small), `DISPATCH` (one
+`LIST#*` GSI2 partitions (one write per attempt or report creation; small), `DISPATCH` (one
 write per enqueue and per terminal transition; heartbeats do not touch it), and a long multi-repo Story's
 `REQ#<rid>` collection (child transitions are seconds apart). If the job rate ever reaches hundreds per
 second, shard `DISPATCH#<0..7>`.
@@ -463,7 +449,7 @@ for real Bedrock spend.
 | LangGraph checkpoint payloads of 350 KB or more | S3 prefix `checkpoints/` through the `DynamoDBSaver` offload | `orchestration/langgraph/checkpointer.py` |
 | Dependency bundles | Local disk, `<ARTIFACT_ROOT>/dependency-bundles`, bind-mounted read-only into sandboxes | `composition.py:316-320` |
 | Workspaces | Local disk, `WORKSPACE_ROOT` (Docker sandbox) | `execution/docker/runtime.py` |
-| JSON documents in domain items (declaration, profile content, audit metadata) | DynamoDB string attributes (all far below 400 KB) | section 3 |
+| JSON documents in domain items (parent declaration, job payload) | DynamoDB string attributes (all far below 400 KB) | section 3 |
 
 Paths in the evidence column are under `src/ai_code_change_agent/`.
 
@@ -491,24 +477,23 @@ production milestone once per-Story unit counts and real Story volume are known.
 are request-dominated (the checkpoint table is written on every graph step; the app table is read and
 written on every transition). `STANDARD_INFREQUENT_ACCESS` lowers the storage price and raises the
 request price, so it pays off only when storage is the larger part of a table's bill (large, rarely
-read data); the app table's ledger and audit history could reach that after years, the checkpoint table
+read data); the app table's ledger could reach that after years, the checkpoint table
 never will with a 30-day TTL. The class can be switched with `UpdateTable` (AWS limits how often).
 
 **Point-in-time recovery and deletion protection** are required for production and not implemented
 (no production IaC); they are not enabled locally. Deletion protection has no charge and should be on for both production tables. Point-in-time recovery is
-charged per GB-month of table size: worth it for `acca-app` (the only copy of requests, registry,
-ledger and audit history), optional for `acca-checkpoints` (30-day TTL; re-creatable only for finished attempts: an attempt paused at an approval gate cannot resume without its checkpoint and fails with `checkpoint_expired`).
+charged per GB-month of table size: worth it for `acca-app` (the only copy of requests, attempts and the
+ledger), optional for `acca-checkpoints` (30-day TTL; re-creatable only for finished attempts: an attempt paused at an approval gate cannot resume without its checkpoint and fails with `checkpoint_expired`).
 
-**Indexes: three, each serving real queries.** GSI1: U3 (cost report by Story: issue key -> request ids)
-and R17 by repository. GSI2: recent attempts, R5 (repositories), R17 (all mappings), R19
-(audit, optionally filtered). GSI3: the outbox relay and the sweep (J8). Merging GSI2 into GSI1 would not
+**Indexes: three, each serving real queries.** GSI1: U3 (cost report by Story: issue key -> request ids). GSI2: recent attempts and Jira
+reports. GSI3: the outbox relay and the sweep (J8). Merging GSI2 into GSI1 would not
 save money: on-demand has no per-index charge, and the same items would be written to the merged index.
 Projections are minimal (section 6):
 
 | Index | Projection | Why | Effect |
 |---|---|---|---|
-| GSI1 | KEYS_ONLY | U3 needs only the request id (from `PK`); R17 re-reads the mappings | A request's status projection changes on every attempt transition: no GSI1 write any more (at least 1 WRU saved per transition) |
-| GSI2 | INCLUDE `entity_type`, `entity_id` | Listings fetch their items with one eventual `BatchGetItem`; R19 filters on the two attributes inside the index | An attempt changes on every transition: no GSI2 write any more (at least 1 WRU per transition); audit events are stored in the index as keys plus two short attributes instead of their metadata |
+| GSI1 | KEYS_ONLY | U3 needs only the request id (from `PK`) | A request's status projection changes on every attempt transition: no GSI1 write any more (at least 1 WRU saved per transition) |
+| GSI2 | INCLUDE `entity_type`, `entity_id` | Listings fetch their items with one eventual `BatchGetItem` | An attempt changes on every transition: no GSI2 write any more (at least 1 WRU per transition) |
 | GSI3 | KEYS_ONLY | The relay and the sweep re-read every hit consistently anyway | Heartbeats, claims and lease changes never write GSI3; only the DISPATCH -> SWEEP move and the terminal REMOVE do |
 
 The price is paid on listings: a page of 50 attempts reads about 1.5 RRU of index keys plus
@@ -516,16 +501,15 @@ The price is paid on listings: a page of 50 attempts reads about 1.5 RRU of inde
 makes 10-20 transitions, each saving at least 2 index writes, so the trade pays off unless the attempt
 list is opened many times per attempt (it is listed on demand, never polled).
 
-**Sparse indexes.** Only these items carry index keys: GSI1 `code_change_request`, `project_mapping`;
-GSI2 `attempt`, `repository`, `project_mapping`, `audit_event`, `jira_report`; GSI3 `job` while not
-terminal or DEAD with its hook pending, and `jira_report` while not settled. Guards, pointers, deliveries, aliases, profile versions,
+**Sparse indexes.** Only these items carry index keys: GSI1 `code_change_request`;
+GSI2 `attempt`, `jira_report`; GSI3 `job` while not
+terminal or DEAD with its hook pending, and `jira_report` while not settled. Guards, pointers, deliveries,
 approvals, threads, parents, children and usage rows carry none (`tests/unit/persistence_dynamodb/
 test_table_schema.py`).
 
-**Reads.** Decision paths (claims, state transitions, dedupe, approvals, authorisation:
-project -> repository mapping and repository status) read strongly consistent and are never cached.
-Display-only paths read eventually consistent (half price): the attempt list, R5, R17 without a
-project, R19 (both the GSI2 listing and the entity partition). The cost report (U2-U4) stays consistent
+**Reads.** Decision paths (claims, state transitions, dedupe, approvals) read strongly consistent and are never cached.
+Display-only paths read eventually consistent (half price): the attempt and Jira report
+lists. The cost report (U2-U4) stays consistent
 because the parent's Jira report is built from it. Hot-path request counts are pinned by
 `tests/integration/floci/test_dynamo_call_counts.py`: webhook intake 1 `TransactWriteItems`; job claim
 1 `ReceiveMessage` + 1 `UpdateItem`; heartbeat and completion 1 `UpdateItem` each; an attempt
@@ -548,12 +532,12 @@ send failed. SQS long polling (`WaitTimeSeconds` 20) bounds idle `ReceiveMessage
 to about 4,320 a day (SQS is priced per request; see its pricing page).
 
 **TTLs** (section 7): terminal jobs 90 days, Jira delivery records 30 days, checkpoints 30 days (DynamoDB
-TTL plus the S3 lifecycle rule on offloaded payloads). TTL deletes are not charged as writes. Audit
-events, the usage ledger and every dedupe guard are permanent.
+TTL plus the S3 lifecycle rule on offloaded payloads). TTL deletes are not charged as writes. The
+usage ledger and every dedupe guard are permanent.
 
 **Item size and S3 offload.** Hot items stay within one write unit: measured on Floci (largest of each
 in `test_dynamo_call_counts.py`) `code_change_request` 526 bytes, `attempt` 551, `job` 557,
 `jira_delivery` 420. Large text never sits in hot items: artifacts (plans, manifests, reports) are in
 S3 and attempts hold only a reference and a hash; checkpoint payloads over the library threshold
-(358,400 bytes) go to S3. The largest JSON documents (parent declaration, profile content, audit
-metadata) are read only by their own operations. Attribute names stay readable.
+(358,400 bytes) go to S3. The largest JSON documents (parent declaration, job
+payload) are read only by their own operations. Attribute names stay readable.

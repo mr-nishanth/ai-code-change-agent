@@ -1,15 +1,14 @@
-"""Standard Python repository profiles, for any repository key.
+"""The standard Python repository profile and the built-in default profile built from it.
 
-Operators onboard a repository with `ai-code-change repositories init-profile <key>` instead of
-hand-writing a profile. The result is an ordinary profile document: it is still validated by the
-ProfileValidator and the platform command policy, stored as an immutable version and auditable."""
+Every live-resolved repository runs with the built-in default profile; nothing is configured per
+repository."""
 
 import hashlib
 import json
 import uuid
 from typing import Any
 
-from ai_code_change_agent.domain.repositories.profile import CommandSpec, RepositoryProfile
+from ai_code_change_agent.domain.repositories.profile import RepositoryProfile
 
 # The platform's standard test command per toolchain (must be allowed by CommandPolicy).
 DEFAULT_TEST_COMMANDS: dict[str, tuple[str, ...]] = {
@@ -61,30 +60,10 @@ def standard_profile(
     }
 
 
-def with_default_test_command(profile: RepositoryProfile) -> RepositoryProfile:
-    """The effective profile: a profile whose toolchain has a standard test command but which
-    defines no test command of its own gets that standard command (and the test_run capability).
-    This keeps every registered repository working without per-repository configuration; a test
-    command in the profile always wins."""
-    if any(c.kind.value == "test" for c in profile.commands):
-        return profile
-    toolchain = next((t for t in profile.toolchains if t in DEFAULT_TEST_COMMANDS), None)
-    if toolchain is None:
-        return profile
-    spec = standard_profile(profile.repository_key, toolchain)["commands"][0]
-    capabilities = tuple(dict.fromkeys((*profile.capabilities, "test_run")))
-    return profile.model_copy(
-        update={
-            "commands": (*profile.commands, CommandSpec.model_validate(spec)),
-            "capabilities": capabilities,
-        }
-    )
-
-
-# The built-in default profile every live-resolved repository runs with (no registry): the
+# The built-in default profile every live-resolved repository runs with: the
 # standard Python profile. Its version id is derived from its content, so the id an attempt stores
 # always names exactly this document; a changed default gets a new id (and an attempt that stored
-# the old one fails closed with default_profile_changed_rerun_the_story, never silently switches).
+# the old one fails closed with profile_version_unknown_rerun_the_story, never silently switches).
 BUILTIN_PROFILE_KEY = "default-python"
 BUILTIN_PROFILE_LANGUAGE = DEFAULT_LANGUAGES["python"]  # the primary language it supports
 BUILTIN_PROFILE_VERSION = 1

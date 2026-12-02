@@ -1,9 +1,9 @@
 """Read-only verification of the GitHub fine-grained PAT (`ai-code-change github verify`).
 
 GET requests only, to the fixed host api.github.com, with the same headers as every other GitHub
-call: who the token belongs to, its expiry when GitHub reports one, every repository it can list,
-and whether it can read given repositories. Nothing is ever written. Errors carry fixed codes;
-the token never appears in a result, a message or a URL.
+call: who the token belongs to, its expiry when GitHub reports one, and every repository it can
+list. Nothing is ever written. Errors carry fixed codes; the token never appears in a result, a
+message or a URL.
 """
 
 from dataclasses import dataclass, field
@@ -31,30 +31,6 @@ class RepositoryAccess:
     private: bool
     default_branch: str
     permissions: dict[str, bool] = field(default_factory=dict)
-
-
-@dataclass(frozen=True)
-class ReadCheck:
-    owner: str
-    name: str
-    status: int  # the HTTP status GitHub answered for GET /repos/{owner}/{name}
-
-    @property
-    def readable(self) -> bool:
-        return self.status == 200
-
-    @property
-    def moved(self) -> bool:
-        """A 3xx: the repository was renamed or transferred (redirects are never followed)."""
-        return 300 <= self.status < 400
-
-    @property
-    def verdict(self) -> str:
-        if self.readable:
-            return "yes (200)"
-        if self.moved:
-            return f"moved ({self.status})"
-        return f"no ({self.status})"
 
 
 @dataclass(frozen=True)
@@ -141,14 +117,6 @@ class GitHubAccessVerifier:
                     raise GitHubAuthError("provider_response_invalid")  # token stays on GitHub
                 url, params = str(nxt), None
         raise GitHubAuthError("provider_response_too_large")
-
-    async def can_read(self, targets: list[tuple[str, str]]) -> list[ReadCheck]:
-        checks: list[ReadCheck] = []
-        async with self._client() as client:
-            for owner, name in targets:
-                response = await self._get(client, f"/repos/{owner}/{name}")
-                checks.append(ReadCheck(owner, name, response.status_code))
-        return checks
 
 
 def _json(response: httpx.Response) -> Any:

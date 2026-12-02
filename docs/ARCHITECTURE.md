@@ -18,9 +18,9 @@ Persistence is AWS-native ([ADR-015](decisions/ADR-015-dynamodb-sqs-s3-persisten
 | Coding agent | Python / Deep Agents | Plans and implements inside the sandbox |
 | Execution sandbox | Python Docker image (`execution-python:0.2.0`) | Offline, hardened; runs **Python repositories only** |
 | Validation | Python, independent of the agent | Fresh offline container; runs the profile's Python commands |
-| Persistence | AWS DynamoDB, SQS, S3 (locally Floci) | DynamoDB: domain state, registry, job state and outbox, cost ledger, checkpoints; SQS (+ DLQ): job delivery; S3: artifacts and large checkpoint payloads |
+| Persistence | AWS DynamoDB, SQS, S3 (locally Floci) | DynamoDB: domain state (with the authorised repository targets), job state and outbox, cost ledger, checkpoints; SQS (+ DLQ): job delivery; S3: artifacts and large checkpoint payloads |
 
-**Scope:** multi-repository means several **Python** repositories (legacy registry path) per Story (for example a backend API and a Python client, SDK or worker). Node.js, React/Next.js, Android, Kotlin/Java, Flutter and iOS/Swift repositories are out of scope.
+**Scope:** multi-repository means several **Python** repositories per Story, each authorised by the same live check, (for example a backend API and a Python client, SDK or worker). Node.js, React/Next.js, Android, Kotlin/Java, Flutter and iOS/Swift repositories are out of scope.
 
 ## Flow
 
@@ -42,7 +42,7 @@ sequenceDiagram
     Q-->>W: ReceiveMessage (long poll, visibility = lease)
     W->>DB: conditional claim (lease, heartbeat), DynamoDB decides ownership
     W->>J: read Story (REST, read-only) and, per phase, its image/PDF attachments by id (validated, stored once in S3, ADR-017)
-    W->>GH: resolve the Story's one owner/repo live with the PAT (read-only GET; PAT selection is the authority, ADR-019; no registry)
+    W->>GH: resolve the Story's one owner/repo live with the PAT (read-only GET; PAT selection is the authority, ADR-019)
     W->>G: start(attempt)
     G->>GH: re-read repository (token access check) + pin default branch to one commit
     G->>A: planning phase (read-only sandbox) -> plan
@@ -65,9 +65,9 @@ sequenceDiagram
 | `persistence/dynamodb` | DynamoDB adapters for every store (conditions and transactions instead of constraints and triggers) |
 | `integrations/aws` | `AwsClients` (the only DynamoDB/SQS/S3 client factory, local endpoint guard), S3 error mapping |
 | `application/changes`, `domain/changes` | Requests, attempts, state machine, hash-bound approvals |
-| `application/repositories`, `domain/repositories`, `cli/` | Live PAT repository resolution (authority, ADR-019), built-in Python profile, command policy, operator CLI; the registry and its resolver are legacy (multi-repository only) |
+| `application/repositories`, `domain/repositories`, `cli/` | Live PAT repository resolution (authority, ADR-019), built-in Python profile, command policy, operator CLI; no repository registry (ADR-020) |
 | `integrations/jira` | Read-only REST client, issue mapping, ADF, webhook signature, outcome reporter |
-| `integrations/github` | PAT auth, live repository check, baseline reader (pinned commit), reference parser, registration client (legacy), publisher |
+| `integrations/github` | PAT auth, live repository check, baseline reader (pinned commit), publisher, `github verify` |
 | `orchestration/langgraph` | The parent graph, state, nodes, routing, DynamoDB checkpointer (`DynamoDBSaver` with S3 offload), runner |
 | `orchestration/steps.py` | Workflow steps (application services the nodes call) |
 | `agents/coding` | The one Deep Agent (`create_deep_agent`), prompts, schemas |
@@ -103,7 +103,7 @@ The engine never reads the agent's report. It works from three things:
 
 - the changeset the **platform** extracted from the sandbox workspace;
 - the approved plan;
-- the published profile.
+- the built-in default profile.
 
 It rebuilds a fresh workspace from the pinned baseline, applies the changeset, proves the tree equals baseline plus changes, and runs the profile's commands in a new network-less container.
 

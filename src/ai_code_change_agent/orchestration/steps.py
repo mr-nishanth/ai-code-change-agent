@@ -9,7 +9,7 @@ import asyncio
 import hashlib
 import re
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -63,7 +63,6 @@ from ai_code_change_agent.application.jira.comment_lines import (
 from ai_code_change_agent.application.jira.ports import JiraIssueReader
 from ai_code_change_agent.application.jira.story import story_of
 from ai_code_change_agent.application.jobs.queue import JobRetryableError
-from ai_code_change_agent.application.repositories.ports import RegistryUnitOfWork
 from ai_code_change_agent.application.repositories.profile_reader import ProfileReader
 from ai_code_change_agent.application.workspaces.errors import WorkspaceLimitError
 from ai_code_change_agent.application.workspaces.models import (
@@ -73,7 +72,7 @@ from ai_code_change_agent.application.workspaces.models import (
     WorkspaceSpec,
 )
 from ai_code_change_agent.application.workspaces.paths import is_protected, validate_relative_path
-from ai_code_change_agent.application.workspaces.registry_baseline import RegistryBaselineProvider
+from ai_code_change_agent.application.workspaces.target_baseline import TargetBaselineProvider
 from ai_code_change_agent.core.logging import get_logger
 from ai_code_change_agent.domain.changes.errors import InvalidTransitionError
 from ai_code_change_agent.domain.changes.models import (
@@ -96,7 +95,6 @@ from ai_code_change_agent.domain.dependencies.policy import (
     DependencyRequest,
 )
 from ai_code_change_agent.domain.repositories.command_policy import CommandKind
-from ai_code_change_agent.domain.repositories.models import MappingStatus, RepositoryStatus
 from ai_code_change_agent.domain.repositories.profile import RepositoryProfile
 from ai_code_change_agent.domain.webhooks.models import PersistenceError
 from ai_code_change_agent.orchestration.browser import browser_for_phase, with_browser_targets
@@ -432,9 +430,8 @@ class DeliveryResultDoc(BaseModel):
 @dataclass
 class StepDependencies:
     changes: CodeChangeService
-    registry_uow: Callable[[], RegistryUnitOfWork]
     profiles: ProfileReader
-    baselines: RegistryBaselineProvider
+    baselines: TargetBaselineProvider
     runtime: Runtime
     sandboxes: SandboxStarter
     agent: Agent
@@ -1302,40 +1299,19 @@ class CodeChangeSteps:
 
     async def _delivery_target(self, a: CodeChangeAttempt) -> DeliveryTarget | None:
         """Where the approved change may be published: the authorised target stored on the attempt
-        (never re-derived from the Story, the registry or agent output). A legacy or
-        multi-repository attempt without a stored target still needs its ACTIVE registry row and
-        active Jira project mapping. None: not authorised (no fallback to another repository)."""
-        if a.target is not None:
-            t = a.target
-            if t.repository_id != a.repository_id:
-                return None
-            return DeliveryTarget(
-                t.repository_id, t.provider, t.provider_repository_id, t.owner, t.name,
-                t.default_branch,
-            )  # fmt: skip
-        request = await self._d.changes.get_request(a.request_id)
-        async with self._d.registry_uow() as uow:
-            repo = await uow.store.get_repository_by_id(a.repository_id)
-            mappings = await uow.store.list_mappings(
-                jira_project_key=request.jira_project_key,
-                repository_id=a.repository_id,
-                status=MappingStatus.ACTIVE,
-            )
-        if repo is None or repo.status is not RepositoryStatus.ACTIVE or not mappings:
+        (never re-derived from the Story or agent output). None: not authorised (no stored target,
+        or one that does not match the attempt; no fallback to another repository)."""
+        t = a.target
+        if t is None or t.repository_id != a.repository_id:
             return None
         return DeliveryTarget(
-            repo.id, repo.git_provider, repo.provider_repository_id, repo.owner, repo.name,
-            repo.default_branch,
-        )  # fmt: skip
+            t.repository_id, t.provider, t.provider_repository_id, t.owner, t.name, t.default_branch
+        )
 
     async def _repository_name(self, a: CodeChangeAttempt) -> str:
-        """The repository named in Jira reports: the stored target's owner/name (registry row for
-        a legacy attempt). Never a profile key or a placeholder."""
-        if a.target is not None:
-            return a.target.full_name
-        async with self._d.registry_uow() as uow:
-            repo = await uow.store.get_repository_by_id(a.repository_id)
-        return f"{repo.owner}/{repo.name}" if repo else str(a.repository_id)
+        """The repository named in Jira reports: the stored target's owner/name (the repository id
+        for an attempt without one). Never a profile key or a placeholder."""
+        return a.target.full_name if a.target is not None else str(a.repository_id)
 
     async def _failure_text(self, a: CodeChangeAttempt) -> str:
         reason = a.failure_code or a.status.value.lower()

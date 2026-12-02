@@ -10,7 +10,7 @@ GitHub > Settings > Developer settings > Personal access tokens > Fine-grained t
 |---|---|
 | Resource owner | the account or organisation that owns the repositories |
 | Expiration | set one (for example 90 days) and rotate before it expires |
-| Repository access | **Only select repositories**: the repositories the platform may change. Granting a repository to the token is the whole onboarding step for a single-repository Story: the token's selection is the authorisation, nothing in the code lists repositories and no registry entry is needed. Do not choose "All repositories" |
+| Repository access | **Only select repositories**: the repositories the platform may change. Granting a repository to the token is the whole onboarding step: the token's selection is the authorisation and nothing in the code lists repositories. Do not choose "All repositories" |
 | Repository permissions | **Metadata: Read-only**, **Contents: Read and write**, **Pull requests: Read and write**. Nothing else (no Workflows, Administration, Actions, Secrets) |
 | Account permissions | none |
 
@@ -44,7 +44,7 @@ Why each permission is needed (GitHub REST docs, "Permissions required for fine-
 
    Never merge, force-push or write to the default branch.
 
-Least privilege compared with the App: a PAT cannot be down-scoped per call, so the same token serves reads and writes. The live resolver, the reader and the legacy registration helper only issue GET requests (guarded by tests); writes exist only in `integrations/github/publisher.py`.
+Least privilege compared with the App: a PAT cannot be down-scoped per call, so the same token serves reads and writes. The live resolver, the reader and `github verify` only issue GET requests (guarded by tests); writes exist only in `integrations/github/publisher.py`.
 
 ## Live authorisation (how a repository becomes allowed)
 
@@ -83,22 +83,20 @@ A repository change to the token takes effect immediately for the next check (no
 ## Limitations
 
 - **No Jira-project guard** beyond the webhook's `JIRA_PROJECT_KEYS` filter. Anyone who can create a Story in an accepted project can name any repository the PAT can reach. The PAT's selected repositories are the only repository authorisation: keep them minimal, and use a separate token per trust boundary.
-- **Python only.** One built-in default Python profile (toolchain, test command, limits) applies to every single-repository Story. Per-repository profiles exist only in the legacy registry.
-- **One repository per Story.** Multi-repository Stories (several line-anchored `Repository:` declarations) still resolve through the legacy registry (ACTIVE, project mapping, published profile).
+- **Python only.** One built-in default Python profile (toolchain, test command, limits) applies to every repository. There are no per-repository profiles.
+- **One repository per Story**, unless the Story uses the multi-repository format (several line-anchored `Repository:` declarations, see [MULTI-REPOSITORY.md](MULTI-REPOSITORY.md)); every declared repository is authorised by the same live check.
 - **Archived and rename edge cases.** An archive after intake reports `repository_archived` from the baseline but `repository_inaccessible` from the publisher; a rename is reported as `repository_identity_changed` by the baseline read, but the publisher's by-name read sees a redirect and ends terminal with `provider_response_unexpected`. Redirects are never followed.
-- **`make run-story` preflight** still uses the registry (see GETTING-STARTED).
-- The built-in profile id is bound to its content: changing the standard profile makes in-flight attempts fail closed with `profile_version_not_published`.
+- The built-in profile id is bound to its content: changing the standard profile makes in-flight attempts fail closed with `profile_version_unknown_rerun_the_story`.
 
 ## Local verification procedure
 
 ```bash
 uv run python -c "from ai_code_change_agent.core.config import Settings; print(Settings().github_configured)"
-uv run ai-code-change github verify            # read-only: owner, expiry, accessible repositories, registry access (same as `make github-verify`)
-uv run ai-code-change github verify --strict   # also exit 2 when an ACTIVE registry repository is not readable
-uv run ai-code-change --json github verify     # one JSON document (login, expiry, repositories, registry)
+uv run ai-code-change github verify            # read-only: owner, expiry, accessible repositories (same as `make github-verify`)
+uv run ai-code-change --json github verify     # one JSON document (login, expiry, repositories)
 ```
 
-`github verify` and its `--strict` registry check are legacy-registry aware only; they do not prove a repository is selectable for a Story. `github verify` issues GET requests only and never prints the token. It exits 0 when the token is valid and 1 with a fixed code (`github_token_invalid`, `github_access_forbidden`, `provider_*`) otherwise; with `--strict` it exits 2 when any ACTIVE registry repository is not readable (404, 403, or moved). A registry repository that answers 3xx is reported as `moved (301)` with a hint to update its registry entry (renamed or transferred; redirects are never followed). The registry section is skipped with a message when DynamoDB is not reachable. GitHub lists every public repository a fine-grained token can read, and its `permissions` object is the user's role, so neither proves the token's repository selection or write grants. The legacy `repositories register --from-provider` command (not needed for single-repository Stories) is a read-only identity lookup plus a local DISABLED registry row with the standard profile and the access reference `secret:github-pat` (a name, never the token). Repositories registered under the App keep their old `app-installation:<id>` access reference: it is an opaque label that the baseline reader and the publisher do not use, so they keep working.
+`github verify` issues GET requests only and never prints the token. It exits 0 when the token is valid and 1 with a fixed code (`github_token_invalid`, `github_access_forbidden`, `provider_*`) otherwise. It does not prove a repository is selectable for a Story: `make run-story ISSUE=... DRY_RUN=1` runs the worker's own live check. GitHub lists every public repository a fine-grained token can read, and its `permissions` object is the user's role, so neither proves the token's repository selection or write grants.
 
 
 ## Rate limits and edge cases

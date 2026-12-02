@@ -13,7 +13,7 @@ target.
    Story.
 3. **Name the repository:** put one line in the description, for example
    `Repository: mr-nishanth/automate_connector`. The repository must be selected in the GitHub PAT
-   ("Only select repositories"); no registration is needed (note: the `run-story` preflight still reads the legacy registry, see GETTING-STARTED). Keep the change small and
+   ("Only select repositories"); no registration is needed. Keep the change small and
    about code that already exists, and write explicit acceptance criteria. You may attach screenshots
    or PDFs; the dry run lists which ones would be sent and which would be skipped, with the reason.
 4. **Check it read-only:** `make run-story ISSUE=KAN-123 DRY_RUN=1`. This runs the environment checks and
@@ -125,7 +125,7 @@ worker, as configured, within the budget); **Confirm** says whether it asks firs
 | `worker` | worker in the foreground; it also runs the outbox relay | | | yes, for queued jobs | | Ctrl-C |
 | `worker-start` / `worker-stop` | background worker (`var/log/worker.log`) / graceful stop | | | yes, for queued jobs | | `worker-stop` |
 | `worker-status`, `queue-status`, `logs` | worker state, queue depth, follow the log | | | | | Ctrl-C (`logs`) |
-| `github-verify` | read-only PAT check (and legacy registry repositories) | | | GitHub reads only | | |
+| `github-verify` | read-only PAT check (owner, expiry, accessible repositories) | | | GitHub reads only | | |
 | `env-check` | `.env` key names against the contract (values never printed) | | | | | |
 | `check`, `lint`, `typecheck`, `test` | ruff, mypy, pytest (needs Floci bootstrapped) | | | | | |
 | `acceptance` | `ai-code-change acceptance local` on the committed HEAD in a temporary worktree and branch, removed afterwards (gate G01 refuses the primary checkout); ~8 min; refuses while a worker runs | | | | | Ctrl-C |

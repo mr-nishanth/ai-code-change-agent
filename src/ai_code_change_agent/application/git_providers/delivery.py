@@ -29,7 +29,7 @@ class DeliveryOutcome(StrEnum):
 
 @dataclass(frozen=True)
 class DeliveryTarget:
-    """The registered repository, read from the registry by the platform (never from a caller)."""
+    """The authorised repository: the target stored on the attempt (never from a caller)."""
 
     repository_id: uuid.UUID
     git_provider: str
@@ -108,7 +108,7 @@ class DeliveryPublisher(Protocol):
 
 
 class DeliveryPublishers:
-    """Maps the registry's git_provider key to its publisher. A missing key is an error: there is
+    """Maps the target's git_provider key to its publisher. A missing key is an error: there is
     never a fallback to another provider."""
 
     def __init__(self, publishers: dict[str, DeliveryPublisher] | None = None) -> None:

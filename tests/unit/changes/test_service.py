@@ -13,7 +13,7 @@ from ai_code_change_agent.domain.changes.errors import (
 )
 from ai_code_change_agent.domain.changes.models import ApprovalDecision, ApprovalGate
 from ai_code_change_agent.domain.changes.states import AttemptStatus
-from tests.support.changes import MemoryChanges
+from tests.support.changes import MemoryChanges, _default_target
 
 S = AttemptStatus
 A = "a" * 64
@@ -25,8 +25,9 @@ async def test_assignment_is_set_once_and_attempts_are_idempotent() -> None:
     req = m.add_request()
     with pytest.raises(ActiveAttemptError):
         await svc.start_attempt(req.id)
-    repo, ver = uuid.uuid4(), uuid.uuid4()
-    await svc.assign_repository(req.id, repo, ver)
+    target = _default_target()
+    repo, ver = target.repository_id, uuid.uuid4()
+    await svc.assign_repository(req.id, repo, ver, target=target)
     assert (await svc.assign_repository(req.id, repo, ver)).repository_id == repo
     with pytest.raises(ImmutableAssignmentError):
         await svc.assign_repository(req.id, uuid.uuid4(), ver)
@@ -121,3 +122,14 @@ async def test_a_refused_intake_blocks_only_a_request_that_never_started() -> No
     assert kept.status == "PENDING" and kept.current_attempt_id == att.id
     with pytest.raises(ChangeNotFoundError):
         await svc.refuse_request(uuid.uuid4())
+
+
+async def test_an_attempt_needs_a_stored_repository_target() -> None:
+    from ai_code_change_agent.domain.changes.errors import ChangeValidationError
+
+    changes = MemoryChanges()
+    req = changes.add_request()
+    svc = changes.service()
+    await svc.assign_repository(req.id, uuid.uuid4(), uuid.uuid4())  # no target
+    with pytest.raises(ChangeValidationError, match="repository_target_missing"):
+        await svc.start_attempt(req.id)

@@ -23,6 +23,7 @@ from ai_code_change_agent.application.costs.service import CostReporter
 from ai_code_change_agent.application.multirepo.coordinator import MultiRepoBlockedError
 from ai_code_change_agent.cli import main as cli_main
 from ai_code_change_agent.cli import operations
+from ai_code_change_agent.cli import operations as cli_operations
 from ai_code_change_agent.cli.stores import CliStores
 from ai_code_change_agent.core.config import Settings
 from ai_code_change_agent.core.logging import REDACTED, get_logger
@@ -31,7 +32,6 @@ from ai_code_change_agent.domain.webhooks.models import PersistenceError
 from ai_code_change_agent.execution.s3_artifacts import S3ArtifactStore
 from ai_code_change_agent.orchestration.intake import RESUME
 from ai_code_change_agent.persistence.dynamodb.job_queue import DynamoSqsJobQueue
-from ai_code_change_agent.persistence.dynamodb.registry_store import DynamoRegistryUnitOfWork
 from ai_code_change_agent.persistence.dynamodb.usage_store import DynamoUsageStore
 
 CLI_SRC = Path(operations.__file__).parent
@@ -295,19 +295,19 @@ def test_retry_child_goes_through_the_coordinator(monkeypatch: pytest.MonkeyPatc
     assert code == 1 and err == "error: child_not_found\n"
 
 
-def test_registry_storage_failures_exit_1_with_the_code_only() -> None:
-    class Broken:
-        async def list_repositories(self) -> list[Any]:
-            raise PersistenceError("ThrottlingException")
+def test_storage_failures_exit_1_with_the_code_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    def broken(args: Any, out: Any) -> int:
+        raise PersistenceError("ThrottlingException")
 
+    monkeypatch.setattr(cli_operations, "run", broken)
     out, err = io.StringIO(), io.StringIO()
-    code = cli_main.main(
-        ["repositories", "list"],
-        service_factory=lambda: (Broken(), None),  # type: ignore[return-value,arg-type]
-        out=out,
-        err_out=err,
-    )
+    code = cli_main.main(["worker"], out=out, err_out=err)
     assert (code, err.getvalue()) == (1, "error: storage: ThrottlingException\n")
+
+
+def test_there_is_no_repositories_command() -> None:
+    err = io.StringIO()
+    assert cli_main.main(["repositories", "list"], out=io.StringIO(), err_out=err) == 2
 
 
 def test_stores_are_dynamodb_sqs_and_s3_adapters_from_settings() -> None:
@@ -320,7 +320,6 @@ def test_stores_are_dynamodb_sqs_and_s3_adapters_from_settings() -> None:
     assert stores.table.name == "s2116-cli-unit"
     assert stores.aws.endpoint_url == "http://127.0.0.1:4566"
     assert isinstance(stores.usage, DynamoUsageStore)
-    assert isinstance(stores.registry_uow(), DynamoRegistryUnitOfWork)
     queue = stores.job_queue()
     assert isinstance(queue, DynamoSqsJobQueue)
     assert queue._queue_url == stores.aws.queue_url  # resolved by name on first send
@@ -330,23 +329,6 @@ def test_stores_are_dynamodb_sqs_and_s3_adapters_from_settings() -> None:
     coordinator = stores.coordinator()
     assert isinstance(coordinator._queue, DynamoSqsJobQueue)
     assert coordinator._store.__class__.__name__ == "DynamoMultiRepoStore"
-
-
-def test_default_registry_services_use_dynamodb(monkeypatch: pytest.MonkeyPatch) -> None:
-    from ai_code_change_agent.core.config import get_settings
-
-    monkeypatch.setenv("APP_ENV", "test")
-    monkeypatch.setenv("ACCA_DYNAMODB_TABLE_NAME", "s2116-cli-default")
-    monkeypatch.delenv("DATABASE_URL", raising=False)
-    get_settings.cache_clear()
-    try:
-        svc, resolver = cli_main._default_services()
-    finally:
-        get_settings.cache_clear()
-    uow = svc._uow()
-    assert isinstance(uow, DynamoRegistryUnitOfWork)
-    assert uow.table.name == "s2116-cli-default"
-    assert resolver is not None
 
 
 def test_the_cli_has_no_sql_database_code() -> None:

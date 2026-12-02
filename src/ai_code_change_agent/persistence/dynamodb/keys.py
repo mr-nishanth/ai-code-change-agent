@@ -16,26 +16,18 @@ from ai_code_change_agent.persistence.dynamodb.codec import encode_timestamp, en
 SEP = "#"
 Id = uuid.UUID | str
 
-# Sort-key prefixes inside the change aggregate (PK = REQ#<rid>) and the repository collection.
+# Sort-key prefixes inside the change aggregate (PK = REQ#<rid>) and other collections.
 SK_REQUEST = "REQUEST"
 SK_ATTEMPT = "ATT#"
 SK_ACTIVE = "ACTIVE#"
 SK_APPROVAL = "APR#"
 SK_PARENT = "PARENT"
 SK_CHILD = "CHILD#"
-SK_REPOSITORY = "REPO"
-SK_ALIAS = "ALIAS#"
-SK_PROFILE_VERSION = "PV#"
-SK_MAPPING = "MAP#"
-SK_AUDIT_EVENT = "EV#"
 SK_THREAD = "THREAD#"
 SK_GUARD = "GUARD"
 SK_POINTER = "PTR"
 
 GSI_LIST_ATTEMPT = "LIST#ATTEMPT"
-GSI_LIST_REPOSITORY = "LIST#REPOSITORY"
-GSI_LIST_MAPPING = "LIST#MAPPING"
-GSI_LIST_AUDIT = "LIST#AUDIT"
 GSI_LIST_REPORT = "LIST#JIRAREPORT"
 GSI_DISPATCH = "DISPATCH"  # GSI3: outbox, the job's message was never sent
 GSI_SWEEP = "SWEEP"  # GSI3: non-terminal job whose message was sent; watched by the sweep
@@ -188,84 +180,6 @@ def child_pointer(child_id: Id) -> Key:
 
 def child_attempt_link(attempt_id: Id) -> Key:
     return Key(_join("CHILDATT", _id(attempt_id)), SK_POINTER)
-
-
-# Repository registry
-
-
-def repository_pk(repository_id: Id) -> str:
-    return _join("REPO", _id(repository_id))
-
-
-def repository(repository_id: Id) -> Key:
-    return Key(repository_pk(repository_id), SK_REPOSITORY)
-
-
-def repository_gsi2(repository_key: str) -> dict[str, str]:
-    return {"GSI2PK": GSI_LIST_REPOSITORY, "GSI2SK": _last(repository_key)}
-
-
-def alias(alias_name: str) -> Key:
-    return Key(_join("ALIAS", _last(alias_name)), "ALIAS")
-
-
-def alias_reverse(repository_id: Id, alias_name: str) -> Key:
-    return Key(repository_pk(repository_id), SK_ALIAS + _last(alias_name))
-
-
-def locator_guard(canonical_locator: str) -> Key:
-    return Key(_join("LOCATOR", _last(canonical_locator)), SK_GUARD)
-
-
-def provider_identity_guard(git_provider: str, provider_repository_id: str) -> Key:
-    pk = _join("PROVIDERREPO", _inner(git_provider), _last(provider_repository_id))
-    return Key(pk, SK_GUARD)
-
-
-def profile_version(repository_id: Id, version: int) -> Key:
-    if isinstance(version, bool) or not 1 <= version <= 999_999:
-        raise ValueError("profile version must be 1..999999")
-    return Key(repository_pk(repository_id), f"{SK_PROFILE_VERSION}{version:06d}")
-
-
-def profile_version_pointer(version_id: Id) -> Key:
-    return Key(_join("PROFILEVERSION", _id(version_id)), SK_POINTER)
-
-
-def project_pk(jira_project_key: str) -> str:
-    return _join("PROJECT", _last(jira_project_key))
-
-
-def project_mapping(jira_project_key: str, repository_id: Id) -> Key:
-    return Key(project_pk(jira_project_key), SK_MAPPING + _id(repository_id))
-
-
-def mapping_gsi1(repository_id: Id, jira_project_key: str) -> dict[str, str]:
-    return {"GSI1PK": _join("REPOMAPS", _id(repository_id)), "GSI1SK": _last(jira_project_key)}
-
-
-def repository_mappings_gsi1pk(repository_id: Id) -> str:
-    return _join("REPOMAPS", _id(repository_id))
-
-
-def mapping_gsi2(jira_project_key: str, created_at: datetime, mapping_id: Id) -> dict[str, str]:
-    sk = _join(_inner(jira_project_key), _ts(created_at), _id(mapping_id))
-    return {"GSI2PK": GSI_LIST_MAPPING, "GSI2SK": sk}
-
-
-def audit_pk(entity_type: str, entity_id: str | None) -> str:
-    return _join("AUDIT", _inner(entity_type), _last(entity_id) if entity_id is not None else "-")
-
-
-def audit_event(
-    entity_type: str, entity_id: str | None, occurred_at: datetime, event_id: Id
-) -> Key:
-    sk = SK_AUDIT_EVENT + _join(_ts(occurred_at), _id(event_id))
-    return Key(audit_pk(entity_type, entity_id), sk)
-
-
-def audit_gsi2(occurred_at: datetime, event_id: Id) -> dict[str, str]:
-    return {"GSI2PK": GSI_LIST_AUDIT, "GSI2SK": _join(_ts(occurred_at), _id(event_id))}
 
 
 # LLM usage ledger

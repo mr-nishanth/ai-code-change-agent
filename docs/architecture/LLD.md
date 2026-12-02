@@ -39,21 +39,21 @@ src/ai_code_change_agent/
   core/                   config.py (Settings), logging.py, tracing.py, reference_hosts.py, errors.py
   domain/
     changes/              request, attempt, approval models; attempt state machine; multi-repo declarations
-    repositories/         registry model, profile, command policy, resolution outcomes, templates
+    repositories/         selection (extractor), target, profile, command policy, resolution outcomes, templates
     webhooks/             webhook value objects, scope policy, ports
     dependencies/         Python dependency policy and manifest discovery
   application/
     webhooks/             ReceiveJiraWebhook use case, strict payload parsing
     jobs/                 JobQueue port and JobStatus (queue.py), Worker (worker.py)
     changes/              CodeChangeService (transitions, approvals, projections)
-    repositories/         registry service, deterministic resolver, profile reader and validation
+    repositories/         live resolver, built-in profile reader, operator guidance
     multirepo/            Coordinator and parent/child models
     jira/                 durable reporter, Story extraction, comment lines
     artifacts/            ArtifactService, hashing, kinds, redaction
     costs/                usage capture, pricing, budget guard, reports
     delivery/             manifest, branch/commit naming, PR text
-    git_providers/        baseline and publisher registries, delivery ports
-    workspaces/           workspace ports, protected path rules, registry baseline provider
+    git_providers/        baseline readers and publishers by provider key, delivery ports, RepositoryAccess port
+    workspaces/           workspace ports, protected path rules, target baseline provider
     dependencies/, references/  ports
     retry.py, errors.py
   orchestration/
@@ -72,13 +72,13 @@ src/ai_code_change_agent/
   validation/             engine.py, rules.py, decision.py, git_inspector.py, security_scanner.py, test_runner.py, schemas.py
   integrations/
     aws/                  AwsClients (DynamoDB, SQS, S3, STS), identity.py (GetCallerIdentity), S3 helpers
-    github/               App auth, credentials, baseline reader, publisher, repositories, references, gitobj
+    github/               PAT auth, HTTP policy, live repository check, baseline reader, publisher, verify, gitobj
     jira/                 REST client, issues, mapper, ADF, pagination, webhook signature, reporting
     web/                  reference fetcher, Anthropic documentation search
   persistence/dynamodb/   keys, codec, table, transactions, clock, errors and the stores:
-                          change_store, job_queue, job_items, webhook_repository, registry_store,
+                          change_store, job_queue, job_items, webhook_repository,
                           multirepo_store, jira_report_store, usage_store
-  cli/                    main.py (argparse, repositories), operations.py (worker, reports, jobs, costs, changes), stores.py
+  cli/                    main.py (argparse), github.py (verify), operations.py (worker, reports, jobs, costs, changes), stores.py
 ```
 
 Main package responsibilities:
@@ -122,7 +122,7 @@ Startup order:
 
 1. `require_worker_environment`: in staging/production `LLM_PROVIDER` must be `bedrock` (`ConfigurationError`; a worker-only rule, not in Settings). Then `configure_tracing` (LangSmith, worker only) (`:521`), `AwsClients` (`:522`).
 2. Fail fast: Jira REST configured (`:523-526`); `GITHUB_PAT_TOKEN` configured; `WORKSPACE_ROOT` and `WORKSPACE_IMAGE` (`:292-297`, `:533`); `ARTIFACT_ROOT` for the dependency preparer (`:316-320`, `:603`); app and checkpoint tables `ACTIVE` (`require_tables`, `:125-134`, `:554`). The model factory raises when `LLM_MODEL` and the provider's key or region are missing (`providers/llm/factory.py:47-81`).
-3. Build: registry unit of work, `CodeChangeService(max_repairs)` (`:489-493`), `DockerWorkspaceRuntime` (`:299-313`), `DynamoUsageStore`, `DynamoSqsJobQueue` with separate heartbeat clients (`:137-149`), `CostReporter`, `PriceTable`, `UsageTracker` with the phase budget (`:545-552`), `DynamoDBSaver` (`:555`), `ArtifactService` on S3 (`:279-289`, `:556`), `DurableJiraReporter` (`:558-561`), `RepositoryResolver` (`:562`), multi-repo `Coordinator` (`:563-572`), the dependency preparer plus a best-effort cleanup of dependency containers and build directories a dead worker left behind (`_reap_dependency_orphans`, `:323-333`, `:573-574`), `StepDependencies` including `CodingAgent` (`:575-609`), `ValidationEngine` (`:709-712`), delivery publishers (GitHub publisher only when `GITHUB_PR_CREATE_ENABLED`, `:268-275`).
+3. Build: `CodeChangeService(max_repairs)` (`:489-493`), `DockerWorkspaceRuntime` (`:299-313`), `DynamoUsageStore`, `DynamoSqsJobQueue` with separate heartbeat clients (`:137-149`), `CostReporter`, `PriceTable`, `UsageTracker` with the phase budget (`:545-552`), `DynamoDBSaver` (`:555`), `ArtifactService` on S3 (`:279-289`, `:556`), `DurableJiraReporter` (`:558-561`), `LiveRepositoryResolver` (`:562`), multi-repo `Coordinator` (`:563-572`), the dependency preparer plus a best-effort cleanup of dependency containers and build directories a dead worker left behind (`_reap_dependency_orphans`, `:323-333`, `:573-574`), `StepDependencies` including `CodingAgent` (`:575-609`), `ValidationEngine` (`:709-712`), delivery publishers (GitHub publisher only when `GITHUB_PR_CREATE_ENABLED`, `:268-275`).
 4. Graph: `WorkflowRunner(build_graph(CodeChangeSteps(deps), saver))` (`:610-611`); `AttemptRecovery` (`:613-619`).
 5. Handlers per job kind (`:630-643`), dead hooks (`:652-657`), periodic task `("jira_report_retry", reporter.retry_due)` (`:658`), `Worker(...)` (`:644-659`).
 6. Shutdown (`finally`): close the Jira client; flush traces when tracing is on (`:661-664`).
@@ -187,15 +187,8 @@ Dead hook (`:137-181`): an attempt exists: `AttemptRecovery.end_attempt` (`FAILE
 
 - Extractor (`domain/repositories/selection.py`, pure): explicit `Repository:` / `Repo:` markers in summary and description plus the optional `JIRA_REPOSITORY_FIELD` value; exactly `owner/repo` (owner `[A-Za-z0-9-]`, at most 39, repo `[A-Za-z0-9._-]{1,100}`, no `.`/`..`/`.git`); none `repository_selection_required`, several distinct (case-insensitive) `repository_selection_ambiguous`, any malformed value `repository_reference_invalid`.
 - `LiveRepositoryResolver` (`application/repositories/live_resolver.py`) reads the repository through the `RepositoryAccess` port (`GitHubRepositoryClient.read_repository`, `GET /repos/{owner}/{repo}`): 401 `github_authentication_failed`, 403 `github_access_denied`, 429 or rate-limited 403 `github_rate_limited` (retryable, `Retry-After`/`x-ratelimit-reset`, cap 900 s), 404 and other refusals `github_repository_inaccessible`, 5xx/timeout/transport `github_unavailable` (retryable). Archived or primary language not Python: `repository_profile_unsupported`. Result: `RepositoryTarget(provider, owner, name, provider_repository_id, default_branch, resolved_at)`; `repository_id = uuid5(provider:id)`; profile = built-in default Python profile.
-- The target is stored as the `repository_target` map on the REQUEST and ATTEMPT items; baseline (`RegistryBaselineProvider`, with a target: no registry read), publisher and prompts use it. Every baseline read re-reads by id; the publisher re-checks before the first write and before `POST pulls`. Transient mapping: `github_rate_limited`/`github_unavailable` retry; the rest is terminal.
-- The legacy registry resolver below is used only for multi-repository children (`target=None`), `scripts/run_story.py` preflight and `repositories resolve`.
-
-#### 3.4.1 Legacy registry resolution (deterministic, no model, no network)
-
-- References: marker regex `(repository|repo)\s*:\s*<ref>` in summary and description (up to 10), plus the optional `JIRA_REPOSITORY_FIELD` custom field (text/option/options) (`application/repositories/resolver.py:34-81`).
-- More than one distinct reference: `AMBIGUOUS_REFERENCE`. Registry key syntax: alias lookup; else provider parsers produce a locator (`github:<owner>/<name>`, lower-cased, never fetched; `integrations/github/references.py:1-42`). No reference: the project's ACTIVE mappings decide (0: `MISSING_REFERENCE`, more than 1: `AMBIGUOUS_REFERENCE`) (`resolver.py:112-139`).
-- Authorisation: repository ACTIVE, ACTIVE mapping to the project, active published profile version that re-validates (`resolver.py:141-173`).
-- Outcomes: `RESOLVED`, `MISSING_REFERENCE`, `UNKNOWN_REPOSITORY`, `AMBIGUOUS_REFERENCE`, `DISABLED_REPOSITORY`, `PROJECT_NOT_AUTHORISED`, `PROFILE_MISSING`, `PROFILE_INVALID` (`domain/repositories/resolution.py:8-16`).
+- The target is stored as the `repository_target` map on the REQUEST and ATTEMPT items; baseline (`TargetBaselineProvider`; no stored target fails closed with `repository_target_missing`), publisher and prompts use it. Every baseline read re-reads by id; the publisher re-checks before the first write and before `POST pulls`. Transient mapping: `github_rate_limited`/`github_unavailable` retry; the rest is terminal.
+- Multi-repository Stories authorise every declared repository with the same resolver; each child stores its own target (ADR-020: there is no registry).
 
 ## 4. Persistence
 
@@ -216,8 +209,8 @@ Both are PAY_PER_REQUEST in the local schema. Production table settings are UNVE
 
 | Index | Partitions | Purpose | Evidence |
 |---|---|---|---|
-| GSI1 | `ISSUEKEY#<key>`, `REPOMAPS#<repo>` | requests by Jira key; mappings by repository | `persistence/dynamodb/keys.py:110-118`, `:224-229` |
-| GSI2 | `LIST#ATTEMPT`, `LIST#REPOSITORY`, `LIST#MAPPING`, `LIST#AUDIT`, `LIST#JIRAREPORT` | listings for the CLI | `keys.py:35-39` |
+| GSI1 | `ISSUEKEY#<key>` | requests by Jira key | `persistence/dynamodb/keys.py` `request_gsi1` |
+| GSI2 | `LIST#ATTEMPT`, `LIST#JIRAREPORT` | listings for the CLI | `keys.py:35-39` |
 | GSI3 | `DISPATCH` | outbox: job written, message never sent | `keys.py:40-43` |
 | GSI3 | `SWEEP` | message sent, job not terminal (lost-message sweep) | `keys.py:40-43` |
 | GSI3 | `DEADHOOK` | DEAD job whose dead hook has not run | `keys.py:40-43` |
@@ -244,14 +237,6 @@ Paths in this table are under `persistence/dynamodb/`.
 | multi_repo_child | `REQ#<rid>` | `CHILD#<cid>` | | `keys.py:162-163` |
 | child_pointer | `CHILD#<cid>` | `PTR` | | `keys.py:166-167` |
 | child_attempt_link | `CHILDATT#<aid>` | `PTR` | | `keys.py:170-171` |
-| repository | `REPO#<id>` | `REPO` | GSI2 `LIST#REPOSITORY` / `<repository_key>` | `keys.py:177-186` |
-| alias | `ALIAS#<alias>` | `ALIAS` | reverse `REPO#<id>` / `ALIAS#<alias>` | `keys.py:189-194` |
-| locator guard | `LOCATOR#<canonical_locator>` | `GUARD` | | `keys.py:197-198` |
-| provider_identity guard | `PROVIDERREPO#<provider>#<provider_repo_id>` | `GUARD` | | `keys.py:201-203` |
-| profile_version | `REPO#<id>` | `PV#<version:06d>` | | `keys.py:206-209` |
-| profile_version_pointer | `PROFILEVERSION#<vid>` | `PTR` | | `keys.py:212-213` |
-| project_mapping | `PROJECT#<jira_key>` | `MAP#<repo_id>` | GSI1 `REPOMAPS#<repo>` / `<project>`; GSI2 `LIST#MAPPING` | `keys.py:216-234` |
-| audit_event | `AUDIT#<type>#<id or ->` | `EV#<ts>#<event_id>` | GSI2 `LIST#AUDIT` | `keys.py:237-249` |
 | llm_usage (attempt copy) | `USAGE#ATT#<aid>` | `<ts>#<call_id>` | | `keys.py:255-264` |
 | llm_usage (session copy) | `USAGE#SES#<session_id>` | `<ts>#<call_id>` | | `keys.py:259-268` |
 | llm_call_guard | `LLMCALL#<call_id>` | `GUARD` | | `keys.py:271-272` |
@@ -266,7 +251,7 @@ Paths in this table are under `persistence/dynamodb/`.
 - `TxBuilder`: at most 100 `TransactWriteItems` entries with a `ClientRequestToken`; a cancelled transaction is retried with a fresh token; `ConditionalCheckFailed` is mapped per item to an `on_failed` handler (`persistence/dynamodb/transactions.py:1-11`, `:60`).
 - `DynamoUnitOfWork`: strongly consistent reads are remembered with their `row_version`; commit is one transaction plus a `ConditionCheck` for every read the decision depended on; a conflict raises `ConcurrentModificationError`, which the service retries (`transactions.py:12-38`).
 - `row_version` is the optimistic-lock attribute of every mutable entity (`transactions.py:37`, `:61`; `job_queue.py:24`, `:70`).
-- Transaction users: webhook intake (5 items), job enqueue (guard + job, `job_queue.py:211-226`), usage ledger add (up to 4 items, `usage_store.py:5-11`), registry and change units of work, multi-repo create (up to 42 items, `multirepo_store.py:15-17`), Jira report create (TEXT + REPORT).
+- Transaction users: webhook intake (5 items), job enqueue (guard + job, `job_queue.py:211-226`), usage ledger add (up to 4 items, `usage_store.py:5-11`), change units of work, multi-repo create (up to 42 items, `multirepo_store.py:15-17`), Jira report create (TEXT + REPORT).
 
 ### 4.5 Idempotency guards
 
@@ -277,7 +262,6 @@ Paths in this table are under `persistence/dynamodb/`.
 | `JOBKEY#<dedupe_key>/GUARD` | two jobs for one logical step: `code_change.intake:<rid>`, `code_change.resume:<aid>:<approval_id>`, `code_change.child:<cid>:<runs>`, `code_change.parent_report:<pid>:<round>` |
 | `REQ#<rid>/ACTIVE#<repo_id>` | two live attempts for one request and repository |
 | `LLMCALL#`, `LLMMSG#` | double-counting a model call in the cost ledger |
-| `LOCATOR#`, `PROVIDERREPO#`, `ALIAS#` | duplicate repository registrations |
 | `JIRAREPORT#<id>` (create with `attribute_not_exists`) | two reports with one id |
 
 ### 4.6 Transactional outbox
@@ -305,7 +289,6 @@ Paths in this table are under `persistence/dynamodb/`.
 | Settled Jira report | `expires_at` | 90 days | `jira_report_store.py:31`, `:166-200` |
 | Checkpoint | `ttl` | `ACCA_CHECKPOINT_TTL_DAYS` (30) | `checkpointer.py:74`, `:82-83` |
 | Issue and job dedupe guards | none | permanent | `webhook_repository.py:17-21` |
-| Registry items | none | never deleted | `registry_store.py:16-17` |
 
 In the change store only `ACTIVE#` guards are deleted (`change_store.py:27`); in the multi-repo store only superseded `CHILDATT` links (`multirepo_store.py:20-21`).
 
@@ -513,7 +496,7 @@ Default seccomp, no Docker socket, no host paths, no credentials (`sandbox.py:7-
 
 `ValidationEngine` (`validation/engine.py`) rebuilds a fresh workspace from the baseline, applies the changeset, proves tree = baseline + changes, runs the profile commands in new containers (`docker run --rm`, same hardening, `--tmpfs /tmp:rw,noexec,nosuid,size=64m`), checks protected paths, test-harness control files and secrets (`validation/rules.py`; `validation/security_scanner.py`) and decides. Static checks run before any command. A static failure skips command execution.
 
-Pytest plugin autoload is off for sandbox pytest only. `_container_env` sets `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` after the profile environment when `_runs_pytest` matches `pytest`, `py.test`, or `python* -m pytest` (including `python3`). The profile cannot turn that variable off. A `-p` argument on the command still loads that plugin. Other commands do not get the variable. `PYTEST_ADDOPTS=-p no:cacheprovider` remains on every command. This repository's `uv run pytest` is not a sandbox command and still autoloads plugins. A published profile that needs a plugin such as pytest-asyncio must pass `-p <plugin>` on the command.
+Pytest plugin autoload is off for sandbox pytest only. `_container_env` sets `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` after the profile environment when `_runs_pytest` matches `pytest`, `py.test`, or `python* -m pytest` (including `python3`). The profile cannot turn that variable off. A `-p` argument on the command still loads that plugin. Other commands do not get the variable. `PYTEST_ADDOPTS=-p no:cacheprovider` remains on every command. This repository's `uv run pytest` is not a sandbox command and still autoloads plugins. The built-in profile, if it needed a plugin such as pytest-asyncio must pass `-p <plugin>` on the command.
 
 `is_test_harness_control` matches the file name, lowercased, at any depth: `conftest.py`, `pytest.ini`, `tox.ini`, `setup.cfg`, `pyproject.toml`, `noxfile.py`. These names are not in `is_protected`, so a plan may list them. `test_harness_controls` fails when a changed path is one of those names and that exact path is not in `plan.changes` or `plan.tests`. The check detail is `test_harness_control_unapproved: <paths>`. `CheckKind.TEST_HARNESS` is `test_harness`. Listing `tests/conftest.py` does not approve `tests/unit/conftest.py`. `complete_plan_scope` can add a path that the plan text says changes when the path is not `is_protected`. A harness file is not protected, so a plan that names one can pick it up before approval; the approved plan then lists it and this check allows it.
 
@@ -547,7 +530,6 @@ The worker is a host process that controls the Docker daemon; it is not a contai
 ## 8. GitHub integration
 
 - **Authentication** (`integrations/github/authentication.py`): one fine-grained PAT, `GITHUB_PAT_TOKEN` (`SecretStr`, must match `github_pat_[A-Za-z0-9_]{20,250}`, `core/config.py` `GITHUB_PAT_RE`). `GitHubTokenAuth.headers()` gives `Authorization: Bearer <token>`, `Accept: application/vnd.github+json`, `X-GitHub-Api-Version: 2022-11-28`. Its `repr` hides the token and it refuses pickling. One `GitHubTokenAuth` per process (`composition.build_github_auth`), None without the token; the worker refuses to start without it. Required token permissions: Metadata read, Contents read/write, Pull requests read/write. A 401 is `github_token_invalid` (not retried, not transient); 403/404 on a repository re-check after authorisation is `repository_operation_not_authorized` (the publisher re-checks before its first write and again immediately before the draft PR POST); a 403 on a write is `github_required_permission_missing` with the operation (`contents` or `pull_requests`) recorded on the delivery result; every request goes through the shared `GitHubRequestPolicy` (`integrations/github/http.py`): rate limits (primary, secondary, Retry-After seconds or HTTP date, reset measured against GitHub's `Date`, jitter, a process-wide gate) wait inline up to `ACCA_GITHUB_RATE_LIMIT_INLINE_WAIT_SECONDS`, else reschedule the job with the delay; idempotent reads retry 5xx and transport errors with jittered backoff; writes are never re-sent (the publisher reconciles); each job has a request budget (`ACCA_GITHUB_MAX_REQUESTS_PER_JOB`). Status mapping: docs/SETUP-GITHUB-PAT.md "Rate limits and edge cases". No git CLI: every Git operation is REST.
-- **Registration** (legacy registry, CLI only; not used by single-repository Stories): `repositories register --from-provider OWNER/NAME --project KEY --enable` reads id, owner, name and default branch with `GET /repos/{owner}/{name}` (access reference `secret:github-pat`), creates the repository `DISABLED`, publishes the standard python profile, maps the project, then enables it (`cli/main.py:92-114`, `:211-230`, `:371-416`). Every registry write is audited (`AUDIT#` items).
 - **Publishing** (`integrations/github/publisher.py:1-10`, `:266-496`): Git Database REST API only: `git/blobs`, `git/trees`, `git/commits`, `git/refs` (create only), `pulls`. No ref update, force, merge, delete or default-branch write. Remote state is re-read before writes for reconciliation.
 - **Naming** (`application/delivery/naming.py:5-32`): branch `aica/<issue-key lower>-a<n>-<changeset sha[:12]>`; commit message contains identifiers and hashes only.
 - **Pull request**: `PullRequestSpec(draft=True)`; the body states it is never merged automatically (`application/delivery/pull_request.py:28-59`).
@@ -900,8 +882,7 @@ Program `ai-code-change`, global `--json` (`cli/main.py:65-73`). There is no HTT
 | `changes approve <attempt> --gate PLAN or FINAL --sha256 H` | record a hash-bound approval and enqueue a resume job | `cli/operations.py:75-85`, `:210-223` |
 | `changes reject <attempt> --gate PLAN or FINAL --sha256 H [--reason R]` | record a rejection; the reason is refused if it looks like a secret | `cli/operations.py:75-96` |
 | `changes retry-child <child>` | re-run a failed, rejected or blocked child | `cli/operations.py:68-72`, `:189-192` |
-| `repositories register --from-provider OWNER/NAME --project KEY --enable` | register a GitHub repository (legacy; multi-repository and `make run-story` preflight only) | `cli/main.py:92-114` |
-| `repositories validate-profile`, `toolchains`, `list`, `show`, `init-profile`, `create-version`, `publish`, `activate-version`, `enable`, `disable`, `alias-add`, `map-project`, `unmap-project`, `mappings`, `audit`, `resolve` | legacy registry management (every write audited; not read for single-repository Stories) | `cli/main.py:75-162` |
+| `github verify` | read-only PAT check: owner, expiry, accessible repositories | `cli/github.py` |
 
 ## 14. Observability
 

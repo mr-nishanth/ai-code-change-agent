@@ -20,8 +20,7 @@ owner chose AWS-native persistence for the AWS deployment, built and tested loca
 - **Fresh start.** DynamoDB starts empty; there is no backend flag and no second database.
 - **DynamoDB is the only application database.** Two on-demand tables, `STANDARD` class:
   - the application table (`ACCA_DYNAMODB_TABLE_NAME`): every entity the application owns (requests,
-    attempts, approvals, multi-repository parents and children, the registry and its audit events, the
-    usage ledger, Jira delivery records, jobs, uniqueness guards and the outbox) in item collections with
+    attempts, approvals, multi-repository parents and children, the usage ledger, Jira delivery records, jobs, uniqueness guards and the outbox) in item collections with
     key prefixes; invariants are condition expressions and `TransactWriteItems`; three sparse GSIs with minimal projections;
   - the checkpoint table (`ACCA_DYNAMODB_CHECKPOINT_TABLE_NAME`), whose schema belongs to the checkpoint
     library.

@@ -12,7 +12,7 @@ Steps, all through the existing components:
  2. preflight (read-only): fetch the real Story (scripts/jira_webhook_simulator), check project and
     issue type, refuse a Story already accepted (its per-Story guard exists), resolve the target
     repository exactly as the worker does (the same strict extractor and one read-only
-    GET /repos/{owner}/{name} with the PAT; no registry), read the campaign budget from its ledger;
+    GET /repos/{owner}/{name} with the PAT), read the campaign budget from its ledger;
  3. print the execution summary: Story, repository and base branch, model, budget, and whether the
     configuration lets the worker open a draft PR and post a Jira comment;
  4. --dry-run stops here and sends nothing. Otherwise the requested issue key is the target: no

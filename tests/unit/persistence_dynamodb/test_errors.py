@@ -13,7 +13,6 @@ from ai_code_change_agent.domain.changes.errors import (
     ChangeConflictError,
     ConcurrentModificationError,
 )
-from ai_code_change_agent.domain.repositories.errors import ConflictError
 from ai_code_change_agent.integrations.aws import AwsClients
 from ai_code_change_agent.persistence.dynamodb import (
     Key,
@@ -87,10 +86,9 @@ def assert_clean(exc: BaseException) -> None:
     assert exc.__context__ is None
 
 
-def test_concurrent_modification_is_both_conflict_errors() -> None:
+def test_concurrent_modification_is_a_conflict_error() -> None:
     error = ConcurrentModificationError()
     assert isinstance(error, ChangeConflictError)
-    assert isinstance(error, ConflictError)
     assert error.code == "concurrent_modification"
     assert str(error) == "concurrent_modification"
 
@@ -201,37 +199,37 @@ async def test_condition_failures_map_by_item_index_and_are_not_retried(
 ) -> None:
     table, stub = stubbed
     cancelled(stub, "None", "ConditionalCheckFailed")
-    with pytest.raises(ConflictError, match=r"^alias_taken$"):
-        await two_puts(table, on_failed=ConflictError("alias_taken")).commit()
+    with pytest.raises(ChangeConflictError, match=r"^alias_taken$"):
+        await two_puts(table, on_failed=ChangeConflictError("alias_taken")).commit()
 
     seen: list[Any] = []
     cancelled(
         stub, "None", "ConditionalCheckFailed", item={"PK": {"S": "B"}, "request_id": {"S": "r-1"}}
     )
 
-    def duplicate(old: dict[str, Any] | None) -> ConflictError:
+    def duplicate(old: dict[str, Any] | None) -> ChangeConflictError:
         seen.append(old)
-        return ConflictError("duplicate")
+        return ChangeConflictError("duplicate")
 
     tx = two_puts(table, on_failed=duplicate)
     assert (
         tx.request()["TransactItems"][1]["Put"]["ReturnValuesOnConditionCheckFailure"] == "ALL_OLD"
     )
-    with pytest.raises(ConflictError, match=r"^duplicate$"):
+    with pytest.raises(ChangeConflictError, match=r"^duplicate$"):
         await tx.commit()
     assert seen == [{"PK": "B", "request_id": "r-1"}]
 
     cancelled(stub, "ConditionalCheckFailed", "None")
     with pytest.raises(ConcurrentModificationError) as raised:  # item 0 has no mapping
-        await two_puts(table, on_failed=ConflictError("alias_taken")).commit()
+        await two_puts(table, on_failed=ChangeConflictError("alias_taken")).commit()
     assert_clean(raised.value)
 
     failed(stub, "put_item", "ConditionalCheckFailedException")
-    with pytest.raises(ConflictError, match=r"^exists$"):
+    with pytest.raises(ChangeConflictError, match=r"^exists$"):
         await table.put(
             {"PK": "A", "SK": "X"},
             condition="attribute_not_exists(PK)",
-            on_failed=ConflictError("exists"),
+            on_failed=ChangeConflictError("exists"),
         )
     failed(
         stub,
@@ -241,11 +239,11 @@ async def test_condition_failures_map_by_item_index_and_are_not_retried(
     )
     olds: list[Any] = []
 
-    def gone(old: dict[str, Any] | None) -> ConflictError:
+    def gone(old: dict[str, Any] | None) -> ChangeConflictError:
         olds.append(old)
-        return ConflictError("gone")
+        return ChangeConflictError("gone")
 
-    with pytest.raises(ConflictError):
+    with pytest.raises(ChangeConflictError):
         await table.delete(Key("A", "X"), condition="attribute_exists(PK)", on_failed=gone)
     assert olds == [{"PK": "A", "SK": "X"}]
     assert sleeps.delays == []

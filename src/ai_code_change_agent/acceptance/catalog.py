@@ -54,7 +54,6 @@ CATALOG: tuple[GateSpec, ...] = (
             "tests/integration/floci/test_dynamo_foundations.py",
             "tests/integration/floci/test_change_store_dynamo.py",
             "tests/integration/floci/test_floci_bootstrap_resources.py",
-            "tests/integration/floci/test_registry_dynamo.py",
         ),
     ),
     _junit(

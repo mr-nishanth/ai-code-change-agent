@@ -1,10 +1,10 @@
 """The authorised target repository of a Story: the canonical identity the Git host returned.
 
 Stored on the request and on every attempt (never the access token). A retried intake reuses it
-and re-checks it live; later steps read it instead of a registry row. `repository_id` is derived
-deterministically from the provider's own numeric id, so the existing UUID-keyed records (the
-active-attempt guard, the approval seal, workspace labels, the usage ledger) keep working without
-a registry, and a rename or transfer of the repository keeps the same id.
+and re-checks it live; later steps read it (there is no other source). `repository_id` is derived
+deterministically from the provider's own numeric id, so the UUID-keyed records (the
+active-attempt guard, the approval seal, workspace labels, the usage ledger) stay stable, and a
+rename or transfer of the repository keeps the same id.
 """
 
 import re

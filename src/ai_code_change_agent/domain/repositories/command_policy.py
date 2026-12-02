@@ -32,15 +32,6 @@ class CommandKind(StrEnum):
     INSTALL = "install"
 
 
-KIND_CAPABILITY: Mapping[CommandKind, str] = {
-    CommandKind.TEST: "test_run",
-    CommandKind.BUILD: "build_run",
-    CommandKind.LINT: "lint_run",
-    CommandKind.FORMAT_CHECK: "format_check",
-    CommandKind.INSTALL: "dependency_install",
-}
-
-
 @dataclass(frozen=True)
 class CommandRule:
     """One permitted command shape: exact prefix, then only listed flags and bounded positionals."""

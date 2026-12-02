@@ -24,13 +24,13 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 
 from ai_code_change_agent.domain.repositories.selection import (
-    LEGACY_REFERENCE,
     MARKER_KEYWORD,
     RepositorySelectionError,
     parse_reference,
 )
 
-_REF = LEGACY_REFERENCE
+# The token a declaration line may carry; every value is then validated by parse_reference.
+_REF = r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,199}"
 _MARKER = re.compile(rf"^\s*(?:[-*\d.)]+\s*)?{MARKER_KEYWORD}\s*:\s*({_REF})\s*$", re.I)
 _FIELD = re.compile(
     r"^\s*(?:[-*]\s*)?(role|responsibility|depends\s*on|depends_on|requirements?)\s*:\s*(.*)$",

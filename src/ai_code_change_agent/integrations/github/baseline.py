@@ -1,12 +1,12 @@
-"""GitHub baseline reader: one exact commit of a registered repository, fully verified.
+"""GitHub baseline reader: one exact commit of an authorised repository, fully verified.
 
 Flow (GET only; nothing is ever written). Every request carries the worker's fine-grained PAT
 (`GitHubTokenAuth`); a 401 means the token is invalid, expired or revoked and fails at once.
 
-1. The repository is re-read by its registered numeric id at the start of every operation: GitHub
+1. The repository is re-read by its stored numeric id at the start of every operation: GitHub
    answers 404 when the token was not (or no longer) granted that repository.
-2. `GET /repositories/{id}`: the id, owner/name (registered identity), archived and disabled state
-   and, when pinning, the registered default branch must all match.
+2. `GET /repositories/{id}`: the id, owner/name (stored identity), archived and disabled state
+   and, when pinning, the stored default branch must all match.
 3. Pin: `GET git/ref/heads/{default_branch}` gives one commit SHA (once per attempt).
 4. Read: `GET git/commits/{sha}` (the SHA must match) and `GET git/trees/{tree}?recursive=1`; a
    truncated listing is completed with a bounded walk of non-recursive sub-tree requests. Every
@@ -43,6 +43,7 @@ from ai_code_change_agent.application.git_providers.baseline import (
 from ai_code_change_agent.application.workspaces.errors import BaselineError, UnsafePathError
 from ai_code_change_agent.application.workspaces.models import BaselineFile
 from ai_code_change_agent.application.workspaces.paths import validate_relative_path
+from ai_code_change_agent.domain.repositories.target import valid_default_branch
 from ai_code_change_agent.integrations.github.authentication import (
     API_BASE,
     HEADERS,
@@ -69,7 +70,6 @@ RETRIES = (0.5, 1.0)  # bounded retries of idempotent reads on timeout, transpor
 REPOSITORY_EMPTY = "repository_empty"  # GitHub: "Git Repository is empty" (409) when pinning
 _SHA1 = re.compile(r"[0-9a-f]{40}")
 _OWNER_NAME = re.compile(r"[A-Za-z0-9_.-]{1,100}")
-_BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,99}")
 _MODES = {"100644": False, "100755": True}
 Sleep = Callable[[float], Awaitable[None]]
 
@@ -191,8 +191,7 @@ class GitHubBaselineReader:
             or not repository.provider_repository_id.isdigit()
             or not _OWNER_NAME.fullmatch(repository.owner)
             or not _OWNER_NAME.fullmatch(repository.name)
-            or not _BRANCH.fullmatch(repository.default_branch)
-            or ".." in repository.default_branch
+            or not valid_default_branch(repository.default_branch)
         ):
             raise BaselineError("target_identity_invalid")
 

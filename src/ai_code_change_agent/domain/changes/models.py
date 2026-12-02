@@ -101,8 +101,8 @@ class CodeChangeRequest:
     profile_version_id: uuid.UUID | None = None
     current_attempt_id: uuid.UUID | None = None
     status: str = "RECEIVED"  # projection of the current attempt
-    # The live-resolved target (canonical identity, never a credential); None for requests
-    # assigned through the legacy registry and for multi-repository parents.
+    # The live-resolved target (canonical identity, never a credential); None for
+    # multi-repository parents (each child carries its own).
     target: RepositoryTarget | None = None
 
 

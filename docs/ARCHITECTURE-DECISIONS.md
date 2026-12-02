@@ -60,7 +60,8 @@ These are OS-level guarantees and stronger than tool-level rules. Real-Docker te
 
 | Decision | As implemented |
 |---|---|
-| [ADR-019](decisions/ADR-019-live-pat-repository-resolution.md): **a Story names one `owner/repo`; the fine-grained PAT's selected repositories authorise it live; the registry leaves the single-repository runtime path.** Strict extractor, one live read at intake, authorised target stored on request and attempt, re-checks at baseline, before push and before the PR; no probing writes; no static allowlist, no Jira-project guard beyond the webhook filter. | `domain/repositories/{selection,target}.py`, `application/repositories/live_resolver.py`, `integrations/github/{repositories,baseline,publisher}.py`, `orchestration/{intake,steps,transient}.py` |
+| [ADR-019](decisions/ADR-019-live-pat-repository-resolution.md): **a Story names one `owner/repo`; the fine-grained PAT's selected repositories authorise it live.** Strict extractor, one live read at intake, authorised target stored on request and attempt, re-checks at baseline, before push and before the PR; no probing writes; no static allowlist, no Jira-project guard beyond the webhook filter. | `domain/repositories/{selection,target}.py`, `application/repositories/live_resolver.py`, `integrations/github/{repositories,baseline,publisher}.py`, `orchestration/{intake,steps,transient}.py` |
+| [ADR-020](decisions/ADR-020-repository-registry-removed.md): **the repository registry is removed.** No registration, mapping, registry profile or `repositories` CLI; the attempt's stored target is the only repository input and its absence fails closed (`repository_target_missing`). No migration. | `application/workspaces/target_baseline.py`, `application/repositories/profile_reader.py`, `persistence/dynamodb/keys.py` |
 
 ## Persistence on DynamoDB, SQS and S3 (2026-11-27)
 

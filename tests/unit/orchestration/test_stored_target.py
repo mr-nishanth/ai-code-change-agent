@@ -1,8 +1,9 @@
-"""Single-repository runs work from the authorised target stored on the attempt, never from the
-registry, a placeholder profile key, the Story text after intake or anything the agent produced.
+"""Single-repository runs work from the authorised target stored on the attempt, never from a
+placeholder profile key, the Story text after intake or anything the agent produced.
 Access is re-checked by the baseline reader and the publisher; a refusal stops the attempt
 safely (terminal, actionable Jira text, no write), a rate limit or outage is retried."""
 
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -27,7 +28,6 @@ from ai_code_change_agent.application.jira.models import JiraIssue, JiraRichText
 from ai_code_change_agent.application.workspaces.errors import BaselineError
 from ai_code_change_agent.domain.changes.models import ApprovalDecision, ApprovalGate
 from ai_code_change_agent.domain.changes.states import AttemptStatus
-from ai_code_change_agent.domain.repositories.errors import ProviderMismatchError
 from ai_code_change_agent.domain.repositories.templates import BUILTIN_PROFILE_KEY
 from ai_code_change_agent.orchestration.steps import TransientStepError
 from ai_code_change_agent.orchestration.transient import transient_cause
@@ -108,8 +108,19 @@ async def test_every_step_uses_the_stored_target_and_nothing_else(tmp_path: Path
     ((_, text),) = rig.reporter.reports
     assert "Repository: acme/shop-service\n" in text
     assert BUILTIN_PROFILE_KEY not in text and "evil" not in text and "elsewhere" not in text
-    async with rig.deps.registry_uow() as uow:  # the registry was never seeded nor needed
-        assert await uow.store.list_repositories() == []
+
+
+async def test_an_attempt_without_a_stored_target_fails_closed(tmp_path: Path) -> None:
+    """No stored target (no fallback to anything else): the attempt stops before any baseline
+    read, with a fixed code, and nothing is published."""
+    rig = await make_rig(tmp_path, approval_mode="automatic")
+    state = rig.changes.state
+    state.attempts[rig.attempt_id] = replace(state.attempts[rig.attempt_id], target=None)
+    assert await run(rig) in (S.BLOCKED, S.FAILED)
+    attempt = await rig.deps.changes.get_attempt(rig.attempt_id)
+    assert attempt.failure_code == "repository_target_missing"
+    assert rig.reader.repositories == [] and rig.publisher.requests == []
+    assert rig.sandboxes.started == []
 
 
 async def test_the_agent_and_its_tools_cannot_name_a_repository(tmp_path: Path) -> None:
@@ -225,13 +236,10 @@ async def test_a_rate_limited_publish_is_retried_not_failed(tmp_path: Path) -> N
         (BaselineError("provider_rate_limited"), True),
         (RepositoryAccessError("github_rate_limited", retryable=True), True),
         (RepositoryAccessError("github_unavailable", retryable=True), True),
-        (ProviderMismatchError("provider_unavailable"), True),
-        (ProviderMismatchError("provider_rate_limited"), True),
         (RepositoryAccessError("github_authentication_failed"), False),
         (RepositoryAccessError("github_access_denied"), False),
         (RepositoryAccessError("github_repository_inaccessible"), False),
         (RepositoryAccessError("github_access_denied", retryable=True), False),
-        (ProviderMismatchError("repository_inaccessible"), False),
         (BaselineError("repository_operation_not_authorized"), False),
         (DeliveryError("github_required_permission_missing", operation="contents"), False),
         (DeliveryError("github_token_invalid"), False),
@@ -247,15 +255,12 @@ def test_only_rate_limits_and_outages_of_the_git_host_are_retried(
 
 async def test_a_target_that_is_not_the_attempts_repository_is_refused() -> None:
     from ai_code_change_agent.application.git_providers.baseline import BaselineReaders
-    from ai_code_change_agent.application.workspaces.registry_baseline import (
-        RegistryBaselineProvider,
+    from ai_code_change_agent.application.workspaces.target_baseline import (
+        TargetBaselineProvider,
     )
 
-    def no_registry() -> Any:
-        raise AssertionError("a stored target is never looked up in the registry")
-
     reader = StubReader()
-    provider = RegistryBaselineProvider(no_registry, BaselineReaders({"github": reader}))
+    provider = TargetBaselineProvider(BaselineReaders({"github": reader}))
     sha = await provider.pin(
         repository_id=TARGET.repository_id, profile_version_id=TARGET.repository_id, target=TARGET
     )

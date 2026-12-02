@@ -9,7 +9,7 @@ from typing import Any
 import httpx
 import pytest
 
-from ai_code_change_agent.cli.github import RegistryEntry, run_github
+from ai_code_change_agent.cli.github import run_github
 from ai_code_change_agent.cli.main import build_parser
 from ai_code_change_agent.core.config import Settings
 from ai_code_change_agent.integrations.github.verify import GitHubAccessVerifier
@@ -31,22 +31,15 @@ def settings(token: str | None = FAKE_PAT) -> Settings:
 
 def run(
     h: FakeGitHub,
-    registry: list[RegistryEntry] | Exception | None = None,
     *,
     token: str | None = FAKE_PAT,
     transport: httpx.AsyncBaseTransport | None = None,
     args: argparse.Namespace = ARGS,
 ) -> tuple[int, str, str]:
-    async def load_registry(_s: Settings) -> list[RegistryEntry]:
-        if isinstance(registry, Exception):
-            raise registry
-        return registry or []
-
     out, err = io.StringIO(), io.StringIO()
     code = run_github(
         args, out, err,
         load_settings=lambda _p: settings(token),
-        load_registry=load_registry,
         verifier=lambda auth: GitHubAccessVerifier(auth=auth,
                                                    transport=transport or h.transport()),
     )  # fmt: skip
@@ -55,9 +48,7 @@ def run(
     return code, out.getvalue(), err.getvalue()
 
 
-def test_verify_reports_owner_expiry_every_repository_and_registry_access(
-    tmp_path: Path,
-) -> None:
+def test_verify_reports_owner_expiry_and_every_repository(tmp_path: Path) -> None:
     h = hub(tmp_path)
     h.token_expiry = "2027-03-01 00:00:00 UTC"
     h.page_size = 1  # three pages: pagination is followed
@@ -66,11 +57,7 @@ def test_verify_reports_owner_expiry_every_repository_and_registry_access(
          "permissions": {"admin": False, "push": False, "pull": True}},
         {"full_name": "acme/other", "private": True, "default_branch": "dev", "permissions": {}},
     ]  # fmt: skip
-    registry = [
-        RegistryEntry("shop-service", "acme", "shop-service", "ACTIVE"),
-        RegistryEntry("gone", "acme", "gone", "DISABLED"),
-    ]
-    code, out, err = run(h, registry)
+    code, out, err = run(h)
     assert code == 0, err
     assert "authenticated as: acme-bot" in out
     assert "token expiry: 2027-03-01 00:00:00 UTC" in out
@@ -83,8 +70,6 @@ def test_verify_reports_owner_expiry_every_repository_and_registry_access(
     other = next(ln for ln in lines if ln.startswith("acme/other "))
     assert other.split() == ["acme/other", "private", "dev", "-"]
     assert "reflects the user's role" in out
-    assert any(" ACTIVE " in ln and ln.endswith("yes (200)") for ln in lines)
-    assert any(" DISABLED " in ln and ln.endswith("no (404)") for ln in lines)
     assert [p for _m, p in h.calls].count("/user/repos") == 3
     for request in h.requests:
         assert request.method == "GET" and request.url.host == "api.github.com"
@@ -92,16 +77,11 @@ def test_verify_reports_owner_expiry_every_repository_and_registry_access(
         assert FAKE_PAT not in str(request.url)
 
 
-def test_no_expiry_and_an_unreachable_registry_still_succeed(tmp_path: Path) -> None:
-    code, out, _err = run(hub(tmp_path), RuntimeError("EndpointConnectionError"))
+def test_no_expiry_still_succeeds(tmp_path: Path) -> None:
+    code, out, _err = run(hub(tmp_path))
     assert code == 0
     assert "token expiry: no expiry reported" in out
-    assert "registry: skipped, not reachable (RuntimeError)" in out
-
-
-def test_an_empty_registry_is_reported(tmp_path: Path) -> None:
-    code, out, _err = run(hub(tmp_path), [])
-    assert code == 0 and "no GitHub repositories registered" in out
+    assert "registry" not in out
 
 
 @pytest.mark.parametrize(
@@ -181,49 +161,11 @@ def test_an_unparseable_next_link_is_a_typed_failure_without_a_traceback(tmp_pat
     assert code == 1 and err == "error: provider_response_invalid\n"
 
 
-def test_strict_exits_2_when_an_active_registry_repository_is_not_readable(
-    tmp_path: Path,
-) -> None:
-    registry = [
-        RegistryEntry("shop-service", "acme", "shop-service", "ACTIVE"),
-        RegistryEntry("gone", "acme", "gone", "ACTIVE"),
-        RegistryEntry("off", "acme", "off", "DISABLED"),
-    ]
-    args = argparse.Namespace(env_file=None, strict=True, json=False)
-    code, out, err = run(hub(tmp_path), registry, args=args)
-    assert code == 2 and err == "error: ACTIVE registry repositories not readable: gone\n"
-    assert "authenticated as: acme-bot" in out  # the report is still printed
-    readable = [RegistryEntry("shop-service", "acme", "shop-service", "ACTIVE"), registry[2]]
-    assert run(hub(tmp_path / "b"), readable, args=args)[0] == 0  # a DISABLED miss is fine
-    assert run(hub(tmp_path / "c"), registry)[0] == 0  # without --strict: 0
-
-
-def test_a_moved_repository_is_reported_distinctly_with_a_hint(tmp_path: Path) -> None:
-    h = hub(tmp_path)
-    h.faults.append(
-        Fault("GET", "^/repos/acme/old-name$", status=301,
-              headers={"location": "https://api.github.com/repositories/424242"})
-    )  # fmt: skip
-    registry = [RegistryEntry("old", "acme", "old-name", "ACTIVE")]
-    code, out, _err = run(h, registry)
-    assert code == 0
-    row = next(ln for ln in out.splitlines() if ln.startswith("old "))
-    assert row.endswith("ACTIVE    moved (301)")
-    assert "update its registry entry" in out
-    args = argparse.Namespace(env_file=None, strict=True, json=False)
-    h.faults.append(Fault("GET", "^/repos/acme/old-name$", status=301))
-    assert run(h, registry, args=args)[0] == 2  # moved is not readable
-
-
 def test_json_output_is_one_document_without_the_token(tmp_path: Path) -> None:
     h = hub(tmp_path)
     h.token_expiry = "2027-03-01 00:00:00 UTC"
-    registry = [
-        RegistryEntry("shop-service", "acme", "shop-service", "ACTIVE"),
-        RegistryEntry("gone", "acme", "gone", "ACTIVE"),
-    ]
-    args = argparse.Namespace(env_file=None, strict=False, json=True)
-    code, out, err = run(h, registry, args=args)
+    args = argparse.Namespace(env_file=None, json=True)
+    code, out, err = run(h, args=args)
     assert code == 0 and err == ""
     doc = json.loads(out)
     assert doc["login"] == "acme-bot" and doc["expiry"] == "2027-03-01 00:00:00 UTC"
@@ -232,19 +174,11 @@ def test_json_output_is_one_document_without_the_token(tmp_path: Path) -> None:
          "permissions": {"admin": True, "pull": True, "push": True}},
     ]  # fmt: skip
     assert "user's role" in doc["permissions_note"]
-    reg = doc["registry"]
-    assert reg["checked"] is True and reg["skipped_reason"] is None
-    assert reg["active_not_readable"] == ["gone"]
-    assert [(r["key"], r["http_status"], r["readable"], r["moved"]) for r in reg["repositories"]] == [
-        ("shop-service", 200, True, False), ("gone", 404, False, False)]  # fmt: skip
+    assert set(doc) == {"login", "expiry", "repositories", "permissions_note"}
     assert "github_pat_" not in out and "authorization" not in out.lower()
 
-    code, out, _err = run(hub(tmp_path / "b"), RuntimeError("down"), args=args)
-    reg = json.loads(out)["registry"]
-    assert code == 0 and reg["checked"] is False
-    assert reg["skipped_reason"] == "not reachable (RuntimeError)" and reg["repositories"] == []
 
-
-def test_strict_and_json_flags_are_parsed() -> None:
-    args = build_parser().parse_args(["--json", "github", "verify", "--strict"])
-    assert args.json is True and args.strict is True
+def test_the_json_flag_is_parsed_and_strict_is_gone() -> None:
+    assert build_parser().parse_args(["--json", "github", "verify"]).json is True
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["github", "verify", "--strict"])

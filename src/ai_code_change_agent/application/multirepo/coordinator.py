@@ -1,7 +1,7 @@
 """Deterministic coordination of a multi-repository Story (no model decides anything here).
 
 * start: authorise EVERY declared repository with the live check of the access token (the same
-  strict extractor and LiveRepositoryResolver as a single-repository Story; no registry) and
+  strict extractor and LiveRepositoryResolver as a single-repository Story) and
   validate the dependency graph before any child exists. One invalid, inaccessible or unsupported
   repository, or a bad graph, blocks the whole parent with that repository's code: no clone,
   workspace or model call happens. A temporary failure (rate limit, outage) stores nothing and

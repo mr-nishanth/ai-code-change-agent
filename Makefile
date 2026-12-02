@@ -72,7 +72,7 @@ test: ## full test suite (needs Floci up and bootstrapped)
 	$(UV) run pytest
 env-check: ## compare .env key NAMES with the settings contract (values are never printed)
 	$(UV) run python scripts/check_env_keys.py .env
-github-verify: ## read-only check of the GitHub PAT and registry repositories (no writes)
+github-verify: ## read-only check of the GitHub PAT and the repositories it can access (no writes)
 	$(UV) run ai-code-change github verify
 
 .PHONY: acceptance

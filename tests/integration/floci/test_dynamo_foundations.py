@@ -7,8 +7,10 @@ from typing import Any
 
 import pytest
 
-from ai_code_change_agent.domain.changes.errors import ConcurrentModificationError
-from ai_code_change_agent.domain.repositories.errors import ConflictError
+from ai_code_change_agent.domain.changes.errors import (
+    ChangeConflictError,
+    ConcurrentModificationError,
+)
 from ai_code_change_agent.persistence.dynamodb import (
     DynamoUnitOfWork,
     Key,
@@ -41,10 +43,10 @@ async def test_cancellation_at_index_2_of_3_writes_nothing(app_table: Table) -> 
         update="SET v = :one",
         condition="attribute_exists(PK)",
         values={":one": 1},
-        on_failed=ConflictError("c_missing"),
+        on_failed=ChangeConflictError("c_missing"),
     )
 
-    with pytest.raises(ConflictError, match=r"^c_missing$"):
+    with pytest.raises(ChangeConflictError, match=r"^c_missing$"):
         await tx.commit()
 
     for pk in ("A", "B", "C"):
@@ -55,9 +57,9 @@ async def test_failed_item_reports_its_old_image(app_table: Table) -> None:
     await app_table.put(item("GUARD", request_id="r-1"))
     seen: list[Any] = []
 
-    def duplicate(old: dict[str, Any] | None) -> ConflictError:
+    def duplicate(old: dict[str, Any] | None) -> ChangeConflictError:
         seen.append(old)
-        return ConflictError("duplicate")
+        return ChangeConflictError("duplicate")
 
     tx = app_table.transaction()
     tx.put(item("NEW"))
@@ -65,7 +67,7 @@ async def test_failed_item_reports_its_old_image(app_table: Table) -> None:
         item("GUARD", request_id="r-2"), condition="attribute_not_exists(PK)", on_failed=duplicate
     )
 
-    with pytest.raises(ConflictError):
+    with pytest.raises(ChangeConflictError):
         await tx.commit()
     assert seen == [{"PK": "GUARD", "SK": "X", "request_id": "r-1"}]
     assert await app_table.get(Key("NEW", "X")) is None
@@ -206,15 +208,15 @@ async def test_explicit_checks_and_guarded_creates_map_to_their_errors(
             condition="#p = :true",
             names={"#p": "published"},
             values={":true": True},
-            on_failed=ConflictError("version_not_published"),
+            on_failed=ChangeConflictError("version_not_published"),
         )
-        with pytest.raises(ConflictError, match=r"^version_not_published$"):
+        with pytest.raises(ChangeConflictError, match=r"^version_not_published$"):
             await uow.commit()
 
     async with _Uow(app_table) as uow:
         uow.create(item("REPO#2"))
-        uow.create(item("ALIAS#taken"), on_exists=ConflictError("alias_taken"))
-        with pytest.raises(ConflictError, match=r"^alias_taken$"):
+        uow.create(item("ALIAS#taken"), on_exists=ChangeConflictError("alias_taken"))
+        with pytest.raises(ChangeConflictError, match=r"^alias_taken$"):
             await uow.commit()
     assert await app_table.get(Key("REPO#2", "X")) is None
 
@@ -274,9 +276,11 @@ async def test_unit_of_work_refuses_ambiguous_writes(app_table: Table) -> None:
 
 async def test_single_item_writes_and_conditions(app_table: Table) -> None:
     await app_table.put(item("D"), condition="attribute_not_exists(PK)")
-    with pytest.raises(ConflictError, match=r"^duplicate$"):
+    with pytest.raises(ChangeConflictError, match=r"^duplicate$"):
         await app_table.put(
-            item("D"), condition="attribute_not_exists(PK)", on_failed=ConflictError("duplicate")
+            item("D"),
+            condition="attribute_not_exists(PK)",
+            on_failed=ChangeConflictError("duplicate"),
         )
     with pytest.raises(ConcurrentModificationError):
         await app_table.update(

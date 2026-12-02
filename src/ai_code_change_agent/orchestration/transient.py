@@ -17,7 +17,7 @@ other exception, including an unknown one, stays terminal: the step fails the at
 * Jira: `JiraIntegrationError.retryable` (429, 500/502/503/504, timeouts);
 * model provider: `is_transient_model_error` on the cause of the agent's `AgentRunError`
   (timeouts, connection failures, rate limiting, overloaded or 5xx);
-* GitHub reads: `BaselineError`, `DeliveryError` or `ProviderMismatchError` with a provider code
+* GitHub reads: `BaselineError` or `DeliveryError` with a provider code
   below (5xx, rate limit, timeouts; a write whose outcome is unknown has its own code and error),
   and the live repository check's `RepositoryAccessError` when it is `retryable`
   (`github_rate_limited`, `github_unavailable`).
@@ -33,7 +33,6 @@ from ai_code_change_agent.application.delivery.errors import DeliveryError
 from ai_code_change_agent.application.git_providers.ports import RepositoryAccessError
 from ai_code_change_agent.application.jira.errors import JiraIntegrationError
 from ai_code_change_agent.application.workspaces.errors import BaselineError
-from ai_code_change_agent.domain.repositories.errors import ProviderMismatchError
 from ai_code_change_agent.domain.webhooks.models import PersistenceError
 from ai_code_change_agent.providers.llm.factory import is_transient_model_error
 
@@ -57,8 +56,6 @@ def _transient(exc: BaseException) -> bool:
         return exc.retryable
     if isinstance(exc, BaselineError | DeliveryError):
         return exc.code in GITHUB_TRANSIENT_CODES
-    if isinstance(exc, ProviderMismatchError):  # its message is the fixed code
-        return str(exc) in GITHUB_TRANSIENT_CODES
     if isinstance(exc, RepositoryAccessError):
         return exc.retryable and exc.code in GITHUB_TRANSIENT_CODES
     return is_transient_model_error(exc)

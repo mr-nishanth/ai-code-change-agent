@@ -19,7 +19,6 @@ from ai_code_change_agent.application.jobs.queue import Job, JobFailedError, Job
 from ai_code_change_agent.composition import (
     build_baseline_provider,
     build_delivery_publishers,
-    build_git_provider_clients,
     build_github_auth,
     build_jira_reader,
     build_jira_reporter,
@@ -417,7 +416,6 @@ def test_composition_without_configuration_fails_fast_or_stays_disabled(tmp_path
         build_chat_model(s)
     assert build_jira_reader(s) is None and build_github_auth(s) is None
     assert build_delivery_publishers(s, None).keys == ()
-    assert build_git_provider_clients(None).keys == ()
     assert repr(build_jira_reporter(s)) == "JiraOutcomeReporter(enabled=False)"
 
 
@@ -438,7 +436,7 @@ def test_composition_wires_one_auth_object_and_least_privilege(tmp_path: Path) -
     assert build_delivery_publishers(s, auth).keys == ()  # PR creation off
     on = settings(**(s.model_dump() | {"github_pr_create_enabled": True}))
     assert isinstance(build_delivery_publishers(on, auth).get("github"), GitHubPublisher)
-    assert build_baseline_provider(lambda: None, auth) is not None  # type: ignore[arg-type,return-value]
+    assert build_baseline_provider(auth) is not None
     assert build_jira_reader(s) is not None
     assert build_sandbox_manager(s) is not None and build_workspace_runtime(s) is not None
     model = build_chat_model(s)
@@ -593,3 +591,50 @@ def test_composition_passes_the_reference_limits_and_ranking_hosts_through(
     assert made["search"]["secondary_hosts"] == ["pypi.org"]
     assert search_tool.name == "search_docs" and fetch_tool.name == "fetch_reference"
     assert "longer than 120 characters" in fetch_tool.description
+
+
+async def test_a_request_with_a_stored_target_never_re_reads_the_story_for_repositories() -> None:
+    from ai_code_change_agent.application.jira.models import JiraRichText
+
+    class TwoRepositoriesJira(RepositoryJira):
+        async def get_issue(self, issue_ref: str) -> Any:
+            issue = await super().get_issue(issue_ref)
+            text = "Repository: acme/shop-service\nRepository: evil/other"
+            return issue.model_copy(update={"description": JiraRichText(text=text)})
+
+    changes = MemoryChanges()
+    request = changes.add_request()
+    resolved = await resolver().resolve(ResolutionRequest("SHOP-1", "SHOP", ("acme/shop-service",)))
+    assert resolved.target is not None and resolved.repository_id is not None
+    await changes.service().assign_repository(
+        request.id, resolved.repository_id, BUILTIN_PROFILE_VERSION_ID, target=resolved.target
+    )
+    started: list[uuid.UUID] = []
+
+    async def start(attempt_id: uuid.UUID) -> None:
+        started.append(attempt_id)
+
+    handler = IntakeHandler(
+        changes=changes.service(),
+        jira=TwoRepositoriesJira(),
+        resolver=resolver(),
+        start=start,
+        repository_field_configured=False,
+    )
+    await handler(job({"code_change_request_id": str(request.id)}))
+    assert len(started) == 1
+
+
+async def test_a_request_assigned_without_a_target_is_refused_with_a_clear_code() -> None:
+    changes = MemoryChanges()
+    request = changes.add_request()
+    await changes.service().assign_repository(request.id, uuid.uuid4(), BUILTIN_PROFILE_VERSION_ID)
+    handler = IntakeHandler(
+        changes=changes.service(),
+        jira=RepositoryJira(),
+        resolver=resolver(),
+        start=_never_started(),
+        repository_field_configured=False,
+    )
+    with pytest.raises(JobFailedError, match=r"^repository_target_missing$"):
+        await handler(job({"code_change_request_id": str(request.id)}))

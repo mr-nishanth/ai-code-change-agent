@@ -13,7 +13,7 @@ The system turns a Jira Story into a draft GitHub pull request for one Python re
 In scope (implemented on `main`):
 
 - Jira Cloud webhook intake for newly created Stories in configured projects.
-- Deterministic repository extraction (`Repository: owner/repo`) and live authorisation by the fine-grained PAT's repository selection; no registration and no static allowlist (the registry is legacy, used for multi-repository only).
+- Deterministic repository extraction (`Repository: owner/repo`) and live authorisation by the fine-grained PAT's repository selection; no registration, no repository registry and no static allowlist (ADR-020).
 - One LangGraph workflow per attempt, with one Deep Agent used in two phases (planning, implementation) and a bounded repair loop.
 - Independent validation in fresh, network-less containers.
 - Delivery as a draft pull request through the GitHub REST API with a fine-grained personal access token (create-only branch, never merge).
@@ -159,7 +159,7 @@ Source: [diagrams/docker-execution-security.html](diagrams/docker-execution-secu
 |---|---|
 | Webhook authentication | HMAC-SHA256 over the exact raw body (`X-Hub-Signature: sha256=...`), constant-time compare, secret of at least 16 characters, body size cap, strict payload schema. The payload is never stored (only its SHA-256) and the Story is re-read from Jira |
 | Process separation | The webhook Lambda holds only the webhook secret and item access to the application table. All other credentials live in the worker |
-| GitHub token | One fine-grained PAT (`SecretStr`, classic tokens refused), sent only as `Authorization: Bearer` to `api.github.com`; never in URLs, subprocesses, logs, artifacts or sandboxes; staging/production load it from AWS Secrets Manager into the worker environment. It cannot be down-scoped per call, so the reader and registration helper are GET-only by construction and tests |
+| GitHub token | One fine-grained PAT (`SecretStr`, classic tokens refused), sent only as `Authorization: Bearer` to `api.github.com`; never in URLs, subprocesses, logs, artifacts or sandboxes; staging/production load it from AWS Secrets Manager into the worker environment. It cannot be down-scoped per call, so the live check, the reader and `github verify` are GET-only by construction and tests |
 | Secrets | `SecretStr` settings, a redacting log processor, error messages expose codes or class names only |
 | Sandbox isolation | `--network none`, read-only root filesystem, `--cap-drop ALL`, `no-new-privileges`, non-root user, CPU/memory/PID/disk/time limits, no Docker socket, no host paths, no credentials; the planning phase mounts the workspace read-only |
 | Dependency egress | Resolver container only on an internal Docker network whose single exit is an allow-list proxy permitting `CONNECT host:443` to the package index; installation runs offline with `--require-hashes`; the bundle is mounted read-only |

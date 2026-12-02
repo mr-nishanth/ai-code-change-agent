@@ -69,7 +69,7 @@ def target(**kw: Any) -> DeliveryTarget:
         ({"target": target(owner="a/b")}, "target_identity_invalid"),
         ({"target": target(name="x?y")}, "target_identity_invalid"),
         ({"target": target(provider_repository_id="abc")}, "target_identity_invalid"),
-        ({"target": target(default_branch="main;rm")}, "target_identity_invalid"),
+        ({"target": target(default_branch="main..rm")}, "target_identity_invalid"),
         ({"branch": "main"}, "delivery_request_invalid"),
         ({"branch": "refs/heads/main"}, "delivery_request_invalid"),
         ({"base_commit_sha": "a" * 64}, "delivery_request_invalid"),
@@ -429,3 +429,7 @@ async def test_a_token_without_pull_request_read_names_the_missing_operation(
     receipt = await x.publish()
     assert receipt.failure_code == "github_required_permission_missing"
     assert receipt.failure_operation == "pull_requests" and posts(x, r"/pulls$") == []
+
+
+def test_preflight_accepts_a_default_branch_with_a_slash(tmp_path: Path) -> None:
+    publisher(tmp_path)._preflight(base_request(target=target(default_branch="release/1.x")))

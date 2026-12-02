@@ -1,6 +1,6 @@
 """Live repository resolution: the Story's one `owner/repo`, authorised by the access token.
 
-No registry, no project mapping, no default repository and no LLM. The resolver
+No project mapping, no default repository and no LLM. The resolver
 
 1. extracts exactly one `owner/repo` from the Story (domain/repositories/selection.py: explicit
    `Repository:` / `Repo:` markers and the configured Jira repository field);

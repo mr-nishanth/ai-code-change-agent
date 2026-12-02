@@ -4,8 +4,8 @@ The token (GITHUB_PAT_TOKEN, a SecretStr) is the worker's only GitHub credential
 REST calls to the fixed host api.github.com only, as `Authorization: Bearer <token>` with the
 GitHub JSON media type and a pinned API version. Access is bounded by what the token's owner
 granted it on github.com (repository selection and permissions: Metadata read, Contents read and
-write, Pull requests read and write); ACCA adds its own registry checks on top (ACTIVE repository,
-project mapping, published profile) and re-reads the repository at the start of every operation.
+write, Pull requests read and write); ACCA re-reads the repository live, by its immutable id, at
+the start of every operation.
 
 The token lives only in this object's memory: it is never logged, rendered by repr, put in a URL,
 an exception, an artifact or a subprocess, and never handed to the sandbox. There is no other
@@ -22,8 +22,6 @@ from ai_code_change_agent.integrations.github.http import API_BASE, classify
 
 __all__ = ["API_BASE", "GitHubTokenAuth", "rate_limited", "valid_token"]
 
-# The opaque registry access reference that names this credential (never the credential itself).
-ACCESS_REFERENCE = "secret:github-pat"
 HEADERS = {
     "Accept": "application/vnd.github+json",
     "X-GitHub-Api-Version": "2022-11-28",
@@ -57,7 +55,7 @@ def valid_token(token: SecretStr | None) -> bool:
 
 class GitHubTokenAuth:
     """The one GitHub authentication object of this process (built once in the composition root
-    and shared by the baseline reader, the registration client and the publisher)."""
+    and shared by the live repository check, the baseline reader and the publisher)."""
 
     __slots__ = ("_token",)
 

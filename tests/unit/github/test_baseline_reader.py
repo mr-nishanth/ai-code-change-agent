@@ -167,10 +167,17 @@ async def test_pin_refuses_a_missing_branch_and_a_malformed_ref(tmp_path: Path) 
     assert err.value.code == "provider_response_invalid"
 
 
+async def test_a_branch_the_intake_accepts_passes_the_identity_check(tmp_path: Path) -> None:
+    rig = reader_rig(tmp_path)
+    with pytest.raises(BaselineError) as err:
+        await rig.reader.pin(replace(IDENTITY, default_branch="release/a;b"))
+    assert err.value.code != "target_identity_invalid"  # shared rule; fails later, not here
+
+
 @pytest.mark.parametrize(
     "identity",
     [{"git_provider": "gitlab"}, {"provider_repository_id": "abc"}, {"owner": "a/b"},
-     {"name": "x?y"}, {"default_branch": "main;rm"}, {"default_branch": "a/../b"}],
+     {"name": "x?y"}, {"default_branch": "a..b"}, {"default_branch": "a/../b"}],
 )  # fmt: skip
 async def test_an_invalid_identity_is_refused_before_any_request(
     tmp_path: Path, identity: dict[str, str]

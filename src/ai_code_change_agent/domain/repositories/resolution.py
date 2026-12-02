@@ -1,9 +1,8 @@
 """Typed outcomes of deterministic repository resolution.
 
-Two resolvers implement the same port (`resolve(ResolutionRequest) -> ResolutionResult`): the
-legacy registry resolver (operator CLI and multi-repository children) and the live resolver that
-the single-repository intake uses (Story reference + a live check of the access token). The live
-resolver fills `code` (a fixed failure code), `retryable`, `advice` and, when resolved, `target`.
+The live resolver (application/repositories/live_resolver.py: the Story's `owner/repo` reference
+plus a live check with the access token) returns them for single- and multi-repository Stories.
+It fills `code` (a fixed failure code), `retryable`, `advice` and, when resolved, `target`.
 """
 
 import uuid
@@ -17,13 +16,7 @@ from ai_code_change_agent.domain.repositories.target import RepositoryTarget
 class ResolutionOutcome(StrEnum):
     RESOLVED = "RESOLVED"
     MISSING_REFERENCE = "MISSING_REFERENCE"
-    UNKNOWN_REPOSITORY = "UNKNOWN_REPOSITORY"
     AMBIGUOUS_REFERENCE = "AMBIGUOUS_REFERENCE"
-    DISABLED_REPOSITORY = "DISABLED_REPOSITORY"
-    PROJECT_NOT_AUTHORISED = "PROJECT_NOT_AUTHORISED"
-    PROFILE_MISSING = "PROFILE_MISSING"
-    PROFILE_INVALID = "PROFILE_INVALID"
-    # live resolution only
     REFERENCE_INVALID = "REFERENCE_INVALID"
     ACCESS_REFUSED = "ACCESS_REFUSED"  # the provider refused the token or the repository
     PROVIDER_UNAVAILABLE = "PROVIDER_UNAVAILABLE"  # rate limit, outage, timeout: retryable
@@ -39,12 +32,7 @@ class FollowUp(StrEnum):
 FOLLOW_UP: dict[ResolutionOutcome, FollowUp] = {
     ResolutionOutcome.RESOLVED: FollowUp.NONE,
     ResolutionOutcome.MISSING_REFERENCE: FollowUp.CLARIFICATION,
-    ResolutionOutcome.UNKNOWN_REPOSITORY: FollowUp.CLARIFICATION,
     ResolutionOutcome.AMBIGUOUS_REFERENCE: FollowUp.CLARIFICATION,
-    ResolutionOutcome.DISABLED_REPOSITORY: FollowUp.OPERATIONS_REVIEW,
-    ResolutionOutcome.PROJECT_NOT_AUTHORISED: FollowUp.OPERATIONS_REVIEW,
-    ResolutionOutcome.PROFILE_MISSING: FollowUp.OPERATIONS_REVIEW,
-    ResolutionOutcome.PROFILE_INVALID: FollowUp.OPERATIONS_REVIEW,
     ResolutionOutcome.REFERENCE_INVALID: FollowUp.CLARIFICATION,
     ResolutionOutcome.ACCESS_REFUSED: FollowUp.OPERATIONS_REVIEW,
     ResolutionOutcome.PROVIDER_UNAVAILABLE: FollowUp.NONE,
@@ -70,9 +58,9 @@ class ResolutionResult:
     profile_version_id: uuid.UUID | None = None
     profile_version: int | None = None
     profile_sha256: str | None = None
-    # live resolution only (never a token or a provider response body)
+    # never a token or a provider response body
     target: RepositoryTarget | None = None
-    code: str | None = None  # the fixed failure code; None for the legacy registry outcomes
+    code: str | None = None  # the fixed failure code of an unresolved result
     retryable: bool = False
     retry_after_seconds: float | None = None
     advice: str | None = None  # what to fix, for the Jira report
@@ -80,7 +68,7 @@ class ResolutionResult:
 
     @property
     def failure_code(self) -> str:
-        """The fixed code of an unresolved result (legacy outcomes keep `repository_<outcome>`)."""
+        """The fixed code of an unresolved result (else `repository_<outcome>`)."""
         return self.code or f"repository_{self.outcome.value.lower()}"
 
     @property

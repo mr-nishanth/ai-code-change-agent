@@ -1,5 +1,5 @@
-"""Minimum provider contracts: describing a repository for the registry (operator CLI) and the
-live repository check that authorises a Story's target at run time.
+"""Minimum provider contract: the live repository check that authorises a Story's target at run
+time.
 
 Deliberately absent: clone, branch, commit, push and pull-request operations.
 """
@@ -7,22 +7,6 @@ Deliberately absent: clone, branch, commit, push and pull-request operations.
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol
-
-
-@dataclass(frozen=True)
-class ProviderRepositoryInfo:
-    provider_repository_id: str
-    owner: str
-    name: str
-    default_branch: str
-
-
-class GitProviderClient(Protocol):
-    async def describe_repository(
-        self, *, owner: str, name: str, access_reference: str
-    ) -> ProviderRepositoryInfo:
-        """Return the provider's own identity for the repository."""
-        ...
 
 
 @dataclass(frozen=True)
@@ -69,20 +53,3 @@ class RepositoryAccess(Protocol):
     async def read_repository(self, *, owner: str, name: str) -> ProviderRepositoryState:
         """Read the repository with the worker's token, or raise RepositoryAccessError."""
         ...
-
-
-class GitProviderRegistry:
-    """Maps an opaque provider key to its adapter. Built in the composition root."""
-
-    def __init__(self, clients: dict[str, GitProviderClient] | None = None) -> None:
-        self._clients = dict(clients or {})
-
-    def register(self, key: str, client: GitProviderClient) -> None:
-        self._clients[key] = client
-
-    def get(self, key: str) -> GitProviderClient | None:
-        return self._clients.get(key)
-
-    @property
-    def keys(self) -> tuple[str, ...]:
-        return tuple(sorted(self._clients))

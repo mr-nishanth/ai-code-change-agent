@@ -2,7 +2,7 @@
 
 Signed synthetic Jira webhook -> Lambda handler (API Gateway HTTP API v2 events) -> DynamoDB (delivery, request, job +
 outbox) -> dispatcher relay -> SQS -> worker claim -> intake with fake Jira REST -> the Story's
-'Repository: acme/shop-service' line authorised live against the fake GitHub (no registry) and
+'Repository: acme/shop-service' line authorised live against the fake GitHub and
 stored on the request and attempt -> workflow with a scripted tool-calling model (planning in a read-only
 Docker sandbox) -> plan gate interrupt -> CLI approve -> resume job -> implementation in a writable
 Docker sandbox on a real (local, bare) Git repository -> independent validation (pytest in the
@@ -15,8 +15,8 @@ deleted out of band and the sweep re-sends it; the planning run's checkpoint is 
 offloaded to S3 and read back intact by a fresh saver. A second test sends poison messages to the DLQ.
 A third runs a two-repository Story in manual approval mode: both children pause at their plan gates,
 are approved through the CLI, finish through their RESUME jobs, and the parent completes with one
-aggregated Jira comment (two repositories behind one fake PAT, `MultiHub`; multi-repository
-orchestration still resolves through the registry, which that test seeds).
+aggregated Jira comment (two repositories behind one fake PAT, `MultiHub`, each authorised by the
+same live check).
 Repository authorisation (simplified PAT resolution): a Story without a repository line and one naming
 a repository the token cannot read are refused at intake with no attempt and no workspace; a grant
 revoked between the final approval and publishing stops the attempt before any write; the fake PAT
@@ -73,7 +73,6 @@ from tests.e2e.world import (
     CHANGED,
     ISSUE_KEY,
     LEDGER_PROVIDER,
-    PROFILE,
     PROJECT,
     REPO_FILES,
     REPO_ID,
@@ -97,8 +96,6 @@ from tests.support.fake_github import FAKE_PAT, FakeGitHub, Fault
 from tests.support.github_repos import commit
 from tests.support.jira import body_bytes, headers
 from tests.support.models import ScriptedChatModel
-from tests.support.registry_factory import build_registry_service
-from tests.support.registry_fixtures import new_repo
 
 pytestmark = [pytest.mark.floci, pytest.mark.docker, pytest.mark.integration]
 REPO = Path(__file__).resolve().parents[2]
@@ -231,20 +228,6 @@ def rig(resources: Resources, monkeypatch: pytest.MonkeyPatch) -> Iterator[Rig]:
 def _fresh_cli_settings() -> Iterator[None]:
     yield
     get_settings.cache_clear()
-
-
-async def seed_registry(rig: Rig) -> None:
-    svc = build_registry_service(rig.settings, rig.inspect)
-    actor = "cli:e2e"
-    await svc.register_repository(
-        new_repo("shop-service", pid=str(REPO_ID), owner="acme", name="shop-service",
-                 ref="app-installation:22"),
-        actor=actor,
-    )  # fmt: skip
-    await svc.create_version("shop-service", PROFILE, actor=actor)
-    await svc.publish_version("shop-service", 1, actor=actor)
-    await svc.map_project(PROJECT, "shop-service", actor=actor)
-    await svc.enable("shop-service", actor=actor)
 
 
 async def cli(*argv: str) -> str:
@@ -729,20 +712,6 @@ def child_implementation_script(child: int) -> list[Any]:
     ]
 
 
-async def seed_web_app(rig: Rig) -> None:
-    svc = build_registry_service(rig.settings, rig.inspect)
-    actor = "cli:e2e"
-    await svc.register_repository(
-        new_repo("web-app", pid=str(WEB_REPO_ID), owner="acme", name="web-app",
-                 ref="app-installation:22"),
-        actor=actor,
-    )  # fmt: skip
-    await svc.create_version("web-app", {**PROFILE, "repository_key": "web-app"}, actor=actor)
-    await svc.publish_version("web-app", 1, actor=actor)
-    await svc.map_project(PROJECT, "web-app", actor=actor)
-    await svc.enable("web-app", actor=actor)
-
-
 async def test_a_multi_repository_story_in_manual_mode_completes_its_parent_once(
     rig: Rig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -777,8 +746,6 @@ async def test_a_multi_repository_story_in_manual_mode_completes_its_parent_once
         )
 
     monkeypatch.setattr(composition, "build_jira_reporter", reporter)
-    await seed_registry(rig)
-    await seed_web_app(rig)
 
     # webhook (signed) -> one accepted delivery, the replay is a duplicate
     body = body_bytes(key=ISSUE_KEY, project=PROJECT, issue_id="10001", summary="Say goodbye")

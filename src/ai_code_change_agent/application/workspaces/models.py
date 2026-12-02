@@ -98,7 +98,7 @@ class ChangeLimits:
 
 @dataclass(frozen=True)
 class ApprovedCommand:
-    """A command taken from a published profile version and checked against the platform policy.
+    """A command taken from the built-in profile and checked against the platform policy.
 
     Build it only with `authorise_command`. The runtime checks it again before running it.
     """

@@ -15,9 +15,9 @@ Turns a Jira Story into **draft pull requests**, for one repository or several. 
 | Coding agent | Python / Deep Agents | Plans and implements inside the sandbox; also sees the Story's validated image/PDF attachments as untrusted evidence ([ADR-017](docs/decisions/ADR-017-multimodal-jira-attachments.md)) and, when a Story names a website and the browser is enabled, investigates it through read-only browser tools with real screenshots and host-bound login ([ADR-018](docs/decisions/ADR-018-browser-credentials-login-and-screenshot-evidence.md)) |
 | Execution sandbox | Python Docker image (`execution-python:0.2.0`) | Offline, hardened; runs **Python repositories only** |
 | Validation | Python, independent of the agent | Fresh offline container; runs the profile's Python commands |
-| Persistence | AWS DynamoDB, SQS, S3 (locally the Floci emulator) | DynamoDB: requests, attempts, legacy registry (multi-repository only), job state, cost ledger, LangGraph checkpoints; SQS (+ DLQ): job delivery; S3: artifacts and large checkpoints ([ADR-015](docs/decisions/ADR-015-dynamodb-sqs-s3-persistence.md)) |
+| Persistence | AWS DynamoDB, SQS, S3 (locally the Floci emulator) | DynamoDB: requests, attempts (with the authorised repository target), job state, cost ledger, LangGraph checkpoints; SQS (+ DLQ): job delivery; S3: artifacts and large checkpoints ([ADR-015](docs/decisions/ADR-015-dynamodb-sqs-s3-persistence.md)) |
 
-**Scope:** a Story names one repository (`Repository: owner/repo`), authorised live by the GitHub fine-grained PAT's repository selection; no registration. Multi-repository (legacy, registry-based) means several registered **Python** repositories per Story (for example a backend API and a Python client, SDK or worker). Node.js, React/Next.js, Android, Kotlin/Java, Flutter and iOS/Swift repositories are out of scope.
+**Scope:** a Story names one repository (`Repository: owner/repo`), authorised live by the GitHub fine-grained PAT's repository selection; there is no registration and no repository registry. Multi-repository means several **Python** repositories per Story, each authorised the same way (for example a backend API and a Python client, SDK or worker). Node.js, React/Next.js, Android, Kotlin/Java, Flutter and iOS/Swift repositories are out of scope.
 
 ## Start here
 

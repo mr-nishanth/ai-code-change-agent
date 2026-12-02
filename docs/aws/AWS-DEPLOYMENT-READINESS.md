@@ -46,7 +46,7 @@ code, not AWS behaviour.
 
 | AWS service | Component | Today | Remaining for a real deployment |
 |---|---|---|---|
-| DynamoDB | All application state, registry, usage ledger, job state and outbox; LangGraph checkpoints | **In use**: two on-demand tables (`infra/floci/schema/*.json`), `persistence/dynamodb/`, `orchestration/langgraph/checkpointer.py` | Create the tables in the account (IaC), deletion protection on both tables, PITR on the application table (optional on the checkpoint table), encryption, IAM |
+| DynamoDB | All application state, usage ledger, job state and outbox; LangGraph checkpoints | **In use**: two on-demand tables (`infra/floci/schema/*.json`), `persistence/dynamodb/`, `orchestration/langgraph/checkpointer.py` | Create the tables in the account (IaC), deletion protection on both tables, PITR on the application table (optional on the checkpoint table), encryption, IAM |
 | SQS (+ DLQ) | Job delivery (`persistence/dynamodb/job_queue.py`) | **In use**: standard queue, `maxReceiveCount` 20 to the DLQ, relay and sweep in the worker | Queue and DLQ in the account, DLQ depth alarm, IAM |
 | S3 | Artifacts (`execution/s3_artifacts.py`) and checkpoint offload | **In use**: `artifacts/` (write-once) and `checkpoints/` (lifecycle expiry) | Bucket with Block Public Access and encryption, IAM (no delete on `artifacts/`), decision on cleaning orphan blobs |
 | Bedrock Runtime | LLM provider (`providers/llm/factory.py`) | Anthropic (dev/test); `bedrock` via the Floci proxy (dev/test); real Bedrock (staging/production) | Model access, a real model or inference-profile id, `LLM_PRICING_FILE` with Bedrock prices, streaming/caching review |

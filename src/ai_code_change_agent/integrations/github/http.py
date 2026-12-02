@@ -60,7 +60,12 @@ READ_RETRY_DELAYS = (0.5, 1.5)  # bounded retries of an idempotent read (5xx, ti
 RETRYABLE_STATUSES = frozenset({500, 502, 503, 504})
 _ASCII_INT = re.compile(r"[0-9]{1,12}")  # never str.isdigit(): it accepts "²"
 _MAX_MESSAGE_BYTES = 64 * 1024
-_SECONDARY_WORDS = ("secondary rate limit", "abuse detection", "abuse mechanism")
+_SECONDARY_WORDS = (
+    "secondary rate limit",
+    "abuse detection",
+    "abuse mechanism",
+    "api rate limit exceeded",
+)
 _log = get_logger("github_http")
 
 Sleep = Callable[[float], Awaitable[None]]
@@ -146,8 +151,6 @@ def classify(
     message = response_message(response)
     secondary = any(word in message for word in _SECONDARY_WORDS)
     primary = remaining == 0
-    if not (status == 429 or primary or secondary or retry_after_raw):
-        return None  # a plain 403: access, permission or SSO, never a rate limit
     server_now = http_date_epoch(response.headers.get("date"))
     reference = server_now if server_now is not None else now
     wait: float | None = None
@@ -156,6 +159,8 @@ def classify(
         wait = float(int(retry_after_raw))
     elif (when := http_date_epoch(retry_after_raw)) is not None:
         wait = when - reference
+    if not (status == 429 or primary or secondary or wait is not None):
+        return None  # a plain 403 (garbage Retry-After included): access, permission or SSO
     reset = _int_header(response, "x-ratelimit-reset")
     if wait is None and primary and reset is not None:
         wait = reset - reference

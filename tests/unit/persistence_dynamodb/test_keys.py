@@ -37,20 +37,6 @@ R, A, P, OID = str(RID), str(AID), str(REPO), str(OTHER)
         (keys.child(RID, OTHER), f"REQ#{R}", f"CHILD#{OID}"),
         (keys.child_pointer(OTHER), f"CHILD#{OID}", "PTR"),
         (keys.child_attempt_link(AID), f"CHILDATT#{A}", "PTR"),
-        (keys.repository(REPO), f"REPO#{P}", "REPO"),
-        (keys.alias("service-a"), "ALIAS#service-a", "ALIAS"),
-        (keys.alias_reverse(REPO, "service-a"), f"REPO#{P}", "ALIAS#service-a"),
-        (keys.locator_guard("github:octo/service-a"), "LOCATOR#github:octo/service-a", "GUARD"),
-        (
-            keys.provider_identity_guard("github", "812345678"),
-            "PROVIDERREPO#github#812345678",
-            "GUARD",
-        ),
-        (keys.profile_version(REPO, 3), f"REPO#{P}", "PV#000003"),
-        (keys.profile_version_pointer(OTHER), f"PROFILEVERSION#{OID}", "PTR"),
-        (keys.project_mapping("SHOP", REPO), "PROJECT#SHOP", f"MAP#{P}"),
-        (keys.audit_event("repository", P, TS, OTHER), f"AUDIT#repository#{P}", f"EV#{T}#{OID}"),
-        (keys.audit_event("mapping", None, TS, OTHER), "AUDIT#mapping#-", f"EV#{T}#{OID}"),
         (keys.usage_attempt_copy(AID, TS, "run-1"), f"USAGE#ATT#{A}", f"{T}#run-1"),
         (keys.usage_session_copy("ses-9", TS, "run-1"), "USAGE#SES#ses-9", f"{T}#run-1"),
         (keys.llm_call_guard("run-1"), "LLMCALL#run-1", "GUARD"),
@@ -75,20 +61,10 @@ def test_index_keys_match_the_data_model() -> None:
     }
     assert keys.issue_key_gsi1pk("SHOP-12") == "ISSUEKEY#SHOP-12"
     assert keys.attempt_gsi2(TS, AID) == {"GSI2PK": "LIST#ATTEMPT", "GSI2SK": f"{T}#{A}"}
-    assert keys.repository_gsi2("service-a") == {"GSI2PK": "LIST#REPOSITORY", "GSI2SK": "service-a"}
-    assert keys.mapping_gsi1(REPO, "SHOP") == {"GSI1PK": f"REPOMAPS#{P}", "GSI1SK": "SHOP"}
-    assert keys.repository_mappings_gsi1pk(REPO) == f"REPOMAPS#{P}"
-    assert keys.mapping_gsi2("SHOP", TS, OTHER) == {
-        "GSI2PK": "LIST#MAPPING",
-        "GSI2SK": f"SHOP#{T}#{OID}",
-    }
-    assert keys.audit_gsi2(TS, OTHER) == {"GSI2PK": "LIST#AUDIT", "GSI2SK": f"{T}#{OID}"}
     assert keys.job_dispatch_gsi3(TS, OTHER) == {"GSI3PK": "DISPATCH", "GSI3SK": f"{T}#{OID}"}
     assert keys.approval_prefix(AID) == f"APR#{A}#"
-    assert keys.project_pk("SHOP") == "PROJECT#SHOP"
     assert keys.usage_attempt_pk(AID) == f"USAGE#ATT#{A}"
     assert keys.usage_session_pk("s") == "USAGE#SES#s"
-    assert keys.audit_pk("repository", None) == "AUDIT#repository#-"
 
 
 def test_uuids_are_lowercase_canonical() -> None:
@@ -97,23 +73,13 @@ def test_uuids_are_lowercase_canonical() -> None:
         keys.request("not-a-uuid")
 
 
-def test_profile_versions_sort_as_strings() -> None:
-    sks = [keys.profile_version(REPO, n).sk for n in (1, 2, 10, 100, 999_999)]
-    assert sorted(sks) == sks
-    for bad in (0, 1_000_000, True):
-        with pytest.raises(ValueError):
-            keys.profile_version(REPO, bad)
-
-
 def test_components_are_checked() -> None:
     with pytest.raises(ValueError, match="non-empty"):
-        keys.alias("")
+        keys.issue_guard("")
     with pytest.raises(ValueError, match="'#'"):
-        keys.provider_identity_guard("git#hub", "1")
+        keys.campaign_pk("camp#1")
     with pytest.raises(ValueError, match="'#'"):
-        keys.mapping_gsi2("SH#OP", TS, OTHER)
-    with pytest.raises(ValueError, match="'#'"):
-        keys.audit_event("repo#x", None, TS, OTHER)
+        keys.campaign_hold("camp", "call#1")
     # a final component may contain the separator: an exact-match key stays unambiguous
     assert keys.delivery("a#b").pk == "DELIVERY#a#b"
 

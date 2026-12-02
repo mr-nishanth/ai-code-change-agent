@@ -114,7 +114,7 @@ class CodeChangeService:
                     if req.target is not None or target is None:
                         return req  # idempotent; a stored target is never replaced
                 elif any(not a.terminal for a in await uow.store.list_attempts(request_id)):
-                    # A newer published profile of the same repository may replace a stale one,
+                    # A newer profile version of the same repository may replace a stale one,
                     # but only between attempts: a running attempt keeps its pinned profile.
                     raise ImmutableAssignmentError("repository_already_assigned")
             req = replace(
@@ -129,7 +129,7 @@ class CodeChangeService:
 
     @retry_concurrent
     async def refuse_request(self, request_id: uuid.UUID) -> bool:
-        """Intake refused the request (for example its repository is not registered): no attempt
+        """Intake refused the request (for example its repository failed the live check): no attempt
         will start from this intake (it is never re-run), so the status projection becomes the
         terminal BLOCKED instead of staying RECEIVED. Only a request that never had an attempt
         changes, and only once: a redelivered intake job writes nothing. True when it changed."""
@@ -152,6 +152,8 @@ class CodeChangeService:
                 raise ChangeNotFoundError("request_not_found")
             if req.repository_id is None or req.profile_version_id is None:
                 raise ActiveAttemptError("repository_not_assigned")
+            if req.target is None:
+                raise ChangeValidationError("repository_target_missing")
             attempts = await uow.store.list_attempts(request_id)
             active = [a for a in attempts if not a.terminal]
             if active:

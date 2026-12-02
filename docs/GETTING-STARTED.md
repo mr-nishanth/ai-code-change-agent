@@ -26,7 +26,7 @@ Notes:
 
 ### Naming the repository in a Story
 
-A single-repository Story needs no registration. The Story names **one** repository, and the GitHub fine-grained PAT decides whether ACCA may touch it (setup: [SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md)).
+A Story needs no registration. The Story names **one** repository, and the GitHub fine-grained PAT decides whether ACCA may touch it (setup: [SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md)).
 
 Put one line in the Story summary or description:
 
@@ -49,7 +49,7 @@ Extraction rules (`domain/repositories/selection.py`; deterministic, no model, n
 - Only an explicit `Repository:` or `Repo:` marker (case-insensitive) or the configured field is read. Prose such as "use other/repo" selects nothing.
 - The value must be exactly `owner/repo`. Owner: letters, digits and single hyphens, at most 39 characters. Repository: `[A-Za-z0-9._-]`, 1 to 100 characters, never `.`, `..` or a `.git` suffix. One pair of wrapping punctuation (backticks, quotes, brackets, a trailing full stop or comma) is ignored.
 - Rejected as `repository_reference_invalid`: URLs (`https://github.com/o/r`), clone and SSH addresses, `.git`, extra path segments, spaces, shell characters, non-ASCII characters. The invalid value is never echoed into Jira.
-- More than one distinct repository (compared case-insensitively, whether from markers or the field) is `repository_selection_ambiguous`. One repository per Story. Two or more line-anchored `Repository:` declarations are the separate multi-repository format (registry-based, see [MULTI-REPOSITORY.md](MULTI-REPOSITORY.md)); with multi-repository off that is refused as `multi_repository_disabled`.
+- More than one distinct repository (compared case-insensitively, whether from markers or the field) is `repository_selection_ambiguous`. One repository per Story. Two or more line-anchored `Repository:` declarations are the separate multi-repository format (each repository authorised by the same live check, see [MULTI-REPOSITORY.md](MULTI-REPOSITORY.md)); with multi-repository off that is refused as `multi_repository_disabled`.
 - The canonical owner/name casing and the immutable GitHub repository id come from GitHub, not from the Story.
 
 If intake cannot start, the Jira comment says `Reason: <code> (<owner/repo>)`, `Fix: ...` and `Retryable: no`. Codes and fixes:
@@ -69,7 +69,7 @@ If intake cannot start, the Jira comment says `Reason: <code> (<owner/repo>)`, `
 
 Retries (`JOB_MAX_ATTEMPTS`, default 3) re-check live but keep the stored identity (provider, owner/name, GitHub repository id, default branch). A Story that is edited to another repository after intake does not change the target. The terminal codes `repository_operation_not_authorized`, `github_required_permission_missing`, `github_token_invalid`, `repository_identity_changed` and `repository_archived` can also appear later, from the baseline read or delivery; see [SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md#diagnosing-github-permission-errors).
 
-**Legacy registry.** `ai-code-change repositories register|enable|map-project|init-profile|list|show|mappings|resolve` and the `UNKNOWN_REPOSITORY` / `DISABLED_REPOSITORY` / `PROJECT_NOT_AUTHORISED` / `PROFILE_MISSING` outcomes belong to the legacy registry. It is not read for a single-repository Story. It is still required for multi-repository Stories. **Known gap:** the `make run-story` preflight (`scripts/run_story.py`) still resolves through the registry, so a `DRY_RUN=1` or a real `make run-story` can refuse an unregistered repository with `UNKNOWN_REPOSITORY` even though the worker would accept the Story. Register the repository for that helper only, or send the Story through a real Jira webhook.
+There is no repository registry (ADR-020): nothing is registered, mapped or enabled, and `make run-story` runs the same live check in its preflight. An attempt that has no stored target (it can only be an old local row) fails closed with `repository_target_missing`; file the Story again.
 
 ### Corporate CA and TLS inspection (Netskope and similar)
 
@@ -147,7 +147,7 @@ Details are in [SETUP-JIRA-WEBHOOK.md](SETUP-JIRA-WEBHOOK.md).
 ## 5. Choose repositories (no registration)
 
 1. Create the fine-grained PAT with **Only select repositories** and add the repository to it ([SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md)). Granting it is the whole onboarding step for a single-repository Story.
-2. Name the repository in each Story with `Repository: owner/repo` (see "Naming the repository in a Story" above). The built-in default Python profile is used (a custom per-repository profile, test command or limits need the legacy registry and are not read for single-repository Stories).
+2. Name the repository in each Story with `Repository: owner/repo` (see "Naming the repository in a Story" above). The built-in default Python profile is used (there are no per-repository profiles, test commands or limits).
 3. Check the token read-only: `make github-verify`.
 
 ## 6. Run the worker

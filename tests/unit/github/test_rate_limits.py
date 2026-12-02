@@ -116,6 +116,11 @@ def test_rate_limits_are_recognised_with_the_providers_wait(
     assert limit is not None and limit.wait_seconds == wait
 
 
+def test_a_primary_limit_message_with_stripped_headers_is_still_a_rate_limit() -> None:
+    limit = classify(limited(403), now=NOW, rand=lambda: 0.0)  # no x-ratelimit-*/retry-after
+    assert limit is not None and limit.wait_seconds == 60
+
+
 @pytest.mark.parametrize(
     "response",
     [
@@ -124,9 +129,10 @@ def test_rate_limits_are_recognised_with_the_providers_wait(
         httpx.Response(403, text="<html>forbidden</html>"),
         httpx.Response(404),
         httpx.Response(500),
-        limited(403, **{"x-ratelimit-remaining": "17"}),
+        httpx.Response(403, headers={"x-ratelimit-remaining": "17"}, json={"message": "Forbidden"}),
+        httpx.Response(403, headers={"retry-after": "soon"}, json={"message": "Forbidden"}),
     ],
-    ids=["permission", "sso", "html", "404", "500", "remaining-left"],
+    ids=["permission", "sso", "html", "404", "500", "remaining-left", "garbage-retry-after"],
 )
 def test_a_plain_403_or_another_status_is_never_a_rate_limit(response: httpx.Response) -> None:
     assert classify(response, now=NOW) is None

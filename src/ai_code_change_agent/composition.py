@@ -38,7 +38,6 @@ from ai_code_change_agent.application.costs.service import CostReporter
 from ai_code_change_agent.application.costs.usage import UsageTracker
 from ai_code_change_agent.application.git_providers.baseline import BaselineReaders
 from ai_code_change_agent.application.git_providers.delivery import DeliveryPublishers
-from ai_code_change_agent.application.git_providers.ports import GitProviderRegistry
 from ai_code_change_agent.application.jira.reports import DurableJiraReporter
 from ai_code_change_agent.application.jobs.queue import Job, JobQueue
 from ai_code_change_agent.application.jobs.worker import Worker
@@ -46,10 +45,8 @@ from ai_code_change_agent.application.multirepo.coordinator import Coordinator
 from ai_code_change_agent.application.multirepo.models import MultiRepoStore
 from ai_code_change_agent.application.references.ports import SearchResult
 from ai_code_change_agent.application.repositories.live_resolver import LiveRepositoryResolver
-from ai_code_change_agent.application.repositories.ports import RegistryUnitOfWork
 from ai_code_change_agent.application.repositories.profile_reader import ProfileReader
-from ai_code_change_agent.application.repositories.resolver import RepositoryResolver
-from ai_code_change_agent.application.workspaces.registry_baseline import RegistryBaselineProvider
+from ai_code_change_agent.application.workspaces.target_baseline import TargetBaselineProvider
 from ai_code_change_agent.core.config import Settings
 from ai_code_change_agent.core.errors import ConfigurationError
 from ai_code_change_agent.core.logging import get_logger
@@ -86,7 +83,6 @@ from ai_code_change_agent.integrations.github.baseline import PROVIDER_KEY as GI
 from ai_code_change_agent.integrations.github.baseline import GitHubBaselineReader
 from ai_code_change_agent.integrations.github.http import GitHubRequestPolicy, request_budget
 from ai_code_change_agent.integrations.github.publisher import GitHubPublisher
-from ai_code_change_agent.integrations.github.references import GitHubReferenceParser
 from ai_code_change_agent.integrations.github.repositories import GitHubRepositoryClient
 from ai_code_change_agent.integrations.jira.authentication import BasicAuthenticator
 from ai_code_change_agent.integrations.jira.client import JiraClientConfig, JiraHttpClient
@@ -115,7 +111,6 @@ from ai_code_change_agent.persistence.dynamodb.change_store import DynamoChangeU
 from ai_code_change_agent.persistence.dynamodb.jira_report_store import DynamoJiraReportStore
 from ai_code_change_agent.persistence.dynamodb.job_queue import DynamoSqsJobQueue
 from ai_code_change_agent.persistence.dynamodb.multirepo_store import DynamoMultiRepoStore
-from ai_code_change_agent.persistence.dynamodb.registry_store import DynamoRegistryUnitOfWork
 from ai_code_change_agent.persistence.dynamodb.usage_store import DynamoUsageStore
 from ai_code_change_agent.providers.llm.factory import build_chat_model
 
@@ -288,18 +283,7 @@ def build_jira_reporter(settings: Settings) -> JiraOutcomeReporter:
     )
 
 
-# ---- registry and GitHub ------------------------------------------------------------------
-def registry_uow_factory(settings: Settings, aws: AwsClients) -> Callable[[], RegistryUnitOfWork]:
-    table = app_table(settings, aws)
-    return lambda: DynamoRegistryUnitOfWork(table)
-
-
-def build_repository_resolver(settings: Settings, aws: AwsClients) -> RepositoryResolver:
-    return RepositoryResolver(
-        registry_uow_factory(settings, aws), parsers=(GitHubReferenceParser(),)
-    )
-
-
+# ---- GitHub --------------------------------------------------------------------------------
 def build_github_policy(settings: Settings) -> GitHubRequestPolicy:
     """The one GitHub request policy of this process (rate limits, inline-wait cap, jittered
     retries of reads), shared by every GitHub client so they share one rate-limit gate."""
@@ -314,8 +298,7 @@ def build_live_repository_resolver(
     policy: GitHubRequestPolicy | None = None,
 ) -> LiveRepositoryResolver:
     """The intake's and the multi-repository coordinator's resolver: every Story owner/repo is
-    authorised by a live GET with the PAT (no registry read). The registry resolver stays for the
-    operator CLI only."""
+    authorised by a live GET with the PAT."""
     languages = settings.repository_language_list if settings is not None else ("Python",)
     return LiveRepositoryResolver(
         GitHubRepositoryClient(auth=github_auth, policy=policy), languages=languages
@@ -323,30 +306,21 @@ def build_live_repository_resolver(
 
 
 def build_github_auth(settings: Settings) -> GitHubTokenAuth | None:
-    """The one GitHub authentication object of this process (shared by baseline reader,
-    registration client and publisher): the fine-grained PAT, or None without GITHUB_PAT_TOKEN.
-    There is no other GitHub credential and no fallback."""
+    """The one GitHub authentication object of this process (shared by the live repository
+    check, the baseline reader and the publisher): the fine-grained PAT, or None without
+    GITHUB_PAT_TOKEN. There is no other GitHub credential and no fallback."""
     if settings.github_pat_token is None:
         return None
     return GitHubTokenAuth(settings.github_pat_token)
 
 
-def build_git_provider_clients(github_auth: GitHubTokenAuth | None) -> GitProviderRegistry:
-    providers = GitProviderRegistry()
-    if github_auth is not None:
-        providers.register(GITHUB_KEY, GitHubRepositoryClient(auth=github_auth))
-    return providers
-
-
 def build_baseline_provider(
-    registry_uow: Callable[[], RegistryUnitOfWork],
-    github_auth: GitHubTokenAuth | None,
-    policy: GitHubRequestPolicy | None = None,
-) -> RegistryBaselineProvider:
+    github_auth: GitHubTokenAuth | None, policy: GitHubRequestPolicy | None = None
+) -> TargetBaselineProvider:
     readers = BaselineReaders()
     if github_auth is not None:
         readers.register(GITHUB_KEY, GitHubBaselineReader(auth=github_auth, policy=policy))
-    return RegistryBaselineProvider(registry_uow, readers)
+    return TargetBaselineProvider(readers)
 
 
 def build_delivery_publishers(
@@ -621,7 +595,6 @@ async def worker_app(settings: Settings, aws: AwsClients | None = None) -> Async
     if auth is None:
         msg = "GITHUB_PAT_TOKEN is required for the worker"
         raise ConfigurationError(msg)
-    registry = registry_uow_factory(settings, clients)
     changes = build_change_service(settings, clients)
     runtime = build_workspace_runtime(settings)
     usage_store = build_usage_store(settings, clients)
@@ -675,9 +648,8 @@ async def worker_app(settings: Settings, aws: AwsClients | None = None) -> Async
             await _reap_browser_orphans()
         deps = StepDependencies(
             changes=changes,
-            registry_uow=registry,
-            profiles=ProfileReader(registry),
-            baselines=build_baseline_provider(registry, auth, github_policy),
+            profiles=ProfileReader(),
+            baselines=build_baseline_provider(auth, github_policy),
             runtime=runtime,
             sandboxes=build_sandbox_manager(settings),
             agent=CodingAgent(

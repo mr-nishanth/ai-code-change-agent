@@ -1,69 +1,18 @@
-"""Operator guidance per unresolved-repository outcome, and the run-story preflight message."""
+"""Operator guidance per unresolved-repository failure code, and the run-story preflight message."""
 
 import pytest
 from scripts import run_story
 
 from ai_code_change_agent.application.git_providers.ports import RepositoryAccessError
-from ai_code_change_agent.application.repositories.diagnostics import (
-    live_guidance,
-    registration_guidance,
-)
+from ai_code_change_agent.application.repositories.diagnostics import live_guidance
 from ai_code_change_agent.cli.main import build_parser
 from ai_code_change_agent.domain.repositories.resolution import ResolutionOutcome as O
 from ai_code_change_agent.domain.repositories.resolution import ResolutionResult
 from tests.unit.test_run_story import _Github, _raw, _settings, _stores
 
-REGISTER = (
-    "uv run ai-code-change repositories register --from-provider OWNER/NAME --project KAN --enable"
-)
 
-
-def _text(outcome: O, detail: str, project: str | None = "KAN") -> str:
-    return "\n".join(registration_guidance(ResolutionResult(outcome, detail), project))
-
-
-@pytest.mark.parametrize(
-    ("outcome", "detail", "command"),
-    [
-        (O.UNKNOWN_REPOSITORY, "reference_not_registered", REGISTER),
-        (O.UNKNOWN_REPOSITORY, "mapped_repository_missing", REGISTER),
-        (O.DISABLED_REPOSITORY, "repository_disabled", "repositories enable KEY"),
-        (O.PROJECT_NOT_AUTHORISED, "no_active_project_mapping", "repositories map-project KAN KEY"),
-        (O.PROFILE_MISSING, "no_active_profile_version", "repositories init-profile KEY"),
-        (O.MISSING_REFERENCE, "no_reference_and_no_project_mapping", "map-project KAN KEY"),
-    ],
-)
-def test_each_outcome_names_its_existing_command(outcome: O, detail: str, command: str) -> None:
-    text = _text(outcome, detail)
-    assert command in text and "repositories list" in text and "repositories resolve" in text
-
-
-def test_unknown_repository_mentions_provider_authorization_failures() -> None:
-    assert "authorization error" in _text(O.UNKNOWN_REPOSITORY, "reference_not_registered")
-
-
-def test_project_key_is_never_taken_from_unvalidated_text() -> None:
-    assert "map-project PROJECT KEY" in _text(
-        O.PROJECT_NOT_AUTHORISED, "no_active_project_mapping", "KAN; rm -rf /"
-    )
-
-
-def test_every_suggested_command_parses_with_the_real_cli() -> None:
-    parser = build_parser()
-    args = parser.parse_args(REGISTER.removeprefix("uv run ai-code-change ").split())
-    assert (args.command, args.from_provider, args.project, args.enable) == (
-        "register", "OWNER/NAME", ["KAN"], True,
-    )  # fmt: skip
-    for argv in (
-        ["repositories", "enable", "KEY"],
-        ["repositories", "map-project", "KAN", "KEY"],
-        ["repositories", "init-profile", "KEY"],
-        ["repositories", "list"],
-        ["repositories", "show", "KEY"],
-        ["repositories", "resolve", "--project", "KAN", "--reference", "OWNER/NAME"],
-        ["github", "verify"],
-    ):
-        parser.parse_args(argv)
+def test_the_suggested_verify_command_parses_with_the_real_cli() -> None:
+    build_parser().parse_args(["github", "verify"])
 
 
 @pytest.mark.parametrize(
@@ -80,7 +29,7 @@ def test_every_suggested_command_parses_with_the_real_cli() -> None:
         ("repository_profile_unsupported", "Python"),
     ],
 )
-def test_live_guidance_names_the_pat_or_story_fix_never_the_registry(code: str, fix: str) -> None:
+def test_live_guidance_names_the_pat_or_story_fix(code: str, fix: str) -> None:
     text = "\n".join(live_guidance(ResolutionResult(O.ACCESS_REFUSED, code, code=code)))
     assert fix in text
     assert "repositories register" not in text and "map-project" not in text

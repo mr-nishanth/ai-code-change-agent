@@ -142,6 +142,19 @@ def test_no_redis_no_static_allowlist_and_no_legacy_names() -> None:
         assert "redis" not in text and "allowlist" not in text, p
 
 
+def test_the_repository_registry_is_gone() -> None:
+    """ADR-020: no registry code, store or CLI; a Story's repository is checked live."""
+    for name in (
+        "RegistryUnitOfWork",
+        "registry_store",
+        "ProjectMapping",
+        "RepositoryRegistryService",
+        "RegistryBaselineProvider",
+    ):
+        for p in files():
+            assert name not in p.read_text(), (p, name)
+
+
 def test_github_adapters_use_rest_only_and_keep_the_token_out_of_urls_and_processes() -> None:
     """No git CLI, no subprocess and no token in a URL: every GitHub call is HTTPS REST to the
     fixed api.github.com host with the PAT in the Authorization header only."""

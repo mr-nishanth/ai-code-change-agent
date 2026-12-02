@@ -9,7 +9,6 @@ from pydantic import SecretStr, ValidationError
 from ai_code_change_agent.composition import build_github_auth
 from ai_code_change_agent.core.config import Settings
 from ai_code_change_agent.integrations.github.authentication import (
-    ACCESS_REFERENCE,
     HEADERS,
     GitHubAuthError,
     GitHubTokenAuth,
@@ -93,8 +92,3 @@ def test_the_token_never_reaches_repr_logs_or_pickles(caplog: pytest.LogCaptureF
     assert not hasattr(auth, "__dict__")  # no vars() view of the secret
     with pytest.raises(TypeError):
         pickle.dumps(auth)  # never serialised into a checkpoint or an artifact
-
-
-def test_the_access_reference_names_the_credential_not_the_value() -> None:
-    assert ACCESS_REFERENCE == "secret:github-pat"
-    assert "github_pat_" not in ACCESS_REFERENCE

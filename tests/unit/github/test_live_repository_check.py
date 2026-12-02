@@ -214,11 +214,8 @@ async def test_a_recheck_reads_the_stored_name_again() -> None:
     assert [r.url.path for r in seen] == ["/repos/acme/shop-service", "/repos/Acme/Shop-Service"]
 
 
-async def test_the_builtin_profile_is_read_without_the_registry() -> None:
-    def no_registry() -> Any:
-        raise AssertionError("the registry is never opened for the built-in profile")
-
-    loaded = await ProfileReader(no_registry).get(BUILTIN_PROFILE_VERSION_ID)
+async def test_the_builtin_profile_is_read_by_its_version_id() -> None:
+    loaded = await ProfileReader().get(BUILTIN_PROFILE_VERSION_ID)
     assert loaded.sha256 == BUILTIN_PROFILE_SHA256 and loaded.profile.toolchains == ("python",)
     assert [c.argv for c in loaded.profile.commands] == [("python", "-m", "pytest", "-q")]
 
@@ -258,23 +255,10 @@ async def test_a_malformed_provider_id_or_branch_is_unexpected(over: dict[str, A
 
 
 async def test_a_stale_builtin_profile_id_is_actionable() -> None:
-    from ai_code_change_agent.application.errors import WorkflowPreconditionError
-
-    class Store:
-        async def get_profile_version_by_id(self, _: Any) -> None:
-            return None
-
-    class Uow:
-        store = Store()
-
-        async def __aenter__(self) -> "Uow":
-            return self
-
-        async def __aexit__(self, *_: Any) -> None:
-            return None
-
     import uuid
 
+    from ai_code_change_agent.application.errors import WorkflowPreconditionError
+
     with pytest.raises(WorkflowPreconditionError) as raised:
-        await ProfileReader(lambda: Uow()).get(uuid.uuid4())  # type: ignore[arg-type,return-value]
-    assert raised.value.code == "default_profile_changed_rerun_the_story"
+        await ProfileReader().get(uuid.uuid4())
+    assert raised.value.code == "profile_version_unknown_rerun_the_story"

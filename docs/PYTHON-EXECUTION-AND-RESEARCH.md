@@ -22,7 +22,7 @@ The command policy has one toolchain family, `python`. Profile commands must be 
 - `ruff check`, `ruff format --check`;
 - `mypy`.
 
-Anything else (unknown toolchain, executable, flag or shape) fails closed. `ai-code-change repositories init-profile <key>` builds the standard Python profile with the test command `python -m pytest -q`; the CLI `--toolchain` flag accepts only `python`.
+Anything else (unknown toolchain, executable, flag or shape) fails closed. Every repository runs with the built-in standard Python profile (test command `python -m pytest -q`; `domain/repositories/templates.py`).
 
 ## Sandbox
 

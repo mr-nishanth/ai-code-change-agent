@@ -34,6 +34,7 @@ from ai_code_change_agent.persistence.dynamodb.change_store import (
     DynamoChangeUnitOfWork,
     request_item,
 )
+from tests.support.changes import _default_target
 from tests.support.live_repos import live_resolver
 from tests.support.workflow import UnregisteredRepositoryJira
 
@@ -52,7 +53,10 @@ def service(table: Table) -> CodeChangeService:
 
 async def seed_request(table: Table, *, repository_id: uuid.UUID | None = None) -> uuid.UUID:
     version = uuid.uuid4() if repository_id is not None else None
-    request = CodeChangeRequest(uuid.uuid4(), "10001", "SHOP-1", "SHOP", repository_id, version)
+    target = _default_target() if repository_id is not None else None
+    request = CodeChangeRequest(
+        uuid.uuid4(), "10001", "SHOP-1", "SHOP", repository_id, version, target=target
+    )
     await table.put(request_item(request, created_at=datetime.now(UTC)))
     return request.id
 
@@ -138,10 +142,11 @@ async def test_the_live_resolved_target_round_trips_on_request_and_attempt(
 async def test_assignment_of_another_repository_is_refused(app_table: Table) -> None:
     svc = service(app_table)
     rid = await seed_request(app_table)
-    repo, version = uuid.uuid4(), uuid.uuid4()
-    assigned = await svc.assign_repository(rid, repo, version)
+    target = _default_target()
+    repo, version = target.repository_id, uuid.uuid4()
+    assigned = await svc.assign_repository(rid, repo, version, target=target)
     assert assigned.repository_id == repo and assigned.profile_version_id == version
-    assert await svc.assign_repository(rid, repo, version) == assigned
+    assert await svc.assign_repository(rid, repo, version, target=target) == assigned
     with pytest.raises(ImmutableAssignmentError, match=r"^repository_already_assigned$"):
         await svc.assign_repository(rid, uuid.uuid4(), version)
     attempt = await svc.start_attempt(rid)

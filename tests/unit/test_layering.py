@@ -1,10 +1,12 @@
+"""Layering and boundary rules of the product code (generic, not tied to one feature)."""
+
 import ast
 import re
 from pathlib import Path
 
-from ai_code_change_agent.application.git_providers.ports import GitProviderClient
+from ai_code_change_agent.application.git_providers.ports import RepositoryAccess
 
-ROOT = Path(__file__).resolve().parents[3]
+ROOT = Path(__file__).resolve().parents[2]
 SRC = ROOT / "src" / "ai_code_change_agent"
 
 
@@ -65,8 +67,8 @@ def test_no_git_host_sdks_and_no_provider_names_in_shared_code() -> None:
 
 
 def test_git_provider_contract_is_minimal() -> None:
-    members = {m for m in dir(GitProviderClient) if not m.startswith("_")}
-    assert members == {"describe_repository"}
+    members = {m for m in dir(RepositoryAccess) if not m.startswith("_")}
+    assert members == {"read_repository"}
     banned = ("clone", "checkout", "branch", "commit", "push", "pull", "merge", "fetch")
     assert not [m for m in members if any(b in m for b in banned)]
 
@@ -90,21 +92,20 @@ def test_no_process_execution_or_shell_in_product_code() -> None:
         assert "os.system" not in text and "shell=True" not in text and "os.popen" not in text, f
 
 
-def test_no_registry_or_jira_admin_http_routes_exist() -> None:
-    """The only HTTP ingress is the webhook Lambda handler: no web app package, and intake never
-    reaches the registry."""
+def test_no_admin_http_routes_exist() -> None:
+    """The only HTTP ingress is the webhook Lambda handler: no web app package, and the webhook
+    handler never resolves repositories (the worker does, after intake)."""
     assert not (SRC / "api").exists() and not (SRC / "main.py").exists()
     for f in (SRC / "ingress").rglob("*.py"):
         assert not [i for i in imports(f) if "application.repositories" in i], f
 
 
-def test_no_vendor_centric_names_in_registry_code() -> None:
+def test_no_vendor_centric_names_in_repository_code() -> None:
     pattern = re.compile(r"vendor", re.IGNORECASE)
     for sub in (
         "domain/repositories",
         "application/repositories",
         "application/git_providers",
-        "persistence/dynamodb/registry_store.py",
         "cli",
     ):
         target = SRC / sub
@@ -114,13 +115,14 @@ def test_no_vendor_centric_names_in_registry_code() -> None:
 
 
 def test_secrets_are_not_modelled_as_item_attributes() -> None:
-    """No attribute the DynamoDB registry store writes or reads is named like a secret."""
+    """No attribute the stores that persist a repository target (attempts, multi-repository
+    children) write or read is named like a secret: the target is stored, the token never is."""
     banned = re.compile(r"token|password|secret|credential|private_key|api_key", re.IGNORECASE)
-    tree = ast.parse((SRC / "persistence" / "dynamodb" / "registry_store.py").read_text())
     names = {
         node.value
-        for node in ast.walk(tree)
+        for store in ("change_store.py", "multirepo_store.py")
+        for node in ast.walk(ast.parse((SRC / "persistence" / "dynamodb" / store).read_text()))
         if isinstance(node, ast.Constant) and isinstance(node.value, str)
     }
-    assert "access_reference" in names  # the store does write attribute names as literals
+    assert "repository_target" in names  # the stores do write attribute names as literals
     assert not {n for n in names if banned.search(n)}

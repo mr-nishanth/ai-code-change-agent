@@ -74,38 +74,6 @@ async def acli(*argv: str) -> tuple[int, str, str]:
     return await asyncio.to_thread(cli, *argv)
 
 
-@pytest.mark.usefixtures("cli_env")
-def test_an_empty_table_lists_no_repositories() -> None:
-    assert cli("repositories", "list") == (0, "no repositories\n", "")
-
-
-@pytest.mark.usefixtures("cli_env")
-def test_register_map_enable_show_and_resolve(capsys: pytest.CaptureFixture[str]) -> None:
-    code, out, err = cli(
-        "repositories", "register", "--key", "shop-api", "--display-name", "Shop API",
-        "--provider", "github", "--provider-id", "4242", "--owner", "acme", "--name", "shop-api",
-        "--branch", "main", "--access-ref", "app-installation:1", "--project", "shop", "--enable",
-    )  # fmt: skip
-    assert code == 0 and err == "", err
-    assert "registered shop-api" in out and "mapped to SHOP" in out and "ACTIVE" in out
-    assert cli("repositories", "map-project", "OPS", "shop-api")[1] == (
-        "project OPS -> shop-api: ACTIVE\n"
-    )
-    code, out, _ = cli("repositories", "show", "shop-api")
-    assert code == 0
-    assert "shop-api: ACTIVE" in out and "version 1: published (ACTIVE)" in out
-    assert "project SHOP: ACTIVE" in out and "project OPS: ACTIVE" in out
-    code, out, _ = cli("--json", "repositories", "mappings", "--repository", "shop-api")
-    assert code == 0 and sorted(m["jira_project_key"] for m in json.loads(out)) == ["OPS", "SHOP"]
-    code, out, _ = cli("repositories", "resolve", "--project", "SHOP")
-    assert code == 0 and out.startswith("RESOLVED") and "shop-api v1" in out
-    code, out, _ = cli("repositories", "audit", "--repository", "shop-api")
-    assert "repository.registered" in out and "cli:" in out
-    code, _, err = cli("repositories", "show", "missing-repo")
-    assert code == 1 and "not_found" in err
-    assert capsys.readouterr().out == ""  # nothing leaks to the real stdout
-
-
 async def _job(table: Table, job_id: str) -> dict[str, object]:
     item = await table.get(keys.job(uuid.UUID(job_id)))
     assert item is not None

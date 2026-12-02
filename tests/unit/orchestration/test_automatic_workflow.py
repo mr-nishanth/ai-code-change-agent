@@ -195,19 +195,6 @@ async def test_a_retryable_jira_comment_failure_is_kept_pending_not_settled(tmp_
     assert pending is not None and pending.state is ReportState.PENDING  # the worker retries it
 
 
-async def test_a_profile_without_a_test_command_uses_the_toolchain_default(
-    tmp_path: Path,
-) -> None:
-    """Generic onboarding: no per-repository test command is needed; the python toolchain's
-    standard command (python -m pytest -q) is applied at runtime and validation still runs."""
-    profile = python_profile()
-    profile["commands"] = [c for c in profile["commands"] if c["kind"] != "test"]
-    profile["capabilities"] = ["lint_run"]
-    rig = await make_rig(tmp_path, approval_mode="automatic", profile=profile)
-    assert await run(rig) is S.COMPLETED
-    assert len(rig.publisher.requests) == 1
-
-
 async def test_an_invalid_dependency_request_is_rejected_before_implementation(
     tmp_path: Path,
 ) -> None:
