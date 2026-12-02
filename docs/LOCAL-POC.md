@@ -1,6 +1,6 @@
 # Local end-to-end run: one real Jira Story, one command
 
-Everything runs on this machine without real AWS or ngrok. Floci (127.0.0.1:4566) emulates DynamoDB,
+Everything runs on this machine without real AWS or ngrok. First time on a new machine: follow the [fresh-clone checklist](GETTING-STARTED.md#fresh-clone-checklist). Floci (127.0.0.1:4566) emulates DynamoDB,
 SQS, S3, Lambda and API Gateway. Run every command from the repository root. `make help` lists every
 target.
 
@@ -17,8 +17,10 @@ target.
    about code that already exists, and write explicit acceptance criteria. You may attach screenshots
    or PDFs; the dry run lists which ones would be sent and which would be skipped, with the reason.
 4. **Check it read-only:** `make run-story ISSUE=KAN-123 DRY_RUN=1`. This runs the environment checks and
-   the preflight.
-5. **Run it:** `make run-story ISSUE=KAN-123`. Read the summary, then type the issue key to confirm.
+   the preflight. It needs the execution image (`make image-build`; `make image-status` shows it).
+5. **Run it:** `make run-story ISSUE=KAN-123`. It needs no terminal and no retyped key: `ISSUE=` is the
+   target. The summary is printed first. If the delivery and Jira-report flags are on, the worker makes
+   **real** external writes (draft PR, Jira comment).
 6. **Watch the run:** progress lines appear as the request and attempt change state. Ctrl-C stops only the
    watching; `make story-status ISSUE=KAN-123` checks again later.
 7. **Review the results:** the draft PR and the Jira comment. The result is also written to
@@ -31,7 +33,7 @@ target.
    when `lambda-status` fails. It never starts ngrok.
 3. **Environment checks.** It never reads or prints any value.
    - `.env` is present, and Jira REST, the webhook secret and project keys, and the model are configured.
-   - Docker is up, and the webhook Lambda and its route are Active.
+   - Docker is up, the execution image exists (`make image-check`), and the webhook Lambda and its route are Active.
    - The job queue is idle: nothing waiting or in flight, so no older job could start.
 4. **Read-only preflight.**
    - Fetches the real Story through the Jira REST API and checks its project and issue type.
@@ -50,9 +52,10 @@ target.
      `GITHUB_PR_CREATE_ENABLED`) and post a **Jira comment** (`JIRA_REPORTING_ENABLED`).
 
    `DRY_RUN=1` stops here.
-6. **Typed confirmation.** An interactive terminal must type the issue key. Anything else, or no terminal,
-   sends nothing. Supplying `ISSUE=` is never consent. The confirmation does not replace the workflow's own
-   approval gates or the budget.
+6. **No prompt.** There is no typed confirmation: use `DRY_RUN=1` to inspect first. When configuration
+   enables delivery or the Jira report, it prints "External writes enabled by configuration: the worker
+   may open a draft PR on ... and post a Jira report" before sending. The workflow's own approval gates
+   and the budget still apply.
 7. **Signed delivery.** It builds the real Story's `jira:issue_created` event, signs the exact bytes and
    posts them to the local Floci HTTP API, the simulator's code path. Only `accepted` passes.
 8. **Worker.** It starts the background worker when none is running (`worker-start`). The worker:
@@ -105,7 +108,7 @@ worker, as configured, within the budget); **Confirm** says whether it asks firs
 | `local-status` (= `status`) | Floci resources, Lambda and API, queue depth, worker (read-only) | | | | | |
 | `local-up` (= `up`) | local-prepare + background worker; refuses unless the queue is provably empty (`FORCE=1`) | yes | | yes, for queued jobs | | `local-down` |
 | `local-down` (= `down`) | stop the worker (and an optional tunnel); Floci keeps running | | | | | |
-| `run-story ISSUE=..` | the whole local E2E for one Story (see above) | ensures | yes, after confirming | yes, after confirming | typed key | Ctrl-C stops watching; `worker-stop` |
+| `run-story ISSUE=..` | the whole local E2E for one Story (see above) | ensures | yes | yes, if delivery and reporting are enabled (real writes) | none; use `DRY_RUN=1` first | Ctrl-C stops watching; `worker-stop` |
 | `run-story ISSUE=.. DRY_RUN=1` | checks + read-only preflight | ensures | | | | |
 | `story-status ISSUE=..` | request and attempt state (read-only) | | | | | |
 | `infra-up` / `infra-down` | start (wait for healthy) / stop Floci; data stays in volume `acca_floci_data` | yes | | | | |
@@ -116,6 +119,9 @@ worker, as configured, within the budget); **Confirm** says whether it asks firs
 | `lambda-status` | function state, API id, route, invoke URL, pinned ngrok command | | | | | |
 | `webhook-synthetic` (= `test-webhook`) | level 1 synthetic delivery | | yes | job fails at the worker (no such Story) | | |
 | `jira-sim ISSUE=.. [DRY_RUN=1]` | signed delivery for a real Story, no checks or monitoring (prefer `run-story`) | | yes | yes, if a worker runs | | |
+| `image-build` / `image-build-browser` | build the execution / browser image; skipped when the tag exists, `FORCE=1` rebuilds; optional `ACCA_CORPORATE_CA_FILE` as BuildKit secret | Docker image | | | | |
+| `image-status` | execution and browser image present or missing, tag, short id (read-only) | | | | | |
+| `doctor` | read-only prerequisite check (uv, Python 3.12, Docker, architecture, CA variables); needs only python3 | | | | | |
 | `worker` | worker in the foreground; it also runs the outbox relay | | | yes, for queued jobs | | Ctrl-C |
 | `worker-start` / `worker-stop` | background worker (`var/log/worker.log`) / graceful stop | | | yes, for queued jobs | | `worker-stop` |
 | `worker-status`, `queue-status`, `logs` | worker state, queue depth, follow the log | | | | | Ctrl-C (`logs`) |

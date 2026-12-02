@@ -212,17 +212,6 @@ def test_summary_states_model_budget_and_authorisations() -> None:
     assert "no ngrok" in text
 
 
-# ---- confirmation --------------------------------------------------------------------------------
-
-
-def test_confirmation_needs_a_terminal_and_the_exact_key() -> None:
-    with pytest.raises(run_story.StopRun, match="interactive terminal"):
-        run_story.confirm("KAN-123", lambda prompt: "KAN-123", interactive=False)
-    with pytest.raises(run_story.StopRun, match="not confirmed"):
-        run_story.confirm("KAN-123", lambda prompt: "yes", interactive=True)
-    run_story.confirm("KAN-123", lambda prompt: " KAN-123 ", interactive=True)
-
-
 # ---- send ----------------------------------------------------------------------------------------
 
 
@@ -362,31 +351,41 @@ def wired(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
 
 
 def test_dry_run_sends_nothing_and_starts_no_worker(wired: dict[str, Any]) -> None:
-    assert run_story.main(["--issue", "KAN-123", "--dry-run"], interactive=True) == 0
+    assert run_story.main(["--issue", "KAN-123", "--dry-run"]) == 0
     assert wired == {"sent": 0, "started": 0}
 
 
-def test_rejected_confirmation_sends_nothing(wired: dict[str, Any]) -> None:
-    assert run_story.main(["--issue", "KAN-123"], ask=lambda p: "no", interactive=True) == 2
-    assert wired == {"sent": 0, "started": 0}
+def test_run_needs_no_terminal_and_no_retyped_key(
+    wired: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("builtins.input", lambda *a: pytest.fail("prompted"))
+    monkeypatch.setattr("sys.stdin", None)  # no terminal at all
+    assert run_story.main(["--issue", "KAN-123"]) == 0
+    assert wired == {"sent": 1, "started": 1}
 
 
-def test_non_interactive_run_is_refused(wired: dict[str, Any]) -> None:
-    assert run_story.main(["--issue", "KAN-123"], ask=lambda p: "KAN-123", interactive=False) == 2
-    assert wired["sent"] == 0
+def test_preflight_names_enabled_external_writes_before_sending(
+    wired: dict[str, Any], capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert run_story.main(["--issue", "KAN-123"]) == 0
+    out = capsys.readouterr().out
+    assert out.index("Draft PR:") < out.index("External writes enabled") < out.index("== webhook")
+    assert "open a draft PR on o/r and post a Jira report" in out
+    assert "paid model calls" in out and "pushes a branch" in out
+    assert "DRY_RUN=1 (--dry-run) sends nothing" in out
 
 
 def test_confirmed_run_sends_once_starts_the_worker_and_writes_the_report(
     wired: dict[str, Any], tmp_path: Path
 ) -> None:
-    assert run_story.main(["--issue", "kan-123"], ask=lambda p: "KAN-123", interactive=True) == 0
+    assert run_story.main(["--issue", "kan-123"]) == 0
     assert wired == {"sent": 1, "started": 1}
     assert "pull/1" in (tmp_path / "var" / "run-story" / "KAN-123.md").read_text()
 
 
 def test_a_running_worker_is_reused(wired: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(run_story, "worker_running", lambda: True)
-    run_story.main(["--issue", "KAN-123"], ask=lambda p: "KAN-123", interactive=True)
+    run_story.main(["--issue", "KAN-123"])
     assert wired["started"] == 0
 
 
@@ -397,7 +396,7 @@ def test_failed_send_starts_no_worker(
         raise run_story.StopRun(1, "webhook did not accept the Story: duplicate")
 
     monkeypatch.setattr(run_story, "send", refused)
-    assert run_story.main(["--issue", "KAN-123"], ask=lambda p: "KAN-123", interactive=True) == 1
+    assert run_story.main(["--issue", "KAN-123"]) == 1
     assert wired["started"] == 0
 
 
@@ -406,7 +405,7 @@ def test_environment_failure_stops_before_jira(
 ) -> None:
     monkeypatch.setattr(run_story, "check_environment", lambda s, c: [("Docker available", False)])
     monkeypatch.setattr(sim, "fetch_issue", lambda s, k: pytest.fail("Jira was called"))
-    assert run_story.main(["--issue", "KAN-123", "--dry-run"], interactive=True) == 1
+    assert run_story.main(["--issue", "KAN-123", "--dry-run"]) == 1
 
 
 def test_invalid_key_and_missing_configuration(
@@ -428,7 +427,7 @@ def test_unfinished_attempt_exits_non_zero(
         return _snap(AttemptStatus.FAILED, "FAILED")
 
     monkeypatch.setattr(run_story, "monitor", failed)
-    assert run_story.main(["--issue", "KAN-123"], ask=lambda p: "KAN-123", interactive=True) == 1
+    assert run_story.main(["--issue", "KAN-123"]) == 1
 
 
 def test_local_execution_never_uses_ngrok() -> None:

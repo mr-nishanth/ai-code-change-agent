@@ -14,7 +14,7 @@ uv run pytest tests/unit/ingress                          # the Lambda webhook h
 uv run python scripts/build_lambda_package.py --output dist/webhook-lambda.zip   # reproducible Lambda ZIP
 uv run python scripts/deploy_webhook_lambda_floci.py      # Floci only: HTTP API -> webhook Lambda
 uv run python scripts/send_test_webhook.py                # signed synthetic webhook to the local invoke URL
-make run-story ISSUE=KAN-123 [DRY_RUN=1]                 # one real Story end to end locally, typed confirmation, no ngrok (docs/LOCAL-POC.md)
+make run-story ISSUE=KAN-123 [DRY_RUN=1]                 # one real Story end to end locally, no key retyping; DRY_RUN=1 sends nothing, no ngrok (docs/LOCAL-POC.md)
 uv run ai-code-change worker
 ```
 

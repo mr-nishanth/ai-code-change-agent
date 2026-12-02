@@ -29,7 +29,9 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import shutil
+import ssl
 import stat
 import time
 import uuid
@@ -55,6 +57,118 @@ from ai_code_change_agent.execution.docker.resolver_network import (
 
 _log = get_logger("dependencies")
 _OUTPUT_CAP = 262_144
+
+# ---- resolver failure classification ---------------------------------------------------------
+# Codes the resolver adds to DependencyFailureCode (plain strings: DependencyPolicyError.code).
+TLS_CERTIFICATE_ERROR = "dependency_tls_certificate_error"
+DEPENDENCY_NETWORK_ERROR = "dependency_network_error"
+# "No matching distribution" only means a missing wheel when no TLS or network marker explains it.
+WHEEL_UNAVAILABLE = DependencyFailureCode.WHEEL_UNAVAILABLE
+# Any other resolver (pip download) failure.
+DEPENDENCY_RESOLUTION_FAILED = DependencyFailureCode.PREPARATION_FAILED
+
+# A host the resolver egress proxy refused: a policy decision, not an outage.
+EGRESS_DENIED_DETAIL = "host not on the resolver allow-list; do not widen egress without review"
+
+CORPORATE_CA_ENV = "ACCA_CORPORATE_CA_FILE"
+TLS_REMEDY = f"index certificate not trusted: set {CORPORATE_CA_ENV} to your corporate root PEM"
+TLS_REMEDY_CONFIGURED = (
+    f"index certificate not trusted although {CORPORATE_CA_ENV} is set: it must be the root PEM"
+    " of the TLS inspection proxy"
+)
+CA_FILE_INVALID = f"{CORPORATE_CA_ENV} is not a readable PEM certificate file"
+
+# pip prints the underlying cause in its retry warnings, then the generic "Could not find a
+# version ... No matching distribution" lines. Order matters: the specific cause wins.
+# Matched case-insensitively against the combined output; only the token is ever reported.
+_TLS_MARKERS = (
+    (b"certificate_verify_failed", "certificate_verify_failed"),
+    (b"self-signed certificate in certificate chain", "self_signed_in_chain"),
+    (b"self signed certificate in certificate chain", "self_signed_in_chain"),
+    (b"sslcertverificationerror", "certificate_verify_failed"),
+    (b"unable to get local issuer certificate", "unknown_issuer"),
+    (b"tlsv1 alert unknown ca", "unknown_ca"),
+    (b"problem confirming the ssl certificate", "certificate_verify_failed"),
+)
+_NETWORK_MARKERS = (
+    (b"x-acca-deny", "proxy_denied"),
+    (b"tunnel connection failed: 403", "proxy_denied"),
+    (b"403 forbidden", "proxy_denied"),
+    (b"proxyerror", "proxy_error"),
+    (b"temporary failure in name resolution", "name_resolution"),
+    (b"name or service not known", "name_resolution"),
+    (b"nodename nor servname", "name_resolution"),
+    (b"connection refused", "connection_refused"),
+    (b"connection reset", "connection_reset"),
+    (b"network is unreachable", "network_unreachable"),
+    (b"connecttimeouterror", "timeout"),
+    (b"read timed out", "timeout"),
+    (b"timed out", "timeout"),
+)
+_CERT_BLOCK = re.compile(
+    rb"-----BEGIN CERTIFICATE-----\r?\n[A-Za-z0-9+/=\r\n]+?-----END CERTIFICATE-----"
+)
+_CA_MAX_BYTES = 1024 * 1024
+_CA_MOUNT = "/acca-ca"
+_CA_BUNDLE = f"{_CA_MOUNT}/bundle.pem"
+# Prints the default trust store of the execution image (what pip trusts without a CA): the
+# OpenSSL default file, else pip's vendored certifi. Runs with --network none.
+_DEFAULT_BUNDLE_SCRIPT = (
+    "import ssl,sys\n"
+    "p=ssl.get_default_verify_paths()\n"
+    "try:\n"
+    " d=open(p.cafile or p.openssl_cafile,'rb').read()\n"
+    "except (OSError,TypeError):\n"
+    " from pip._vendor import certifi\n"
+    " d=open(certifi.where(),'rb').read()\n"
+    "sys.stdout.buffer.write(d)\n"
+)
+
+
+def classify_resolver_failure(output: bytes) -> tuple[str, str] | None:
+    """(code, safe reason token) for a failed resolver run, or None when nothing is recognised.
+
+    TLS markers are checked first, network markers next, and only then the generic pip lines, so
+    a certificate or proxy failure is never reported as a missing wheel. The output itself (which
+    can contain URLs) is never part of the result."""
+    if b"Invalid requirement" in output:
+        return DependencyFailureCode.REQUEST_INVALID, "invalid_requirement"
+    lowered = output.lower()
+    for marker, token in _TLS_MARKERS:
+        if marker in lowered:
+            return TLS_CERTIFICATE_ERROR, token
+    for marker, token in _NETWORK_MARKERS:
+        if marker in lowered:
+            return DEPENDENCY_NETWORK_ERROR, token
+    if b"No matching distribution" in output or b"Could not find a version" in output:
+        return WHEEL_UNAVAILABLE, "no_matching_distribution"
+    if b"ResolutionImpossible" in output or b"conflicting dependencies" in output:
+        return DependencyFailureCode.CONFLICT, "resolution_impossible"
+    if b"Requires-Python" in output:
+        return DependencyFailureCode.PYTHON_UNSUPPORTED, "requires_python"
+    return None
+
+
+def corporate_ca_certificates(path: Path) -> bytes:
+    """The CERTIFICATE blocks of a developer-supplied PEM file (nothing else, so a private key or
+    other text in the file is never copied). Raises DependencyPolicyError when the file is not a
+    readable regular file of at most 1 MiB holding at least one certificate OpenSSL accepts."""
+    try:
+        info = path.stat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > _CA_MAX_BYTES:
+            raise OSError
+        data = path.read_bytes()[: _CA_MAX_BYTES + 1]
+    except OSError:
+        raise DependencyPolicyError(TLS_CERTIFICATE_ERROR, detail=CA_FILE_INVALID) from None
+    blocks = _CERT_BLOCK.findall(data)
+    if not blocks:
+        raise DependencyPolicyError(TLS_CERTIFICATE_ERROR, detail=CA_FILE_INVALID)
+    pem = b"\n".join(b.replace(b"\r\n", b"\n") for b in blocks) + b"\n"
+    try:
+        ssl.create_default_context(cadata=pem.decode("ascii"))
+    except (ssl.SSLError, ValueError):
+        raise DependencyPolicyError(TLS_CERTIFICATE_ERROR, detail=CA_FILE_INVALID) from None
+    return pem
 
 
 class ResolverEgressPort(Protocol):
@@ -117,8 +231,11 @@ class DockerDependencyPreparer:
         timeout_seconds: float = 600.0,
         uid: int | None = None,
         gid: int | None = None,
+        corporate_ca_file: Path | None = None,
     ) -> None:
         self._root = root
+        # Optional developer CA (ACCA_CORPORATE_CA_FILE): trusted by the resolver container only.
+        self._corporate_ca = corporate_ca_file
         self._image = image
         self._index = index_url
         self._runner = runner
@@ -380,31 +497,84 @@ class DockerDependencyPreparer:
             raise DependencyPolicyError(DependencyFailureCode.PREPARATION_TIMEOUT)
         if result.exit_code != 0:
             out = (result.stdout or b"") + (result.stderr or b"")
-            if b"Invalid requirement" in out:
-                raise DependencyPolicyError(DependencyFailureCode.REQUEST_INVALID)
-            if b"No matching distribution" in out or b"Could not find a version" in out:
-                raise DependencyPolicyError(DependencyFailureCode.WHEEL_UNAVAILABLE)
-            if b"ResolutionImpossible" in out or b"conflicting dependencies" in out:
-                raise DependencyPolicyError(DependencyFailureCode.CONFLICT)
-            if b"Requires-Python" in out:
-                raise DependencyPolicyError(DependencyFailureCode.PYTHON_UNSUPPORTED)
-            raise DependencyPolicyError(failure)
+            verdict = classify_resolver_failure(out)
+            if verdict is None:
+                raise DependencyPolicyError(failure)
+            code, reason = verdict
+            _log.warning("dependency_container_failed", code=code, reason=reason, container=name)
+            if code == TLS_CERTIFICATE_ERROR:
+                hint = TLS_REMEDY_CONFIGURED if self._corporate_ca is not None else TLS_REMEDY
+                raise DependencyPolicyError(code, detail=hint)
+            if code == DEPENDENCY_NETWORK_ERROR:
+                detail = EGRESS_DENIED_DETAIL if reason == "proxy_denied" else reason
+                raise DependencyPolicyError(code, detail=detail)
+            raise DependencyPolicyError(code)
         return result.stdout or b""
 
     async def _download(self, tmp: Path) -> None:
         async with self._egress.route() as route:
             await self._download_via(tmp, route)
 
-    async def _download_via(self, tmp: Path, route: ResolverRoute) -> None:
+    async def _default_ca_bundle(self) -> bytes:
+        """The execution image's default trust store, read by a --network none container."""
         name = f"aica-resolver-{uuid.uuid4().hex[:10]}"
+        argv = self._container(
+            name, network="none", mounts=[], argv=["python", "-I", "-c", _DEFAULT_BUNDLE_SCRIPT]
+        )
+        try:
+            result = await self._runner.run(argv, deadline=60.0, max_output=4 * _CA_MAX_BYTES)
+        except OSError:
+            raise DependencyPolicyError(DependencyFailureCode.PREPARATION_FAILED) from None
+        if result.timed_out:
+            await self._remove_container(name)
+        data = result.stdout or b""
+        if result.timed_out or result.exit_code != 0 or result.truncated:
+            raise DependencyPolicyError(
+                DependencyFailureCode.PREPARATION_FAILED, detail="default_ca_bundle_unreadable"
+            )
+        return b"\n".join(_CERT_BLOCK.findall(data)) + b"\n"
+
+    async def _ca_bundle(self, tmp: Path) -> Path | None:
+        """Write default trust store + developer CA to a private 0600 file under the (0700) build
+        directory, or None when no CA is configured (unchanged behaviour)."""
+        if self._corporate_ca is None:
+            return None
+        extra = await asyncio.to_thread(corporate_ca_certificates, self._corporate_ca)
+        default = await self._default_ca_bundle()
+        ca_dir = tmp / "ca"
+        ca_dir.mkdir(mode=0o700)
+        bundle = ca_dir / "bundle.pem"
+        fd = os.open(bundle, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(default + extra)
+        _log.info("dependency_resolver_corporate_ca", configured=True)  # never the path or data
+        return bundle
+
+    async def _download_via(self, tmp: Path, route: ResolverRoute) -> None:
+        bundle = await self._ca_bundle(tmp)
+        try:
+            await self._resolve(tmp, route, bundle)
+        finally:
+            if bundle is not None:
+                with contextlib.suppress(OSError):
+                    bundle.unlink()
+                    bundle.parent.rmdir()
+
+    async def _resolve(self, tmp: Path, route: ResolverRoute, bundle: Path | None) -> None:
+        name = f"aica-resolver-{uuid.uuid4().hex[:10]}"
+        env = [f"HTTPS_PROXY={route.proxy_url}", f"HTTP_PROXY={route.proxy_url}", "NO_PROXY="]
+        mounts = [
+            f"type=bind,src={tmp / 'req'},dst=/req,readonly",
+            f"type=bind,src={tmp / 'wheels'},dst=/wheels",
+        ]
+        if bundle is not None:  # verification stays on: the bundle only ADDS a trusted root
+            env += [f"PIP_CERT={_CA_BUNDLE}", f"SSL_CERT_FILE={_CA_BUNDLE}"]
+            mounts.append(f"type=bind,src={bundle.parent},dst={_CA_MOUNT},readonly")
         argv = self._container(
             name,
             network=route.network,
-            env=(f"HTTPS_PROXY={route.proxy_url}", f"HTTP_PROXY={route.proxy_url}", "NO_PROXY="),
-            mounts=[
-                f"type=bind,src={tmp / 'req'},dst=/req,readonly",
-                f"type=bind,src={tmp / 'wheels'},dst=/wheels",
-            ],
+            env=tuple(env),
+            mounts=mounts,
             argv=[
                 "python", "-m", "pip", "download", "--only-binary=:all:", "--no-cache-dir",
                 "--index-url", self._index, "--proxy", route.proxy_url,

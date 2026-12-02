@@ -81,8 +81,8 @@ Sandbox network is `--network none` in code (there is no `WORKSPACE_NETWORK_POLI
 
 | Variable | Default | Secret | Read by | Purpose |
 |---|---|---|---|---|
-| `WORKSPACE_ROOT` | - |  | worker | **Required**. Absolute directory for per-attempt repository workspaces. |
-| `ARTIFACT_ROOT` | - |  | worker | **Required**. Absolute directory for local files such as dependency bundles (artifacts themselves go to S3). |
+| `WORKSPACE_ROOT` | - |  | worker | **Required**. Absolute path, `~/...` or `./...` (relative to the repository checkout, not the current directory; `.env.example` ships `./var/workspaces`) of the directory for per-attempt repository workspaces. |
+| `ARTIFACT_ROOT` | - |  | worker | **Required**. Absolute path, `~/...` or `./...` (checkout-relative; example `./var/artifacts`; bare `var/x`, `..` and `~user` are refused; the checkout path must have no spaces or non-ASCII characters) of the directory for local files such as dependency bundles (artifacts themselves go to S3). |
 | `WORKSPACE_IMAGE` | - |  | worker | **Required**. The Python execution image (the only toolchain). |
 | `WORKSPACE_CPU_LIMIT` | `1.0` |  | worker | CPUs per sandbox container. |
 | `WORKSPACE_MEMORY_LIMIT_MB` | `2048` |  | worker | Memory per sandbox container, MiB. |
@@ -97,13 +97,14 @@ Sandbox network is `--network none` in code (there is no `WORKSPACE_NETWORK_POLI
 | `DEPENDENCY_TIMEOUT_SECONDS` | `600` |  | worker | Time limit for preparing one bundle. |
 | `DEPENDENCY_ALLOW_UNVERIFIED_INDEX` | `false` |  | worker | Accept wheels whose sha256 the index does not publish (recorded as unverified). A hash mismatch always fails. |
 | `DEPENDENCY_RESOLVER_NETWORK` | `aica-dep-resolver` |  | worker | --internal Docker network of the resolver (created if missing); its only exit is the allow-list proxy. Refused if routable. |
+| `ACCA_CORPORATE_CA_FILE` | (none) |  | worker | Absolute or ~/ path to your organisation's root CA PEM (TLS inspection, e.g. Netskope). Certificates only are added to the resolver container's default trust store for that run (private 0600 temp file, mounted read-only, PIP_CERT/SSL_CERT_FILE); verification stays on; never commit the PEM. `make image-build` also passes it as the BuildKit secret `corporate_ca` when it is a readable file. See [GETTING-STARTED.md](GETTING-STARTED.md#corporate-ca-and-tls-inspection-netskope-and-similar). |
 
 
 ## Worker: research tools
 
 | Variable | Default | Secret | Read by | Purpose |
 |---|---|---|---|---|
-| `REFERENCE_SOURCES_FILE` | `config/reference_sources.yaml` |  | worker (loaded at start-up by every process) | Version-controlled list of exact trusted documentation hosts; a missing file disables both tools, an invalid one fails start-up. Any path on a listed host is allowed; subdomains are not. Its optional `secondary_hosts` list (exact hosts, each also in `allowed_hosts`) only ranks those hosts' search hits after documentation. |
+| `REFERENCE_SOURCES_FILE` | `config/reference_sources.yaml` |  | worker (loaded at start-up by every process) | A relative path resolves against the repository checkout; `~/` and absolute work. Version-controlled list of exact trusted documentation hosts; a missing file disables both tools, an invalid one fails start-up. Any path on a listed host is allowed; subdomains are not. Its optional `secondary_hosts` list (exact hosts, each also in `allowed_hosts`) only ranks those hosts' search hits after documentation. |
 | `REFERENCE_SEARCH_ENABLED` | `true` |  | worker | `search_docs` through Anthropic web search (anthropic provider only). |
 | `REFERENCE_MAX_SEARCHES` | `5` |  | worker | Searches per agent phase. |
 | `REFERENCE_SEARCH_MAX_HITS` | `8` |  | worker | Hits returned per `search_docs` call (1..20). |
@@ -175,7 +176,7 @@ Two providers only: `anthropic` (Claude API, local development and tests) and `b
 | `LLM_MAX_OUTPUT_TOKENS` | `8192` |  | worker | Output tokens per model call. |
 | `LLM_CONTEXT_TOKENS` | `128000` |  | worker | Model input window: drives summarisation (85%) and tool-output trimming (50%). Set as the model profile's `max_input_tokens`; Deep Agents keeps 10% after summarising, and the agent keeps the last five tool outputs. |
 | `LLM_REQUESTS_PER_MINUTE` | (unlimited) |  | worker | Client-side pacing of model calls (empty = unlimited). `InMemoryRateLimiter` on the model spaces calls before the provider rate-limits. |
-| `LLM_PRICING_FILE` | (built-in table) |  | worker, CLI | Optional absolute path to a JSON price list overriding the built-in table. Built-in table: `application/costs/pricing.py`, version `anthropic-api-2026-11-25`. |
+| `LLM_PRICING_FILE` | (built-in table) |  | worker, CLI | Optional JSON price list (absolute, `~/` or checkout-relative; empty = unset) overriding the built-in table. Built-in table: `application/costs/pricing.py`, version `anthropic-api-2026-11-25`. |
 | `DEEP_AGENT_RECURSION_LIMIT` | `250` |  | worker | LangGraph recursion limit of one agent run. |
 
 

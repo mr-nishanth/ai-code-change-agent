@@ -266,6 +266,17 @@ _NEW_STORY = (
     "moved; once the cause is resolved, file a new Story"
 )
 _FIX_FIRST = "no, fix the cause first. " + _NEW_STORY
+# Dependency preparation failures with a known operator remedy (execution/docker/dependencies.py).
+_CODE_ADVICE = {
+    "dependency_tls_certificate_error": (
+        "no, fix the cause first: the package index certificate is not trusted (TLS inspection); "
+        "set ACCA_CORPORATE_CA_FILE to the corporate root PEM. " + _NEW_STORY
+    ),
+    "dependency_network_error": (
+        "no, fix the cause first: the package index was not reachable; check the proxy and "
+        "network. " + _NEW_STORY
+    ),
+}
 # A dead job ended the attempt (dead_jobs.DEAD_JOB_CODE): its automatic retries ran out.
 JOB_ATTEMPTS_EXHAUSTED = "job_attempts_exhausted"
 _EXHAUSTED_ADVICE = (
@@ -1249,6 +1260,8 @@ class CodeChangeSteps:
             if operator
             else _EXHAUSTED_ADVICE
             if a.failure_code == JOB_ATTEMPTS_EXHAUSTED
+            else _CODE_ADVICE[a.failure_code]
+            if not operator and a.failure_code in _CODE_ADVICE
             else "not automatically; an operator must investigate the temporary cause. "
             + _NEW_STORY
             if transient

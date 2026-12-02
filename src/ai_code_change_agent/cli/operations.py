@@ -25,7 +25,11 @@ from typing import Any, TextIO
 from ai_code_change_agent.application.artifacts.redaction import find_secrets
 from ai_code_change_agent.application.jira.reports import ReportRecord, ReportState
 from ai_code_change_agent.cli.stores import CliStores
-from ai_code_change_agent.composition import build_cost_reporter, worker_app
+from ai_code_change_agent.composition import (
+    build_cost_reporter,
+    require_execution_image,
+    worker_app,
+)
 from ai_code_change_agent.core.config import Settings, get_settings
 from ai_code_change_agent.core.logging import configure_logging, get_logger
 from ai_code_change_agent.domain.changes.models import (
@@ -131,6 +135,7 @@ async def _worker(once: bool) -> None:
     settings = get_settings()
     # the Lambda handler configures this on its cold start; the worker must do it too
     configure_logging(settings.log_level, json_output=settings.log_json)  # redacts secret keys
+    await asyncio.to_thread(require_execution_image, settings)  # no job is taken without it
     async with worker_app(settings) as app:
         summarised = False
 

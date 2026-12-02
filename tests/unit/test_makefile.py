@@ -75,6 +75,20 @@ def test_jira_sim_requires_an_issue() -> None:
 
 
 @pytest.mark.skipif(shutil.which("make") is None, reason="make not installed")
+@pytest.mark.skipif(shutil.which("make") is None, reason="make not installed")
+@pytest.mark.parametrize("issue", ["kan-1", "KAN-1;touch x", "KAN-1 --target x"])
+def test_jira_sim_rejects_a_malformed_issue(issue: str) -> None:
+    result = subprocess.run(  # noqa: S603
+        ["make", "-s", "-C", str(MAKEFILE.parent), "jira-sim", f"ISSUE={issue}"],  # noqa: S607
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert "usage: make jira-sim ISSUE=" in result.stdout
+
+
+@pytest.mark.skipif(shutil.which("make") is None, reason="make not installed")
 def test_jira_sim_dry_run_passes_the_flag() -> None:
     result = subprocess.run(  # noqa: S603
         ["make", "-n", "-C", str(MAKEFILE.parent), "jira-sim", "ISSUE=KAN-35", "DRY_RUN=1"],  # noqa: S607

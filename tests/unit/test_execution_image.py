@@ -1,0 +1,192 @@
+"""Image build/check helper, runtime image-missing distinction and the worker start check."""
+
+from __future__ import annotations
+
+import io
+import subprocess
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+import pytest
+from scripts import check_execution_image as cei
+
+from ai_code_change_agent.composition import require_execution_image
+from ai_code_change_agent.core.config import Settings
+from ai_code_change_agent.core.errors import ConfigurationError
+from ai_code_change_agent.execution.docker import runtime as rt
+
+ROOT = Path(__file__).resolve().parents[2]
+IMAGE = "ai-code-change-agent/execution-python:0.2.0"
+
+
+class FakeDocker:
+    def __init__(self, *, inspect_rc: int = 1, stderr: str = "Error: No such image: x") -> None:
+        self.calls: list[Sequence[str]] = []
+        self.kwargs: list[dict[str, Any]] = []
+        self.inspect_rc, self.stderr = inspect_rc, stderr
+
+    def __call__(self, cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        self.calls.append(list(cmd))
+        self.kwargs.append(kwargs)
+        if cmd[1] == "image":
+            out = "sha256:" + "ab" * 32 if self.inspect_rc == 0 else ""
+            return subprocess.CompletedProcess(cmd, self.inspect_rc, out, self.stderr)
+        self.inspect_rc = 0  # the build succeeded: the tag now exists
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+
+def _run(args: list[str], fake: FakeDocker, env: dict[str, str], tmp: Path) -> tuple[int, str, str]:
+    out, err = io.StringIO(), io.StringIO()
+    code = cei.main(args, run=fake, env=env, root=tmp, out=out, err=err)
+    return code, out.getvalue(), err.getvalue()
+
+
+def test_canonical_image_and_dockerfile_agree(tmp_path: Path) -> None:
+    target = cei.TARGETS["execution"]
+    assert cei.resolve_image(target, {}, tmp_path) == IMAGE
+    assert (ROOT / target.context / "Dockerfile").is_file()
+    assert "WORKSPACE_IMAGE=" + IMAGE in (ROOT / ".env.example").read_text()
+
+
+def test_image_name_from_env_then_single_dotenv_key(tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text("SECRET_TOKEN=do-not-read\nWORKSPACE_IMAGE=x/y:1\n")
+    t = cei.TARGETS["execution"]
+    assert cei.resolve_image(t, {}, tmp_path) == "x/y:1"
+    assert cei.resolve_image(t, {"WORKSPACE_IMAGE": "a/b:2"}, tmp_path) == "a/b:2"
+    with pytest.raises(ValueError):
+        cei.resolve_image(t, {"WORKSPACE_IMAGE": "bad image;rm"}, tmp_path)
+
+
+def test_status_and_check_report_missing_with_actionable_hint(tmp_path: Path) -> None:
+    code, out, err = _run(["status"], FakeDocker(), {}, tmp_path)
+    assert (code, out.strip()) == (1, f"image {IMAGE}: missing")
+    code, _, err = _run(["check"], FakeDocker(), {}, tmp_path)
+    assert code == 1
+    assert "Run: make image-build" in err
+
+
+def test_status_present_prints_short_id(tmp_path: Path) -> None:
+    code, out, _ = _run(["status"], FakeDocker(inspect_rc=0), {}, tmp_path)
+    assert code == 0
+    assert out.strip() == f"image {IMAGE}: present (id {'ab' * 6})"
+
+
+def test_docker_down_is_not_reported_as_missing(tmp_path: Path) -> None:
+    fake = FakeDocker(stderr="Cannot connect to the Docker daemon")
+    code, out, err = _run(["check"], fake, {}, tmp_path)
+    assert code == 1
+    assert "missing" not in out
+    assert "make image-build" not in err
+
+
+def test_build_skips_when_tag_exists_unless_forced(tmp_path: Path) -> None:
+    fake = FakeDocker(inspect_rc=0)
+    code, out, _ = _run(["build"], fake, {}, tmp_path)
+    assert code == 0
+    assert "skipped" in out
+    assert all(call[1] != "build" for call in fake.calls)
+    fake = FakeDocker(inspect_rc=0)
+    _run(["build", "--force"], fake, {}, tmp_path)
+    assert any(call[1] == "build" for call in fake.calls)
+
+
+def test_build_without_ca_has_no_secret_and_uses_buildkit_never_pulls(tmp_path: Path) -> None:
+    fake = FakeDocker()
+    code, _, _ = _run(["build"], fake, {}, tmp_path)
+    assert code == 0
+    cmd = next(c for c in fake.calls if c[1] == "build")
+    assert "--secret" not in cmd
+    assert "--pull" not in cmd  # the Dockerfile base is pinned by digest; no flag weakens it
+    assert cmd[-1] == str(tmp_path / "docker/execution")
+    kw = next(k for c, k in zip(fake.calls, fake.kwargs, strict=True) if c[1] == "build")
+    assert kw["env"]["DOCKER_BUILDKIT"] == "1"
+
+
+def test_build_passes_ca_only_as_secret_when_file_is_readable(tmp_path: Path) -> None:
+    ca = tmp_path / "ca.pem"
+    ca.write_text("throwaway placeholder, never opened by the helper")
+    fake = FakeDocker()
+    code, out, _ = _run(["build"], fake, {cei.CA_ENV: str(ca)}, tmp_path)
+    cmd = next(c for c in fake.calls if c[1] == "build")
+    assert code == 0
+    assert cmd[cmd.index("--secret") + 1] == f"id=corporate_ca,src={ca}"
+    assert "placeholder" not in out
+    assert not any("--build-arg" in c for c in fake.calls)
+
+
+def test_unreadable_ca_is_ignored_with_a_warning(tmp_path: Path) -> None:
+    fake = FakeDocker()
+    code, _, err = _run(["build"], fake, {cei.CA_ENV: str(tmp_path / "nope.pem")}, tmp_path)
+    assert code == 0
+    assert "warning" in err
+    assert all("--secret" not in c for c in fake.calls)
+
+
+@pytest.mark.parametrize("name", ["execution", "browser"])
+def test_dockerfiles_use_ca_secret_only_for_the_install_step(name: str) -> None:
+    text = (ROOT / "docker" / name / "Dockerfile").read_text()
+    code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+    assert "--mount=type=secret,id=corporate_ca,required=false" in code
+    assert "update-ca-certificates" not in code
+    assert "--trusted-host" not in code
+    assert "PYTHONHTTPSVERIFY" not in code
+    assert "--require-hashes" in code
+    assert "--no-deps" in code
+    assert "@sha256:" in code.split("FROM", 1)[1].splitlines()[0]
+    for line in code.splitlines():
+        if line.startswith(("ENV", "ARG", "COPY")) and "corporate" in line.lower():
+            pytest.fail(line)
+    assert "COPY requirements.txt" in code
+    assert "COPY . " not in code
+
+
+@pytest.mark.parametrize("name", ["execution", "browser"])
+def test_build_context_is_only_dockerfile_and_requirements(name: str) -> None:
+    text = (ROOT / "docker" / name / ".dockerignore").read_text()
+    lines = [x for x in text.splitlines() if x and not x.startswith("#")]
+    assert lines[0] == "*"
+    assert {"!Dockerfile", "!requirements.txt"} <= set(lines)
+
+
+def test_runtime_distinguishes_image_missing_from_other_start_failures() -> None:
+    assert rt._image_missing(b"docker: Error response from daemon: No such image: a:b")
+    assert rt._image_missing("Unable to find image 'a:b' locally")
+    assert not rt._image_missing(b"docker: invalid reference format")
+    assert "make image-build" in rt.IMAGE_BUILD_HINT
+
+
+def _settings(**kw: Any) -> Settings:
+    return Settings(_env_file=None, **kw)
+
+
+def test_worker_start_refuses_missing_image_with_actionable_message() -> None:
+    s = _settings(workspace_root="/var/acca-test", workspace_image=IMAGE)
+    with pytest.raises(ConfigurationError, match="Run: make image-build"):
+        require_execution_image(s, lambda _image: "missing")
+    with pytest.raises(ConfigurationError, match="Docker is not reachable"):
+        require_execution_image(s, lambda _image: "docker_unavailable")
+    seen: list[str] = []
+
+    def present(image: str) -> str:
+        seen.append(image)
+        return "present"
+
+    require_execution_image(s, present)
+    assert seen == [IMAGE]
+
+
+def test_worker_start_check_is_skipped_without_execution_settings() -> None:
+    require_execution_image(_settings(), lambda _image: pytest.fail("must not be called"))
+
+
+def test_check_image_present_never_pulls(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[bytes]:
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 1, b"", b"Error: No such image: a:b")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert rt.check_image_present("a:b") == "missing"
+    assert calls == [["docker", "image", "inspect", "--format", "{{.Id}}", "a:b"]]

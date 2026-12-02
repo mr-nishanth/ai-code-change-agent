@@ -69,7 +69,12 @@ from ai_code_change_agent.execution.docker.dependencies import DockerDependencyP
 from ai_code_change_agent.execution.docker.metadata_verifier import MetadataVerifier
 from ai_code_change_agent.execution.docker.process import SubprocessRunner
 from ai_code_change_agent.execution.docker.resolver_network import ResolverEgress, egress_hosts
-from ai_code_change_agent.execution.docker.runtime import ContainerLimits, DockerWorkspaceRuntime
+from ai_code_change_agent.execution.docker.runtime import (
+    IMAGE_BUILD_HINT,
+    ContainerLimits,
+    DockerWorkspaceRuntime,
+    check_image_present,
+)
 from ai_code_change_agent.execution.docker.sandbox import SandboxLimits, SandboxManager
 from ai_code_change_agent.execution.s3_artifacts import S3ArtifactStore
 from ai_code_change_agent.ingress.intake import app_table as app_table
@@ -392,6 +397,7 @@ def build_dependency_preparer(settings: Settings) -> DockerDependencyPreparer:
         image=_image(settings),
         index_url=settings.dependency_index_url,
         runner=runner,
+        corporate_ca_file=settings.corporate_ca_file,
         egress=ResolverEgress(
             runner=runner,
             image=_image(settings),
@@ -402,6 +408,7 @@ def build_dependency_preparer(settings: Settings) -> DockerDependencyPreparer:
         verifier=MetadataVerifier(
             settings.dependency_index_url,
             allow_unverified_index=settings.dependency_allow_unverified_index,
+            corporate_ca_file=settings.corporate_ca_file,
         ),
         max_packages=settings.dependency_max_packages,
         max_bytes=settings.dependency_max_bytes,
@@ -542,6 +549,24 @@ def build_cost_reporter(
 def build_change_service(settings: Settings, aws: AwsClients) -> CodeChangeService:
     table = app_table(settings, aws)
     return open_change_service(settings, lambda: DynamoChangeUnitOfWork(table))
+
+
+def require_execution_image(settings: Settings, check: Callable[[str], str] | None = None) -> None:
+    """Fail fast, before the worker takes a job, when WORKSPACE_IMAGE is not built locally. Nothing
+    is pulled (the sandbox runs with --pull never); the remedy is the local build. A worker without
+    WORKSPACE_ROOT/WORKSPACE_IMAGE is refused later by worker_app with its own message."""
+    if settings.workspace_root is None or settings.workspace_image is None:
+        return
+    state = (check or check_image_present)(settings.workspace_image)
+    if state == "missing":
+        msg = (
+            f"execution image {settings.workspace_image} is not built on this machine "
+            f"(the sandbox never pulls images). {IMAGE_BUILD_HINT}"
+        )
+        raise ConfigurationError(msg)
+    if state != "present":
+        msg = "Docker is not reachable: start Docker Desktop (or the daemon), then retry"
+        raise ConfigurationError(msg)
 
 
 def require_worker_environment(settings: Settings) -> None:

@@ -1,15 +1,73 @@
 # Getting started: setup and run
 
+## Fresh-clone checklist
+
+Run every command from the repository root (`make` does; `.env` is read from the current directory). Clone into a path with **no spaces and no non-ASCII characters**: the workspace mount refuses such a path (`workspace_root_characters_unsupported`).
+
+```bash
+git clone <repository-url> ~/code/ai-code-change-agent && cd ~/code/ai-code-change-agent
+make doctor                              # read-only: uv, Python 3.12, Docker CLI and daemon, CPU architecture, CA variables; needs only python3
+sh scripts/install-uv-macos.sh           # only if doctor reports uv missing: asks "brew install uv? [y/N]"; refuses without a terminal unless --yes
+make install                             # uv sync --locked
+cp .env.example .env && chmod 600 .env   # fill in values (section 2); never commit .env
+make infra-up infra-bootstrap            # Floci, then tables, queue + DLQ, bucket (idempotent); `make local-prepare` also deploys the webhook Lambda
+make image-build                         # execution image; skipped when the tag exists, FORCE=1 rebuilds; behind TLS inspection see "Corporate CA" below
+uv run ai-code-change repositories register --from-provider <owner>/<repo> --project <JIRA_KEY> --enable
+make worker-start                        # optional: make run-story starts the worker itself when none runs
+make run-story ISSUE=KAN-123 DRY_RUN=1   # checks + read-only preflight; sends nothing
+make run-story ISSUE=KAN-123             # sends the signed event; no terminal prompt, no retyped key
+```
+
+Notes:
+- `make doctor` and the `uv` targets tell you what to do when `uv` is missing (`brew install uv` or the official instructions) instead of failing with `make: uv: No such file`. `python3 scripts/doctor.py --explain "<error text>"` classifies a pasted error (missing uv, TLS verification, missing Python, network). The minimum `uv` version doctor checks is 0.9.0; that number is not yet verified against this lock file.
+- `make image-check` runs before `worker`, `worker-start` and `run-story` (including `DRY_RUN=1`). With the image missing they stop with `Run: make image-build`. `make image-status` shows the execution and browser image, tag and short id. `make image-build-browser` builds the optional browser image.
+- **Storage paths.** `WORKSPACE_ROOT` and `ARTIFACT_ROOT` take an absolute path, `~/...` or an explicit `./...` relative to the checkout (not to the current directory). `.env.example` ships `./var/workspaces` and `./var/artifacts`, so a fresh clone needs no edit. A bare `var/x`, `..` and `~otheruser` are refused. `REFERENCE_SOURCES_FILE` and `LLM_PRICING_FILE` also resolve relative to the checkout. `BROWSER_CREDENTIALS_FILE` stays absolute only. An absolute path copied from another laptop fails with `storage_root_parent_missing`; use the `./var/...` form.
+- **`make run-story` and external writes.** It no longer asks you to retype the key: `ISSUE=` is the target and `DRY_RUN=1` is the way to inspect first. If `CODE_CHANGE_DELIVERY_ENABLED`, `GITHUB_PR_CREATE_ENABLED` or `JIRA_REPORTING_ENABLED` are true, the worker **opens a real draft PR and posts a real Jira comment**; the summary prints "External writes enabled by configuration" first. Set those flags to `false` to run without external writes. The workflow's own approval gates and budget still apply.
+
+### Repository registration and its diagnostics
+
+A Story is accepted only for a registered, enabled repository with an active profile and a Jira-project mapping. `make run-story` resolves the repository read-only and, when it fails, prints the fix for the outcome. Nothing is registered automatically.
+
+| Outcome | Meaning | Fix |
+|---|---|---|
+| `UNKNOWN_REPOSITORY` | not registered | `uv run ai-code-change repositories register --from-provider OWNER/NAME --project KEY --enable` |
+| `DISABLED_REPOSITORY` | registered, not ACTIVE | `uv run ai-code-change repositories enable <repository-key>` |
+| `PROJECT_NOT_AUTHORISED` | no active mapping to the Jira project | `uv run ai-code-change repositories map-project <JIRA_KEY> <repository-key>` |
+| `PROFILE_MISSING` | no active profile version | `uv run ai-code-change repositories init-profile <repository-key>` |
+| GitHub authentication or access failure | the PAT cannot read the repository | check `GITHUB_PAT_TOKEN` and its repository selection: `make github-verify` (read-only) |
+
+Verify with `uv run ai-code-change repositories list`, `repositories show <repository-key>`, `repositories mappings` and `repositories resolve --project <JIRA_KEY> --reference <owner>/<repo>` (read-only). Registering the same key twice fails with `repository_already_registered` before anything is written; repair a half-finished onboarding with `enable`, `map-project` and `init-profile`.
+
+### Corporate CA and TLS inspection (Netskope and similar)
+
+Behind a TLS-inspecting proxy the Python wheel index and the base-image build fail certificate verification. The project never turns verification off (no `--trusted-host`, no `verify=False`, no insecure flags). Instead:
+
+1. Ask IT for your organisation's **root CA PEM** and keep it outside the repository, for example `~/certs/corp-root.pem`. It is never committed.
+2. For `uv` on your machine: `export UV_NATIVE_TLS=1` (use the macOS keychain) or `export SSL_CERT_FILE=~/certs/corp-root.pem`.
+3. For the project's containers: set `ACCA_CORPORATE_CA_FILE=~/certs/corp-root.pem` (absolute or `~/`; relative paths are refused) in `.env` and in the shell that runs `make image-build`.
+   - **Image build:** the PEM is passed as the BuildKit secret `corporate_ca` and exists only inside the dependency-install step, as a temporary bundle (system bundle plus your CA) deleted in the same step. It is not in any layer, `/tmp` or environment of the image, and `update-ca-certificates` is not used. Hash checking stays on.
+   - **Dependency resolver:** certificate blocks only are taken from the PEM (keys and other text dropped, at most 1 MiB), added to the resolver container's default trust store in a private 0600 temporary file, mounted read-only with `PIP_CERT` and `SSL_CERT_FILE`, and removed afterwards. The installer, the coding sandbox and the egress proxy are unchanged.
+
+Troubleshooting dependency failures:
+
+| Code | Meaning | What to do |
+|---|---|---|
+| `dependency_tls_certificate_error` (TLS_CERTIFICATE_ERROR) | the resolver rejected the index certificate | set `ACCA_CORPORATE_CA_FILE` to the root PEM of the inspecting proxy (if it is already set, it is the wrong or incomplete root) |
+| `dependency_wheel_unavailable` (WHEEL_UNAVAILABLE) | no matching wheel, and no TLS or network marker | the package has no wheel for this platform or version; not a certificate problem |
+| `dependency_network_error` (DEPENDENCY_NETWORK_ERROR) | the detail is a reason token such as `proxy_denied`, `name_resolution`, `connection_refused`, `timeout` | check network, VPN and the proxy allow-list for the index host |
+
+Not verified: a real Netskope-intercepted fetch (the tests use a throwaway CA and a local HTTPS index), the checklist on a second laptop, and the host-side metadata check (`dependency_metadata_unavailable` can still occur under interception, because it runs in the worker's own trust store; point `SSL_CERT_FILE` at the PEM for the worker if it does).
+
 ## 1. Prerequisites
 
-- **Local tools:** Python 3.12, [uv](https://docs.astral.sh/uv/), Docker Desktop, ngrok (or another public tunnel). Optional debugging tools: [DOCKER-DEBUGGING.md](DOCKER-DEBUGGING.md).
+- **Local tools:** Python 3.12, [uv](https://docs.astral.sh/uv/), Docker Desktop (`make doctor` checks them), ngrok only for the optional Jira Cloud webhook test. Optional debugging tools: [DOCKER-DEBUGGING.md](DOCKER-DEBUGGING.md).
 - **Accounts:** a Jira Cloud site, a GitHub fine-grained personal access token granted to the repositories you want to change ([SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md)), and an Anthropic API key (local) or AWS Bedrock access (staging and production).
 
 ## 2. Install and configure
 
 ```bash
-uv sync --locked
-cp .env.example .env && chmod 600 .env      # fill in values; never commit .env
+make install                                # uv sync --locked
+cp .env.example .env && chmod 600 .env      # fill in values; never commit .env; read from the current directory
 ```
 
 Minimum `.env` values:
@@ -17,7 +75,7 @@ Minimum `.env` values:
 - **Jira:** `JIRA_BASE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN`, `JIRA_WEBHOOK_SECRET`, `JIRA_PROJECT_KEYS`.
 - **GitHub:** `GITHUB_PAT_TOKEN` (fine-grained PAT: Metadata read, Contents read/write, Pull requests read/write).
 - **Model:** `LLM_PROVIDER=anthropic`, `LLM_MODEL=claude-haiku-5-5`, `ANTHROPIC_API_KEY`. For production use `LLM_PROVIDER=bedrock` with `BEDROCK_REGION` and AWS credentials.
-- **Workspaces:** `WORKSPACE_ROOT`, `ARTIFACT_ROOT` (absolute paths) and `WORKSPACE_IMAGE`.
+- **Workspaces:** `WORKSPACE_ROOT`, `ARTIFACT_ROOT` (absolute, `~/...` or `./...` in the checkout; the example ships `./var/workspaces` and `./var/artifacts`) and `WORKSPACE_IMAGE`.
 - **Delivery:** `CODE_CHANGE_DELIVERY_ENABLED=true`, `GITHUB_PR_CREATE_ENABLED=true`, `JIRA_REPORTING_ENABLED=true`.
 
 All variables are described in [CONFIGURATION.md](CONFIGURATION.md).
@@ -25,12 +83,11 @@ All variables are described in [CONFIGURATION.md](CONFIGURATION.md).
 ## 3. Local AWS (Floci), images and the webhook Lambda
 
 ```bash
-docker compose -f infra/docker-compose.yml up -d --wait   # Floci: DynamoDB, SQS, S3 on 127.0.0.1:4566
-sh infra/floci/init/bootstrap.sh                     # tables, job queue + DLQ, bucket (idempotent)
-docker build -t ai-code-change-agent/execution-python:0.2.0 docker/execution
-docker build -t ai-code-change-agent/browser:0.2.0 docker/browser       # restricted browser image (S2138; optional until browser access is enabled)
-mkdir -p -m 700 var/workspaces var/artifacts
-uv run python scripts/deploy_webhook_lambda_floci.py # webhook Lambda + HTTP API on Floci (section 10)
+make infra-up                         # Floci: DynamoDB, SQS, S3 on 127.0.0.1:4566
+make infra-bootstrap                  # tables, job queue + DLQ, bucket (idempotent)
+make image-build                      # ai-code-change-agent/execution-python:0.2.0 (skipped when present; FORCE=1 rebuilds)
+make image-build-browser              # restricted browser image (S2138; optional until browser access is enabled)
+make lambda-deploy-local              # webhook Lambda + HTTP API on Floci (section 10)
 ```
 
 DynamoDB starts empty; the bootstrap creates the tables from `infra/floci/schema/` ([ADR-015](decisions/ADR-015-dynamodb-sqs-s3-persistence.md)). Floci data lives in its own volume until `docker compose -f infra/docker-compose.yml down -v`. Do not add `--remove-orphans` to `docker compose` for this project: it removes containers an older checkout left in the project.
@@ -65,10 +122,11 @@ uv run ai-code-change repositories list
 ## 6. Run the worker
 
 ```bash
-caffeinate -i uv run ai-code-change worker     # macOS: keep the machine awake; Ctrl+C stops it
+make worker-start                              # background, log var/log/worker.log, caffeinate on macOS; make worker-stop stops it
+caffeinate -i uv run ai-code-change worker     # or in the foreground; Ctrl+C stops it (make worker does the same)
 ```
 
-The worker prints a cost report per attempt and a session summary when it stops. Each job it claims is logged as `job_claimed` with `job_id`, `kind`, `attempt` and `max_attempts` (never the payload).
+The worker refuses to start when the execution image is missing (`Run: make image-build`). It prints a cost report per attempt and a session summary when it stops. Each job it claims is logged as `job_claimed` with `job_id`, `kind`, `attempt` and `max_attempts` (never the payload).
 
 ## 7. Create a Story
 
@@ -124,7 +182,7 @@ Shortcut: the `Makefile` runs the steps below. `make local-prepare` does steps 1
 ```bash
 make local-prepare                     # Floci + bootstrap + webhook Lambda/HTTP API (no worker, no ngrok)
 make run-story ISSUE=KAN-123 DRY_RUN=1 # environment checks + read-only preflight
-make run-story ISSUE=KAN-123           # type the key to confirm; starts the worker and follows the run
+make run-story ISSUE=KAN-123           # sends the event, starts the worker and follows the run (no key retyping; real PR and Jira writes if enabled)
 make story-status ISSUE=KAN-123        # state of that Story's request and attempt
 make local-status                      # Floci resources, Lambda/API, queue depth, worker
 make local-down                        # stop the worker; `make infra-down` stops Floci

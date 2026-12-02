@@ -1,0 +1,4 @@
+# Only the hash-locked requirements and the Dockerfile belong to the build context.
+*
+!Dockerfile
+!requirements.txt

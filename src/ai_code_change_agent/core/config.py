@@ -6,14 +6,23 @@ Production-like environments fail fast when required configuration is missing.
 """
 
 import ipaddress
+import os
 import re
+import tomllib
 from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
-from pydantic import Field, PrivateAttr, SecretStr, field_validator, model_validator
+from pydantic import (
+    Field,
+    PrivateAttr,
+    SecretStr,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from ai_code_change_agent.core.errors import ConfigurationError
@@ -41,6 +50,7 @@ _IMAGE = re.compile(r"[a-z0-9][a-z0-9._/-]{0,199}(:[A-Za-z0-9._-]{1,128})?(@sha2
 _EMPTY_IS_UNSET = (
     "jira_base_url",
     "browser_credentials_file",
+    "corporate_ca_file",
     "jira_email",
     "jira_api_token",
     "jira_webhook_secret",
@@ -62,6 +72,88 @@ _EMPTY_IS_UNSET = (
     "bedrock_endpoint_url",
     "approval_signing_key",
 )
+
+
+# ---- path settings ----------------------------------------------------------------------------
+# A path setting may be absolute, start with ~/ (the current user's home), or be relative. Relative
+# values resolve against the repository checkout (found from this package's location, never the
+# process cwd); outside a checkout (an installed wheel, the Lambda ZIP) against the cwd as before.
+# Storage roots and the credentials file must say so explicitly with ./ (./var/workspaces): a bare
+# relative value stays an error there. '..' is refused everywhere. Paths are never resolve()d, so
+# a symlinked component still reaches ensure_private_root and the credentials loader, which refuse
+# it.
+_PROJECT_NAME = "ai-code-change-agent"
+# Storage roots the settings may create the parent of (the git-ignored var/ of the checkout).
+_STORAGE_ROOT_SETTINGS = {"workspace_root": "WORKSPACE_ROOT", "artifact_root": "ARTIFACT_ROOT"}
+
+
+def find_repository_root(start: Path) -> Path | None:
+    """The nearest directory above `start` whose pyproject.toml names this project, or None."""
+    for parent in start.parents:
+        marker = parent / "pyproject.toml"
+        try:
+            with marker.open("rb") as handle:
+                doc = tomllib.load(handle)
+        except (OSError, tomllib.TOMLDecodeError):
+            continue
+        project = doc.get("project")
+        if isinstance(project, dict) and project.get("name") == _PROJECT_NAME:
+            return parent
+    return None
+
+
+@lru_cache(maxsize=1)
+def repository_root() -> Path | None:
+    """The checkout this package runs from (symlink-free, absolute), or None when installed."""
+    return find_repository_root(Path(__file__).resolve())
+
+
+def resolve_path_setting(value: str | Path, name: str, *, bare_relative: bool = True) -> Path:
+    """An absolute path for a path setting. `name` (the variable, never the value) is used in
+    error messages. Raises ValueError for '..', a ~user form, or (unless `bare_relative`) a
+    relative value without the explicit ./ prefix."""
+    text = str(value).strip()
+    if not text:
+        raise ValueError(f"{name} must not be empty")
+    if text.startswith("~"):
+        if text != "~" and not text.startswith("~/"):
+            raise ValueError(f"{name} supports only ~/ (your own home directory), not ~user")
+        path = Path(text).expanduser()
+        if not path.is_absolute():  # HOME unset or relative
+            raise ValueError(f"{name} uses ~/ but the home directory is unknown")
+    else:
+        path = Path(text)
+    if ".." in path.parts:
+        raise ValueError(f"{name} must not contain '..'")
+    if path.is_absolute():
+        return path
+    if not bare_relative and not text.startswith("./"):
+        msg = (
+            f"{name} must be absolute, start with ~/, or be repository-relative starting with ./"
+            " (for example ./var/workspaces)"
+        )
+        raise ValueError(msg)
+    return (repository_root() or Path.cwd().absolute()) / path
+
+
+def _create_checkout_storage_parent(path: Path) -> None:
+    """Create the missing parent of a storage root when that parent sits directly in the
+    repository checkout (the git-ignored var/ of a fresh clone): one non-recursive mkdir, mode
+    0700, only under a checkout directory this user owns. Anything else is left to
+    ensure_private_root, which reports storage_root_parent_missing with the setting and path."""
+    root = repository_root()
+    parent = path.parent
+    if root is None or parent.parent != root or parent.exists() or parent.is_symlink():
+        return
+    try:
+        info = os.lstat(root)
+        if info.st_uid != os.getuid():
+            return
+        parent.mkdir(mode=0o700)
+    except FileExistsError:
+        return
+    except OSError:
+        return  # reported later, with the setting, by ensure_private_root
 
 
 def _split_set(value: object) -> object:
@@ -174,7 +266,8 @@ class Settings(BaseSettings):
     llm_context_tokens: int = Field(default=128_000, ge=8_192, le=2_000_000)
     # Client-side pacing of model calls (empty = unlimited).
     llm_requests_per_minute: float | None = Field(default=None, gt=0, le=10_000)
-    # Optional JSON price list overriding application/costs/pricing.py (absolute path).
+    # Optional JSON price list overriding application/costs/pricing.py (absolute, ~/ or relative to
+    # the repository checkout).
     llm_pricing_file: Path | None = None
     deep_agent_recursion_limit: int = Field(default=250, ge=10, le=5000)
     # Cost safety for any model: model calls and USD per agent phase run (planning,
@@ -211,11 +304,14 @@ class Settings(BaseSettings):
     dependency_resolver_network: str = Field(
         default="aica-dep-resolver", pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$"
     )
+    # Optional developer-supplied root PEM of a TLS-inspecting proxy, trusted by the resolver
+    # container only (added to its default trust store; verification is never disabled).
+    corporate_ca_file: Path | None = Field(default=None, validation_alias="ACCA_CORPORATE_CA_FILE")
 
     # ---- reference fetching (ADR-011): the agent's harness-side web fetch ---------------------
     # Trusted hosts live in a version-controlled file of exact host names (no subdomains, no
     # wildcards); a missing file means the tools are not offered, an invalid one fails startup.
-    reference_sources_file: Path = DEFAULT_SOURCES_FILE
+    reference_sources_file: Path = Field(default=DEFAULT_SOURCES_FILE, validate_default=True)
     _reference_hosts: frozenset[str] = PrivateAttr(default=frozenset())
     _reference_secondary_hosts: frozenset[str] = PrivateAttr(default=frozenset())
     reference_max_fetches: int = Field(default=20, ge=1, le=200)  # per agent phase
@@ -335,10 +431,43 @@ class Settings(BaseSettings):
     @field_validator("browser_credentials_file")
     @classmethod
     def _browser_credentials_file(cls, value: Path | None) -> Path | None:
+        # Deliberately absolute only (S2138): a secret's location is never implied by the cwd,
+        # the checkout or HOME.
         if value is not None and (not value.is_absolute() or ".." in value.parts):
             msg = "BROWSER_CREDENTIALS_FILE must be an absolute path without '..'"
             raise ValueError(msg)
         return value
+
+    @field_validator("corporate_ca_file", mode="before")
+    @classmethod
+    def _corporate_ca_file(cls, value: object) -> object:
+        # absolute or ~/ only: a per-developer file kept outside the checkout, never committed
+        if not isinstance(value, str | Path):
+            return value
+        text = str(value).strip()
+        if not text:
+            return None
+        if "," in text or "\n" in text or "\r" in text:
+            msg = "ACCA_CORPORATE_CA_FILE must not contain a comma or a newline"
+            raise ValueError(msg)
+        if not text.startswith(("/", "~")):
+            msg = "ACCA_CORPORATE_CA_FILE must be an absolute path or start with ~/"
+            raise ValueError(msg)
+        return resolve_path_setting(text, "ACCA_CORPORATE_CA_FILE")
+
+    @field_validator("llm_pricing_file", mode="before")
+    @classmethod
+    def _llm_pricing_file(cls, value: object) -> object:
+        if value is None or value == "" or not isinstance(value, str | Path):
+            return None if value == "" else value
+        return resolve_path_setting(value, "LLM_PRICING_FILE")
+
+    @field_validator("reference_sources_file", mode="before")
+    @classmethod
+    def _reference_sources_file(cls, value: object) -> object:
+        if not isinstance(value, str | Path):
+            return value
+        return resolve_path_setting(value, "REFERENCE_SOURCES_FILE")
 
     @field_validator("browser_image")
     @classmethod
@@ -443,14 +572,16 @@ class Settings(BaseSettings):
 
     @field_validator("workspace_root", "artifact_root")
     @classmethod
-    def _absolute(cls, value: str | None) -> str | None:
+    def _storage_root(cls, value: str | None, info: ValidationInfo) -> str | None:
         if value is None:
             return None
-        path = PurePosixPath(value)
-        if not path.is_absolute() or ".." in path.parts:
-            msg = "paths must be absolute and must not contain '..'"
-            raise ValueError(msg)
-        return value
+        name = _STORAGE_ROOT_SETTINGS[str(info.field_name)]
+        path = resolve_path_setting(value, name, bare_relative=False)
+        if not PurePosixPath(str(path)).is_absolute():
+            raise ValueError(f"{name} must resolve to an absolute path")
+        if not Path(value).is_absolute() and not value.startswith("~"):
+            _create_checkout_storage_parent(path)  # ./var/... on a fresh clone
+        return str(path)
 
     @field_validator("workspace_image")
     @classmethod

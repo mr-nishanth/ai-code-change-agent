@@ -2,8 +2,9 @@
 #
 #   make help                       list every target
 #   make local-prepare              Floci + bootstrap + webhook Lambda (no worker, no model, no ngrok)
-#   make run-story ISSUE=KAN-123    whole local E2E for one real Story: checks, preflight, typed
-#                                   confirmation, signed webhook to local Floci, worker, progress
+#   make run-story ISSUE=KAN-123    whole local E2E for one real Story: checks, preflight, signed
+#                                   webhook to local Floci, worker, progress (no key retyping;
+#                                   DRY_RUN=1 sends nothing)
 #   make run-story ISSUE=KAN-123 DRY_RUN=1   checks + read-only preflight only
 #   make local-status               Floci resources, Lambda/API, queue depth, worker
 #
@@ -39,6 +40,18 @@ ISSUE_RE    := ^[A-Z][A-Z0-9_]{1,31}-[1-9][0-9]{0,9}$$
 
 # Floci HTTP API id of the webhook (empty until `make lambda-deploy-local` has run).
 API_ID = $(shell $(UV) run python -c "import boto3; c = boto3.client('apigatewayv2', endpoint_url='$(FLOCI_URL)', region_name='us-east-1', aws_access_key_id='test', aws_secret_access_key='test'); print(next((a['ApiId'] for a in c.get_apis()['Items'] if a['Name'] == '$(API_NAME)'), ''))" 2>/dev/null)
+
+# ---- prerequisites: make doctor works with plain python3 (no uv); uv targets get a clear message ----
+
+.PHONY: doctor uv-guard
+doctor: ## read-only prerequisite check (uv, Python 3.12, Docker, arch, corporate CA); needs only python3
+	@python3 scripts/doctor.py
+uv-guard:
+	@command -v $(UV) >/dev/null 2>&1 || { python3 scripts/doctor.py --uv-missing; exit 1; }
+# order-only so the guard never forces a rebuild; recipes of these targets are unchanged
+install lint typecheck test env-check github-verify acceptance infra-status lambda-build \
+	lambda-deploy-local lambda-delete lambda-status webhook-synthetic jira-sim worker worker-start \
+	queue-status run-story story-status tunnel-status local-up: | uv-guard
 
 .PHONY: help
 help: ## list targets
@@ -125,8 +138,25 @@ webhook-synthetic: ## SENDS a signed SYNTHETIC delivery, no Jira call (ISSUE_KEY
 	$(UV) run python scripts/send_test_webhook.py $(if $(ISSUE_KEY),--issue-key $(ISSUE_KEY))
 test-webhook: webhook-synthetic
 jira-sim: ## SENDS a signed delivery for REAL Story ISSUE=KAN-123 (reads Jira; DRY_RUN=1: no send); prefer run-story
-	@if [ -z "$(ISSUE)" ]; then echo "usage: make jira-sim ISSUE=KAN-123 [DRY_RUN=1]"; exit 2; fi
+	@if ! [[ "$(ISSUE)" =~ $(ISSUE_RE) ]]; then echo "usage: make jira-sim ISSUE=KAN-123 [DRY_RUN=1]"; exit 2; fi
 	$(UV) run python -m scripts.jira_webhook_simulator.cli --issue $(ISSUE) --target local-api $(if $(DRY_RUN),--dry-run)
+
+# ---- container images (built locally; nothing is ever pulled at run time) ------------------------
+# Canonical tags: WORKSPACE_IMAGE (default ai-code-change-agent/execution-python:0.2.0, docker/execution)
+# and BROWSER_IMAGE (default ai-code-change-agent/browser:0.2.0, docker/browser). Behind a TLS-inspecting
+# proxy export ACCA_CORPORATE_CA_FILE=/path/to/your-ca.pem: it is passed as BuildKit secret
+# "corporate_ca" to the dependency-install step only and never reaches an image layer.
+
+.PHONY: image-build image-build-browser image-status image-check
+image-build: ## build the execution image (skipped when the tag exists; FORCE=1 rebuilds; BuildKit; optional ACCA_CORPORATE_CA_FILE)
+	@python3 scripts/check_execution_image.py build $(if $(FORCE),--force)
+image-build-browser: ## build the browser image (same rules as image-build)
+	@python3 scripts/check_execution_image.py build --target browser $(if $(FORCE),--force)
+image-status: ## execution and browser image: present or missing, tag and short id (read-only)
+	@python3 scripts/check_execution_image.py status; python3 scripts/check_execution_image.py status --target browser; true
+image-check:
+	@python3 scripts/check_execution_image.py check
+worker worker-start run-story: image-check
 
 # ---- worker (runs agents, sandboxes, PRs, Jira reports; also the outbox relay) -------------------
 # Runs under caffeinate on macOS so the Mac does not sleep mid-run (a sleeping Mac loses the job lease).
@@ -158,7 +188,7 @@ logs: ## follow the worker log (Ctrl-C stops following)
 # ---- end to end: one real Story, one command -----------------------------------------------------
 
 .PHONY: run-story story-status
-run-story: ## E2E for ISSUE=KAN-123: checks, preflight, TYPED CONFIRMATION, webhook, worker, progress (DRY_RUN=1: read-only) [LLM/GITHUB/JIRA after confirmation]
+run-story: ## E2E for ISSUE=KAN-123: checks, preflight, webhook, worker, progress (DRY_RUN=1: read-only; no key retyping) [LLM/GITHUB/JIRA per configured flags]
 	@if ! [[ "$(ISSUE)" =~ $(ISSUE_RE) ]]; then echo "usage: make run-story ISSUE=KAN-123 [DRY_RUN=1]"; exit 2; fi
 	@$(MAKE) --no-print-directory infra-up infra-bootstrap >/dev/null
 	@$(UV) run python scripts/local_status.py lambda >/dev/null || $(MAKE) --no-print-directory lambda-deploy-local

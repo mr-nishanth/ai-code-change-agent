@@ -14,8 +14,8 @@ Steps, all through the existing components:
     repository with the worker's resolver, read the campaign budget from its ledger;
  3. print the execution summary: Story, repository and base branch, model, budget, and whether the
     configuration lets the worker open a draft PR and post a Jira comment;
- 4. --dry-run stops here. Otherwise an interactive terminal must type the issue key to confirm;
-    anything else sends nothing. Supplying the key on the command line is never consent;
+ 4. --dry-run stops here and sends nothing. Otherwise the requested issue key is the target: no
+    terminal and no retyped key is needed (the summary above states what is enabled);
  5. send the signed jira:issue_created to the local Floci HTTP API (the simulator's code path) and
     require `accepted`;
  6. start the background worker if none runs (`make worker-start`); it relays the outbox, takes the
@@ -57,6 +57,9 @@ from ai_code_change_agent.application.attachments.collector import (  # noqa: E4
 )
 from ai_code_change_agent.application.delivery.pull_request import pull_request_title  # noqa: E402
 from ai_code_change_agent.application.jira.errors import JiraIntegrationError  # noqa: E402
+from ai_code_change_agent.application.repositories.diagnostics import (  # noqa: E402
+    registration_guidance,
+)
 from ai_code_change_agent.application.repositories.resolver import (  # noqa: E402
     build_resolution_request,
 )
@@ -64,6 +67,7 @@ from ai_code_change_agent.cli.stores import CliStores  # noqa: E402
 from ai_code_change_agent.core.config import Settings  # noqa: E402
 from ai_code_change_agent.domain import attachments as rules  # noqa: E402
 from ai_code_change_agent.domain.changes.states import AttemptStatus  # noqa: E402
+from ai_code_change_agent.domain.repositories.resolution import ResolutionOutcome  # noqa: E402
 from ai_code_change_agent.integrations.jira.mapper import map_issue  # noqa: E402
 from ai_code_change_agent.orchestration.intake import REPOSITORY_FIELD  # noqa: E402
 from ai_code_change_agent.persistence.dynamodb import keys  # noqa: E402
@@ -73,6 +77,10 @@ from scripts.jira_webhook_simulator import cli as sim  # noqa: E402
 from scripts.send_test_webhook import local_url  # noqa: E402
 
 EXIT_OK, EXIT_FAILED, EXIT_REFUSED = 0, 1, 2
+GITHUB_ACCESS_HINT = (
+    "Check the GitHub token (GITHUB_PAT_TOKEN) can read the repository: "
+    "uv run ai-code-change github verify"
+)
 CAMPAIGN_UNIT = Decimal("1E-10")  # persistence/dynamodb/campaign_store.py _UNIT
 TERMINAL = frozenset(
     {
@@ -173,9 +181,18 @@ async def preflight(settings: Settings, stores: CliStores, raw: dict[str, Any]) 
     if not result.resolved or result.repository_id is None:
         raise StopRun(
             EXIT_REFUSED,
-            f"repository not resolved: {result.outcome.value} ({result.detail}). Add one line "
-            "'Repository: owner/name' naming a registered, ACTIVE repository mapped to "
-            f"{issue.project.key if issue.project else 'the project'}.",
+            f"repository not resolved: {result.outcome.value} ({result.detail}).\n"
+            + "\n".join(
+                f"  {line}"
+                for line in (
+                    *registration_guidance(result, issue.project.key if issue.project else None),
+                    *(
+                        (GITHUB_ACCESS_HINT,)
+                        if result.outcome is ResolutionOutcome.UNKNOWN_REPOSITORY
+                        else ()
+                    ),
+                )
+            ),
         )
     async with stores.registry_uow() as uow:
         repo = await uow.store.get_repository_by_id(result.repository_id)
@@ -425,17 +442,7 @@ def final_lines(plan: Plan, result: Snapshot, delivery_id: str) -> list[str]:
 # ---- main ------------------------------------------------------------------------------------
 
 
-def confirm(issue_key: str, ask: Callable[[str], str], interactive: bool) -> None:
-    if not interactive:
-        raise StopRun(EXIT_REFUSED, "confirmation needs an interactive terminal; nothing was sent")
-    answer = ask(
-        f"Type {issue_key} to send the webhook and let the worker run it (anything else aborts): "
-    )
-    if answer.strip() != issue_key:
-        raise StopRun(EXIT_REFUSED, "not confirmed; nothing was sent")
-
-
-def run(args: argparse.Namespace, ask: Callable[[str], str], interactive: bool) -> int:
+def run(args: argparse.Namespace) -> int:
     issue_key = args.issue.strip().upper()
     if not sim.ISSUE_KEY.fullmatch(issue_key):
         raise StopRun(EXIT_REFUSED, f"{args.issue!r} is not a Jira issue key like KAN-123")
@@ -467,7 +474,25 @@ def run(args: argparse.Namespace, ask: Callable[[str], str], interactive: bool) 
         print(f"  event: {sim.EVENT}, {len(body)} bytes, signed; dry run: nothing sent")
         return EXIT_OK
 
-    confirm(issue_key, ask, interactive)
+    # The ISSUE argument is the target; the summary above is printed before anything is sent.
+    # Use --dry-run to stop here. Delivery, the Jira report and the approval gates stay governed
+    # by configuration and the worker's own approvals.
+    writes = [
+        label
+        for label, enabled in (
+            ("open a draft PR on " + plan.repository, plan.draft_pr_enabled),
+            ("post a Jira report", plan.jira_report_enabled),
+        )
+        if enabled
+    ]
+    if writes:
+        print(f"  External writes enabled by configuration: the worker may {' and '.join(writes)}.")
+    print(
+        "  This is not a dry run: it makes paid model calls "
+        f"({plan.provider} {plan.model}, at most {plan.max_model_calls} per attempt), pushes a "
+        "branch, opens a draft PR and posts a Jira report, as far as the flags above enable it."
+    )
+    print(f"  Proceeding with {issue_key} as requested. DRY_RUN=1 (--dry-run) sends nothing.")
     secret = settings.jira_webhook_secret
     assert secret is not None  # noqa: S101 - checked by check_environment
     print("== webhook (local Floci HTTP API)")
@@ -498,11 +523,7 @@ def run(args: argparse.Namespace, ask: Callable[[str], str], interactive: bool) 
     return EXIT_OK if result.attempt_status is AttemptStatus.COMPLETED else EXIT_FAILED
 
 
-def main(
-    argv: list[str] | None = None,
-    ask: Callable[[str], str] = input,
-    interactive: bool | None = None,
-) -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run one real Jira Story through local ACCA.")
     parser.add_argument("--issue", required=True, help="existing Jira Story key, e.g. KAN-123")
     parser.add_argument("--dry-run", action="store_true", help="checks and preflight only")
@@ -510,7 +531,7 @@ def main(
     parser.add_argument("--timeout-minutes", type=float, default=90.0)
     args = parser.parse_args(argv)
     try:
-        return run(args, ask, sys.stdin.isatty() if interactive is None else interactive)
+        return run(args)
     except StopRun as exc:
         print(f"{'refused' if exc.code == EXIT_REFUSED else 'failed'}: {exc}", file=sys.stderr)
         return exc.code

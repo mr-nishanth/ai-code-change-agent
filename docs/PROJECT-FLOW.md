@@ -55,6 +55,10 @@ Several `Repository:` lines (with optional `Role`, `Responsibility` and `Depends
 
 Details: [MULTI-REPOSITORY.md](MULTI-REPOSITORY.md).
 
+## Local run from a fresh clone
+
+`make doctor`, `make install`, `make infra-up infra-bootstrap`, `make image-build`, register the repository, then `make run-story ISSUE=KAN-n DRY_RUN=1` and `make run-story ISSUE=KAN-n`. The run needs no terminal prompt; if delivery and Jira reporting are enabled the worker makes real draft-PR and Jira writes. Exact commands, the registration diagnostics and the corporate-CA setup: [GETTING-STARTED.md](GETTING-STARTED.md#fresh-clone-checklist).
+
 ## Safety in one place
 
 - **Access:** repository access requires both the GitHub PAT's repository selection and the registry. Story text never grants access.

@@ -19,8 +19,10 @@ from __future__ import annotations
 
 import html
 import re
+import ssl
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal
 from urllib.parse import unquote, urljoin, urlsplit
 
@@ -32,6 +34,13 @@ from ai_code_change_agent.core.logging import get_logger
 from ai_code_change_agent.domain.dependencies.policy import (
     DependencyFailureCode,
     DependencyPolicyError,
+)
+from ai_code_change_agent.execution.docker.dependencies import (
+    CA_FILE_INVALID,
+    TLS_CERTIFICATE_ERROR,
+    TLS_REMEDY,
+    TLS_REMEDY_CONFIGURED,
+    corporate_ca_certificates,
 )
 
 _log = get_logger("metadata_verifier")
@@ -71,13 +80,19 @@ def _https_fetch(
     *,
     max_bytes: int = _MAX_BYTES,
     transport: httpx.BaseTransport | None = None,
+    ssl_context: ssl.SSLContext | None = None,
 ) -> tuple[int, str, bytes]:
     """GET one simple-index page: TLS verified, redirects not followed, no proxy settings from
-    the environment, body streamed and refused once it exceeds max_bytes (memory stays bounded
+    the environment (verification stays on; ssl_context only ADDS a corporate root CA to the
+    default trust store), body streamed and refused once it exceeds max_bytes (memory stays bounded
     by the cap)."""
     headers = {"Accept": f"{_JSON}, text/html;q=0.1"}
     with httpx.Client(  # noqa: SIM117
-        follow_redirects=False, timeout=20.0, verify=True, trust_env=False, transport=transport
+        follow_redirects=False,
+        timeout=20.0,
+        verify=ssl_context if ssl_context is not None else True,
+        trust_env=False,
+        transport=transport,
     ) as client:
         with client.stream("GET", url, headers=headers) as resp:
             body = bytearray()
@@ -87,6 +102,28 @@ def _https_fetch(
                     _log.error("index_metadata_too_large", url=url, limit=max_bytes)
                     raise DependencyPolicyError(DependencyFailureCode.METADATA_UNAVAILABLE)
             return resp.status_code, resp.headers.get("content-type", ""), bytes(body)
+
+
+def trust_context(ca_file: Path) -> ssl.SSLContext:
+    """The default trust store plus the organisation's root CA (TLS inspection). Verification and
+    hostname checking stay on; a missing or unparsable file is a configuration error."""
+    try:
+        # same checks as the resolver: regular file, readable, size cap, CERTIFICATE blocks only
+        pem = corporate_ca_certificates(ca_file)
+        ctx = ssl.create_default_context(cadata=pem.decode("ascii"))
+    except (OSError, ssl.SSLError, ValueError):
+        raise DependencyPolicyError(TLS_CERTIFICATE_ERROR, detail=CA_FILE_INVALID) from None
+    return ctx
+
+
+def _is_tls_failure(exc: BaseException | None) -> bool:
+    seen: set[int] = set()
+    while exc is not None and id(exc) not in seen:
+        if isinstance(exc, ssl.SSLCertVerificationError):
+            return True
+        seen.add(id(exc))
+        exc = exc.__cause__ or exc.__context__
+    return False
 
 
 def attested_files(content_type: str, body: bytes) -> frozenset[str]:
@@ -136,12 +173,20 @@ class MetadataVerifier:
         *,
         allow_unverified_index: bool = False,
         fetch: Fetch | None = None,
+        corporate_ca_file: Path | None = None,
     ) -> None:
         if urlsplit(index_url).scheme != "https":
             raise ValueError("the package index must use https")
         self._index = index_url.rstrip("/") + "/"
         self._allow_unverified = allow_unverified_index
-        self._fetch = fetch or _https_fetch
+        self._ca = corporate_ca_file
+        self._ctx: ssl.SSLContext | None = None
+        self._fetch = fetch or self._default_fetch
+
+    def _default_fetch(self, url: str) -> tuple[int, str, bytes]:
+        if self._ca is not None and self._ctx is None:
+            self._ctx = trust_context(self._ca)
+        return _https_fetch(url, ssl_context=self._ctx)
 
     def _page(self, name: str) -> tuple[str, dict[str, str], frozenset[str]]:
         url = urljoin(self._index, f"{canonicalize_name(name)}/")
@@ -150,6 +195,10 @@ class MetadataVerifier:
         except DependencyPolicyError:
             raise
         except (httpx.HTTPError, OSError, ValueError) as exc:
+            if _is_tls_failure(exc):
+                _log.warning("index_metadata_tls_failed", package=name)
+                hint = TLS_REMEDY_CONFIGURED if self._ca is not None else TLS_REMEDY
+                raise DependencyPolicyError(TLS_CERTIFICATE_ERROR, detail=hint) from None
             _log.warning("index_metadata_fetch_failed", package=name, error=type(exc).__name__)
             raise DependencyPolicyError(DependencyFailureCode.METADATA_UNAVAILABLE) from None
         if status != 200:  # redirects are refused, not followed

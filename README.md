@@ -40,12 +40,12 @@ Turns a Jira Story into **draft pull requests**, for one repository or several. 
 
 ## Quick start
 
-One command per service (see `make help`):
+New machine: [fresh-clone checklist](docs/GETTING-STARTED.md#fresh-clone-checklist) (`make doctor`, `make install`, `make infra-up infra-bootstrap`, `make image-build`, register a repository). One command per service (see `make help`):
 
 ```bash
 make local-prepare                     # Floci + bootstrap + webhook Lambda/HTTP API (no worker, no ngrok)
 make run-story ISSUE=KAN-123 DRY_RUN=1 # checks + read-only preflight of a Story you created in Jira
-make run-story ISSUE=KAN-123           # confirm by typing the key: webhook -> worker -> draft PR -> Jira report
+make run-story ISSUE=KAN-123           # no prompt: webhook -> worker -> draft PR -> Jira report (real writes if enabled; use DRY_RUN=1 first)
 make story-status ISSUE=KAN-123        # where that Story is now
 make local-status                      # Floci resources, Lambda/API id, queue depth, worker
 make help                              # every target
@@ -58,10 +58,10 @@ Workflow, test levels, every target and what each changes: [docs/LOCAL-POC.md](d
 Or step by step:
 
 ```bash
-uv sync --locked && cp .env.example .env            # fill in .env
+make install && cp .env.example .env                  # fill in .env
 docker compose -f infra/docker-compose.yml up -d --wait   # Floci (DynamoDB, SQS, S3) on 127.0.0.1:4566
 sh infra/floci/init/bootstrap.sh                          # tables, job queue + DLQ, bucket; idempotent
-docker build -t ai-code-change-agent/execution-python:0.2.0 docker/execution
+make image-build                                          # execution image (FORCE=1 rebuilds; behind TLS inspection set ACCA_CORPORATE_CA_FILE)
 uv run python scripts/deploy_webhook_lambda_floci.py   # webhook Lambda + HTTP API on Floci; prints the API id and ngrok command
 ngrok http 4566 --host-header=<apiId>.execute-api.localhost.floci.io:4566   # Jira webhook: https://<id>.ngrok-free.dev/webhooks/jira
 uv run ai-code-change repositories register --from-provider <owner>/<repo> --project <KEY> --enable

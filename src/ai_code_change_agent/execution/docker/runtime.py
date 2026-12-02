@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -140,7 +141,7 @@ class DockerWorkspaceRuntime:
             if not _IMAGE.fullmatch(image):
                 raise e.WorkspaceRuntimeError("image_name_invalid")
         try:
-            self._root = ensure_private_root(root)
+            self._root = ensure_private_root(root, setting="WORKSPACE_ROOT")
         except ArtifactStorageError as exc:
             raise e.WorkspaceRuntimeError(str(exc)) from exc
         if not _SAFE_MOUNT_PATH.fullmatch(str(self._root)):
@@ -501,6 +502,9 @@ class DockerWorkspaceRuntime:
         if await asyncio.to_thread(fs.tree_size, work) > self._limits.max_workspace_bytes:
             return finish(CommandStatus.ERROR, "workspace_size_exceeded")
         if result.exit_code in _DOCKER_FAILURE_CODES:
+            if _image_missing(result.stderr):  # --pull never: the image was never built here
+                _log.error("execution_image_missing", image=image, remedy=IMAGE_BUILD_HINT)
+                return finish(CommandStatus.ERROR, "execution_image_missing")
             return finish(CommandStatus.ERROR, "container_start_failed")
         if result.exit_code == _COMMAND_NOT_FOUND:
             return finish(CommandStatus.ERROR, "command_not_found")
@@ -613,6 +617,33 @@ class DockerWorkspaceRuntime:
         return status
 
 
+IMAGE_BUILD_HINT = "Run: make image-build"  # the one remedy; the sandbox never pulls an image
+
+
+def _image_missing(stderr: bytes | str) -> bool:
+    """docker run --pull never on an absent image: 'No such image' (or 'Unable to find image')."""
+    text = stderr.decode(errors="replace") if isinstance(stderr, bytes) else stderr
+    low = text.lower()
+    return "no such image" in low or "unable to find image" in low
+
+
+def check_image_present(image: str, docker: str = "docker") -> str:
+    """'present', 'missing' or 'docker_unavailable' for one local image. Never pulls."""
+    try:
+        done = subprocess.run(  # noqa: S603 - fixed argv; image validated by the caller
+            [docker, "image", "inspect", "--format", "{{.Id}}", image],
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return "docker_unavailable"
+    if done.returncode == 0:
+        return "present"
+    err = done.stderr.lower()
+    return "missing" if _image_missing(err) or b"no such object" in err else "docker_unavailable"
+
+
 def _empty_directory(path: Path) -> None:
     for child in path.iterdir():
         if child.is_symlink() or child.is_file():
@@ -621,4 +652,9 @@ def _empty_directory(path: Path) -> None:
             shutil.rmtree(child, ignore_errors=True)
 
 
-__all__ = ["ContainerLimits", "DockerWorkspaceRuntime"]
+__all__ = [
+    "IMAGE_BUILD_HINT",
+    "ContainerLimits",
+    "DockerWorkspaceRuntime",
+    "check_image_present",
+]
