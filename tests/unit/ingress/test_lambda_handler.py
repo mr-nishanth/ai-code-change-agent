@@ -4,6 +4,7 @@ Uses the real ReceiveJiraWebhook, JiraCloudSignatureVerifier and ScopePolicy ove
 repository; every signature is an HMAC over the exact bytes the event carries."""
 
 import asyncio
+import hashlib
 import json
 import subprocess
 import sys
@@ -114,6 +115,34 @@ def test_redelivery_is_duplicate(handler: Any, repo: InMemoryWebhookRepository) 
     status, content, _ = call(handler, event(body, headers(body)))
     assert (status, content) == (200, {"status": "duplicate", "deliveryId": "delivery-0001"})
     assert len(repo.jobs) == 1
+
+
+def test_a_reused_delivery_id_with_another_body_is_422_and_changes_nothing(
+    handler: Any, repo: InMemoryWebhookRepository
+) -> None:
+    first = body_bytes()
+    call(handler, event(first, headers(first)))
+    other = body_bytes(issue_id="20002", key="TST-2")
+    with capture_logs() as logs:
+        status, content, _ = call(handler, event(other, headers(other)))
+    assert (status, content["error"]["code"]) == (422, "delivery_id_conflict")
+    assert repo.jobs == ["10001"] and list(repo.code_change_requests) == ["10001"]
+    (warning,) = [e for e in logs if e["event"] == "webhook_delivery_id_reused"]
+    assert warning["log_level"] == "warning"
+    assert warning["delivery_id"] == "delivery-0001" and warning["issue_key"] == "TST-2"
+    assert warning["stored_sha256"] == hashlib.sha256(first).hexdigest()[:12]
+    assert warning["received_sha256"] == hashlib.sha256(other).hexdigest()[:12]
+    assert "body" not in warning and len(str(warning)) < 600
+
+
+def test_two_delivery_ids_with_the_same_body_are_both_processed_normally(
+    handler: Any, repo: InMemoryWebhookRepository
+) -> None:
+    body = body_bytes()
+    first = call(handler, event(body, headers(body, delivery_id="d-a")))
+    second = call(handler, event(body, headers(body, delivery_id="d-b")))
+    assert first[0] == second[0] == 200
+    assert (first[1]["status"], second[1]["status"]) == ("accepted", "duplicate")  # one Story
 
 
 # ---- rejections from the use case -------------------------------------------------------------

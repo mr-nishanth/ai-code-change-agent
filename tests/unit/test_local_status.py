@@ -25,7 +25,7 @@ def _client(services: dict[str, _Stub]) -> local_status.Client:
 
 
 HEALTHY = {
-    "dynamodb": _Stub(list_tables={"TableNames": ["acca-local-app"]}),
+    "dynamodb": _Stub(list_tables={"TableNames": ["acca-local-app"]}, query={"Count": 0}),
     "s3": _Stub(list_buckets={"Buckets": [{"Name": "acca-local-artifacts"}]}),
     "sqs": _Stub(
         list_queues={
@@ -97,6 +97,76 @@ def test_unreachable_floci_is_reported_without_a_traceback(
 @pytest.fixture(autouse=True)
 def _default_queue_name(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(local_status, "job_queue_name", lambda: "acca-local-jobs")
+    monkeypatch.setattr(local_status, "app_table_name", lambda: "acca-local-app")
+
+
+def _outbox_client(counts: dict[str, int], pages: int = 1) -> local_status.Client:
+    """Empty SQS, DynamoDB answering the GSI3 count of each partition (split over `pages`)."""
+    seen: dict[str, int] = {}
+
+    def query(**kw: Any) -> Any:
+        assert kw["IndexName"] == "GSI3" and kw["Select"] == "COUNT"
+        partition = kw["ExpressionAttributeValues"][":p"]["S"]
+        page = seen.get(partition, 0)
+        seen[partition] = page + 1
+        total = counts.get(partition, 0)
+        share = total // pages + (total % pages if page == pages - 1 else 0)
+        response: dict[str, Any] = {"Count": share}
+        if page < pages - 1:
+            response["LastEvaluatedKey"] = {"PK": {"S": "x"}}
+        return response
+
+    return _client({**HEALTHY, "dynamodb": _Stub(query=query), "sqs": _queue_stub("0", "0")})
+
+
+def _queue_stub(waiting: str, in_flight: str) -> _Stub:
+    return _Stub(
+        get_queue_url={"QueueUrl": "http://x/q"},
+        get_queue_attributes={
+            "Attributes": {
+                "ApproximateNumberOfMessages": waiting,
+                "ApproximateNumberOfMessagesNotVisible": in_flight,
+            }
+        },
+    )
+
+
+@pytest.mark.parametrize("partition", ["DISPATCH", "SWEEP", "DEADHOOK", "REPORTDUE"])
+def test_an_actionable_outbox_item_is_not_idle_even_with_an_empty_queue(
+    partition: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert local_status.main(["idle"], client=_outbox_client({partition: 3}, pages=2)) == 1
+    out = capsys.readouterr().out
+    assert f"outbox {partition}: 3" in out and "FORCE=1" in out
+    assert out.count("outbox ") == 1  # only the blocking partition is named
+
+
+def test_terminal_jobs_carry_no_outbox_keys_so_completed_or_dead_only_is_idle(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert local_status.main(["idle"], client=_outbox_client({})) == 0
+    assert "idle" in capsys.readouterr().out
+
+
+def test_sqs_in_flight_and_an_outbox_item_are_both_reported(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    client = _client(
+        {**HEALTHY, "dynamodb": _Stub(query={"Count": 1}), "sqs": _queue_stub("0", "1")}
+    )
+    assert local_status.main(["idle"], client=client) == 1
+    out = capsys.readouterr().out
+    assert "0 waiting, 1 in flight" in out and "outbox DISPATCH: 1" in out
+
+
+def test_queue_shows_the_outbox_counts(capsys: pytest.CaptureFixture[str]) -> None:
+    assert local_status.main(["queue"], client=_outbox_client({"SWEEP": 2})) == 0
+    assert "outbox SWEEP: 2" in capsys.readouterr().out
+
+
+def test_idle_fails_closed_when_the_application_table_is_missing() -> None:
+    client = _client({**HEALTHY, "dynamodb": _Stub(query=_missing), "sqs": _queue_stub("0", "0")})
+    assert local_status.main(["idle"], client=client) == 1
 
 
 def _queue_with(waiting: str, in_flight: str) -> local_status.Client:

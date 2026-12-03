@@ -52,11 +52,15 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:  # run as a file: make the scripts package importable
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from ai_code_change_agent.application.artifacts.errors import ArtifactError  # noqa: E402
+from ai_code_change_agent.application.artifacts.models import (  # noqa: E402
+    ArtifactKind,
+    ArtifactScope,
+)
 from ai_code_change_agent.application.attachments.collector import (  # noqa: E402
     MODEL_UNSUPPORTED,
     model_supports_attachments,
 )
-from ai_code_change_agent.application.delivery.pull_request import pull_request_title  # noqa: E402
 from ai_code_change_agent.application.jira.errors import JiraIntegrationError  # noqa: E402
 from ai_code_change_agent.application.multirepo.coordinator import (  # noqa: E402
     named_reference,
@@ -558,22 +562,106 @@ def _run(cmd: list[str]) -> str:
     return result.stdout.strip() if result.returncode == 0 else ""
 
 
-def draft_pr(repository: str, issue_key: str) -> str:
-    """The draft PR the worker opened, looked up read-only by its title; empty when none."""
-    if shutil.which("gh") is None:
-        return ""
-    found = _run(
-        ["gh", "pr", "list", "--repo", repository, "--state", "all", "--search",
-         f"{pull_request_title(issue_key)} in:title", "--json", "url,isDraft,headRefName,number"]
-    )  # fmt: skip
+@dataclass(frozen=True)
+class RecordedPr:
+    """What the worker stored about one repository's draft PR (never what GitHub search finds)."""
+
+    repository: str
+    url: str | None = None
+    created: bool | None = None  # delivery result: created by this run (True) / reused (False)
+    failure: str | None = None  # why no PR is recorded: a failure code or the stage reached
+
+
+async def recorded_prs(stores: CliStores, plan: Plan, result: Snapshot) -> list[RecordedPr]:
+    """The PR of every target repository from DynamoDB and the artifact store: the child rows of a
+    multi-repository Story, else the attempt's latest delivery result. Read-only."""
+    if plan.multi:
+        found = (
+            await DynamoMultiRepoStore(stores.table).find_by_request(uuid.UUID(result.request_id))
+            if result.request_id
+            else None
+        )
+        children = {c.repository_key.lower(): c for c in found[1]} if found else {}
+        recorded = []
+        for name, _ in plan.targets:
+            child = children.get(name.lower())
+            if child is None:
+                recorded.append(RecordedPr(name, failure="no child run recorded"))
+            elif child.pr_url:
+                recorded.append(RecordedPr(name, child.pr_url))
+            else:
+                recorded.append(RecordedPr(name, failure=child.failure_code or child.status.value))
+        return recorded
+    if result.attempt_id is None:
+        return [RecordedPr(plan.repository, failure=f"no attempt started, {result.line}")]
+    attempt = await stores.changes.get_attempt(uuid.UUID(result.attempt_id))
+    stage = attempt.failure_code or attempt.status.value
+    scope = ArtifactScope(attempt.request_id, attempt.id)
+    artifacts = stores.artifacts()
     try:
-        prs = json.loads(found or "[]")
-    except ValueError:
-        return ""
-    return "; ".join(f"{p['url']} (draft={p['isDraft']}, head {p['headRefName']})" for p in prs)
+        metas = [m for m in await artifacts.list(scope) if m.kind is ArtifactKind.DELIVERY_RESULT]
+        doc = (
+            json.loads(
+                await artifacts.get(scope, max(metas, key=lambda m: (m.created_at, m.id)).id)
+            )
+            if metas
+            else {}
+        )
+    except (ArtifactError, ValueError):
+        return [RecordedPr(plan.repository, failure=f"{stage}; delivery result unreadable")]
+    if isinstance(doc.get("pr_url"), str) and doc["pr_url"]:
+        created = doc.get("created")
+        return [
+            RecordedPr(
+                plan.repository, doc["pr_url"], created if isinstance(created, bool) else None
+            )
+        ]
+    code = doc.get("failure_code")
+    return [RecordedPr(plan.repository, failure=code if isinstance(code, str) and code else stage)]
 
 
-def final_lines(plan: Plan, result: Snapshot, delivery_id: str) -> list[str]:
+def gh_check(url: str) -> str:
+    """Optional cross-check of a recorded PR with the developer's own gh login. It only adds a
+    clause: it never replaces or hides the recorded URL."""
+    if shutil.which("gh") is None:
+        return "could not verify on GitHub (gh is not installed)"
+    try:
+        done = subprocess.run(  # noqa: S603
+            ["gh", "pr", "view", url, "--json", "isDraft,headRefName,state"],  # noqa: S607
+            cwd=PROJECT_ROOT, capture_output=True, text=True, check=False, timeout=60,
+        )  # fmt: skip
+    except (OSError, subprocess.TimeoutExpired):
+        return "could not verify on GitHub (gh did not run or timed out)"
+    if done.returncode != 0:
+        return "could not verify on GitHub (gh failed: not logged in, no access or PR not found)"
+    try:
+        data = json.loads(done.stdout)
+        return f"GitHub: draft={data['isDraft']}, head {data['headRefName']}, state {data['state']}"
+    except (ValueError, KeyError, TypeError):
+        return "could not verify on GitHub (gh output not understood)"
+
+
+def draft_pr_lines(
+    plan: Plan, recorded: list[RecordedPr], check: Callable[[str], str] = gh_check
+) -> list[str]:
+    """One "Draft PR:" line per repository, derived only from the recorded state."""
+    lines = []
+    for pr in recorded:
+        label = f"{pr.repository}: " if plan.multi else ""
+        if pr.url is None:
+            text = f"none recorded (attempt ended without a PR: {pr.failure or 'unknown'})"
+        else:
+            origin = (
+                "recorded"
+                if pr.created is None
+                else ("created by this run" if pr.created else "already existed")
+            )
+            text = f"{pr.url} ({origin}); {check(pr.url)}"
+        lines.append(f"Draft PR:     {label}{text}")
+    return lines
+
+
+def final_lines(plan: Plan, result: Snapshot, delivery_id: str, pr_lines: list[str]) -> list[str]:
     reports = [
         line
         for line in _run(
@@ -585,21 +673,16 @@ def final_lines(plan: Plan, result: Snapshot, delivery_id: str) -> list[str]:
     if plan.multi:
         story = f"Story:        {plan.issue_key} -> {plan.repository_list}"
         attempt = f"Parent:       {result.parent_status or ''}"
-        prs = [
-            f"Draft PR:     {name}: {draft_pr(name, plan.issue_key) or 'none found'}"
-            for name, _ in plan.targets
-        ]
     else:
         story = f"Story:        {plan.issue_key} -> {plan.repository} ({plan.base_branch})"
         attempt = f"Attempt:      {result.attempt_id} {result.attempt_status or ''}"
-        prs = [f"Draft PR:     {draft_pr(plan.repository, plan.issue_key) or 'none found'}"]
     return [
         story,
         f"Delivery:     {delivery_id}",
         f"Request:      {result.request_id}",
         attempt,
         f"Outcome:      {result.line}",
-        *prs,
+        *pr_lines,
         f"Jira report:  {'; '.join(reports) or 'none recorded'}",
         "Model cost:",
         *(f"  {c}" for c in (cost.splitlines() or ["no usage recorded"])),
@@ -677,7 +760,13 @@ def run(args: argparse.Namespace) -> int:
     result = asyncio.run(
         monitor(lambda: snapshot(stores, plan.issue_id), timeout_seconds=args.timeout_minutes * 60)
     )
-    lines = final_lines(plan, result, delivery_id)
+    try:
+        recorded = asyncio.run(recorded_prs(stores, plan, result))
+    except Exception as exc:
+        reason = f"stored state could not be read ({type(exc).__name__})"
+        recorded = [RecordedPr(plan.repository, failure=reason)]
+    pr_lines = draft_pr_lines(plan, recorded)
+    lines = final_lines(plan, result, delivery_id, pr_lines)
     print("== result")
     for line in lines:
         print(f"  {line}")

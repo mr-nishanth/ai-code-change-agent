@@ -8,6 +8,7 @@ from typing import overload
 from ai_code_change_agent.application.webhooks.payload import envelope_event, issue_ref, load_json
 from ai_code_change_agent.core.logging import get_logger
 from ai_code_change_agent.domain.webhooks.models import (
+    DeliveryIdReused,
     IssueRef,
     Outcome,
     ProcessingStatus,
@@ -97,7 +98,17 @@ class ReceiveJiraWebhook:
             ignore_reason=ignore,
             issue=issue,
         )
-        outcome = await self._repository.record(delivery)
+        try:
+            outcome = await self._repository.record(delivery)
+        except DeliveryIdReused as reused:
+            _log.warning(
+                "webhook_delivery_id_reused",
+                delivery_id=delivery_id,
+                issue_key=issue.issue_key if issue else None,
+                stored_sha256=reused.stored_sha256[:12],
+                received_sha256=str(common["payload_sha256"])[:12],
+            )
+            raise WebhookRejected(RejectionCode.DELIVERY_ID_CONFLICT) from None
         reason = ignore.value if (outcome is Outcome.IGNORED and ignore) else None
         _log.info(
             "webhook_processed",

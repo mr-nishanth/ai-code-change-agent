@@ -4,7 +4,9 @@ An accepted delivery is ONE `TransactWriteItems` (W1), every item created with
 `attribute_not_exists(PK)`, in this order:
 
 0. `DELIVERY#<delivery_id>/DELIVERY` (W2): written once, with its final `processing_result` and
-   `request_id`; it already exists -> `Outcome.DUPLICATE` (a redelivery).
+   `request_id`; it already exists -> `Outcome.DUPLICATE` (a redelivery) when its stored
+   `payload_sha256` equals this body's, else `DeliveryIdReused` (the id came back with another
+   body: nothing is written, the old image of the failed condition carries the stored hash).
 1. `JIRAISSUE#<jira_issue_id>/GUARD` (W3) -> `request_id`, one request per Story; it already exists
    -> the transaction is cancelled and the guard's `ALL_OLD` image names the existing request (W4,
    no extra read; a consistent `GetItem` only if no image came back). The delivery is then written
@@ -27,6 +29,7 @@ from typing import Any
 
 from ai_code_change_agent.domain.changes.models import CodeChangeRequest
 from ai_code_change_agent.domain.webhooks.models import (
+    DeliveryIdReused,
     Outcome,
     PersistenceError,
     ProcessingStatus,
@@ -46,7 +49,25 @@ _NEW = "attribute_not_exists(PK)"
 
 
 class _DeliveryExists(Exception):  # noqa: N818 - internal signal, not an error
-    """The delivery id is already recorded."""
+    """The delivery id is already recorded (with `stored_sha256`, when the old image said)."""
+
+    def __init__(self, stored_sha256: str | None = None) -> None:
+        super().__init__("delivery_exists")
+        self.stored_sha256 = stored_sha256
+
+
+def _delivery_exists(old: Item | None) -> BaseException:
+    stored = old.get("payload_sha256") if old is not None else None
+    return _DeliveryExists(stored if isinstance(stored, str) else None)
+
+
+def _same_or_reused(delivery: ReceivedDelivery, exists: _DeliveryExists) -> Outcome:
+    """DUPLICATE for an identical redelivery; a different body under the same id is refused. A
+    record without a stored hash cannot be compared and stays a plain duplicate."""
+    stored = exists.stored_sha256
+    if stored is not None and stored != delivery.payload_sha256:
+        raise DeliveryIdReused(stored)
+    return Outcome.DUPLICATE
 
 
 class _IssueTaken(Exception):  # noqa: N818 - internal signal, not an error
@@ -81,7 +102,7 @@ class DynamoWebhookRepository:
     async def record(self, delivery: ReceivedDelivery) -> Outcome:
         try:
             return await self._record(delivery)
-        except PersistenceError:
+        except (PersistenceError, DeliveryIdReused):
             raise  # already a code without driver text
         except Exception as exc:
             # Expose the class name only; nothing from the driver is chained.
@@ -91,7 +112,7 @@ class DynamoWebhookRepository:
         issue = delivery.issue
         if delivery.status is ProcessingStatus.IGNORED or issue is None:
             item = self._delivery_item(delivery, "IGNORED", None)
-            return await self._put_delivery(item, Outcome.IGNORED)
+            return await self._put_delivery(delivery, item, Outcome.IGNORED)
 
         now = self._clock.now()
         request = CodeChangeRequest(
@@ -112,7 +133,7 @@ class DynamoWebhookRepository:
         tx.put(
             self._delivery_item(delivery, "ACCEPTED", str(request.id)),
             condition=_NEW,
-            on_failed=_DeliveryExists(),
+            on_failed=_delivery_exists,
         )
         tx.put(
             {
@@ -130,12 +151,12 @@ class DynamoWebhookRepository:
         tx.put(job.job, condition=_NEW)
         try:
             await tx.commit()
-        except _DeliveryExists:
-            return Outcome.DUPLICATE
+        except _DeliveryExists as exists:
+            return _same_or_reused(delivery, exists)
         except _IssueTaken as taken:
             existing = taken.request_id or await self._existing_request(issue.issue_id)
             item = self._delivery_item(delivery, "DUPLICATE_ISSUE", existing)
-            return await self._put_delivery(item, Outcome.DUPLICATE)
+            return await self._put_delivery(delivery, item, Outcome.DUPLICATE)
         return Outcome.ACCEPTED
 
     async def _existing_request(self, jira_issue_id: str) -> str:
@@ -145,11 +166,13 @@ class DynamoWebhookRepository:
             raise PersistenceError("issue_guard_missing")
         return request_id
 
-    async def _put_delivery(self, item: Item, outcome: Outcome) -> Outcome:
+    async def _put_delivery(
+        self, delivery: ReceivedDelivery, item: Item, outcome: Outcome
+    ) -> Outcome:
         try:
-            await self._table.put(item, condition=_NEW, on_failed=_DeliveryExists())
-        except _DeliveryExists:
-            return Outcome.DUPLICATE
+            await self._table.put(item, condition=_NEW, on_failed=_delivery_exists)
+        except _DeliveryExists as exists:
+            return _same_or_reused(delivery, exists)
         return outcome
 
     def _delivery_item(

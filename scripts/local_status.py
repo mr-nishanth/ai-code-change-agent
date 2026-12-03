@@ -2,8 +2,8 @@
 
     uv run python scripts/local_status.py infra    # DynamoDB tables, SQS queues, S3 buckets
     uv run python scripts/local_status.py lambda   # webhook function, HTTP API, route, invoke URL
-    uv run python scripts/local_status.py queue    # job queue and DLQ depth (waiting / in flight)
-    uv run python scripts/local_status.py idle     # exit 0 only if the job queue is provably empty
+    uv run python scripts/local_status.py queue    # job queue/DLQ depth and DynamoDB outbox counts
+    uv run python scripts/local_status.py idle     # exit 0 only if no work is pending
 
 Every call goes to Floci on the loopback endpoint with the dummy test/test credentials, through
 the same client guard as scripts/deploy_webhook_lambda_floci.py. Environment variables of the
@@ -22,6 +22,7 @@ from botocore.config import Config  # type: ignore[import-untyped]
 from botocore.exceptions import BotoCoreError, ClientError  # type: ignore[import-untyped]
 
 from ai_code_change_agent.integrations.aws.clients import local_session
+from ai_code_change_agent.persistence.dynamodb import keys
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:  # run as a file: make the scripts package importable
@@ -46,6 +47,15 @@ def job_queue_name() -> str:
         return load_settings().sqs_job_queue_name
     except DeployError:
         return os.environ.get("ACCA_SQS_JOB_QUEUE_NAME", "acca-local-jobs")
+
+
+def app_table_name() -> str:
+    """The application table (job state, outbox): DYNAMODB_TABLE_NAME from Settings, else the
+    local default."""
+    try:
+        return load_settings().dynamodb_table_name
+    except DeployError:
+        return os.environ.get("ACCA_DYNAMODB_TABLE_NAME", "acca-local-app")
 
 
 NAMES = Names()
@@ -118,24 +128,71 @@ def _depths(client: Client) -> list[tuple[str, int, int]]:
     return depths
 
 
+# The actionable states of the job outbox (sparse index GSI3; terminal jobs, SUCCEEDED, DEAD with
+# its hook run, and cancelled, carry no GSI3 keys and are never counted; a Jira report still to
+# post is also work the next worker would do, and it too carries a GSI3 key):
+OUTBOX_PARTITIONS = (
+    (keys.GSI_DISPATCH, "not yet relayed to SQS"),
+    (keys.GSI_SWEEP, "dispatched or running, not finished"),
+    (keys.GSI_DEAD, "dead, dead-job hook still to run"),
+    (keys.GSI_REPORT, "Jira report not yet posted (a worker would post it to Jira)"),
+)
+
+
+def _outbox(client: Client) -> list[tuple[str, str, int]]:
+    """(partition, meaning, count) from one GSI3 Query per partition (Select=COUNT, paginated).
+    A GSI is read eventually consistent, so a job written a moment ago may not show yet."""
+    dynamodb = client("dynamodb")
+    table = app_table_name()
+    counts = []
+    for partition, meaning in OUTBOX_PARTITIONS:
+        total = 0
+        start: dict[str, Any] = {}
+        while True:
+            page = dynamodb.query(
+                TableName=table,
+                IndexName="GSI3",
+                KeyConditionExpression="GSI3PK = :p",
+                ExpressionAttributeValues={":p": {"S": partition}},
+                Select="COUNT",
+                **start,
+            )
+            total += int(page["Count"])
+            if not page.get("LastEvaluatedKey"):
+                break
+            start = {"ExclusiveStartKey": page["LastEvaluatedKey"]}
+        counts.append((partition, meaning, total))
+    return counts
+
+
+def _outbox_lines(counts: list[tuple[str, str, int]]) -> list[str]:
+    return [f"outbox {p}: {n} ({meaning})" for p, meaning, n in counts]
+
+
 def queue(client: Client) -> tuple[bool, list[str]]:
     try:
         depths = _depths(client)
+        outbox = _outbox(client)
     except ClientError:
-        return False, ["job queue or DLQ missing (run 'make infra-bootstrap')"]
-    return True, [f"{n}: {w} waiting, {f} in flight" for n, w, f in depths]
+        return False, ["job queue, DLQ or application table missing (run 'make infra-bootstrap')"]
+    return True, [f"{n}: {w} waiting, {f} in flight" for n, w, f in depths] + _outbox_lines(outbox)
 
 
 def idle(client: Client) -> tuple[bool, list[str]]:
-    """Safe to start a worker: the job queue exists and has nothing waiting or in flight. Any
-    error or missing queue counts as not idle. (Jobs still in the DynamoDB outbox are not seen.)"""
+    """Safe to start a worker: the job queue exists, has nothing waiting or in flight, and the
+    DynamoDB outbox holds no actionable job (pending relay, dispatched but unfinished, dead with its
+    hook still to run). Completed, permanently failed (hook run) and cancelled jobs do not block.
+    Any error or missing resource counts as not idle."""
     try:
         name, waiting, in_flight = _depths(client)[0]
+        outbox = _outbox(client)
     except ClientError:
-        return False, ["job queue missing (run 'make infra-bootstrap')"]
-    if waiting or in_flight:
-        return False, [f"{name}: {waiting} waiting, {in_flight} in flight"]
-    return True, [f"{name}: idle"]
+        return False, ["job queue or application table missing (run 'make infra-bootstrap')"]
+    blocking = [f"{name}: {waiting} waiting, {in_flight} in flight"] if waiting or in_flight else []
+    blocking += _outbox_lines([c for c in outbox if c[2]])
+    if blocking:
+        return False, [*blocking, "pending work would run at once; wait, or FORCE=1 to override"]
+    return True, [f"{name}: idle (queue and outbox empty; outbox reads are eventually consistent)"]
 
 
 SECTIONS = {"infra": infra, "lambda": lambda_status, "queue": queue, "idle": idle}

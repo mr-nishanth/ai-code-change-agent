@@ -1,6 +1,7 @@
 """In-memory WebhookRepository double with the same duplicate semantics as the DB adapter."""
 
 from ai_code_change_agent.domain.webhooks.models import (
+    DeliveryIdReused,
     Outcome,
     PersistenceError,
     ProcessingStatus,
@@ -21,6 +22,9 @@ class InMemoryWebhookRepository:
         if self.fail:
             raise PersistenceError("boom")
         if delivery.delivery_id in self.deliveries:
+            stored = self.deliveries[delivery.delivery_id].payload_sha256
+            if stored != delivery.payload_sha256:
+                raise DeliveryIdReused(stored)
             return Outcome.DUPLICATE
         self.deliveries[delivery.delivery_id] = delivery
         if delivery.status is ProcessingStatus.IGNORED:

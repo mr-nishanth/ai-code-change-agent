@@ -91,9 +91,9 @@ acceptance: ## full local acceptance gates on the committed HEAD in a temp workt
 
 .PHONY: local-prepare local-up local-down local-status up down
 local-prepare: infra-up infra-bootstrap lambda-deploy-local lambda-status ## start Floci, bootstrap it, deploy the webhook Lambda (idempotent)
-local-up: local-prepare ## local-prepare + background worker; refuses unless the job queue is provably empty (FORCE=1) [LLM/GITHUB/JIRA via worker]
+local-up: local-prepare ## local-prepare + background worker; refuses while the queue or the DynamoDB outbox holds pending work (FORCE=1) [LLM/GITHUB/JIRA via worker]
 	@if [ -z "$(FORCE)" ] && ! $(UV) run python scripts/local_status.py idle; then \
-		echo "not starting the worker: the job queue is not verifiably empty (it would run those jobs: model calls). Inspect with 'make queue-status', or rerun with FORCE=1"; exit 1; fi
+		echo "not starting the worker: the job queue or the outbox holds pending work (it would run those jobs: model calls). See the counts above, inspect with 'make queue-status', or rerun with FORCE=1"; exit 1; fi
 	@$(MAKE) --no-print-directory worker-start
 local-down: worker-stop tunnel-stop ## stop the worker (and an optional tunnel); Floci keeps running
 local-status: infra-status lambda-status queue-status worker-status ## Floci resources, Lambda/API, queue depth, worker (read-only)

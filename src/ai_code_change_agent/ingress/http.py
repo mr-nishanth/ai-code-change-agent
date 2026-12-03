@@ -13,6 +13,7 @@ REJECTIONS: dict[RejectionCode, tuple[int, str]] = {
     RejectionCode.SIGNATURE_MISMATCH: (401, "unauthorized"),
     RejectionCode.DELIVERY_ID_INVALID: (400, "delivery_id_invalid"),
     RejectionCode.PAYLOAD_INVALID: (400, "payload_invalid"),
+    RejectionCode.DELIVERY_ID_CONFLICT: (422, "delivery_id_conflict"),  # not 409: Jira retries it
 }
 
 

@@ -2,11 +2,14 @@
 webhook send, worker start and monitoring, with every external system faked (no Floci, Jira,
 GitHub, Docker or model)."""
 
+import json
+import shutil
+import subprocess
 import uuid
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -15,6 +18,7 @@ from scripts import local_status, run_story
 from scripts.deploy_webhook_lambda_floci import DeployError
 from scripts.jira_webhook_simulator import cli as sim
 
+from ai_code_change_agent.application.artifacts.models import ArtifactKind
 from ai_code_change_agent.application.git_providers.ports import (
     ProviderRepositoryState,
     RepositoryAccessError,
@@ -470,28 +474,215 @@ def test_single_repository_output_is_unchanged() -> None:
     assert plan.targets == (("o/r", "main"),) and not plan.multi
 
 
-def test_final_lines_look_up_the_draft_pr_of_every_repository(
+def _plan(*repos: str) -> run_story.Plan:
+    return run_story.Plan(
+        "KAN-65", "1", "Many", "KAN", repos[0], "main", "anthropic", "m", "s2131",
+        Decimal("0.04"), Decimal("1.00"), 80, Decimal("2.0"), "automatic", True, True,
+        repositories=tuple((r, "main") for r in repos) if len(repos) > 1 else (),
+    )  # fmt: skip
+
+
+def _no_gh(url: str) -> str:
+    return "GitHub: draft=True, head acca/kan-65, state OPEN"
+
+
+def test_final_lines_print_the_given_pr_lines_of_every_repository(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    plan = run_story.Plan(
-        "KAN-65", "1", "Many", "KAN", "o/a", "main", "anthropic", "m", "s2131",
-        Decimal("0.04"), Decimal("1.00"), 80, Decimal("2.0"), "automatic", True, True,
-        repositories=(("o/a", "main"), ("o/b", "master")),
-    )  # fmt: skip
-    looked: list[str] = []
-
-    def pr(repository: str, key: str) -> str:
-        looked.append(repository)
-        return f"https://github.com/{repository}/pull/1"
-
-    monkeypatch.setattr(run_story, "draft_pr", pr)
+    plan = _plan("o/a", "o/b")
     monkeypatch.setattr(run_story, "_run", lambda cmd: "")
     snap = run_story.Snapshot("r", "PENDING", None, None, None, "COMPLETED", ("o/a: COMPLETED",))
-    text = "\n".join(run_story.final_lines(plan, snap, "d-1"))
-    assert looked == ["o/a", "o/b"]
-    assert "Story:        KAN-65 -> o/a (main), o/b (master)" in text
-    assert "Draft PR:     o/a: https://github.com/o/a/pull/1" in text
-    assert "Draft PR:     o/b: https://github.com/o/b/pull/1" in text
+    prs = run_story.draft_pr_lines(
+        plan, [run_story.RecordedPr("o/a", "https://github.com/o/a/pull/1"), run_story.RecordedPr("o/b", failure="validation_failed")], _no_gh
+    )  # fmt: skip
+    text = "\n".join(run_story.final_lines(plan, snap, "d-1", prs))
+    assert "Story:        KAN-65 -> o/a (main), o/b (master)".replace("master", "main") in text
+    assert "Draft PR:     o/a: https://github.com/o/a/pull/1 (recorded); GitHub: draft=True" in text
+    assert (
+        "Draft PR:     o/b: none recorded (attempt ended without a PR: validation_failed)" in text
+    )
+
+
+def test_a_recorded_pr_states_created_or_reused_and_adds_the_gh_cross_check() -> None:
+    plan = _plan("o/r")
+    url = "https://github.com/o/r/pull/7"
+    lines = run_story.draft_pr_lines(
+        plan,
+        [run_story.RecordedPr("o/r", url, True)],
+        _no_gh,
+    )
+    assert lines == [
+        f"Draft PR:     {url} (created by this run); "
+        "GitHub: draft=True, head acca/kan-65, state OPEN"
+    ]
+    reused = run_story.draft_pr_lines(plan, [run_story.RecordedPr("o/r", url, False)], _no_gh)
+    assert "(already existed)" in reused[0]
+
+
+def test_no_recorded_pr_names_the_failure_and_never_asks_gh() -> None:
+    def never(url: str) -> str:
+        raise AssertionError("no PR recorded: nothing to verify")
+
+    (line,) = run_story.draft_pr_lines(
+        _plan("o/r"), [run_story.RecordedPr("o/r", failure="github_pr_create_forbidden")], never
+    )
+    assert line == (
+        "Draft PR:     none recorded (attempt ended without a PR: github_pr_create_forbidden)"
+    )
+
+
+def test_gh_missing_keeps_the_recorded_url_and_says_it_could_not_verify(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    url = "https://github.com/o/r/pull/7"
+    (line,) = run_story.draft_pr_lines(_plan("o/r"), [run_story.RecordedPr("o/r", url)])
+    assert url in line and "could not verify on GitHub (gh is not installed)" in line
+    assert "none" not in line
+
+
+@pytest.mark.parametrize(
+    ("proc", "needle"),
+    [
+        (SimpleNamespace(returncode=1, stdout="", stderr="auth"), "gh failed: not logged in"),
+        (SimpleNamespace(returncode=0, stdout="not json", stderr=""), "output not understood"),
+        (SimpleNamespace(returncode=0, stdout="{}", stderr=""), "output not understood"),
+        (
+            SimpleNamespace(
+                returncode=0,
+                stdout='{"isDraft": true, "headRefName": "h", "state": "OPEN"}',
+                stderr="",
+            ),
+            "GitHub: draft=True, head h, state OPEN",
+        ),
+    ],
+)
+def test_gh_cross_check_outcomes(monkeypatch: pytest.MonkeyPatch, proc: Any, needle: str) -> None:
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/gh")
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: proc)
+    assert needle in run_story.gh_check("https://github.com/o/r/pull/7")
+
+
+def test_gh_timeout_or_launch_failure_is_a_could_not_verify(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/gh")
+
+    def boom(*a: Any, **k: Any) -> Any:
+        raise subprocess.TimeoutExpired("gh", 60)
+
+    monkeypatch.setattr(subprocess, "run", boom)
+    assert "could not verify on GitHub" in run_story.gh_check("u")
+
+
+class _Child:
+    def __init__(self, key: str, pr_url: str | None, code: str | None, status: str) -> None:
+        self.repository_key, self.pr_url, self.failure_code = key, pr_url, code
+        self.status = SimpleNamespace(value=status)
+
+
+async def test_multi_repository_prs_come_from_the_stored_child_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rid = uuid.uuid4()
+    children = [
+        _Child("o/a", "https://github.com/o/a/pull/3", None, "COMPLETED"),
+        _Child("o/b", None, "validation_failed", "FAILED"),
+    ]
+
+    class _Store:
+        def __init__(self, table: Any) -> None: ...
+
+        async def find_by_request(self, request_id: uuid.UUID) -> Any:
+            assert request_id == rid
+            return object(), children
+
+    monkeypatch.setattr(run_story, "DynamoMultiRepoStore", _Store)
+    plan = _plan("o/a", "o/b", "o/c")
+    snap = run_story.Snapshot(str(rid), "PENDING", None, None, None, "PARTIALLY_COMPLETED", ())
+    recorded = await run_story.recorded_prs(cast(Any, SimpleNamespace(table=object())), plan, snap)
+    assert [(r.repository, r.url, r.failure) for r in recorded] == [
+        ("o/a", "https://github.com/o/a/pull/3", None),
+        ("o/b", None, "validation_failed"),
+        ("o/c", None, "no child run recorded"),
+    ]
+    lines = run_story.draft_pr_lines(plan, recorded, _no_gh)
+    assert lines[0].startswith("Draft PR:     o/a: https://github.com/o/a/pull/3 (recorded)")
+    assert "o/c: none recorded (attempt ended without a PR: no child run recorded)" in lines[2]
+
+
+class _Artifacts:
+    def __init__(self, docs: list[dict[str, Any]]) -> None:
+        self.docs = docs
+
+    async def list(self, scope: Any) -> list[Any]:
+        kind = ArtifactKind.DELIVERY_RESULT
+        return [SimpleNamespace(kind=kind, id=str(i), created_at=i) for i in range(len(self.docs))]
+
+    async def get(self, scope: Any, artifact_id: str) -> str:
+        return json.dumps(self.docs[int(artifact_id)])
+
+
+def _single_stores(
+    docs: list[dict[str, Any]], status: str = "FAILED", code: str | None = None
+) -> Any:
+    attempt = SimpleNamespace(
+        id=uuid.uuid4(),
+        request_id=uuid.uuid4(),
+        failure_code=code,
+        status=SimpleNamespace(value=status),
+    )
+
+    async def get_attempt(attempt_id: uuid.UUID) -> Any:
+        return attempt
+
+    return SimpleNamespace(
+        changes=SimpleNamespace(get_attempt=get_attempt), artifacts=lambda: _Artifacts(docs)
+    ), attempt
+
+
+async def test_single_repository_pr_is_read_from_the_latest_delivery_result() -> None:
+    stores, attempt = _single_stores(
+        [
+            {"outcome": "x", "failure_code": "x"},
+            {"pr_url": "https://github.com/o/r/pull/9", "created": False},
+        ]
+    )
+    snap = run_story.Snapshot("r", "S", str(attempt.id), AttemptStatus.COMPLETED, None)
+    (pr,) = await run_story.recorded_prs(cast(Any, stores), _plan("o/r"), snap)
+    assert (pr.url, pr.created) == ("https://github.com/o/r/pull/9", False)
+
+
+async def test_single_repository_without_a_recorded_pr_reports_the_failure_code_or_stage() -> None:
+    stores, attempt = _single_stores([{"outcome": "failed", "failure_code": "github_forbidden"}])
+    snap = run_story.Snapshot("r", "S", str(attempt.id), AttemptStatus.FAILED, None)
+    (pr,) = await run_story.recorded_prs(cast(Any, stores), _plan("o/r"), snap)
+    assert pr.url is None and pr.failure == "github_forbidden"
+    stores, attempt = _single_stores([], status="FAILED", code="validation_failed")
+    (pr,) = await run_story.recorded_prs(cast(Any, stores), _plan("o/r"), snap)
+    assert pr.failure == "validation_failed"
+    stores, attempt = _single_stores([], status="REJECTED")
+    (pr,) = await run_story.recorded_prs(cast(Any, stores), _plan("o/r"), snap)
+    assert pr.failure == "REJECTED"
+    (none,) = await run_story.recorded_prs(
+        cast(Any, stores), _plan("o/r"), run_story.Snapshot("r", "BLOCKED", None, None, None)
+    )
+    assert none.url is None and "no attempt started" in str(none.failure)
+
+
+async def test_an_unreadable_delivery_result_is_said_so_not_hidden() -> None:
+    from ai_code_change_agent.application.artifacts.errors import ArtifactNotFoundError
+
+    stores, attempt = _single_stores([])
+
+    class _Broken(_Artifacts):
+        async def get(self, scope: Any, artifact_id: str) -> str:
+            raise ArtifactNotFoundError("x")
+
+    stores.artifacts = lambda: _Broken([{}])
+    snap = run_story.Snapshot("r", "S", str(attempt.id), AttemptStatus.FAILED, None)
+    (pr,) = await run_story.recorded_prs(cast(Any, stores), _plan("o/r"), snap)
+    assert pr.url is None and "delivery result unreadable" in str(pr.failure)
 
 
 def test_a_multi_repository_snapshot_finishes_with_its_parent() -> None:
@@ -698,7 +889,13 @@ def wired(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
         return _snap(AttemptStatus.COMPLETED, "COMPLETED")
 
     monkeypatch.setattr(run_story, "monitor", monitor)
-    monkeypatch.setattr(run_story, "final_lines", lambda p, r, d: ["Draft PR: https://x/pull/1"])
+
+    async def recorded(stores: Any, plan: Any, result: Any) -> list[run_story.RecordedPr]:
+        return [run_story.RecordedPr("o/r", "https://x/pull/1")]
+
+    monkeypatch.setattr(run_story, "recorded_prs", recorded)
+    monkeypatch.setattr(run_story, "gh_check", lambda url: "GitHub: draft=True")
+    monkeypatch.setattr(run_story, "final_lines", lambda p, r, d, prs: [*prs])
     monkeypatch.setattr(run_story, "REPORT_DIR", tmp_path / "var" / "run-story")
     monkeypatch.setattr(run_story, "PROJECT_ROOT", tmp_path)
     return calls
@@ -894,3 +1091,16 @@ def test_status_flag_makes_no_jira_call(
     monkeypatch.setattr(run_story, "story_status", fake)
     assert run_story.main(["--issue", "KAN-123", "--status"]) == 0
     assert "status of KAN-123" in capsys.readouterr().out
+
+
+def test_an_unreadable_stored_state_still_prints_the_run_result(
+    wired: dict[str, Any], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    async def broken(stores: Any, plan: Any, result: Any) -> list[run_story.RecordedPr]:
+        raise OSError("store down")
+
+    monkeypatch.setattr(run_story, "recorded_prs", broken)
+    monkeypatch.setattr(run_story, "final_lines", lambda p, r, d, prs: [*prs])
+    assert run_story.main(["--issue", "KAN-123"]) == 0
+    report = (tmp_path / "var" / "run-story" / "KAN-123.md").read_text()
+    assert "stored state could not be read (OSError)" in report

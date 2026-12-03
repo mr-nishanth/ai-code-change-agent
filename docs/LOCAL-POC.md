@@ -35,7 +35,12 @@ target.
 3. **Environment checks.** It never reads or prints any value.
    - `.env` is present, and Jira REST, the webhook secret and project keys, and the model are configured.
    - Docker is up, the execution image exists (`make image-check`), and the webhook Lambda and its route are Active.
-   - The job queue is idle: nothing waiting or in flight, so no older job could start.
+   - The job queue is idle: nothing waiting or in flight in SQS **and** no actionable job in the DynamoDB
+     outbox (not yet relayed, dispatched but unfinished, or dead with its hook still to run), so no older job
+     could start. `make local-up` and `make run-story` refuse while outbox work is pending and print the
+     counts per state; completed, permanently failed (hook run) and cancelled jobs do not block. The
+     outbox read uses index GSI3, which is eventually consistent, so a job written a moment ago can still
+     be missed. `FORCE=1` overrides `make local-up`.
 4. **Read-only preflight.**
    - Fetches the real Story through the Jira REST API and checks its project and issue type.
    - **Refuses a Story that was already accepted.** The per-Story guard exists, so a new delivery would be
@@ -142,9 +147,12 @@ Command table, clean-slate steps and the reasons behind known failures: [OPERATI
 
 ## Known limitations
 
-- **Outbox entries are invisible to the idle check.** The check sees only SQS: a job still in the
-  DynamoDB outbox, not yet relayed, would run as soon as a worker starts.
+- **The idle check reads the outbox from an eventually consistent index.** A job committed in the last
+  moments may not show yet; a stale-looking "idle" right after a webhook is possible.
 - **IAM is not tested locally.** Floci stores but does not enforce IAM, so the Lambda's least-privilege
   policy is not proven here.
-- **The draft PR lookup needs `gh`.** It finds the PR by its title, using the developer's `gh` login.
-  Without `gh` it reports "none found".
+- **The draft PR line comes from stored state.** `run-story` prints the PR the worker recorded (delivery
+  result, or the child rows of a multi-repository Story) with "created by this run", "already existed" or
+  "recorded", or `none recorded (attempt ended without a PR: <failure code or stage>)`. The `gh` check is
+  optional and only adds the draft flag and head branch, or "could not verify on GitHub (...)"; it never
+  replaces the recorded value.

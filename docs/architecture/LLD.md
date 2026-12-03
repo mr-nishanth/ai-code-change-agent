@@ -153,7 +153,7 @@ Order (`WebhookHandler.__call__` and `_handle` in `ingress/lambda_handler.py`, t
 
 Also recorded: `x-atlassian-webhook-retry`, `x-atlassian-webhook-flow`, and `payload_sha256`; the payload itself is never stored (`domain/webhooks/models.py:55-57`).
 
-Responses: 200 `{"status": "accepted" | "ignored" | "duplicate", "deliveryId", "reason"?}`; errors `{"error": {"code", "request_id"}}`; `PersistenceError` and any unexpected exception are 500 `internal_error`. Rejection codes map to statuses in `ingress/http.py` `REJECTIONS`: 415 `unsupported_media_type`, 400 `body_missing`, 401 `unauthorized` (signature missing, malformed, unsupported method or mismatch), 400 `delivery_id_invalid`, 400 `payload_invalid`.
+Responses: 200 `{"status": "accepted" | "ignored" | "duplicate", "deliveryId", "reason"?}`; errors `{"error": {"code", "request_id"}}`; `PersistenceError` and any unexpected exception are 500 `internal_error`. Rejection codes map to statuses in `ingress/http.py` `REJECTIONS`: 415 `unsupported_media_type`, 400 `body_missing`, 401 `unauthorized` (signature missing, malformed, unsupported method or mismatch), 400 `delivery_id_invalid`, 400 `payload_invalid`, 422 `delivery_id_conflict` (a recorded delivery id with a different body hash).
 
 ### 3.2 Dedupe and enqueue (one transaction)
 
@@ -166,7 +166,7 @@ Responses: 200 `{"status": "accepted" | "ignored" | "duplicate", "deliveryId", "
   3. `REQ#<rid>` / `REQUEST` (status `RECEIVED`),
   4. `JOBKEY#code_change.intake:<rid>` / `GUARD` (permanent),
   5. `JOB#<jid>` / `JOB` (`QUEUED`, GSI3 `DISPATCH`), payload `{code_change_request_id, jira_issue_id, jira_issue_key}`.
-- Delivery already exists: `DUPLICATE`. Issue guard exists: the delivery is written alone as `DUPLICATE_ISSUE` linked to the existing request: `DUPLICATE`.
+- Delivery already exists: `DUPLICATE` when its stored `payload_sha256` equals this body's, else `DeliveryIdReused` (the failed condition returns the old image, no extra read; nothing is written; `receive.py` logs `webhook_delivery_id_reused` and answers 422 `delivery_id_conflict`). Issue guard exists: the delivery is written alone as `DUPLICATE_ISSUE` linked to the existing request: `DUPLICATE`.
 - The webhook Lambda never sends to SQS; the worker relay does (section 5.2).
 
 ### 3.3 Intake job (`code_change.intake`)

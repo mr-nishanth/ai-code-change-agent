@@ -30,6 +30,7 @@ class RejectionCode(StrEnum):
     SIGNATURE_MISMATCH = "signature_mismatch"
     DELIVERY_ID_INVALID = "delivery_id_invalid"
     PAYLOAD_INVALID = "payload_invalid"
+    DELIVERY_ID_CONFLICT = "delivery_id_conflict"
 
 
 class WebhookRejected(Exception):  # noqa: N818 - domain term, not an error suffix
@@ -38,6 +39,15 @@ class WebhookRejected(Exception):  # noqa: N818 - domain term, not an error suff
     def __init__(self, code: RejectionCode) -> None:
         super().__init__(code.value)
         self.code = code
+
+
+class DeliveryIdReused(Exception):  # noqa: N818 - domain signal, not an error suffix
+    """A recorded delivery id arrived again with a different body hash. Carries the stored hash
+    (never a body); nothing was written."""
+
+    def __init__(self, stored_sha256: str) -> None:
+        super().__init__("delivery_id_reused")
+        self.stored_sha256 = stored_sha256
 
 
 class PersistenceError(Exception):

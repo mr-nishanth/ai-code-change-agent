@@ -24,7 +24,8 @@ Configure one Jira webhook that sends Story creation events to the webhook ingre
 | Case | Result |
 |---|---|
 | Accepted | 200 `{"status":"accepted"}`. One receipt, one request and one intake job, in one transaction. |
-| Same delivery id again | 200 `duplicate`. Nothing new is written. |
+| Same delivery id again, same body | 200 `duplicate`. Nothing new is written. |
+| Same delivery id again, **different body** (checked after the signature, by SHA-256) | 422 `delivery_id_conflict` (not 409: Jira retries 409 up to five times). No job, outbox entry or guard is created or changed; a warning `webhook_delivery_id_reused` logs the delivery id, issue key and the first 12 characters of both hashes (never the body). Atlassian documents the identifier as the same across retries but not that retried bodies are identical; 422 is not in its retry list, so a conflicting delivery is not re-sent. |
 | New delivery id for the same Story | 200 `duplicate`. Recorded as `DUPLICATE_ISSUE`; no second request or job. |
 | Out of scope (project, type or event) | 200 `ignored`, with the reason recorded |
 | Bad or missing signature | 401 with a generic body |

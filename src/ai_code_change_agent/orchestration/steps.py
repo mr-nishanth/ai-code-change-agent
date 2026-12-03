@@ -428,6 +428,7 @@ class DeliveryResultDoc(BaseModel):
     outcome: str
     pr_url: str | None = None
     pr_number: int | None = None
+    created: bool | None = None  # the PR: created by this run (True) or an existing one reused
     commit_sha: str | None = None
     failure_code: str | None = None
     failure_operation: str | None = None  # "contents" / "pull_requests" for a missing permission
@@ -1232,6 +1233,7 @@ class CodeChangeSteps:
                 outcome=receipt.outcome.value,
                 pr_url=receipt.pr_url,
                 pr_number=receipt.pr_number,
+                created=receipt.created if receipt.pr_url else None,
                 commit_sha=receipt.commit_sha,
                 failure_code=receipt.failure_code,
                 failure_operation=_operation(receipt.failure_operation),
