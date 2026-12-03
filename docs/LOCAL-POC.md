@@ -135,6 +135,10 @@ worker, as configured, within the budget); **Confirm** says whether it asks firs
 
 `clean` never touches `.env`, `.env.bak`, `.work/`, `var/`, Docker volumes or backups.
 
+## Operations runbook
+
+Command table, clean-slate steps and the reasons behind known failures: [OPERATIONS-RUNBOOK.md](OPERATIONS-RUNBOOK.md).
+
 ## Known limitations
 
 - **Outbox entries are invisible to the idle check.** The check sees only SQS: a job still in the
