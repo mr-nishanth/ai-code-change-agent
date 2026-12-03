@@ -32,6 +32,7 @@ from ai_code_change_agent.application.artifacts.errors import (
 from ai_code_change_agent.application.artifacts.hashing import load_verified, store_model
 from ai_code_change_agent.application.artifacts.models import ArtifactKind, ArtifactScope
 from ai_code_change_agent.application.artifacts.ports import ScopedArtifacts
+from ai_code_change_agent.application.attachments.report import attachment_report_section
 from ai_code_change_agent.application.browser.evidence import BrowserEvidenceContext
 from ai_code_change_agent.application.changes.service import CodeChangeService
 from ai_code_change_agent.application.delivery.errors import (
@@ -73,7 +74,7 @@ from ai_code_change_agent.application.workspaces.models import (
 )
 from ai_code_change_agent.application.workspaces.paths import is_protected, validate_relative_path
 from ai_code_change_agent.application.workspaces.target_baseline import TargetBaselineProvider
-from ai_code_change_agent.core.logging import get_logger
+from ai_code_change_agent.core.logging import bind_log_context, get_logger
 from ai_code_change_agent.domain.changes.errors import InvalidTransitionError
 from ai_code_change_agent.domain.changes.models import (
     AUTOMATIC_ACTOR,
@@ -369,6 +370,7 @@ _EXHAUSTED_ADVICE = (
     "not automatically; its automatic retries were exhausted on a temporary cause. An operator "
     "should check the services it depends on (GitHub, Jira, the model provider, AWS). " + _NEW_STORY
 )
+IMPLEMENTATION_BLOCKED = "implementation_blocked"  # the agent reported blocked and changed nothing
 DELIVERY_UNKNOWN = "delivery_outcome_unknown"  # a dead job left the attempt in DELIVERING
 FAILURE_REPORT_UNSAVED = "failure_report_unsaved"
 _STAGES = (
@@ -425,6 +427,7 @@ class DeliveryResultDoc(BaseModel):
     commit_sha: str | None = None
     failure_code: str | None = None
     failure_operation: str | None = None  # "contents" / "pull_requests" for a missing permission
+    branch: str | None = None  # the branch that exists on the host after a failed delivery
 
 
 @dataclass
@@ -567,6 +570,7 @@ class CodeChangeSteps:
         return ArtifactScope(a.request_id, a.id)
 
     async def _attempt(self, attempt_id: uuid.UUID) -> CodeChangeAttempt:
+        bind_log_context(attempt_id=str(attempt_id))  # every later line of this job carries it
         return await self._d.changes.get_attempt(attempt_id)
 
     async def _fail(self, attempt_id: uuid.UUID, code: str) -> StepResult:
@@ -978,6 +982,16 @@ class CodeChangeSteps:
                     if op.value != "delete"
                 }
                 changes = changeset(ops, contents)
+            if report.outcome == "blocked" and not changes:
+                # the agent says it could not do the work and nothing changed: no validation run;
+                # its summary is kept so the failure report can state why
+                await store_model(
+                    self._d.artifacts,
+                    self._scope(a),
+                    ArtifactKind.IMPLEMENTATION_REPORT,
+                    report,
+                )
+                return await self._fail(attempt_id, IMPLEMENTATION_BLOCKED)
             scope = self._scope(a)
             await store_model(self._d.artifacts, scope, ArtifactKind.IMPLEMENTATION_REPORT, report)
             await store_model(
@@ -1210,6 +1224,7 @@ class CodeChangeSteps:
                 commit_sha=receipt.commit_sha,
                 failure_code=receipt.failure_code,
                 failure_operation=_operation(receipt.failure_operation),
+                branch=receipt.branch if receipt.failure_code else None,
             ),
         )
         if receipt.outcome is DeliveryOutcome.PULL_REQUEST_CREATED:
@@ -1290,7 +1305,9 @@ class CodeChangeSteps:
                         # still hears of the outcome, in fewer words
                         _log.warning("failure_detail_unreadable", attempt_id=str(a.id),
                                      code=_code(exc))  # fmt: skip
-                        text = _minimal_failure_text(a, request.jira_issue_key)
+                        text = _minimal_failure_text(
+                            a, request.jira_issue_key, await self._pushed_branch_if_readable(a)
+                        )
                     await self._report_once(a, request.jira_issue_key, text)
             except Exception as exc:
                 _log.warning("jira_report_failed", attempt_id=str(a.id), code=_code(exc))
@@ -1374,14 +1391,32 @@ class CodeChangeSteps:
             f"Outcome: {a.status.value} at the {stage} stage (attempt {a.number}, {a.id}).\n"
             f"Reason: {reason}\n"
             f"{await self._failure_detail(a)}"
-            f"Retryable: {advice}.\n"
-            + (
-                "A branch or draft pull request may exist for this attempt (its delivery outcome "
-                "is unknown); check the repository before filing a new Story."
-                if a.failure_code == DELIVERY_UNKNOWN
-                else "No pull request was created by this attempt."
-            )
+            f"Retryable: {advice}.\n" + _pull_request_line(a, await self._pushed_branch(a))
         )
+
+    async def _pushed_branch(self, a: CodeChangeAttempt) -> str | None:
+        """The branch left on the host when delivery failed after the branch was written."""
+        metas = sorted(
+            (m for m in await self._d.artifacts.list(self._scope(a))
+             if m.kind is ArtifactKind.DELIVERY_RESULT),
+            key=lambda m: (m.created_at, m.id),
+            reverse=True,
+        )  # fmt: skip
+        for meta in metas:  # every run of the attempt: an earlier run may have pushed the branch
+            doc = await load_verified(
+                self._d.artifacts, self._scope(a), meta.id, meta.sha256, DeliveryResultDoc
+            )
+            if doc.outcome == DeliveryOutcome.GITHUB_BRANCH_PUBLISHED.value and doc.branch:
+                return doc.branch
+        return None
+
+    async def _pushed_branch_if_readable(self, a: CodeChangeAttempt) -> str | None:
+        try:
+            return await self._pushed_branch(a)
+        except (ArtifactIntegrityError, ArtifactNotFoundError) as exc:
+            if not _permanent_read_error(exc):
+                raise  # a store outage: the caller retries
+            return None
 
     async def pull_request_created(self, attempt_id: uuid.UUID) -> bool:
         """True when the attempt's latest delivery result says the pull request was created (an
@@ -1404,6 +1439,8 @@ class CodeChangeSteps:
             return await self._validation_detail(a)
         if a.failure_code == REQUIRED_PERMISSION_MISSING:
             return await self._permission_detail(a)
+        if a.failure_code == IMPLEMENTATION_BLOCKED:
+            return await self._blocked_detail(a)
         if a.failure_code != "story_needs_clarification":
             return ""
         latest = await self._latest_optional(a, ArtifactKind.IMPLEMENTATION_PLAN)
@@ -1413,6 +1450,16 @@ class CodeChangeSteps:
             self._d.artifacts, self._scope(a), latest[0], latest[1], ImplementationPlan
         )
         return clarification_detail(plan)
+
+    async def _blocked_detail(self, a: CodeChangeAttempt) -> str:
+        """The agent's own (bounded, secret-checked) summary of why it could not proceed."""
+        latest = await self._latest_optional(a, ArtifactKind.IMPLEMENTATION_REPORT)
+        if latest is None:
+            return ""
+        report = await load_verified(
+            self._d.artifacts, self._scope(a), latest[0], latest[1], ImplementationReport
+        )
+        return f"Agent summary: {safe_line(report.summary, 300)}\n"
 
     async def _permission_detail(self, a: CodeChangeAttempt) -> str:
         """Which fine-grained token permission a refused write needed (a fixed line)."""
@@ -1449,6 +1496,20 @@ class CodeChangeSteps:
         artifacts = await self._d.artifacts.list(self._scope(a))
         return not any(m.kind is ArtifactKind.JIRA_REPORT for m in artifacts)
 
+    async def _attachment_section(self, a: CodeChangeAttempt) -> str:
+        """Skipped attachments and stored screenshot evidence, stated by the harness (never left
+        to the model). Supplementary: an unreadable manifest must not block the report itself."""
+        if self._d.attachments is None:
+            return ""
+        scope = self._scope(a)
+        try:
+            return attachment_report_section(
+                await self._d.attachments.skipped(scope), await self._d.artifacts.list(scope)
+            )
+        except Exception as exc:
+            _log.warning("attachment_section_unreadable", attempt_id=str(a.id), code=_code(exc))
+            return ""
+
     async def _report_once(self, a: CodeChangeAttempt, issue_key: str, text: str) -> None:
         """One Jira comment per attempt outcome, keyed `attempt-<id>`: the durable reporter stores
         the report before it posts, retries a transient failure (in the call, then from the
@@ -1459,6 +1520,9 @@ class CodeChangeSteps:
         nothing here: its parent posts one aggregated comment (callers check `_report_pending`
         first)."""
         scope = self._scope(a)
+        section = await self._attachment_section(a)
+        if section:
+            text = text.rstrip() + "\n" + section
         outcome = await self._d.reporter.report(issue_key, text, report_id=f"attempt-{a.id}")
         _log.info("jira_report", attempt_id=str(a.id), outcome=str(outcome))
         if str(outcome) == "PERMANENT_FAILURE":
@@ -1485,22 +1549,31 @@ def _permanent_read_error(exc: BaseException) -> bool:
     return False
 
 
-def _minimal_failure_text(a: CodeChangeAttempt, issue_key: str) -> str:
+def _pull_request_line(a: CodeChangeAttempt, branch: str | None) -> str:
+    """What the comment says about GitHub: a branch may remain and is named so a human can delete
+    it (the attempt is final; nothing else removes it)."""
+    if a.failure_code == DELIVERY_UNKNOWN:
+        return (
+            "A branch or draft pull request may exist for this attempt (its delivery outcome "
+            "is unknown); check the repository before filing a new Story."
+        )
+    if branch:
+        return (
+            f"No pull request was created, but branch {branch} was pushed and may remain in the "
+            "repository; delete it or open the pull request by hand."
+        )
+    return "No pull request was created by this attempt."
+
+
+def _minimal_failure_text(a: CodeChangeAttempt, issue_key: str, branch: str | None = None) -> str:
     """The failure comment from the attempt record alone (its detail could not be read)."""
-    unknown = a.failure_code == DELIVERY_UNKNOWN
     advice = _EXHAUSTED_ADVICE if a.failure_code == JOB_ATTEMPTS_EXHAUSTED else _FIX_FIRST
     return (
         f"AI Code Change Agent could not complete {issue_key}.\n"
         f"Outcome: {a.status.value} (attempt {a.number}, {a.id}).\n"
         f"Reason: {a.failure_code or a.status.value.lower()}\n"
         "The detailed report could not be read; an operator must investigate.\n"
-        f"Retryable: {advice}.\n"
-        + (
-            "A branch or draft pull request may exist for this attempt (its delivery outcome "
-            "is unknown); check the repository before filing a new Story."
-            if unknown
-            else "No pull request was created by this attempt."
-        )
+        f"Retryable: {advice}.\n" + _pull_request_line(a, branch)
     )
 
 

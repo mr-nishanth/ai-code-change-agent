@@ -182,6 +182,22 @@ class MemoryReportStore:
         item.update(due=None)
         return True
 
+    async def requeue(self, report_id: str) -> bool:
+        """As the Dynamo store: only FAILED_PERMANENT (not cancelled or text-less) goes back to
+        PENDING, due now, at round 1 so the next claim is round 2 and looks for the marker."""
+        item = self.items.get(report_id)
+        if item is None or item["record"].state is not ReportState.FAILED_PERMANENT:
+            return False
+        if item["record"].last_error in ("report_cancelled", "report_text_missing"):
+            return False
+        now = self.now()
+        item["record"] = replace(
+            item["record"], state=ReportState.PENDING, attempts=1, next_retry_at=now,
+            last_error=None, updated_at=now,
+        )  # fmt: skip
+        item.update(due=now, token=None)
+        return True
+
     async def due(self, limit: int) -> list[str]:
         now = self.now()
         ready = [(i["due"], k) for k, i in self.items.items() if i["due"] is not None]

@@ -1,5 +1,6 @@
 """Structured JSON logging with secret redaction."""
 
+import contextlib
 import logging
 import re
 from collections.abc import MutableMapping
@@ -40,6 +41,17 @@ def configure_logging(level: str = "INFO", *, json_output: bool = True) -> None:
         logger_factory=structlog.PrintLoggerFactory(),
         cache_logger_on_first_use=False,
     )
+
+
+def bound_log_context(**fields: str) -> contextlib.AbstractContextManager[None]:
+    """Correlation ids (job, request, attempt, issue key) on every log line of the block, and of
+    the tasks it starts. Ids only; the redaction processor still runs on the merged event."""
+    return structlog.contextvars.bound_contextvars(**fields)
+
+
+def bind_log_context(**fields: str) -> None:
+    """Add ids to the current task's log context (dropped when the task ends)."""
+    structlog.contextvars.bind_contextvars(**fields)
 
 
 def get_logger(name: str | None = None) -> structlog.typing.FilteringBoundLogger:

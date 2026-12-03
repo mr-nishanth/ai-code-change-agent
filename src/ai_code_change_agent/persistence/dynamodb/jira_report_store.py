@@ -207,6 +207,42 @@ class DynamoJiraReportStore:
             return False
         return True
 
+    async def requeue(self, report_id: str) -> bool:
+        """Operator action: a report that ended FAILED_PERMANENT (a Jira 401/403/404 after the
+        cause was fixed, or exhausted retries) goes back to PENDING, due now, so the worker's
+        dispatcher posts it again. Its rounds restart at 1 (not 0): the next claim is round 2, and
+        every round above 1 looks for the report marker before it posts, because an earlier POST
+        of the failed rounds may have reached Jira (a timeout or 5xx hides that).
+        Refused (False) for any other state, for a report cancelled because its premise no longer
+        held and for one whose text is gone."""
+        now = self._clock.now()
+        try:
+            await self._table.update(
+                keys.jira_report(report_id),
+                update="SET #state = :pending, attempts = :one, next_retry_at = :now, "
+                "GSI3PK = :gsi3pk, GSI3SK = :gsi3sk, updated_at = :now ADD row_version :one "
+                "REMOVE expires_at, last_error",
+                condition="#state = :failed AND (attribute_not_exists(last_error) OR "
+                "(last_error <> :cancelled AND last_error <> :missing))",
+                names=_N,
+                values={
+                    ":pending": ReportState.PENDING.value,
+                    ":failed": ReportState.FAILED_PERMANENT.value,
+                    ":cancelled": "report_cancelled",
+                    ":missing": "report_text_missing",
+                    ":one": 1,
+                    ":now": encode_timestamp(now),
+                    **{
+                        f":{k.lower()}": v for k, v in keys.jira_report_gsi3(now, report_id).items()
+                    },
+                },
+                on_failed=_Refused(),
+                return_values="NONE",
+            )
+        except _Refused:
+            return False
+        return True
+
     async def due(self, limit: int) -> list[str]:
         now = self._clock.now()
         rows = await self._table.query(

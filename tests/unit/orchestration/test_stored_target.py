@@ -13,6 +13,7 @@ from ai_code_change_agent.agents.coding.browser_tools import build_browser_tools
 from ai_code_change_agent.agents.coding.prompts import implementation_task, planning_task
 from ai_code_change_agent.agents.coding.tools import build_reference_tool, build_search_tool
 from ai_code_change_agent.application.delivery.errors import DeliveryError
+from ai_code_change_agent.application.errors import ArtifactIntegrityError
 from ai_code_change_agent.application.git_providers.baseline import (
     ProviderRepository,
     VerifiedBaseline,
@@ -29,7 +30,7 @@ from ai_code_change_agent.application.workspaces.errors import BaselineError
 from ai_code_change_agent.domain.changes.models import ApprovalDecision, ApprovalGate
 from ai_code_change_agent.domain.changes.states import AttemptStatus
 from ai_code_change_agent.domain.repositories.templates import BUILTIN_PROFILE_KEY
-from ai_code_change_agent.orchestration.steps import TransientStepError
+from ai_code_change_agent.orchestration.steps import CodeChangeSteps, TransientStepError
 from ai_code_change_agent.orchestration.transient import transient_cause
 from tests.support import workflow
 from tests.support.workflow import TARGET, FakeJira, StubReader, make_rig
@@ -281,3 +282,72 @@ async def test_a_target_that_is_not_the_attempts_repository_is_refused() -> None
             target=unknown,
         )
     assert reader.repositories == [TARGET_REPOSITORY]
+
+
+# ---- a branch left behind is named in the Jira comment --------------------------------------
+
+
+@pytest.mark.parametrize(
+    "code",
+    ["pull_request_rejected", "repository_operation_not_authorized", "github_token_invalid"],
+)
+async def test_a_failure_after_the_branch_was_pushed_names_the_branch(
+    tmp_path: Path, code: str
+) -> None:
+    rig = await make_rig(tmp_path, approval_mode="automatic")
+    refusing = RefusingPublisher(code, branch=True)
+    rig.deps.publishers.register("github", refusing)
+    assert await run(rig) is S.FAILED
+    ((_, text),) = rig.reporter.reports
+    branch = refusing.requests[0].branch
+    assert f"branch {branch} was pushed and may remain" in text
+    assert "delete it or open the pull request by hand" in text
+    assert "No pull request was created by this attempt." not in text
+
+
+async def test_a_branch_pushed_by_an_earlier_delivery_run_is_still_named(tmp_path: Path) -> None:
+    """An earlier run pushed the branch and failed transiently; the later run failed before it
+    reached the ref (branch=None): the report must name the branch of the earlier result."""
+    from ai_code_change_agent.application.artifacts.hashing import canonical_json
+    from ai_code_change_agent.application.artifacts.models import ArtifactKind, ArtifactScope
+    from ai_code_change_agent.orchestration.steps import DeliveryResultDoc
+
+    rig = await make_rig(tmp_path, approval_mode="automatic")
+    att = await rig.deps.changes.get_attempt(rig.attempt_id)
+    earlier = DeliveryResultDoc(outcome="GITHUB_BRANCH_PUBLISHED", branch="acca/earlier-run")
+    await rig.artifacts.put(
+        ArtifactScope(att.request_id, att.id), ArtifactKind.DELIVERY_RESULT, canonical_json(earlier)
+    )
+    rig.deps.publishers.register(
+        "github", RefusingPublisher("repository_operation_not_authorized", branch=False)
+    )
+    assert await run(rig) is S.FAILED
+    ((_, text),) = rig.reporter.reports
+    assert "branch acca/earlier-run was pushed and may remain" in text
+    assert "No pull request was created by this attempt." not in text
+
+
+async def test_a_failure_before_any_branch_still_says_no_branch_exists(tmp_path: Path) -> None:
+    rig = await make_rig(tmp_path, approval_mode="automatic")
+    rig.deps.publishers.register(
+        "github", RefusingPublisher("repository_operation_not_authorized", branch=False)
+    )
+    assert await run(rig) is S.FAILED
+    ((_, text),) = rig.reporter.reports
+    assert "No pull request was created by this attempt." in text and "may remain" not in text
+
+
+async def test_the_minimal_report_also_names_the_branch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def unreadable(self: Any, a: Any) -> str:
+        raise ArtifactIntegrityError("artifact_hash_mismatch")
+
+    monkeypatch.setattr(CodeChangeSteps, "_failure_text", unreadable)
+    rig = await make_rig(tmp_path, approval_mode="automatic")
+    refusing = RefusingPublisher("pull_request_rejected", branch=True)
+    rig.deps.publishers.register("github", refusing)
+    assert await run(rig) is S.FAILED
+    ((_, text),) = rig.reporter.reports
+    assert "The detailed report could not be read" in text
+    assert f"branch {refusing.requests[0].branch} was pushed and may remain" in text

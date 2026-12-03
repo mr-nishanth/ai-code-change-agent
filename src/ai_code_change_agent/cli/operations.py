@@ -60,6 +60,10 @@ def add_parsers(top: argparse._SubParsersAction) -> None:  # type: ignore[type-a
     rlist.add_argument("--limit", type=int, default=20, help="newest reports read (max 200)")
     rshow = rsub.add_parser("show", help="one report (never its comment text)")
     rshow.add_argument("report_id")
+    rrequeue = rsub.add_parser(
+        "requeue", help="post a permanently failed report again (after fixing the cause)"
+    )
+    rrequeue.add_argument("report_id")
     jobs = top.add_parser("jobs", help="inspect the job queue")
     jsub = jobs.add_subparsers(dest="command", required=True)
     dlq = jsub.add_parser(
@@ -280,6 +284,15 @@ async def _changes(args: argparse.Namespace, out: TextIO) -> None:
 async def _reports(args: argparse.Namespace, out: TextIO) -> None:
     """Delivery state of app-posted Jira comments (DurableJiraReporter); never the text."""
     store = CliStores(get_settings()).reports()
+    if args.command == "requeue":
+        done = await store.requeue(args.report_id)
+        out.write(
+            f"report {args.report_id} requeued; the worker posts it on its next relay tick\n"
+            if done
+            else f"report {args.report_id} not requeued (it must exist, be FAILED_PERMANENT and "
+            "not cancelled or missing its text)\n"
+        )
+        return
     if args.command == "show":
         record = await store.get(args.report_id)
         if record is None:

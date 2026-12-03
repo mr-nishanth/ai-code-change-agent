@@ -42,7 +42,7 @@ from ai_code_change_agent.application.jobs.queue import (
     JobRetryableError,
     JobStatus,
 )
-from ai_code_change_agent.core.logging import get_logger
+from ai_code_change_agent.core.logging import bound_log_context, get_logger
 
 Handler = Callable[[Job], Coroutine[Any, Any, None]]
 Periodic = tuple[str, Callable[[], Coroutine[Any, Any, int]]]
@@ -215,6 +215,10 @@ class Worker:
         return len(jobs)
 
     async def process(self, job: Job, stop: asyncio.Event | None = None) -> None:
+        with bound_log_context(**_correlation_ids(job)):
+            await self._process(job, stop)
+
+    async def _process(self, job: Job, stop: asyncio.Event | None) -> None:
         # identifiers only: the payload can hold Story text and is never logged
         _log.info(
             "job_claimed",
@@ -413,6 +417,23 @@ class Worker:
             if not renewed:
                 work.cancel()
                 raise _LeaseLost
+
+
+# payload key -> log field: identifiers only (a payload can hold Story text)
+_PAYLOAD_IDS = {
+    "code_change_request_id": "code_change_request_id",
+    "jira_issue_key": "issue_key",
+    "attempt_id": "attempt_id",
+}
+
+
+def _correlation_ids(job: Job) -> dict[str, str]:
+    ids = {"job_id": str(job.id), "job_kind": job.kind}
+    for key, field in _PAYLOAD_IDS.items():
+        value = job.payload.get(key)
+        if isinstance(value, str) and 0 < len(value) <= 64:
+            ids[field] = value
+    return ids
 
 
 def _lost(beat: asyncio.Task[None]) -> bool:

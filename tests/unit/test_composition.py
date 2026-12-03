@@ -241,3 +241,61 @@ def test_startup_warns_when_automatic_mode_cannot_approve_final(
     )
     note_manual_final_approval(local)
     assert events == []
+
+
+async def _worker_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reaper: Any) -> None:
+    s = floci_settings(
+        jira_base_url="https://jira.invalid",
+        jira_email="a@b.c",
+        jira_api_token="t",
+        github_pat_token=FAKE_PAT,
+        workspace_root=str(tmp_path / "ws"),
+        artifact_root=str(tmp_path / "artifacts"),
+        workspace_image="img:1",
+        llm_provider="anthropic",
+        llm_model="claude-test",
+        anthropic_api_key="sk-test",
+    )
+    aws = AwsClients(s)
+    monkeypatch.setattr(composition, "dynamodb_checkpointer", lambda *_: MemorySaver())
+    real = composition.build_workspace_runtime
+
+    def runtime(settings: Settings) -> Any:
+        built = real(settings)
+        monkeypatch.setattr(type(built), "reap_stale_workspaces", reaper)
+        return built
+
+    monkeypatch.setattr(composition, "build_workspace_runtime", runtime)
+    with Stubber(aws.dynamodb) as stub:
+        stub.add_response("describe_table", describe(), {"TableName": TABLE})
+        ckpt = "s2116-composition-ckpt"
+        stub.add_response("describe_table", describe(name=ckpt), {"TableName": ckpt})
+        async with worker_app(s, aws):
+            stub.assert_no_pending_responses()
+
+
+async def test_the_worker_reaps_stale_workspaces_once_at_startup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[object] = []
+
+    async def reaper(self: object, *a: object) -> int:
+        calls.append(self)
+        return 0
+
+    await _worker_start(tmp_path, monkeypatch, reaper)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("error", [OSError("docker down"), TimeoutError()])
+async def test_a_failing_workspace_reaper_does_not_abort_worker_startup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    calls: list[object] = []
+
+    async def reaper(self: object, *a: object) -> int:
+        calls.append(self)
+        raise error
+
+    await _worker_start(tmp_path, monkeypatch, reaper)  # starts and stops cleanly
+    assert len(calls) == 1

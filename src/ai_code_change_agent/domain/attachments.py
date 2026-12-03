@@ -8,6 +8,7 @@ content beyond reading a few header bytes.
 
 import hashlib
 import re
+import zlib
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import PurePosixPath
@@ -51,6 +52,7 @@ class Rejection(StrEnum):
     CORRUPT = "corrupt"
     PDF_TOO_MANY_PAGES = "pdf_too_many_pages"
     TOO_MANY_DOCUMENTS = "too_many_documents"
+    DUPLICATE = "duplicate"  # the same bytes as an earlier attachment of this Story
 
 
 @dataclass(frozen=True)
@@ -210,11 +212,7 @@ def _signature_ok(mime: str, content: bytes) -> bool:
 def _structure_ok(mime: str, content: bytes) -> bool:
     """A light integrity check: complete headers and, for formats with one, the end marker."""
     if mime == "image/png":
-        return (
-            len(content) >= 33
-            and content[12:16] == b"IHDR"
-            and content.rstrip().endswith(b"IEND\xaeB`\x82")
-        )
+        return _png_ok(content)
     if mime == "image/jpeg":
         return len(content) >= 4 and content.rstrip(b"\x00").endswith(b"\xff\xd9")
     if mime == "image/gif":
@@ -224,6 +222,39 @@ def _structure_ok(mime: str, content: bytes) -> bool:
         return len(content) >= 16 and declared <= len(content) + 1
     if mime == "application/pdf":
         return b"%%EOF" in content[-1024:]
+    return False
+
+
+# colour type -> allowed bit depths (PNG specification, table 11.1)
+_PNG_DEPTHS = {0: (1, 2, 4, 8, 16), 2: (8, 16), 3: (1, 2, 4, 8), 4: (8, 16), 6: (8, 16)}
+
+
+def _png_ok(content: bytes) -> bool:
+    """IHDR first with a legal colour type and bit depth, every chunk length-bounded with a
+    correct CRC, at least one IDAT, and IEND last. Linear in the file size; nothing is inflated."""
+    pos, size = 8, len(content)
+    seen_idat = False
+    first = True
+    while pos + 12 <= size:
+        length = int.from_bytes(content[pos : pos + 4], "big")
+        kind = content[pos + 4 : pos + 8]
+        end = pos + 8 + length
+        if end + 4 > size:
+            return False
+        if zlib.crc32(content[pos + 4 : end]) != int.from_bytes(content[end : end + 4], "big"):
+            return False
+        if first:
+            if kind != b"IHDR" or length != 13:
+                return False
+            depth, colour = content[pos + 16], content[pos + 17]
+            if colour not in _PNG_DEPTHS or depth not in _PNG_DEPTHS[colour]:
+                return False
+            first = False
+        elif kind == b"IDAT":
+            seen_idat = True
+        elif kind == b"IEND":
+            return seen_idat and length == 0 and not content[end + 4 :].strip(b"\x00 \r\n")
+        pos = end + 4
     return False
 
 

@@ -51,6 +51,8 @@ from ai_code_change_agent.execution.docker.process import (
     ProcessRunner,
     SubprocessRunner,
 )
+from ai_code_change_agent.execution.docker.resolver_network import OWNER_HOST as _OWNER_HOST
+from ai_code_change_agent.execution.docker.resolver_network import pid_alive
 
 _log = get_logger("workspace")
 _WORKSPACE_ID = re.compile(r"ws_[0-9a-f]{32}")
@@ -251,6 +253,8 @@ class DockerWorkspaceRuntime:
                 "created_at": handle.created_at.isoformat(),
                 "status": handle.status.value,
                 "dependency_dir": dependency_dir,
+                "owner_host": _OWNER_HOST,
+                "owner_pid": os.getpid(),
             }
             await asyncio.to_thread(
                 fs.write_file,
@@ -317,26 +321,70 @@ class DockerWorkspaceRuntime:
             return 0
         destroyed = 0
         for entry in sorted(attempt_dir.iterdir()):
-            try:
-                meta = self._read_meta(entry)
-                handle = WorkspaceHandle(
-                    id=str(meta["id"]),
-                    request_id=uuid.UUID(meta["request_id"]),
-                    attempt_id=uuid.UUID(meta["attempt_id"]),
-                    repository_id=uuid.UUID(meta["repository_id"]),
-                    profile_version_id=uuid.UUID(meta["profile_version_id"]),
-                    base_commit_sha=str(meta["base_commit_sha"]),
-                    baseline_tree_hash=str(meta["baseline_tree_hash"]),
-                    created_at=datetime.fromisoformat(str(meta["created_at"])),
-                )
-            except (e.WorkspaceError, KeyError, ValueError):
-                continue
-            if handle.attempt_id != attempt_id:
+            handle = self._handle_from_dir(entry)
+            if handle is None or handle.attempt_id != attempt_id:
                 continue
             await self.destroy(handle)
             destroyed += 1
         if destroyed:
             _log.info("stale_workspaces_destroyed", attempt_id=str(attempt_id), count=destroyed)
+        return destroyed
+
+    def _handle_from_dir(self, entry: Path) -> WorkspaceHandle | None:
+        if entry.is_symlink() or not entry.is_dir() or not _WORKSPACE_ID.fullmatch(entry.name):
+            return None
+        try:
+            meta = self._read_meta(entry)
+            attempt_id = uuid.UUID(meta["attempt_id"])
+            if str(meta["id"]) != entry.name or str(attempt_id) != entry.parent.name:
+                return None  # a copied or forged meta.json: never act on another workspace
+            return WorkspaceHandle(
+                id=str(meta["id"]),
+                request_id=uuid.UUID(meta["request_id"]),
+                attempt_id=attempt_id,
+                repository_id=uuid.UUID(meta["repository_id"]),
+                profile_version_id=uuid.UUID(meta["profile_version_id"]),
+                base_commit_sha=str(meta["base_commit_sha"]),
+                baseline_tree_hash=str(meta["baseline_tree_hash"]),
+                created_at=datetime.fromisoformat(str(meta["created_at"])),
+            )
+        except (e.WorkspaceError, KeyError, ValueError):
+            return None
+
+    async def reap_stale_workspaces(self, max_age_seconds: float = 12 * 3600) -> int:
+        """Worker start-up: remove the workspaces (and their sandbox containers) a hard-killed
+        worker left behind. Only directories under the workspace root that carry this runtime's
+        meta.json are considered, and only when the owning process on THIS host is gone, or, for an
+        owner on another host or without a recorded pid, the workspace is older than any sandbox
+        lifetime. A workspace whose owner pid is alive on this host is never touched, and a
+        meta.json whose ids differ from its directory names is ignored."""
+        destroyed = 0
+        for attempt_dir in sorted(self._root.iterdir()):
+            if attempt_dir.is_symlink() or not attempt_dir.is_dir():
+                continue
+            try:
+                attempt_uuid = uuid.UUID(attempt_dir.name)
+            except ValueError:
+                continue
+            if str(attempt_uuid) != attempt_dir.name:
+                continue
+            for entry in sorted(attempt_dir.iterdir()):
+                handle = self._handle_from_dir(entry)
+                if handle is None:
+                    continue
+                meta = self._read_meta(entry)
+                age = (self._clock() - handle.created_at).total_seconds()
+                owner_pid = meta.get("owner_pid")
+                owner_here = meta.get("owner_host") == _OWNER_HOST and isinstance(owner_pid, int)
+                owner_alive = owner_here and (
+                    owner_pid == os.getpid() or pid_alive(int(owner_pid))  # type: ignore[arg-type]
+                )
+                owner_dead = owner_here and not owner_alive
+                if owner_dead or (age > max_age_seconds and not owner_alive):
+                    await self.destroy(handle)
+                    destroyed += 1
+        if destroyed:
+            _log.info("orphan_workspaces_reaped", count=destroyed)
         return destroyed
 
     # ----- files ---------------------------------------------------------------------------
@@ -564,6 +612,8 @@ class DockerWorkspaceRuntime:
             str(lim.cpus),
             "--ulimit",
             f"nofile={lim.nofile}:{lim.nofile}",
+            "--ulimit",
+            f"fsize={lim.max_workspace_bytes}:{lim.max_workspace_bytes}",
             "--user",
             f"{self._uid}:{self._gid}",
             "--tmpfs",

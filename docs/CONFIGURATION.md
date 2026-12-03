@@ -60,7 +60,7 @@ The Lambda builds its webhook service from these variables plus `APP_ENV`, `LOG_
 
 | Variable | Default | Secret | Read by | Purpose |
 |---|---|---|---|---|
-| `MAX_CONCURRENT_JOBS` | `2` |  | worker | Jobs one worker runs at the same time (1..32). |
+| `MAX_CONCURRENT_JOBS` | `2` |  | worker | Jobs one worker runs at the same time (1..5; the architecture maximum). |
 | `JOB_LEASE_SECONDS` | `300` |  | worker | Job lease and SQS visibility timeout (30..3600). |
 | `JOB_HEARTBEAT_SECONDS` | `60` |  | worker | Lease renewal interval (5..1800); at most half of JOB_LEASE_SECONDS. |
 | `JOB_MAX_ATTEMPTS` | `3` |  | worker, Lambda, CLI | Attempts per job before it is dead (1..10). |

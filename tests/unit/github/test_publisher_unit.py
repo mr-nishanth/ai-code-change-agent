@@ -433,3 +433,119 @@ async def test_a_token_without_pull_request_read_names_the_missing_operation(
 
 def test_preflight_accepts_a_default_branch_with_a_slash(tmp_path: Path) -> None:
     publisher(tmp_path)._preflight(base_request(target=target(default_branch="release/1.x")))
+
+
+# ---- write refusals, conflicts and mismatches (each has its own fixed code) -------------------
+@pytest.mark.parametrize("step", ["blobs", "trees", "commits"])
+@pytest.mark.parametrize("status", [404, 410, 451])
+async def test_a_write_to_a_repository_the_token_lost_is_an_access_failure_not_a_mismatch(
+    tmp_path: Path, step: str, status: int
+) -> None:
+    x = publish_rig(tmp_path)
+    x.hub.faults.append(Fault("POST", rf"/git/{step}$", status=status))
+    receipt = await x.publish()
+    assert receipt.outcome.value == "DELIVERY_FAILED" and receipt.branch is None
+    assert receipt.failure_code == "repository_operation_not_authorized"
+    assert x.hub.ref(x.request.branch) is None and x.hub.pulls == {}
+
+
+@pytest.mark.parametrize("step", ["blobs", "trees", "commits"])
+async def test_a_write_rejected_as_invalid_is_not_reported_as_a_tree_mismatch(
+    tmp_path: Path, step: str
+) -> None:
+    x = publish_rig(tmp_path)
+    x.hub.faults.append(
+        Fault("POST", rf"/git/{step}$", status=422, body={"message": "Validation Failed"})
+    )
+    receipt = await x.publish()
+    assert receipt.failure_code == "provider_response_unexpected"
+    assert x.hub.ref(x.request.branch) is None and x.hub.pulls == {}
+
+
+async def test_a_branch_that_exists_with_another_commit_is_never_overwritten(
+    tmp_path: Path,
+) -> None:
+    x = publish_rig(tmp_path)
+    x.hub.git("update-ref", f"refs/heads/{x.request.branch}", x.base)  # same name, other commit
+    receipt = await x.publish()
+    assert receipt.failure_code == "branch_conflict"
+    assert receipt.outcome.value == "DELIVERY_FAILED" and x.hub.writes() == []
+    assert x.hub.ref(x.request.branch) == x.base and x.hub.pulls == {}
+
+
+@pytest.mark.parametrize("state", ["closed", "merged"])
+async def test_a_closed_or_merged_pull_request_for_the_branch_is_a_conflict(
+    tmp_path: Path, state: str
+) -> None:
+    x = publish_rig(tmp_path)
+    assert (await x.publish()).outcome.value == "PULL_REQUEST_CREATED"
+    pr = x.hub.pulls[1]
+    pr["state"] = "closed"
+    if state == "merged":
+        pr["merged"], pr["merged_at"] = True, "2026-01-02T00:00:00Z"
+    receipt = await x.publish()
+    assert receipt.failure_code == "pull_request_conflict"
+    assert receipt.outcome.value == "GITHUB_BRANCH_PUBLISHED" and len(x.hub.pulls) == 1
+    assert len(posts(x, r"/pulls$")) == 1  # no second pull request is opened
+
+
+async def test_a_default_branch_changed_since_the_target_was_stored_is_refused(
+    tmp_path: Path,
+) -> None:
+    x = publish_rig(tmp_path)
+    x.hub.default_branch = "develop"
+    receipt = await x.publish()
+    assert receipt.failure_code == "base_branch_not_allowed" and receipt.branch is None
+    assert x.hub.writes() == []
+
+
+async def test_a_commit_with_other_metadata_is_refused_before_any_ref(tmp_path: Path) -> None:
+    x = publish_rig(tmp_path)
+    real = x.hub._post_commit
+
+    def other_commit(request: Any, data: dict[str, Any]) -> Any:
+        import httpx
+
+        body = real(request, data).json() | {"sha": "f" * 40}
+        return httpx.Response(201, json=body)
+
+    x.hub._post_commit = other_commit  # type: ignore[method-assign,assignment]
+    receipt = await x.publish()
+    assert receipt.failure_code == "commit_mismatch" and receipt.branch is None
+    assert x.hub.ref(x.request.branch) is None and posts(x, r"/git/refs$") == []
+
+
+async def test_a_commit_response_with_another_tree_is_a_tree_mismatch(tmp_path: Path) -> None:
+    x = publish_rig(tmp_path)
+    x.hub.faults.append(
+        Fault("POST", r"/git/commits$", when="after", status=201,
+              body={"sha": "f" * 40, "tree": {"sha": "e" * 40}})
+    )  # fmt: skip
+    receipt = await x.publish()
+    assert receipt.failure_code == "delivery_tree_mismatch" and receipt.branch is None
+    assert x.hub.ref(x.request.branch) is None
+
+
+async def test_a_failed_commit_post_creates_no_branch_and_no_pull_request(tmp_path: Path) -> None:
+    x = publish_rig(tmp_path)
+    x.hub.faults.append(Fault("POST", r"/git/commits$", status=500))
+    receipt = await x.publish()
+    assert receipt.outcome.value == "DELIVERY_OUTCOME_UNKNOWN"  # a 5xx write may have applied
+    assert [(s.name, s.status) for s in receipt.progress][-1] == ("commit", "UNKNOWN")
+    assert x.hub.ref(x.request.branch) is None and x.hub.pulls == {}
+    retry = await x.publish()  # the retry reconciles from re-reads and creates everything once
+    assert retry.outcome.value == "PULL_REQUEST_CREATED" and len(x.hub.pulls) == 1
+
+
+async def test_a_default_branch_with_a_slash_is_the_pull_request_base(tmp_path: Path) -> None:
+    x = publish_rig(tmp_path)
+    x.hub.git("branch", "-m", "main", "release/2025")
+    x.hub.default_branch = "release/2025"
+    x.request = replace(x.request, target=target(default_branch="release/2025"))
+    receipt = await x.publish()
+    assert receipt.outcome.value == "PULL_REQUEST_CREATED" and receipt.base_branch == "release/2025"
+    (pr,) = x.hub.pulls.values()
+    assert pr["base"]["ref"] == "release/2025"
+    assert x.hub.ref("release/2025") == x.base  # never written
+    again = await x.publish()  # the PR lookup (base=release/2025) adopts it, nothing is written
+    assert again.pr_number == receipt.pr_number and not again.created

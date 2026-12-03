@@ -372,6 +372,10 @@ class GitHubPublisher:
                 REQUIRED_PERMISSION_MISSING,
                 operation="pull_requests" if name == "pull_request" else "contents",
             )
+        if response.status_code in (404, 410, 451):  # GitHub hides a repository the token lost
+            raise DeliveryError(OPERATION_NOT_AUTHORIZED)
+        if response.status_code == 422 and name in ("blobs", "tree", "commit"):
+            raise DeliveryError(UNEXPECTED_RESPONSE)  # refused as invalid: not a content mismatch
         return response
 
     async def _write_objects(

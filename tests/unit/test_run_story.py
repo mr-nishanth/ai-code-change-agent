@@ -2,6 +2,7 @@
 webhook send, worker start and monitoring, with every external system faked (no Floci, Jira,
 GitHub, Docker or model)."""
 
+import uuid
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -540,3 +541,87 @@ def test_preview_lists_attachments_to_send_and_to_skip() -> None:
     off = run_story.attachment_preview(_settings(jira_attachments_enabled=False), issue)
     assert off == ("2 attached; JIRA_ATTACHMENTS_ENABLED=false: none sent",)
     assert run_story.attachment_preview(_settings(), JiraIssue(id="1", key="KAN-1")) == ()
+
+
+# ---- story-status: DynamoDB only ---------------------------------------------------------------
+
+
+class _StatusTable:
+    def __init__(self, rows: list[dict[str, Any]], items: dict[str, dict[str, Any]]) -> None:
+        self.rows, self.items = rows, items
+        self.queried: list[dict[str, Any]] = []
+
+    async def query(self, **kwargs: Any) -> list[dict[str, Any]]:
+        self.queried.append(kwargs)
+        return self.rows
+
+    async def get(self, key: Any) -> dict[str, Any] | None:
+        return self.items.get(key.pk)
+
+
+def _status_stores(report: Any, *, with_attempt: bool = True) -> tuple[Any, _StatusTable]:
+    rid, aid, jid = (uuid.uuid4() for _ in range(3))
+    table = _StatusTable(
+        [{"PK": f"REQ#{rid}", "SK": "REQUEST"}],
+        {
+            keys.job_dedupe_guard(f"code_change.intake:{rid}").pk: {"job_id": str(jid)},
+            keys.job(jid).pk: {
+                "status": "DEAD", "attempts": 3, "max_attempts": 3, "last_error": "boom"
+            },
+        },
+    )  # fmt: skip
+
+    class Changes:
+        async def get_request(self, _id: uuid.UUID) -> Any:
+            return SimpleNamespace(
+                id=rid, status="FAILED", current_attempt_id=aid if with_attempt else None
+            )
+
+        async def get_attempt(self, _id: uuid.UUID) -> Any:
+            return SimpleNamespace(
+                id=aid, number=1, status=AttemptStatus.FAILED, failure_code="pull_request_rejected"
+            )
+
+    class Reports:
+        async def get(self, report_id: str) -> Any:
+            assert report_id == f"attempt-{aid}"
+            return report
+
+    stores = SimpleNamespace(table=table, changes=Changes(), reports=lambda: Reports())
+    return stores, table
+
+
+async def test_story_status_reads_job_attempt_and_report_from_dynamodb() -> None:
+    report = SimpleNamespace(
+        report_id="attempt-x", state=SimpleNamespace(value="FAILED_PERMANENT"), attempts=2,
+        last_error="jira_http_401",
+    )  # fmt: skip
+    stores, table = _status_stores(report)
+    text = "\n".join(await run_story.story_status(stores, "KAN-123"))
+    assert table.queried[0]["values"] == {":pk": keys.issue_key_gsi1pk("KAN-123")}
+    assert "request" in text and "FAILED" in text
+    assert "status=DEAD attempts=3/3 last_error=boom" in text
+    assert "failure_code=pull_request_rejected" in text
+    assert "state=FAILED_PERMANENT attempts=2 last_error=jira_http_401" in text
+
+
+async def test_story_status_without_a_report_or_request() -> None:
+    stores, _ = _status_stores(None)
+    assert "jira report: none recorded" in await run_story.story_status(stores, "KAN-123")
+    empty: Any = SimpleNamespace(table=_StatusTable([], {}))
+    assert await run_story.story_status(empty, "KAN-123") == ["intake: no request recorded yet"]
+
+
+def test_status_flag_makes_no_jira_call(
+    wired: dict[str, Any], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def no_jira(*_a: Any) -> Any:
+        raise AssertionError("story-status must not call Jira")
+
+    async def fake(stores: Any, key: str) -> list[str]:
+        return [f"status of {key}"]
+
+    monkeypatch.setattr(sim, "fetch_issue", no_jira)
+    monkeypatch.setattr(run_story, "story_status", fake)
+    assert run_story.main(["--issue", "KAN-123", "--status"]) == 0
+    assert "status of KAN-123" in capsys.readouterr().out

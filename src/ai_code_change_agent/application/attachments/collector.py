@@ -16,6 +16,10 @@ Failure policy (docs/S2137-MULTIMODAL-ATTACHMENTS.md):
 import json
 from dataclasses import dataclass
 
+from ai_code_change_agent.application.artifacts.errors import (
+    ArtifactIntegrityError,
+    ArtifactNotFoundError,
+)
 from ai_code_change_agent.application.artifacts.models import ArtifactKind, ArtifactScope
 from ai_code_change_agent.application.artifacts.ports import ScopedArtifacts
 from ai_code_change_agent.application.jira.errors import JiraIntegrationError
@@ -97,9 +101,27 @@ class AttachmentCollector:
             return AttachmentBundle(notes=tuple(_note(c, MODEL_UNSUPPORTED) for c in candidates))
         stored = await self._stored(scope)
         if stored is not None:
-            return await self._reload(stored, scope)
-        bundle = await self._ingest(issue, candidates, scope)
-        return bundle
+            try:
+                return await self._reload(stored, scope)
+            except (ArtifactNotFoundError, ArtifactIntegrityError):
+                # A stored blob is gone or corrupt: do not fail every retry forever. Fetch the
+                # files again through the same authenticated, size-limited path; the new
+                # manifest supersedes the broken one (the latest manifest wins).
+                _log.warning("jira_attachment_blob_unavailable_refetching", issue_key=issue.key)
+        return await self._ingest(issue, candidates, scope)
+
+    async def skipped(self, scope: ArtifactScope) -> tuple[AttachmentNote, ...]:
+        """The skipped-attachment notes of this attempt's stored manifest (nothing downloaded or
+        reloaded): what the delivered report must state. Empty before any collection."""
+        stored = await self._stored(scope)
+        if stored is None:
+            return ()
+        return tuple(
+            AttachmentNote(
+                str(r["attachment_id"]), str(r["name"]), str(r["mime_type"]), str(r["reason"])
+            )
+            for r in _records(stored.get("skipped"))
+        )
 
     async def _ingest(
         self, issue: JiraIssue, candidates: list[rules.Candidate], scope: ArtifactScope
@@ -108,6 +130,7 @@ class AttachmentCollector:
         inputs: list[AttachmentInput] = []
         reasons: dict[str, str] = {k: v.value for k, v in rejected.items()}
         records: list[dict[str, object]] = []
+        seen: set[str] = set()
         for candidate in chosen:
             try:
                 content = await self._reader.get_attachment_content(
@@ -123,6 +146,10 @@ class AttachmentCollector:
                 reasons[candidate.attachment_id] = problem.value
                 continue
             digest = rules.sha256(content)
+            if digest in seen:  # the same bytes twice would waste the count and size budgets
+                reasons[candidate.attachment_id] = rules.Rejection.DUPLICATE.value
+                continue
+            seen.add(digest)
             meta = await self._artifacts.put(scope, ArtifactKind.JIRA_ATTACHMENT, content)
             item = AttachmentInput(
                 attachment_id=candidate.attachment_id,

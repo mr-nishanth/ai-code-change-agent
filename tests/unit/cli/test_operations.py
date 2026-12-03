@@ -518,3 +518,61 @@ def test_a_third_signal_or_the_deadline_exits_the_process_at_once(
     assert exits == [130]
     timer.fn(*timer.args)  # the deadline fires the same way
     assert exits == [130, 130]
+
+
+def test_reports_requeue_goes_through_the_store_and_says_when_it_refuses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    asked: list[str] = []
+
+    class Reports:
+        async def requeue(self, report_id: str) -> bool:
+            asked.append(report_id)
+            return report_id == "attempt-ok"
+
+    monkeypatch.setattr(operations, "CliStores", lambda _s: SimpleNamespace(reports=Reports))
+    code, out, _ = run("reports", "requeue", "attempt-ok")
+    assert (
+        code == 0
+        and out == "report attempt-ok requeued; the worker posts it on its next relay tick\n"
+    )
+    code, out, _ = run("reports", "requeue", "attempt-posted")
+    assert code == 0 and out.startswith("report attempt-posted not requeued")
+    assert asked == ["attempt-ok", "attempt-posted"]
+
+
+def test_jobs_dlq_peeks_without_receiving_for_real_and_names_every_kind_of_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    known, unknown = uuid.uuid4(), uuid.uuid4()
+    calls: list[dict[str, Any]] = []
+
+    class Sqs:
+        def get_queue_attributes(self, **kw: Any) -> dict[str, Any]:
+            return {"Attributes": {"ApproximateNumberOfMessages": "3"}}
+
+        def receive_message(self, **kw: Any) -> dict[str, Any]:
+            calls.append(kw)
+            bodies = [json.dumps({"job_id": str(known)}), json.dumps({"job_id": str(unknown)}), "x"]
+            return {"Messages": [{"Body": b} for b in bodies]}
+
+    class Table:
+        async def get(self, key: Any) -> Any:
+            if str(known) not in key.pk:
+                return None
+            return {
+                "kind": "k.test", "status": "DEAD", "attempts": 3, "max_attempts": 3,
+                "last_error": "boom",
+            }  # fmt: skip
+
+    stores = SimpleNamespace(
+        dlq_url=lambda: "http://dlq", aws=SimpleNamespace(sqs=Sqs()), table=Table()
+    )
+    monkeypatch.setattr(operations, "CliStores", lambda _s: stores)
+    code, out, _ = run("jobs", "dlq", "--max", "3")
+    assert code == 0
+    assert "dlq messages: 3" in out
+    assert f"job {known}: kind=k.test status=DEAD attempts=3/3 last_error=boom" in out
+    assert f"job {unknown}: unknown (no job item)" in out
+    assert "message: not a job message (poison)" in out
+    assert calls[0]["VisibilityTimeout"] == 0 and calls[0]["MaxNumberOfMessages"] == 3

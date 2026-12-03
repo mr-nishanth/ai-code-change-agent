@@ -189,6 +189,25 @@ async def test_a_worker_crash_after_jira_accepted_finds_the_comment_and_posts_no
     assert len(jira.comments) == 1
 
 
+async def test_a_requeued_report_looks_for_its_marker_before_it_posts() -> None:
+    """A report that failed permanently after unknown-outcome POSTs may already be in Jira:
+    after an operator requeue the next round finds the comment and posts nothing."""
+    jira = CommentJira()
+    rig = Rig(jira)
+    body = report_text("attempt-1", "x")
+    await rig.store.create("attempt-1", KEY, body, "sha")
+    claim = await rig.store.claim("attempt-1", reports.STALE_SECONDS)
+    assert claim is not None
+    jira.comments.append((f"/rest/api/3/issue/{KEY}/comment", body))  # the POST reached Jira
+    assert await rig.store.finish(
+        "attempt-1", claim.token, ReportState.FAILED_PERMANENT, error="retries_exhausted:timeout"
+    )
+    assert await rig.store.requeue("attempt-1")
+    assert await rig.reporter.retry_due() == 1
+    assert (await rig.state()).state is ReportState.POSTED
+    assert jira.posts == 0 and jira.gets >= 1 and len(jira.comments) == 1
+
+
 async def test_concurrent_deliveries_post_once() -> None:
     gate = asyncio.Event()
 

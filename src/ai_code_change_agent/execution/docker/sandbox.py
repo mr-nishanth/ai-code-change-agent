@@ -122,6 +122,10 @@ def sandbox_run_argv(
         str(limits.cpus),
         "--ulimit",
         f"nofile={limits.nofile}:{limits.nofile}",
+        # One command cannot write a single file bigger than the workspace quota (the quota itself
+        # is only measured after the command ends).
+        "--ulimit",
+        f"fsize={limits.disk_bytes}:{limits.disk_bytes}",
         "--user",
         f"{uid}:{gid}",
         "--tmpfs",

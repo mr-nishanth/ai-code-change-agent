@@ -71,6 +71,8 @@ def test_one_valid_marker_selects_its_repository(text: str, owner: str, name: st
         "../shop",
         "acme/shop/tree/main",  # extra path segment
         "acme",  # bare name (no alias lookups any more)
+        "/shop",  # missing owner
+        "acme/",  # missing name
         "-acme/shop",  # owner leading hyphen
         "acme-/shop",  # owner trailing hyphen
         "ac--me/shop",  # owner double hyphen

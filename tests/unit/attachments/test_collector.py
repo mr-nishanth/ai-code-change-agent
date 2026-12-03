@@ -6,6 +6,10 @@ from pathlib import Path
 
 import pytest
 
+from ai_code_change_agent.application.artifacts.errors import (
+    ArtifactIntegrityError,
+    ArtifactNotFoundError,
+)
 from ai_code_change_agent.application.artifacts.models import ArtifactKind, ArtifactScope
 from ai_code_change_agent.application.artifacts.service import ArtifactService
 from ai_code_change_agent.application.attachments.collector import (
@@ -258,3 +262,86 @@ async def test_an_unsupported_model_gets_no_attachments_and_says_why(
 )
 def test_model_capability(provider: str, model: str, expected: bool) -> None:
     assert model_supports_attachments(provider, model) is expected
+
+
+async def test_the_same_bytes_attached_twice_are_stored_and_sent_once(
+    artifacts: ArtifactService, scope: ArtifactScope
+) -> None:
+    twin = _att("10001", "copy.png", "image/png")
+    twin = JiraAttachment(id="10004", filename="copy.png", mime_type="image/png", size=twin.size)
+    reader = _Reader({**CONTENT, "10004": files.png()})
+    bundle = await _collector(reader, artifacts).collect(_issue(PNG, twin), scope)
+    assert [i.attachment_id for i in bundle.inputs] == ["10001"]
+    assert [(n.attachment_id, n.reason) for n in bundle.notes] == [("10004", "duplicate")]
+    kinds = [m.kind for m in await artifacts.list(scope)]
+    assert kinds.count(ArtifactKind.JIRA_ATTACHMENT) == 1
+
+
+class _Broken:
+    """An artifact store that has lost (or corrupted) the stored attachment blobs."""
+
+    def __init__(self, inner: ArtifactService, error: Exception) -> None:
+        self._inner, self._error, self.broken = inner, error, False
+
+    async def put(self, *a: object, **k: object):  # type: ignore[no-untyped-def]
+        return await self._inner.put(*a, **k)  # type: ignore[arg-type]
+
+    async def list(self, scope: ArtifactScope):  # type: ignore[no-untyped-def]
+        return await self._inner.list(scope)
+
+    async def get(self, scope: ArtifactScope, artifact_id: str) -> bytes:
+        metas = {m.id: m for m in await self._inner.list(scope)}
+        if self.broken and metas[artifact_id].kind is ArtifactKind.JIRA_ATTACHMENT:
+            raise self._error
+        return await self._inner.get(scope, artifact_id)
+
+
+@pytest.mark.parametrize("error", [ArtifactNotFoundError(), ArtifactIntegrityError()])
+async def test_a_missing_or_corrupt_stored_blob_is_fetched_again_not_failed_forever(
+    artifacts: ArtifactService, scope: ArtifactScope, error: Exception
+) -> None:
+    store = _Broken(artifacts, error)
+    reader = _Reader(CONTENT)
+    collector = AttachmentCollector(reader, store, LIMITS, model_supported=True)  # type: ignore[arg-type]
+    first = await collector.collect(_issue(PNG), scope)
+    store.broken = True
+    again = await collector.collect(_issue(PNG), scope)
+    assert reader.calls == ["10001", "10001"]  # fetched again through the authenticated reader
+    assert [i.content for i in again.inputs] == [i.content for i in first.inputs]
+    store.broken = False
+    third = await collector.collect(_issue(PNG), scope)  # the new manifest is the latest
+    assert third.inputs == again.inputs and reader.calls == ["10001", "10001"]
+
+
+async def test_a_blob_that_cannot_be_fetched_again_is_reported_not_retried_forever(
+    artifacts: ArtifactService, scope: ArtifactScope
+) -> None:
+    store = _Broken(artifacts, ArtifactNotFoundError())
+    await AttachmentCollector(_Reader(CONTENT), store, LIMITS, model_supported=True).collect(  # type: ignore[arg-type]
+        _issue(PNG), scope
+    )
+    store.broken = True
+    gone = _Reader({}, {"10001": JiraPermissionError()})
+    bundle = await AttachmentCollector(gone, store, LIMITS, model_supported=True).collect(  # type: ignore[arg-type]
+        _issue(PNG), scope
+    )
+    assert bundle.inputs == () and [n.reason for n in bundle.notes] == [
+        "download_jira_permission_denied"
+    ]
+
+
+async def test_skipped_notes_and_screenshots_are_rendered_for_the_delivered_report(
+    artifacts: ArtifactService, scope: ArtifactScope
+) -> None:
+    from ai_code_change_agent.application.attachments.report import attachment_report_section
+
+    exe = _att("10009", "tool.exe", "application/x-msdownload", 10)
+    collector = _collector(_Reader(CONTENT), artifacts)
+    await collector.collect(_issue(PNG, exe), scope)
+    shot = await artifacts.put(scope, ArtifactKind.BROWSER_SCREENSHOT, files.png())
+    metas = await artifacts.list(scope)
+    text = attachment_report_section(await collector.skipped(scope), metas)
+    assert "tool.exe (application/x-msdownload): type_not_allowed" in text
+    assert f"{shot.id} sha256 {shot.sha256[:12]}" in text
+    assert "layout.png" not in text  # a used attachment is not a skip
+    assert attachment_report_section((), []) == ""

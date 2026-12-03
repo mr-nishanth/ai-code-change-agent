@@ -49,6 +49,8 @@ async def test_the_container_argv_is_fixed_and_hardened(tmp_path: Path) -> None:
         for banned in ("--privileged", "docker.sock", "unconfined", "--cap-add", "-v ", "host"):
             assert banned not in text
         assert text.endswith("img:1 sleep 7200")
+        disk = SandboxLimits().disk_bytes  # bounds one file a single command can write
+        assert f"--ulimit fsize={disk}:{disk}" in text
         assert ("readonly" in text) is (not writable)
         assert not [a for a in argv if a.startswith("--env") and "TOKEN" in a]
 

@@ -399,7 +399,7 @@ class Settings(BaseSettings):
             and self.github_pr_create_enabled
         )
 
-    max_concurrent_jobs: int = Field(default=2, ge=1, le=32)
+    max_concurrent_jobs: int = Field(default=2, ge=1, le=5)  # architecture rule: at most five
     # at most 3,600 s, well under the SQS visibility-timeout cap of 43,200 s
     job_lease_seconds: int = Field(default=300, ge=30, le=3600)
     job_heartbeat_seconds: int = Field(default=60, ge=5, le=1800)

@@ -86,6 +86,7 @@ def test_unprefixed_names_are_read_from_the_environment(monkeypatch: pytest.Monk
         {"workspace_image": "img; rm -rf /"},
         {"job_lease_seconds": 60, "job_heartbeat_seconds": 40},
         {"max_concurrent_jobs": 0},
+        {"max_concurrent_jobs": 6},
         {"llm_provider": "openai"},
     ],
 )

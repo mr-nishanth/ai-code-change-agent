@@ -643,6 +643,8 @@ async def worker_app(settings: Settings, aws: AwsClients | None = None) -> Async
         )
         preparer = build_dependency_preparer(settings)
         await _reap_dependency_orphans(preparer)
+        with contextlib.suppress(OSError, TimeoutError):  # best effort, like the orphan reaper
+            await asyncio.wait_for(runtime.reap_stale_workspaces(), timeout=30.0)
         browser = build_browser_provider(settings, artifacts)
         if browser is not None:
             await _reap_browser_orphans()

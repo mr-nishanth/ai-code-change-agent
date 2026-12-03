@@ -548,3 +548,13 @@ async def test_no_token_or_key_material_reaches_logs_errors_or_repr(
     await fails(rig, "github_token_invalid")
     text = caplog.text + repr(rig.reader) + repr(rig.auth) + str(vars(rig.reader))
     assert FAKE_PAT not in text and "github_pat_" not in text
+
+
+async def test_pin_and_read_follow_a_default_branch_with_a_slash(tmp_path: Path) -> None:
+    rig = reader_rig(tmp_path)
+    git(rig.bare, "branch", "-m", "main", "release/2025")
+    rig.hub.default_branch = "release/2025"
+    identity = replace(IDENTITY, default_branch="release/2025")
+    assert await rig.reader.pin(identity) == rig.sha
+    assert rig.hub.calls[-1][1].endswith("/git/ref/heads/release/2025")  # the slash is kept
+    assert (await rig.reader.read(identity, rig.sha)).commit_sha == rig.sha

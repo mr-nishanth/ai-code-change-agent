@@ -196,3 +196,21 @@ def test_total_bytes_setting_keeps_the_base64_request_under_32_mb() -> None:
     with pytest.raises(ValidationError):
         Settings(jira_attachment_max_total_bytes=25_165_825)
     assert Settings(jira_attachment_max_total_bytes=25_165_824)
+
+
+def test_a_png_with_a_bad_checksum_or_an_impossible_header_is_corrupt() -> None:
+    good = files.png()
+    flipped = bytearray(good)
+    flipped[good.index(b"IDAT") + 5] ^= 0xFF  # pixel data changed: the chunk CRC no longer matches
+    assert rules.check_content(_cand("image/png", "x.png", len(good)), bytes(flipped)) is (
+        Rejection.CORRUPT
+    )
+    # IHDR is CRC-valid but declares colour type 5 (not a PNG colour type)
+    import struct
+    import zlib
+
+    header = struct.pack(">IIBBBBB", 1, 1, 8, 5, 0, 0, 0)
+    chunk = struct.pack(">I", 13) + b"IHDR" + header
+    bad = good[:8] + chunk + struct.pack(">I", zlib.crc32(b"IHDR" + header)) + good[33:]
+    assert rules.check_content(_cand("image/png", "x.png", len(bad)), bad) is Rejection.CORRUPT
+    assert rules.check_content(_cand("image/png", "x.png", len(good)), good) is None

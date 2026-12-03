@@ -210,6 +210,8 @@ async def test_the_docker_command_line_is_fully_hardened(tmp_path: Path) -> None
     )
     assert pairs["--tmpfs"].startswith("/tmp:rw,noexec,nosuid")  # noqa: S108 - container path
     assert pairs["--workdir"] == "/workspace"
+    quota = 50 * 1024 * 1024  # one command cannot write a single file larger than the quota
+    assert f"fsize={quota}:{quota}" in [cli[i + 1] for i, a in enumerate(cli) if a == "--ulimit"]
     # the only mount is this attempt's work tree
     mounts = [cli[i + 1] for i, a in enumerate(cli) if a in {"--mount", "-v", "--volume"}]
     assert mounts == [

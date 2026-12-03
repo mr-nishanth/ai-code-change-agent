@@ -1,5 +1,6 @@
 """The coding agent: phase/sandbox pairing, structured output and error mapping (scripted model)."""
 
+import base64
 import gc
 import re
 import uuid
@@ -14,7 +15,7 @@ import pytest
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage
-from langchain_core.outputs import ChatResult
+from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import tool
 
 from ai_code_change_agent.agents.coding.agent import AgentRunError, CodingAgent
@@ -717,3 +718,54 @@ async def test_a_clarification_request_is_returned_as_the_typed_schema(tmp_path:
 def test_the_implementer_is_told_it_cannot_widen_the_plan() -> None:
     assert "repair cannot widen the plan" in IMPLEMENTATION_SYSTEM
     assert 'outcome "blocked"' in IMPLEMENTATION_SYSTEM
+
+
+async def test_a_provider_rejection_of_one_attachment_drops_only_that_attachment(
+    tmp_path: Path,
+) -> None:
+    from ai_code_change_agent.agents.coding.configuration import StoryAttachment
+    from tests.support import attachment_files as files
+
+    good = StoryAttachment("1", "good.png", "image/png", 1, "a" * 64, files.png())
+    bad = StoryAttachment("2", "bad.png", "image/png", 1, "b" * 64, files.png(2, 2))
+
+    class Rejected(Exception):  # noqa: N818 - mimics the provider's 400 error
+        status_code = 400
+
+    class Picky(ScriptedChatModel):
+        def _generate(self, messages, *a, **k):  # type: ignore[no-untyped-def]
+            if bad.content and base64.b64encode(bad.content).decode() in str(messages):
+                raise Rejected("invalid image")
+            if "Reply with OK." in str(messages):  # a probe call must not consume the script
+                return ChatResult(generations=[ChatGeneration(message=AIMessage(content="OK"))])
+            return super()._generate(messages, *a, **k)
+
+    model = Picky(script=[call("ImplementationPlan", PLAN.model_dump(), 1)])
+    story = replace(STORY, attachments=(good, bad))
+    plan = await CodingAgent(model).plan(story, sandbox(tmp_path, False), thread_id="t")
+    assert plan.changes == PLAN.changes
+    assert any("bad.png" in r and "rejected by the model provider" in r for r in plan.risks)
+    assert not any("good.png" in r for r in plan.risks)
+    last = str(model.seen[-1])
+    assert base64.b64encode(good.content).decode() in last
+    assert base64.b64encode(bad.content).decode() not in last
+
+
+async def test_a_provider_400_that_no_attachment_explains_still_fails(tmp_path: Path) -> None:
+    from ai_code_change_agent.agents.coding.configuration import StoryAttachment
+    from tests.support import attachment_files as files
+
+    class Rejected(Exception):  # noqa: N818
+        status_code = 400
+
+    class Broken(ScriptedChatModel):
+        def _generate(self, messages, *a, **k):  # type: ignore[no-untyped-def]
+            if len(messages) > 1 or "OK" not in str(messages):
+                raise Rejected("bad request")
+            return super()._generate(messages, *a, **k)
+
+    one = StoryAttachment("1", "a.png", "image/png", 1, "a" * 64, files.png())
+    with pytest.raises(AgentRunError, match="agent_error_rejected"):
+        await CodingAgent(Broken(script=[])).plan(
+            replace(STORY, attachments=(one,)), sandbox(tmp_path, False), thread_id="t"
+        )

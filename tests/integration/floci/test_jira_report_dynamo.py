@@ -104,3 +104,38 @@ async def test_cancel_settles_only_a_pending_report(app_table: Table) -> None:
     assert not await reporter.cancel("intake-e")  # settled: nothing to cancel
     clock.advance(10_000)
     assert await store.due(10) == [] and jira.posts == 0
+
+
+async def test_requeue_sends_only_a_permanent_failure_back_to_the_retry_index(
+    app_table: Table,
+) -> None:
+    jira = CommentJira(script=[401])  # the token expired; after it is fixed the post succeeds
+    reporter, store, clock = rig(app_table, jira)
+    assert not await store.requeue("attempt-none")  # unknown report
+    assert await reporter.report(KEY, "x", report_id="attempt-r") == "PERMANENT_FAILURE"
+    assert await store.due(10) == []
+    assert await store.requeue("attempt-r")
+    rec = await store.get("attempt-r")
+    assert rec is not None and (rec.state, rec.attempts, rec.last_error) == (
+        ReportState.PENDING,
+        1,  # round 1 is spent: the next claim is round 2, which looks for the marker first
+        None,
+    )
+    assert await store.due(10) == ["attempt-r"]
+    assert not await store.requeue("attempt-r")  # pending now: nothing to requeue
+    assert await reporter.retry_due() == 1 and jira.posts == 2
+    rec = await store.get("attempt-r")
+    assert rec is not None and rec.state is ReportState.POSTED
+    assert not await store.requeue("attempt-r")  # posted: never again
+    clock.advance(100_000)
+    assert await reporter.retry_due() == 0 and jira.posts == 2
+
+
+async def test_requeue_refuses_a_cancelled_report(app_table: Table) -> None:
+    jira = CommentJira()
+    reporter, store, clock = rig(app_table, jira)
+    assert await reporter.prepare(KEY, "x", report_id="attempt-c2")
+    assert await reporter.cancel("attempt-c2")
+    assert not await store.requeue("attempt-c2")  # its premise no longer holds
+    clock.advance(10_000)
+    assert await store.due(10) == [] and jira.posts == 0

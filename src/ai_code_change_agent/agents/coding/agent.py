@@ -140,6 +140,15 @@ def task_message(task: str, attachments: tuple[StoryAttachment, ...] = ()) -> Hu
     return HumanMessage(content=blocks)
 
 
+def _is_bad_request(exc: BaseException) -> bool:
+    """A provider HTTP 400 (Anthropic API) or Bedrock ValidationException: the input was refused."""
+    if getattr(exc, "status_code", None) == 400:
+        return True
+    response = getattr(exc, "response", None)
+    error = response.get("Error") if isinstance(response, dict) else None
+    return isinstance(error, dict) and error.get("Code") == "ValidationException"
+
+
 class CodingAgent:
     def __init__(
         self,
@@ -232,11 +241,25 @@ class CodingAgent:
         if self._callbacks is not None:
             config["callbacks"] = list(self._callbacks(thread_id))
         budget = asyncio.timeout(self._config.run_timeout_seconds)
+        dropped: list[StoryAttachment] = []
         try:
             async with budget:
-                result = await agent.ainvoke(
-                    {"messages": [task_message(task, attachments)]}, config=config
-                )
+                try:
+                    result = await agent.ainvoke(
+                        {"messages": [task_message(task, attachments)]}, config=config
+                    )
+                except Exception as exc:
+                    if not (attachments and _is_bad_request(exc)):
+                        raise
+                    # A provider 400 may be one undecodable attachment. Find it (one tiny
+                    # call per attachment), drop only that one, and run again once.
+                    dropped = await self._rejected(attachments, config)
+                    if not dropped:
+                        raise
+                    kept = tuple(a for a in attachments if a not in dropped)
+                    result = await agent.ainvoke(
+                        {"messages": [task_message(task, kept)]}, config=config
+                    )
         except AgentRunError:
             raise  # raised by our own middleware (e.g. structured-output retries exhausted)
         except Exception as exc:  # the SDK, the model provider or a recursion limit
@@ -254,9 +277,32 @@ class CodingAgent:
             raise AgentRunError(f"agent_error_{type(exc).__name__.lower()}"[:64]) from exc
         raw = result.get("structured_response") if isinstance(result, dict) else None
         try:
-            return raw if isinstance(raw, schema) else schema.model_validate(raw)
+            out = raw if isinstance(raw, schema) else schema.model_validate(raw)
         except ValidationError as exc:
             raise AgentRunError("agent_output_invalid") from exc
+        if dropped:  # never silent: recorded in the structured result the humans and gates see
+            lines = [
+                f"Attachment {a.name} (Jira {a.attachment_id}) was rejected by the model provider "
+                "and not used"
+                for a in dropped
+            ]
+            field = "risks" if hasattr(out, "risks") else "notes"
+            out = out.model_copy(update={field: [*getattr(out, field), *lines][:50]})
+        return out
+
+    async def _rejected(
+        self, attachments: tuple[StoryAttachment, ...], config: dict[str, Any]
+    ) -> list[StoryAttachment]:
+        """The attachments the provider refuses on their own (a 400 for a one-attachment call)."""
+        probe = {"callbacks": config["callbacks"]} if "callbacks" in config else {}
+        rejected: list[StoryAttachment] = []
+        for a in attachments:
+            try:
+                await self._model.ainvoke([task_message("Reply with OK.", (a,))], config=probe)  # type: ignore[arg-type]
+            except Exception as exc:
+                if _is_bad_request(exc):
+                    rejected.append(a)
+        return rejected
 
     def _browser_tools(
         self, story: StoryContext, browser: BrowserPort | None, thread_id: str

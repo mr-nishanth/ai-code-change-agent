@@ -81,6 +81,7 @@ uv run ai-code-change jobs dlq                    # peek: job id, kind, status, 
 uv run ai-code-change reports list --state PENDING --limit 200  # among the newest 200
 uv run ai-code-change reports list --state FAILED_PERMANENT  # reports Jira refused or retries ran out
 uv run ai-code-change reports show attempt-<attempt-id>      # one report (never its text)
+uv run ai-code-change reports requeue attempt-<attempt-id>   # post a FAILED_PERMANENT report again, after fixing its cause (e.g. an expired Jira token, http_401)
 ```
 
 - `jobs dlq` never removes a message. A DLQ message of a job that is still QUEUED or RUNNING needs no

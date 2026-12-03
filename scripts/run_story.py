@@ -348,6 +348,43 @@ async def snapshot(stores: CliStores, issue_id: str) -> Snapshot:
     )
 
 
+async def story_status(stores: CliStores, issue_key: str) -> list[str]:
+    """Read-only answer to "what happened to this Story", from DynamoDB alone (the issue-key
+    index, the intake job, the attempt and its Jira report row): no Jira or GitHub call."""
+    rows = await stores.table.query(
+        key_condition="GSI1PK = :pk", values={":pk": keys.issue_key_gsi1pk(issue_key)}, index="GSI1"
+    )
+    pks = [str(r["PK"]) for r in rows if r.get("SK") == keys.SK_REQUEST and "PK" in r]
+    if not pks:
+        return ["intake: no request recorded yet"]
+    request = await stores.changes.get_request(uuid.UUID(pks[-1].removeprefix("REQ#")))
+    lines = [f"request {request.id}: {request.status}"]
+    guard = await stores.table.get(keys.job_dedupe_guard(f"code_change.intake:{request.id}"))
+    job_id = uuid.UUID(str(guard["job_id"])) if guard else None
+    job = await stores.table.get(keys.job(job_id)) if job_id else None
+    if job is not None:
+        lines.append(
+            f"job {job_id}: status={job.get('status')} "
+            f"attempts={job.get('attempts')}/{job.get('max_attempts')} "
+            f"last_error={job.get('last_error') or '-'}"
+        )
+    if request.current_attempt_id is None:
+        return [*lines, "attempt: none started"]
+    attempt = await stores.changes.get_attempt(request.current_attempt_id)
+    lines.append(
+        f"attempt {attempt.id} (number {attempt.number}): {attempt.status.value}"
+        f" failure_code={attempt.failure_code or '-'}"
+    )
+    report = await stores.reports().get(f"attempt-{attempt.id}")
+    lines.append(
+        "jira report: none recorded"
+        if report is None
+        else f"jira report {report.report_id}: state={report.state.value} "
+        f"attempts={report.attempts} last_error={report.last_error or '-'}"
+    )
+    return lines
+
+
 async def monitor(
     take: Callable[[], Awaitable[Snapshot]],
     *,
@@ -432,8 +469,8 @@ def run(args: argparse.Namespace) -> int:
     settings = load_settings()
     stores = CliStores(settings)
     if args.status:
-        raw = sim.fetch_issue(settings, issue_key)
-        print(asyncio.run(snapshot(stores, str(raw["id"]))).line)
+        for line in asyncio.run(story_status(stores, issue_key)):
+            print(line)
         return EXIT_OK
 
     print("== environment")
