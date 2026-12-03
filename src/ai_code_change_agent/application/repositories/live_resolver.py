@@ -67,6 +67,12 @@ _OUTCOME = {
 }
 
 
+def story_text(issue: JiraIssue) -> str:
+    """The Story text the multi-repository declarations are read from (summary, then description);
+    the one assembly shared by the worker's intake and the run-story preflight."""
+    return f"{issue.summary or ''}\n{issue.description.text if issue.description else ''}"
+
+
 def story_references(issue: JiraIssue, reference_field: str | None) -> ResolutionRequest:
     """The raw candidate references of a Story, for the live resolver: the configured field's value
     (text or option; every value of a multi-select) and every explicit marker value in the summary

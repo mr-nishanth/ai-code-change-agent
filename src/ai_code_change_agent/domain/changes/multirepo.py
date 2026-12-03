@@ -12,10 +12,11 @@ A Story declares repositories with explicit markers only (free text is never rea
       Depends on: backend-api
 
 An optional "Dependencies:" section may add edges as lines "- <a> depends on <b>[, <c>]".
-Each repository is written as `Repository: owner/repo` on its own line (the same strict form as a
-single-repository Story: no URL, no clone address, no '.git'). One distinct repository keeps the
-single-repository path; two or more distinct ones (compared case-insensitively, so a repeated or
-re-cased line names one repository) make a multi-repository Story. Declarations only NAME
+Each repository is written as `Repository: owner/repo` (or `Target Repository: owner/repo`) on its
+own line (the same strict form as a single-repository Story: no URL, no clone address, no '.git').
+One distinct repository keeps the single-repository path; two or more distinct ones
+(compared case-insensitively, so a repeated or re-cased line names one repository) make a
+multi-repository Story. Declarations only NAME
 repositories: the coordinator authorises every one with the same live check of the access token
 before any child exists (application/repositories/live_resolver.py), all or nothing."""
 
@@ -31,7 +32,9 @@ from ai_code_change_agent.domain.repositories.selection import (
 
 # The token a declaration line may carry; every value is then validated by parse_reference.
 _REF = r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,199}"
-_MARKER = re.compile(rf"^\s*(?:[-*\d.)]+\s*)?{MARKER_KEYWORD}\s*:\s*({_REF})\s*$", re.I)
+_MARKER = re.compile(
+    rf"^\s*(?:[-*\d.)]+\s*)?(?:target\s+)?{MARKER_KEYWORD}\s*:\s*({_REF})\s*$", re.I
+)
 _FIELD = re.compile(
     r"^\s*(?:[-*]\s*)?(role|responsibility|depends\s*on|depends_on|requirements?)\s*:\s*(.*)$",
     re.I,

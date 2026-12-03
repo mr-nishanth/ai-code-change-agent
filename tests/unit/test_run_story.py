@@ -286,6 +286,275 @@ async def test_preflight_refuses_an_exhausted_budget() -> None:
         await run_story.preflight(_settings(), _stores(table=_spent(10_000_000_000)), _raw())
 
 
+# ---- multi-repository Stories (the intake's decision, mirrored) ---------------------------------
+
+
+class _Fleet:
+    """A mocked GitHub with several repositories (by lower-cased owner/name); records every read."""
+
+    def __init__(self, repos: dict[str, dict[str, Any] | RepositoryAccessError]) -> None:
+        self.repos = repos
+        self.calls: list[tuple[str, str]] = []
+
+    async def read_repository(self, *, owner: str, name: str) -> ProviderRepositoryState:
+        self.calls.append((owner, name))
+        found = self.repos[f"{owner}/{name}".lower()]
+        if isinstance(found, RepositoryAccessError):
+            raise found
+        return ProviderRepositoryState(
+            **{
+                "provider": "github",
+                "owner": owner.lower(),
+                "name": name.lower(),
+                "archived": False,
+                "primary_language": "Python",
+                **found,
+            }
+        )
+
+
+def _repo(number: int, branch: str = "main") -> dict[str, Any]:
+    return {"provider_repository_id": str(number), "default_branch": branch}
+
+
+def _fleet_stores(fleet: _Fleet) -> Any:
+    live = LiveRepositoryResolver(fleet)
+    return SimpleNamespace(table=_Table(), live_resolver=lambda: live)
+
+
+KAN65 = "\n".join(f"Target Repository: mr-nishanth/{n}" for n in ("a", "b", "c", "d"))
+
+
+async def test_a_kan65_shaped_story_resolves_every_repository() -> None:
+    fleet = _Fleet(
+        {
+            "mr-nishanth/a": _repo(1),
+            "mr-nishanth/b": _repo(2, "master"),
+            "mr-nishanth/c": _repo(3),
+            "mr-nishanth/d": _repo(4, "develop"),
+        }
+    )
+    plan = await run_story.preflight(_settings(), _fleet_stores(fleet), _raw(description=KAN65))
+    assert sorted(fleet.calls) == [("mr-nishanth", n) for n in "abcd"]  # one GET each
+    assert plan.repositories == (
+        ("mr-nishanth/a", "main"),
+        ("mr-nishanth/b", "master"),
+        ("mr-nishanth/c", "main"),
+        ("mr-nishanth/d", "develop"),
+    )
+    text = "\n".join(run_story.summary(plan))
+    assert (
+        "Repositories: mr-nishanth/a (main), mr-nishanth/b (master), mr-nishanth/c (main), "
+        "mr-nishanth/d (develop)" in text
+    )
+    assert "Repository:   " not in text
+
+
+async def test_a_multi_repository_story_orders_by_its_dependencies() -> None:
+    description = (
+        "Repository: o/client\nRole: client\nDepends on: api\n\nRepository: o/api\nRole: backend\n"
+    )
+    fleet = _Fleet({"o/client": _repo(1), "o/api": _repo(2, "master")})
+    plan = await run_story.preflight(
+        _settings(), _fleet_stores(fleet), _raw(description=description)
+    )
+    assert plan.repositories == (("o/api", "master"), ("o/client", "main"))
+    assert (plan.repository, plan.base_branch) == ("o/api", "master")
+
+
+async def test_one_inaccessible_repository_fails_the_whole_preflight_naming_it() -> None:
+    fleet = _Fleet(
+        {
+            "mr-nishanth/a": _repo(1),
+            "mr-nishanth/b": _denied("github_repository_inaccessible"),
+            "mr-nishanth/c": _repo(3, "master"),
+            "mr-nishanth/d": _denied("github_access_denied"),
+        }
+    )
+    with pytest.raises(run_story.StopRun) as raised:
+        await run_story.preflight(_settings(), _fleet_stores(fleet), _raw(description=KAN65))
+    message = str(raised.value)
+    assert raised.value.code == run_story.EXIT_REFUSED
+    assert "mr-nishanth/b: github_repository_inaccessible" in message
+    assert "mr-nishanth/d: github_access_denied" in message
+    assert "mr-nishanth/a:" not in message and "mr-nishanth/c:" not in message
+    assert "Only select repositories" in message  # live guidance for each failure
+    assert "nothing was sent" in message
+
+
+async def test_repositories_differing_only_in_case_or_repeated_are_one_repository() -> None:
+    description = "Repository: Acme/API\nRepository: acme/api\nRepository: ACME/Web\n"
+    fleet = _Fleet({"acme/api": _repo(1), "acme/web": _repo(2)})
+    plan = await run_story.preflight(
+        _settings(), _fleet_stores(fleet), _raw(description=description)
+    )
+    assert [name for name, _ in plan.repositories] == ["acme/api", "acme/web"]
+    assert len(fleet.calls) == 2  # the repeated one is not read twice
+    # only one distinct repository after the merge: the single-repository flow, unchanged
+    fleet = _Fleet({"acme/api": _repo(1)})
+    plan = await run_story.preflight(
+        _settings(), _fleet_stores(fleet), _raw(description="Repository: Acme/API\nrepo: acme/api")
+    )
+    assert plan.repositories == () and plan.repository == "acme/api"
+
+
+async def test_two_names_for_one_github_repository_are_refused() -> None:
+    fleet = _Fleet({"o/old": _repo(7), "o/new": _repo(7)})
+    with pytest.raises(run_story.StopRun, match="declared twice"):
+        await run_story.preflight(
+            _settings(),
+            _fleet_stores(fleet),
+            _raw(description="Repository: o/old\nRepository: o/new"),
+        )
+
+
+async def test_the_repository_cap_is_respected() -> None:
+    names = [f"o/r{i}" for i in range(4)]
+    fleet = _Fleet({n: _repo(i) for i, n in enumerate(names, 1)})
+    description = "\n".join(f"Repository: {n}" for n in names)
+    raw = _raw(description=description)
+    settings = _settings(multi_repo_max_repositories=3)
+    with pytest.raises(run_story.StopRun, match=r"too many repositories: 4 \(limit 3\)"):
+        await run_story.preflight(settings, _fleet_stores(fleet), raw)
+    assert len(fleet.calls) == 3  # never reads past the cap
+    plan = await run_story.preflight(
+        _settings(multi_repo_max_repositories=4), _fleet_stores(fleet), raw
+    )
+    assert len(plan.repositories) == 4
+
+
+@pytest.mark.parametrize(
+    ("description", "needle"),
+    [
+        ("Repository: o/a\nRepository: o/b\nDepends on: ghost", "undeclared repository"),
+        (
+            "Repository: o/a\nDepends on: b\nRepository: o/b\nDepends on: a",
+            "dependency_cycle",
+        ),
+    ],
+)
+async def test_dependency_errors_are_reported_as_the_intake_would(
+    description: str, needle: str
+) -> None:
+    fleet = _Fleet({"o/a": _repo(1), "o/b": _repo(2)})
+    with pytest.raises(run_story.StopRun, match=needle):
+        await run_story.preflight(_settings(), _fleet_stores(fleet), _raw(description=description))
+
+
+async def test_an_unknown_dependency_edge_is_an_invalid_declaration() -> None:
+    description = "Repository: o/a\nRepository: o/b\nDependencies:\n- ghost depends on a"
+    with pytest.raises(run_story.StopRun, match="invalid repository declarations") as raised:
+        await run_story.preflight(
+            _settings(), _fleet_stores(_Fleet({})), _raw(description=description)
+        )
+    assert "dependency_unknown_repository" in str(raised.value)
+    assert raised.value.code == run_story.EXIT_REFUSED
+
+
+async def test_an_invalid_reference_in_a_multi_story_is_named_by_position() -> None:
+    fleet = _Fleet({"o/a": _repo(1)})
+    description = "Repository: o/a\nRepository: https://github.com/o/b"
+    with pytest.raises(run_story.StopRun, match="repository_reference_invalid") as raised:
+        await run_story.preflight(_settings(), _fleet_stores(fleet), _raw(description=description))
+    assert "github.com" not in str(raised.value)  # the invalid text is never echoed
+
+
+def test_single_repository_output_is_unchanged() -> None:
+    plan = run_story.Plan(
+        "KAN-123", "10123", "Add VIN", "KAN", "o/r", "main", "anthropic", "m", "s2131",
+        Decimal("0.04"), Decimal("1.00"), 80, Decimal("2.0"), "automatic", True, True,
+    )  # fmt: skip
+    text = run_story.summary(plan)
+    assert "Repository:   o/r, base branch main" in text
+    assert not any(line.startswith("Repositories:") for line in text)
+    assert plan.targets == (("o/r", "main"),) and not plan.multi
+
+
+def test_final_lines_look_up_the_draft_pr_of_every_repository(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plan = run_story.Plan(
+        "KAN-65", "1", "Many", "KAN", "o/a", "main", "anthropic", "m", "s2131",
+        Decimal("0.04"), Decimal("1.00"), 80, Decimal("2.0"), "automatic", True, True,
+        repositories=(("o/a", "main"), ("o/b", "master")),
+    )  # fmt: skip
+    looked: list[str] = []
+
+    def pr(repository: str, key: str) -> str:
+        looked.append(repository)
+        return f"https://github.com/{repository}/pull/1"
+
+    monkeypatch.setattr(run_story, "draft_pr", pr)
+    monkeypatch.setattr(run_story, "_run", lambda cmd: "")
+    snap = run_story.Snapshot("r", "PENDING", None, None, None, "COMPLETED", ("o/a: COMPLETED",))
+    text = "\n".join(run_story.final_lines(plan, snap, "d-1"))
+    assert looked == ["o/a", "o/b"]
+    assert "Story:        KAN-65 -> o/a (main), o/b (master)" in text
+    assert "Draft PR:     o/a: https://github.com/o/a/pull/1" in text
+    assert "Draft PR:     o/b: https://github.com/o/b/pull/1" in text
+
+
+def test_a_multi_repository_snapshot_finishes_with_its_parent() -> None:
+    running = run_story.Snapshot("r", "PENDING", None, None, None, "RUNNING", ("o/a: RUNNING",))
+    done = run_story.Snapshot("r", "PENDING", None, None, None, "COMPLETED", ("o/a: COMPLETED",))
+    partial = run_story.Snapshot("r", "PENDING", None, None, None, "PARTIALLY_COMPLETED", ())
+    assert not running.finished and done.finished and done.succeeded
+    assert partial.finished and not partial.succeeded
+    assert "parent COMPLETED: o/a: COMPLETED" in done.line
+
+
+async def test_story_status_shows_the_parent_and_every_child(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stores, _ = _status_stores(None, with_attempt=False)
+    parent = SimpleNamespace(
+        id="p-1", status=SimpleNamespace(value="RUNNING"), jira_report=None, jira_comment_id=None
+    )
+    child = SimpleNamespace(
+        repository_key="o/a", status=SimpleNamespace(value="COMPLETED"), runs=1,
+        pr_url="https://github.com/o/a/pull/1", failure_code=None,
+    )  # fmt: skip
+
+    class Store:
+        def __init__(self, table: Any) -> None: ...
+
+        async def find_by_request(self, _id: Any) -> Any:
+            return parent, [child]
+
+    monkeypatch.setattr(run_story, "DynamoMultiRepoStore", Store)
+    text = "\n".join(await run_story.story_status(stores, "KAN-65"))
+    assert "parent p-1: RUNNING (multi-repository, 1 repositories)" in text
+    assert "child o/a: COMPLETED runs=1 pr=https://github.com/o/a/pull/1" in text
+    assert "jira report: pending" in text
+
+
+async def test_snapshot_reads_the_parent_of_a_multi_repository_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    guard = keys.issue_guard("10123")
+    rid = uuid.uuid4()
+    table = _Table({(guard.pk, guard.sk): {"request_id": str(rid)}})
+
+    class Changes:
+        async def get_request(self, _id: uuid.UUID) -> Any:
+            return SimpleNamespace(id=rid, status="PENDING", current_attempt_id=None)
+
+    parent = SimpleNamespace(status=SimpleNamespace(value="RUNNING"))
+    child = SimpleNamespace(repository_key="o/a", status=SimpleNamespace(value="QUEUED"))
+
+    class Store:
+        def __init__(self, table: Any) -> None: ...
+
+        async def find_by_request(self, _id: Any) -> Any:
+            return parent, [child]
+
+    monkeypatch.setattr(run_story, "DynamoMultiRepoStore", Store)
+    stores: Any = SimpleNamespace(table=table, changes=Changes())
+    snap = await run_story.snapshot(stores, "10123")
+    assert (snap.parent_status, snap.children) == ("RUNNING", ("o/a: QUEUED",))
+    assert not snap.finished
+
+
 def test_summary_states_model_budget_and_authorisations() -> None:
     plan = run_story.Plan(
         "KAN-123", "10123", "Add VIN", "KAN", "o/r", "main", "anthropic", "claude-haiku-5-5",

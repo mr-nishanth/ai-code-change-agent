@@ -22,7 +22,8 @@ Dependencies:            (optional, same meaning as "Depends on")
 ```
 
 - **Number of markers:**
-  - one `Repository:` marker keeps the single-repository flow unchanged;
+  - a marker is a `Repository: owner/name` or `Target Repository: owner/name` line; Role, Responsibility and Depends on are optional (no per-repository default is invented);
+  - one marker keeps the single-repository flow unchanged;
   - two or more create a parent;
   - at most `MULTI_REPO_MAX_REPOSITORIES` (default 5).
 - **What markers can name:** exactly `owner/name` (GitHub's character rules), one per `Repository:` line. A URL, a bare name or anything else is refused as `repository_reference_invalid`, and the invalid text is never echoed back.
@@ -32,6 +33,7 @@ Dependencies:            (optional, same meaning as "Depends on")
   - A temporary failure (`github_rate_limited`, `github_unavailable`) stops the checks at once and stores nothing. The intake job is rescheduled through the queue's retry path, honouring GitHub's wait. When its `JOB_MAX_ATTEMPTS` are used up, the Story is refused with `github_rate_limited`, and the comment says when the limit resets (UTC) and to file a new Story after that.
 - **Duplicates and casing:** references that differ only in case (`Acme/API` and `acme/api`), or that repeat, name one repository. Two references that turn out to be the same GitHub repository id are refused. Each child stores GitHub's canonical `owner/name`, and children are ordered deterministically (dependency order, then by name).
 - **Authorised target per child:** each child (DynamoDB item) and each child attempt stores its own `repository_target` (provider, owner, name, provider repository id, default branch; never a token). The child's baseline download and its publish use that stored target and repeat the live check by id, exactly like a single-repository attempt.
+- **`make run-story`:** its preflight makes the same decision as the intake (same Story text, same `parse_story`). Several distinct markers: every repository is resolved live (read-only GETs, same cap and duplicate rules, same dependency validation), one failure refuses the run naming each failing reference with its code and fix, and the summary lists `Repositories: a (main), b (master)`. Draft PRs are looked up per repository; `story-status` shows the parent and each child.
 - **Single- vs multi-repository:** the worker always wires the coordinator, so any Story with two or more distinct `Repository:` lines uses this contract. An intake built without a coordinator refuses such a Story as `repository_selection_ambiguous` and never picks one of them.
 - **Dependencies:** they name declared repositories (key or repository name). They must form a DAG.
 - **Nothing is hard-coded:** the parser reads only these markers and never names a repository, owner, role or project.

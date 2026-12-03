@@ -153,7 +153,7 @@ class ResolutionRetryableError(Exception):
         self.result = result
 
 
-def _named(reference: str, position: int) -> str:
+def named_reference(reference: str, position: int) -> str:
     """A declared repository as it may appear in a report: its validated owner/name, never an
     invalid value (that one is named by its position)."""
     try:
@@ -166,7 +166,7 @@ def _safe_text(value: str) -> str:
     return "".join(ch for ch in value if ch.isascii() and (ch.isalnum() or ch in "._/-"))[:100]
 
 
-def _problem(name: str, result: ResolutionResult) -> str:
+def problem_line(name: str, result: ResolutionResult) -> str:
     code = result.failure_code
     detail = result.detail if result.detail not in ("", code, name) else ""
     line = f"{name}: {code}" + (f" ({detail})" if detail else "")
@@ -188,6 +188,47 @@ def _blocked_report(issue_key: str, problems: list[str]) -> str:
 
 def _short(ref: str) -> str:
     return ref.rsplit("/", 1)[-1].lower().replace("_", "-").removesuffix(".git")
+
+
+def plan_dependencies(
+    resolved: Sequence[tuple[RepositoryDeclaration, Any]],
+) -> tuple[dict[str, list[str]], list[str], list[str], list[str]]:
+    """Pure: the dependency edges (repository key -> upstream keys) and the deterministic order of
+    declared, resolved repositories, or the problems and their codes (an undeclared dependency, a
+    cycle). Shared by the coordinator's start and the run-story preflight."""
+    keys = [r.repository_key for _, r in resolved]
+    problems: list[str] = []
+    codes: list[str] = []
+    edges: dict[str, list[str]] = {}
+    alias: dict[str, str] = {}
+    for d, r in resolved:
+        for name in (
+            reference_key(d.reference),
+            _short(d.reference),
+            r.repository_key.lower(),
+            _short(r.repository_key),
+        ):
+            alias.setdefault(name, r.repository_key)
+    for d, r in resolved:
+        needs: list[str] = []
+        for dep in d.depends_on:
+            key = alias.get(reference_key(dep)) or alias.get(_short(dep))
+            if key is None:
+                problems.append(
+                    f"{r.repository_key}: depends on an undeclared repository ('{_safe_text(dep)}')"
+                )
+                codes.append("dependency_unknown_repository")
+            elif key not in needs:  # one edge per upstream, however often it is named
+                needs.append(key)
+        edges[r.repository_key] = needs
+    order: list[str] = []
+    if not problems:
+        try:
+            order = dependency_order(keys, edges)
+        except DeclarationError as exc:
+            problems.append(f"{exc.code} ({exc.detail})")
+            codes.append(exc.code)
+    return edges, order, problems, codes
 
 
 class Coordinator:
@@ -240,7 +281,7 @@ class Coordinator:
         declaration_doc: dict[str, Any] = {
             "repositories": [
                 {
-                    "reference": _named(d.reference, i),
+                    "reference": named_reference(d.reference, i),
                     "role": d.role,
                     "responsibility": d.responsibility,
                     "depends_on": d.depends_on,
@@ -255,14 +296,14 @@ class Coordinator:
             codes.append("multi_repository_too_many")
         resolved: list[tuple[RepositoryDeclaration, Any]] = []
         for i, d in enumerate(declarations[: self._max], 1):
-            name = _named(d.reference, i)
+            name = named_reference(d.reference, i)
             result = await self._resolver.resolve(
                 ResolutionRequest(issue_key, project_key, (d.reference,))
             )
             if result.retryable:  # all or nothing: no parent, no child, the intake job is retried
                 raise ResolutionRetryableError(name, result)
             if not result.resolved:
-                problems.append(_problem(name, result))
+                problems.append(problem_line(name, result))
                 codes.append(result.failure_code)
             elif result.target is None:  # pragma: no cover - the live resolver always sets it
                 problems.append(f"{name}: repository_target_missing")
@@ -273,37 +314,10 @@ class Coordinator:
         if len(set(ids)) != len(ids):
             problems.append("the same repository is declared twice")
             codes.append("repository_declared_twice")
-        keys = [r.repository_key for _, r in resolved]
-        edges: dict[str, list[str]] = {}
         if not problems:
-            alias: dict[str, str] = {}
-            for d, r in resolved:
-                for name in (
-                    reference_key(d.reference),
-                    _short(d.reference),
-                    r.repository_key.lower(),
-                    _short(r.repository_key),
-                ):
-                    alias.setdefault(name, r.repository_key)
-            for d, r in resolved:
-                needs = []
-                for dep in d.depends_on:
-                    key = alias.get(reference_key(dep)) or alias.get(_short(dep))
-                    if key is None:
-                        problems.append(
-                            f"{r.repository_key}: depends on an undeclared repository "
-                            f"('{_safe_text(dep)}')"
-                        )
-                        codes.append("dependency_unknown_repository")
-                    elif key not in needs:  # one edge per upstream, however often it is named
-                        needs.append(key)
-                edges[r.repository_key] = needs
-            if not problems:
-                try:
-                    order = dependency_order(keys, edges)
-                except DeclarationError as exc:
-                    problems.append(f"{exc.code} ({exc.detail})")
-                    codes.append(exc.code)
+            edges, order, found, found_codes = plan_dependencies(resolved)
+            problems.extend(found)
+            codes.extend(found_codes)
         if problems:
             code = codes[0] if codes else "multi_repository_blocked"
             declaration_doc["problems"] = problems

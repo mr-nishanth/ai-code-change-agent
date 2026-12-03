@@ -109,6 +109,18 @@ def test_a_single_marker_keeps_the_single_repository_path() -> None:
     assert parse_story("no markers here, mentions repo names in prose only") == []
 
 
+def test_target_repository_markers_without_role_lines_are_declarations() -> None:
+    story = "Summary\n" + "\n".join(f"Target Repository: mr-nishanth/{n}" for n in "abcd")
+    found = parse_story(story)
+    assert [d.reference for d in found] == [f"mr-nishanth/{n}" for n in "abcd"]
+    assert all(d.role is None and d.responsibility is None and d.depends_on == [] for d in found)
+    # bulleted, re-cased and repeated markers name one repository each
+    again = parse_story(
+        "- TARGET REPOSITORY: Acme/API\n- Repository: acme/api\n- target repository: a/b"
+    )
+    assert [d.reference for d in again] == ["Acme/API", "a/b"]
+
+
 def test_a_dependency_on_an_undeclared_repository_is_refused() -> None:
     with pytest.raises(DeclarationError):
         parse_story("Repository: a/x\nRepository: a/y\nDependencies:\n- z depends on x\n")

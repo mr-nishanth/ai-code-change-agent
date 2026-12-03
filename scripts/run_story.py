@@ -58,19 +58,38 @@ from ai_code_change_agent.application.attachments.collector import (  # noqa: E4
 )
 from ai_code_change_agent.application.delivery.pull_request import pull_request_title  # noqa: E402
 from ai_code_change_agent.application.jira.errors import JiraIntegrationError  # noqa: E402
+from ai_code_change_agent.application.multirepo.coordinator import (  # noqa: E402
+    named_reference,
+    plan_dependencies,
+    problem_line,
+)
+from ai_code_change_agent.application.multirepo.models import ParentStatus  # noqa: E402
 from ai_code_change_agent.application.repositories.diagnostics import (  # noqa: E402
     live_guidance,
 )
 from ai_code_change_agent.application.repositories.live_resolver import (  # noqa: E402
     story_references,
+    story_text,
 )
 from ai_code_change_agent.cli.stores import CliStores  # noqa: E402
 from ai_code_change_agent.core.config import Settings  # noqa: E402
 from ai_code_change_agent.domain import attachments as rules  # noqa: E402
+from ai_code_change_agent.domain.changes.multirepo import (  # noqa: E402
+    DeclarationError,
+    RepositoryDeclaration,
+    parse_story,
+)
 from ai_code_change_agent.domain.changes.states import AttemptStatus  # noqa: E402
+from ai_code_change_agent.domain.repositories.resolution import (  # noqa: E402
+    ResolutionRequest,
+    ResolutionResult,
+)
 from ai_code_change_agent.integrations.jira.mapper import map_issue  # noqa: E402
 from ai_code_change_agent.orchestration.intake import REPOSITORY_FIELD  # noqa: E402
 from ai_code_change_agent.persistence.dynamodb import keys  # noqa: E402
+from ai_code_change_agent.persistence.dynamodb.multirepo_store import (  # noqa: E402
+    DynamoMultiRepoStore,
+)
 from scripts import local_status  # noqa: E402
 from scripts.deploy_webhook_lambda_floci import DeployError, load_settings  # noqa: E402
 from scripts.jira_webhook_simulator import cli as sim  # noqa: E402
@@ -117,6 +136,21 @@ class Plan:
     draft_pr_enabled: bool
     jira_report_enabled: bool
     attachments: tuple[str, ...] = ()  # preview lines: what the worker would send or skip
+    # (owner/name, base branch) of every repository, in dependency order; empty for one repository
+    repositories: tuple[tuple[str, str], ...] = ()
+
+    @property
+    def targets(self) -> tuple[tuple[str, str], ...]:
+        return self.repositories or ((self.repository, self.base_branch),)
+
+    @property
+    def multi(self) -> bool:
+        return len(self.targets) > 1
+
+    @property
+    def repository_list(self) -> str:
+        """ "a (main), b (master)": every repository with its base branch."""
+        return ", ".join(f"{name} ({branch})" for name, branch in self.targets)
 
     @property
     def remaining_usd(self) -> Decimal:
@@ -172,15 +206,28 @@ async def preflight(settings: Settings, stores: CliStores, raw: dict[str, Any]) 
             f"{issue.key} was already accepted (request {guard.get('request_id')}); a new delivery "
             "would be a duplicate. Create a new Story.",
         )
-    field = REPOSITORY_FIELD if settings.jira_repository_field else None
-    result = await stores.live_resolver().resolve(story_references(issue, field))
-    target = result.target
-    if not result.resolved or target is None:
-        raise StopRun(
-            EXIT_REFUSED,
-            f"repository not resolved: {result.failure_code} ({result.detail}).\n"
-            + "\n".join(f"  {line}" for line in live_guidance(result)),
-        )
+    # The same decision as the worker's intake: the Story's declarations (parse_story) say whether
+    # it is one repository (the single live resolution) or several (every one resolved, all or
+    # nothing, then the dependencies validated by the coordinator's own pure function).
+    try:
+        declarations = parse_story(story_text(issue))
+    except DeclarationError as exc:
+        raise StopRun(EXIT_REFUSED, f"invalid repository declarations: {exc}") from None
+    repositories: tuple[tuple[str, str], ...] = ()
+    if len(declarations) > 1:
+        repositories = await resolve_declared(settings, stores, issue, declarations)
+        repository, base_branch = repositories[0]
+    else:
+        field = REPOSITORY_FIELD if settings.jira_repository_field else None
+        result = await stores.live_resolver().resolve(story_references(issue, field))
+        target = result.target
+        if not result.resolved or target is None:
+            raise StopRun(
+                EXIT_REFUSED,
+                f"repository not resolved: {result.failure_code} ({result.detail}).\n"
+                + "\n".join(f"  {line}" for line in live_guidance(result)),
+            )
+        repository, base_branch = target.full_name, target.default_branch
     spent_item = await stores.table.get(keys.campaign_spent(settings.llm_campaign_id))
     spent = Decimal(str((spent_item or {}).get("spent_units", 0))) * CAMPAIGN_UNIT
     plan = Plan(
@@ -188,8 +235,8 @@ async def preflight(settings: Settings, stores: CliStores, raw: dict[str, Any]) 
         issue_id=issue.id,
         summary=sim.printable(issue.summary),
         project=issue.project.key if issue.project and issue.project.key else "",
-        repository=target.full_name,
-        base_branch=target.default_branch,
+        repository=repository,
+        base_branch=base_branch,
         provider=str(settings.llm_provider),
         model=str(settings.llm_model),
         campaign=settings.llm_campaign_id,
@@ -204,7 +251,55 @@ async def preflight(settings: Settings, stores: CliStores, raw: dict[str, Any]) 
     )
     if plan.remaining_usd <= 0:
         raise StopRun(EXIT_REFUSED, f"campaign {plan.campaign} budget is exhausted")
-    return replace(plan, attachments=attachment_preview(settings, issue))
+    return replace(plan, attachments=attachment_preview(settings, issue), repositories=repositories)
+
+
+async def resolve_declared(
+    settings: Settings,
+    stores: CliStores,
+    issue: Any,
+    declarations: list[RepositoryDeclaration],
+) -> tuple[tuple[str, str], ...]:
+    """Every declared repository resolved live, exactly as the coordinator's start does (the same
+    resolver, one read-only GET each, the same cap, duplicate check and dependency validation).
+    All or nothing: one failure refuses the run and every failure is named with its fix.
+    Returns (owner/name, base branch) in dependency order."""
+    cap = settings.multi_repo_max_repositories
+    resolver = stores.live_resolver()
+    project = issue.project.key if issue.project and issue.project.key else ""
+    problems: list[str] = []
+    resolved: list[tuple[RepositoryDeclaration, ResolutionResult]] = []
+    if len(declarations) > cap:
+        problems.append(f"too many repositories: {len(declarations)} (limit {cap})")
+    for position, declaration in enumerate(declarations[:cap], 1):
+        name = named_reference(declaration.reference, position)
+        result = await resolver.resolve(
+            ResolutionRequest(issue.key, project, (declaration.reference,))
+        )
+        if result.resolved and result.target is not None:
+            resolved.append((declaration, result))
+            continue
+        problems.append(
+            "\n".join(
+                [problem_line(name, result), *(f"    {line}" for line in live_guidance(result))]
+            )
+        )
+    ids = [result.repository_id for _, result in resolved]
+    if len(set(ids)) != len(ids):
+        problems.append("the same repository is declared twice")
+    if not problems:
+        _, order, found, _ = plan_dependencies(resolved)
+        problems.extend(found)
+    if problems:
+        raise StopRun(
+            EXIT_REFUSED,
+            f"repositories not resolved ({len(declarations)} declared; one failure stops them "
+            "all, nothing was sent):\n" + "\n".join(f"  - {p}" for p in problems),
+        )
+    targets = {
+        result.repository_key: result.target for _, result in resolved if result.target is not None
+    }
+    return tuple((targets[key].full_name, targets[key].default_branch) for key in order)
 
 
 def attachment_preview(settings: Settings, issue: Any) -> tuple[str, ...]:
@@ -245,7 +340,9 @@ def summary(plan: Plan) -> list[str]:
     return [
         f"Story:        {plan.issue_key} (id {plan.issue_id}, project {plan.project}): "
         f"{plan.summary}",
-        f"Repository:   {plan.repository}, base branch {plan.base_branch}",
+        f"Repositories: {plan.repository_list}"
+        if plan.multi
+        else f"Repository:   {plan.repository}, base branch {plan.base_branch}",
         f"Model:        {plan.provider} {plan.model}; at most {plan.max_model_calls} calls per "
         f"phase, USD {plan.max_cost_per_phase_usd} per phase",
         f"Budget:       campaign {plan.campaign}: USD {plan.spent_usd:.4f} spent of "
@@ -315,12 +412,16 @@ class Snapshot:
     attempt_id: str | None
     attempt_status: AttemptStatus | None
     failure_code: str | None
+    parent_status: str | None = None  # a multi-repository Story: its parent's status
+    children: tuple[str, ...] = ()  # "owner/name: STATUS" per child
 
     @property
     def line(self) -> str:
         if self.request_id is None:
             return "intake: no request recorded yet"
         text = f"request {self.request_status}"
+        if self.parent_status is not None:
+            return text + f", parent {self.parent_status}: " + "; ".join(self.children)
         if self.attempt_id is not None:
             text += f", attempt {self.attempt_id}: {self.attempt_status}"
         if self.failure_code:
@@ -329,10 +430,18 @@ class Snapshot:
 
     @property
     def finished(self) -> bool:
+        if self.parent_status is not None:
+            return self.parent_status != ParentStatus.RUNNING
         if self.attempt_status in TERMINAL:
             return True
         # Intake refused (reported) before any attempt started.
         return self.attempt_id is None and self.request_status not in (None, "RECEIVED")
+
+    @property
+    def succeeded(self) -> bool:
+        if self.parent_status is not None:
+            return self.parent_status == ParentStatus.COMPLETED
+        return self.attempt_status is AttemptStatus.COMPLETED
 
 
 async def snapshot(stores: CliStores, issue_id: str) -> Snapshot:
@@ -341,7 +450,19 @@ async def snapshot(stores: CliStores, issue_id: str) -> Snapshot:
         return Snapshot(None, None, None, None, None)
     request = await stores.changes.get_request(uuid.UUID(guard["request_id"]))
     if request.current_attempt_id is None:
-        return Snapshot(str(request.id), request.status, None, None, None)
+        found = await DynamoMultiRepoStore(stores.table).find_by_request(request.id)
+        if found is None:
+            return Snapshot(str(request.id), request.status, None, None, None)
+        parent, children = found
+        return Snapshot(
+            str(request.id),
+            request.status,
+            None,
+            None,
+            None,
+            parent_status=parent.status.value,
+            children=tuple(f"{c.repository_key}: {c.status.value}" for c in children),
+        )
     attempt = await stores.changes.get_attempt(request.current_attempt_id)
     return Snapshot(
         str(request.id), request.status, str(attempt.id), attempt.status, attempt.failure_code
@@ -369,7 +490,22 @@ async def story_status(stores: CliStores, issue_key: str) -> list[str]:
             f"last_error={job.get('last_error') or '-'}"
         )
     if request.current_attempt_id is None:
-        return [*lines, "attempt: none started"]
+        found = await DynamoMultiRepoStore(stores.table).find_by_request(request.id)
+        if found is None:
+            return [*lines, "attempt: none started"]
+        parent, children = found
+        return [
+            *lines,
+            f"parent {parent.id}: {parent.status.value} (multi-repository, {len(children)} "
+            "repositories)",
+            *(
+                f"child {c.repository_key}: {c.status.value} runs={c.runs} "
+                f"pr={c.pr_url or '-'} failure_code={c.failure_code or '-'}"
+                for c in children
+            ),
+            f"jira report: {parent.jira_report or 'pending'} "
+            f"comment={parent.jira_comment_id or '-'}",
+        ]
     attempt = await stores.changes.get_attempt(request.current_attempt_id)
     lines.append(
         f"attempt {attempt.id} (number {attempt.number}): {attempt.status.value}"
@@ -446,13 +582,24 @@ def final_lines(plan: Plan, result: Snapshot, delivery_id: str) -> list[str]:
         if f"issue={plan.issue_key} " in line
     ]
     cost = _run(["uv", "run", "ai-code-change", "costs", "--issue", plan.issue_key])
+    if plan.multi:
+        story = f"Story:        {plan.issue_key} -> {plan.repository_list}"
+        attempt = f"Parent:       {result.parent_status or ''}"
+        prs = [
+            f"Draft PR:     {name}: {draft_pr(name, plan.issue_key) or 'none found'}"
+            for name, _ in plan.targets
+        ]
+    else:
+        story = f"Story:        {plan.issue_key} -> {plan.repository} ({plan.base_branch})"
+        attempt = f"Attempt:      {result.attempt_id} {result.attempt_status or ''}"
+        prs = [f"Draft PR:     {draft_pr(plan.repository, plan.issue_key) or 'none found'}"]
     return [
-        f"Story:        {plan.issue_key} -> {plan.repository} ({plan.base_branch})",
+        story,
         f"Delivery:     {delivery_id}",
         f"Request:      {result.request_id}",
-        f"Attempt:      {result.attempt_id} {result.attempt_status or ''}",
+        attempt,
         f"Outcome:      {result.line}",
-        f"Draft PR:     {draft_pr(plan.repository, plan.issue_key) or 'none found'}",
+        *prs,
         f"Jira report:  {'; '.join(reports) or 'none recorded'}",
         "Model cost:",
         *(f"  {c}" for c in (cost.splitlines() or ["no usage recorded"])),
@@ -500,7 +647,7 @@ def run(args: argparse.Namespace) -> int:
     writes = [
         label
         for label, enabled in (
-            ("open a draft PR on " + plan.repository, plan.draft_pr_enabled),
+            ("open a draft PR on " + ", ".join(n for n, _ in plan.targets), plan.draft_pr_enabled),
             ("post a Jira report", plan.jira_report_enabled),
         )
         if enabled
@@ -540,7 +687,7 @@ def run(args: argparse.Namespace) -> int:
         "# run-story " + issue_key + "\n\n" + "\n".join(f"- {line}" for line in lines) + "\n"
     )
     print(f"  report: {report.relative_to(PROJECT_ROOT)}")
-    return EXIT_OK if result.attempt_status is AttemptStatus.COMPLETED else EXIT_FAILED
+    return EXIT_OK if result.succeeded else EXIT_FAILED
 
 
 def main(argv: list[str] | None = None) -> int:

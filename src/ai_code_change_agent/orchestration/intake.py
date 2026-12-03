@@ -34,6 +34,7 @@ from ai_code_change_agent.application.repositories.live_resolver import (
     SELECTION_ADVICE,
     LiveRepositoryResolver,
     story_references,
+    story_text,
 )
 from ai_code_change_agent.core.logging import get_logger
 from ai_code_change_agent.domain.changes.errors import ChangeNotFoundError, InvalidTransitionError
@@ -124,11 +125,8 @@ class IntakeHandler:
             # and the Story is never read again to pick one
             raise await self._refused(request, "repository_target_missing", issue.key)
         if stored is None:
-            story_text = (
-                f"{issue.summary or ''}\n{issue.description.text if issue.description else ''}"
-            )
             try:
-                declarations = parse_story(story_text)
+                declarations = parse_story(story_text(issue))
             except DeclarationError as exc:
                 text = _not_started(issue.key, f"invalid repository declarations: {exc}")
                 raise await self._refused(request, exc.code, issue.key, text) from None
