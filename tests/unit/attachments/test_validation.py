@@ -164,7 +164,7 @@ def test_document_names_are_unique_and_bedrock_safe() -> None:
 def _pdf_with_pages(pages: int) -> bytes:
     body = b"1 0 obj << /Type /Pages /Count %d >> endobj\n" % pages
     body += b"".join(b"%d 0 obj << /Type /Page >> endobj\n" % (i + 2) for i in range(pages))
-    return b"%PDF-1.4\n" + body + b"%%EOF\n"
+    return b"%PDF-1.4\n" + body + b"startxref\n0\n%%EOF\n"
 
 
 def test_pdf_over_100_pages_is_skipped_but_the_pages_tree_is_not_counted() -> None:
@@ -186,13 +186,19 @@ def test_at_most_five_pdfs_are_selected_whatever_the_count_limit() -> None:
     assert rejected == {"5": Rejection.TOO_MANY_DOCUMENTS, "6": Rejection.TOO_MANY_DOCUMENTS}
 
 
-def test_total_bytes_setting_keeps_the_base64_request_under_32_mb() -> None:
+def test_default_total_bytes_fits_the_bedrock_request_limit_after_base64() -> None:
     from pydantic import ValidationError
 
     from ai_code_change_agent.core.config import Settings
 
     default = Settings.model_fields["jira_attachment_max_total_bytes"].default
-    assert default * 4 / 3 < 32 * 1024 * 1024
+    bedrock = rules.PROVIDER_REQUEST_LIMITS["bedrock"]
+    # the whole default total, as one file's worth of base64 plus every block's JSON envelope
+    encoded = rules.serialized_size(default) + rules.MODEL_MAX_DOCUMENTS * 2 * (
+        rules.BLOCK_JSON_OVERHEAD_BYTES
+    )
+    assert encoded <= bedrock - rules.REQUEST_OVERHEAD_BYTES
+    assert default == 13_000_000
     with pytest.raises(ValidationError):
         Settings(jira_attachment_max_total_bytes=25_165_825)
     assert Settings(jira_attachment_max_total_bytes=25_165_824)

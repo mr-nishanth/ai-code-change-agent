@@ -230,8 +230,11 @@ class Settings(BaseSettings):
         {"image/png", "image/jpeg", "image/gif", "image/webp", "application/pdf"}
     )
     jira_attachment_max_bytes: int = Field(default=5_242_880, ge=1024, le=52_428_800)
-    # Raw bytes are base64-encoded in the request (x1.33) and Messages requests are capped at 32 MB.
-    jira_attachment_max_total_bytes: int = Field(default=15_728_640, ge=1024, le=25_165_824)
+    # Raw bytes travel base64-encoded (4/3 larger). The default keeps the encoded total plus the
+    # 1 MiB request reserve under Bedrock's 20 MB request limit (13 MB -> ~17.3 MB encoded); the
+    # collector also checks each provider's limit (domain/attachments.py PROVIDER_REQUEST_LIMITS)
+    # and skips an attachment that would not fit, so a larger setting cannot overflow a request.
+    jira_attachment_max_total_bytes: int = Field(default=13_000_000, ge=1024, le=25_165_824)
     jira_attachment_max_count: int = Field(default=5, ge=1, le=20)
 
     # ---- GitHub (fine-grained personal access token; worker only) -------------------------------

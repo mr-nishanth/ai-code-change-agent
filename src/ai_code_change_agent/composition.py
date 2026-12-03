@@ -51,7 +51,7 @@ from ai_code_change_agent.core.config import Settings
 from ai_code_change_agent.core.errors import ConfigurationError
 from ai_code_change_agent.core.logging import get_logger
 from ai_code_change_agent.core.tracing import configure_tracing, flush_traces
-from ai_code_change_agent.domain.attachments import Limits
+from ai_code_change_agent.domain.attachments import Limits, request_limit
 from ai_code_change_agent.domain.browser.destinations import (
     DestinationPolicy,
     canonical_host,
@@ -268,6 +268,11 @@ def build_attachment_collector(
             max_bytes=min(settings.jira_attachment_max_bytes, settings.artifact_max_bytes),
             max_total_bytes=settings.jira_attachment_max_total_bytes,
             max_count=settings.jira_attachment_max_count,
+            # the attachments' estimated tokens stay within half the model's context window
+            context_tokens=settings.llm_context_tokens,
+            # and their base64 size, plus a reserve for the rest of the request, within the
+            # provider's request limit
+            request_bytes=request_limit(settings.llm_provider),
         ),
         model_supported=model_supports_attachments(settings.llm_provider, settings.llm_model or ""),
     )
@@ -667,6 +672,7 @@ async def worker_app(settings: Settings, aws: AwsClients | None = None) -> Async
                     browser_action_timeout_ms=settings.browser_action_timeout_ms,
                     browser_max_screenshots=settings.browser_max_screenshots_per_attempt,
                     browser_screenshots=settings.browser_screenshot_enabled,
+                    provider=settings.llm_provider,
                 ),
                 build_reference_tools(settings, usage),
                 usage.handlers,

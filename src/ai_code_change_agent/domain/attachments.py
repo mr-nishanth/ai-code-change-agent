@@ -7,8 +7,10 @@ content beyond reading a few header bytes.
 """
 
 import hashlib
+import math
 import re
 import zlib
+from collections.abc import Iterator
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import PurePosixPath
@@ -36,6 +38,47 @@ IMAGE_TYPES = frozenset(t for t in SUPPORTED_TYPES if t.startswith("image/"))
 _SAFE_NAME = re.compile(r"[^A-Za-z0-9._-]+")
 # A page object is "/Type /Page"; the page tree nodes are "/Type /Pages" and must not count.
 _PDF_PAGE = re.compile(rb"/Type\s*/Page(?![A-Za-z])")
+_PDF_OBJSTM = re.compile(rb"/Type\s*/ObjStm(?![A-Za-z])")
+_PDF_PAGE_TREE = re.compile(rb"/Type\s*/Pages(?![A-Za-z])")
+_PDF_COUNT = re.compile(rb"/Count\s{0,8}(\d{1,7})")
+_PDF_DICT_DELIMITER = re.compile(rb"<<|>>")
+_PDF_DICT_WINDOW = 1024
+_PDF_TREE_WINDOW = 4096
+# An encryption dictionary in a trailer or cross-reference stream ("/Encrypt 5 0 R", "/Encrypt <<").
+_PDF_ENCRYPT = re.compile(rb"/Encrypt\s*(?:\d+\s+\d+\s+R|<<)")
+
+# Token estimates (docs/S2137-MULTIMODAL-ATTACHMENTS.md, "Token estimate"). Claude bills a PDF page
+# as its extracted text (typically 1,500-3,000 tokens) plus a page image (at most 1,568 tokens on
+# every model, per Anthropic's PDF documentation), so 4,600 per page is a conservative upper bound.
+# Pages are counted from page objects in the file, including those inside compressed object
+# streams, and from the page tree's /Count. When neither is readable the count is estimated
+# cautiously high from the size: one page per 10 KB (compressed text pages are 5-10 KB), rounded
+# up, at least one; such a PDF is then usually refused by the context budget, visibly.
+PDF_TOKENS_PER_PAGE = 4_600
+PDF_BYTES_PER_PAGE_ESTIMATE = 10_000
+# Object streams are inflated only to find page objects, with hard caps so a decompression bomb
+# costs at most this much memory and time; nothing in them is interpreted or executed.
+PDF_MAX_INFLATED_BYTES = 16 * 1024 * 1024
+PDF_MAX_OBJECT_STREAMS = 256
+# An image costs ceil(w/28) * ceil(h/28) tokens, capped by the model tier (1,568 before Claude 4.7,
+# 4,784 from 4.7 on); the budget uses the higher cap so it never under-counts.
+IMAGE_TOKENS_MAX = 4_784
+IMAGE_TOKEN_TILE = 28
+# Attachments may use at most this share of the model's context window, so the task text, tools,
+# tool results and the answer have the other half. This does not pin them in the conversation: a
+# very long run can still summarise the first message (attachments included) away; the coding agent
+# detects that and records it (agents/coding/agent.py AttachmentGuard).
+CONTEXT_BUDGET_FRACTION = 0.5
+
+# Serialized request size. Raw bytes travel base64-encoded (4 characters per 3 bytes, padded), plus
+# a small JSON envelope per content block (type, media type, name). The request also carries the
+# system prompt, task text, tool schemas and history, for which REQUEST_OVERHEAD_BYTES is reserved.
+BLOCK_JSON_OVERHEAD_BYTES = 256
+REQUEST_OVERHEAD_BYTES = 1_048_576
+# Whole-request limits per provider, conservative: Bedrock limits a request to 20 MB (whether the
+# raw or the base64 body is measured is not documented, so the base64 size is used); the Anthropic
+# API accepts 128 MB first-party but 32 MB on partner endpoints, so 32 MB is kept.
+PROVIDER_REQUEST_LIMITS: dict[str, int] = {"bedrock": 20_000_000, "anthropic": 32_000_000}
 
 
 class Rejection(StrEnum):
@@ -53,6 +96,10 @@ class Rejection(StrEnum):
     PDF_TOO_MANY_PAGES = "pdf_too_many_pages"
     TOO_MANY_DOCUMENTS = "too_many_documents"
     DUPLICATE = "duplicate"  # the same bytes as an earlier attachment of this Story
+    PROVIDER_REJECTED = "rejected_by_model_provider"  # the provider refused it on its own
+    ENCRYPTED = "encrypted_pdf"  # password-protected PDFs cannot be read by the model
+    CONTEXT_BUDGET_EXCEEDED = "exceeds_model_context_budget"
+    REQUEST_TOO_LARGE = "request_too_large_for_provider"
 
 
 @dataclass(frozen=True)
@@ -61,6 +108,10 @@ class Limits:
     max_bytes: int
     max_total_bytes: int
     max_count: int
+    # The model's context window in tokens; None leaves the attachment token budget unchecked.
+    context_tokens: int | None = None
+    # The provider's whole-request byte limit; None leaves the serialized size unchecked.
+    request_bytes: int | None = None
 
 
 @dataclass(frozen=True)
@@ -168,31 +219,208 @@ def _jpeg_size(content: bytes) -> tuple[int, int] | None:
     return None
 
 
+@dataclass(frozen=True)
+class Budget:
+    """What the attachments accepted so far have used (unique files only)."""
+
+    count: int = 0
+    total_bytes: int = 0
+    documents: int = 0
+    tokens: int = 0
+    request_bytes: int = 0
+
+    def add(self, candidate: Candidate, tokens: int = 0) -> "Budget":
+        return Budget(
+            self.count + 1,
+            self.total_bytes + candidate.size,
+            self.documents + is_document(candidate),
+            self.tokens + tokens,
+            self.request_bytes + serialized_size(candidate.size),
+        )
+
+
+def is_document(candidate: Candidate) -> bool:
+    return normalized_type(candidate.mime_type) == "application/pdf"
+
+
+def fits(candidate: Candidate, limits: Limits, used: Budget) -> Rejection | None:
+    """Whether one more candidate fits the Story's budgets given what is already accepted: the
+    document count, the attachment count, the raw total and the provider's request size (base64 plus
+    the reserved overhead). Pure; the token budget needs the content (see `fits_context`)."""
+    if is_document(candidate) and used.documents >= MODEL_MAX_DOCUMENTS:
+        return Rejection.TOO_MANY_DOCUMENTS
+    if used.count >= limits.max_count:
+        return Rejection.TOO_MANY
+    if used.total_bytes + candidate.size > limits.max_total_bytes:
+        return Rejection.TOTAL_TOO_LARGE
+    if limits.request_bytes is not None and (
+        used.request_bytes + serialized_size(candidate.size)
+        > limits.request_bytes - REQUEST_OVERHEAD_BYTES
+    ):
+        return Rejection.REQUEST_TOO_LARGE
+    return None
+
+
+def fits_context(tokens: int, limits: Limits, used: Budget) -> Rejection | None:
+    """The attachments' estimated tokens must stay within CONTEXT_BUDGET_FRACTION of the window."""
+    if limits.context_tokens is None:
+        return None
+    if used.tokens + tokens > int(limits.context_tokens * CONTEXT_BUDGET_FRACTION):
+        return Rejection.CONTEXT_BUDGET_EXCEEDED
+    return None
+
+
+def context_budget_reason(
+    candidate: Candidate, content: bytes, tokens: int, limits: Limits, used: Budget
+) -> str:
+    """The visible reason for CONTEXT_BUDGET_EXCEEDED, with what would fit: the operator can act on
+    it (fewer pages, or a model with a larger window) without reading the code."""
+    window = limits.context_tokens or 0
+    budget = int(window * CONTEXT_BUDGET_FRACTION)
+    left = max(0, budget - used.tokens)
+    text = (
+        f"{Rejection.CONTEXT_BUDGET_EXCEEDED.value}: estimated {tokens} tokens, {left} of "
+        f"{budget} left for attachments (about {budget // PDF_TOKENS_PER_PAGE} PDF pages fit a "
+        f"{window}-token window)"
+    )
+    if is_document(candidate) and pdf_page_count(content) == 0:
+        text += "; page count unreadable, estimated from file size"
+    return text
+
+
 def select(
     candidates: list[Candidate], limits: Limits
 ) -> tuple[list[Candidate], dict[str, Rejection]]:
-    """Candidates to download, in Jira order, within the count and total limits; the others with
-    their reason, keyed by attachment id."""
+    """Candidates to download, in Jira order, within the count, total and request-size limits; the
+    others with their reason, keyed by attachment id. Assumes every candidate is distinct: the
+    collector, which sees the bytes, applies the same `fits` check to unique files only."""
     chosen: list[Candidate] = []
     rejected: dict[str, Rejection] = {}
-    total = 0
-    documents = 0
+    used = Budget()
     for candidate in candidates:
-        reason = check_metadata(candidate, limits)
-        is_pdf = normalized_type(candidate.mime_type) == "application/pdf"
-        if reason is None and is_pdf and documents >= MODEL_MAX_DOCUMENTS:
-            reason = Rejection.TOO_MANY_DOCUMENTS
-        if reason is None and len(chosen) >= limits.max_count:
-            reason = Rejection.TOO_MANY
-        if reason is None and total + candidate.size > limits.max_total_bytes:
-            reason = Rejection.TOTAL_TOO_LARGE
+        reason = check_metadata(candidate, limits) or fits(candidate, limits, used)
         if reason is not None:
             rejected[candidate.attachment_id] = reason
             continue
         chosen.append(candidate)
-        total += candidate.size
-        documents += is_pdf
+        used = used.add(candidate)
     return chosen, rejected
+
+
+def serialized_size(content_len: int) -> int:
+    """Bytes one attachment adds to the provider request: its base64 text plus the block's JSON."""
+    return 4 * math.ceil(content_len / 3) + BLOCK_JSON_OVERHEAD_BYTES
+
+
+def request_limit(provider: str | None) -> int | None:
+    return PROVIDER_REQUEST_LIMITS.get(provider or "")
+
+
+def pdf_page_count(content: bytes) -> int:
+    """Pages of a PDF: the larger of the page objects found (in the file and inside FlateDecode
+    object streams) and the page tree's /Count. 0 means unknown, never "empty"."""
+    pages = len(_PDF_PAGE.findall(content))
+    tree = _tree_count(content)
+    for data in _object_streams(content):
+        pages += len(_PDF_PAGE.findall(data))
+        tree = max(tree, _tree_count(data))
+    return max(pages, tree)
+
+
+def _tree_count(data: bytes) -> int:
+    """The largest /Count of a /Type /Pages dictionary (the root's is the whole document). Only
+    the dictionary's own top level is read: objects in a stream sit back to back, and a neighbour's
+    /Count (an outline's open bookmarks, say) must not count as pages. Bounded windows and
+    quantifiers only: linear in the input."""
+    best = 0
+    for match in _PDF_PAGE_TREE.finditer(data):
+        body = _dictionary_top_level(data, match.start(), match.end())
+        for count in _PDF_COUNT.finditer(body):
+            best = max(best, int(count.group(1)))
+    return best
+
+
+def _dictionary_top_level(data: bytes, start: int, end: int) -> bytes:
+    """The top-level text of the dictionary that encloses data[start:end] (nested dictionaries
+    left out), or b"" when its delimiters are not found within _PDF_TREE_WINDOW bytes."""
+    depth = 0
+    opening = -1
+    before = list(_PDF_DICT_DELIMITER.finditer(data, max(0, start - _PDF_TREE_WINDOW), start))
+    for token in reversed(before):  # the nearest unmatched "<<" before the match
+        if token.group() == b">>":
+            depth += 1
+        elif depth:
+            depth -= 1
+        else:
+            opening = token.end()
+            break
+    if opening == -1:
+        return b""
+    parts: list[bytes] = []
+    depth, segment = 0, opening
+    for token in _PDF_DICT_DELIMITER.finditer(data, opening, end + _PDF_TREE_WINDOW):
+        if depth == 0:
+            parts.append(data[segment : token.start()])
+        if token.group() == b"<<":
+            depth += 1
+        elif depth:
+            depth -= 1
+            segment = token.end()
+        else:
+            return b" ".join(parts)  # the dictionary's own closing ">>"
+    return b""
+
+
+def _object_streams(content: bytes) -> Iterator[bytes]:
+    """The inflated data of FlateDecode object streams, at most PDF_MAX_OBJECT_STREAMS streams and
+    PDF_MAX_INFLATED_BYTES in total (zlib's max_length stops a bomb mid-stream)."""
+    budget = PDF_MAX_INFLATED_BYTES
+    for index, match in enumerate(_PDF_OBJSTM.finditer(content)):
+        if index >= PDF_MAX_OBJECT_STREAMS or budget <= 0:
+            return
+        keyword = content.find(b"stream", match.end(), match.end() + _PDF_DICT_WINDOW)
+        if keyword == -1:
+            continue
+        if b"/FlateDecode" not in content[max(0, match.start() - _PDF_DICT_WINDOW) : keyword]:
+            continue
+        start = keyword + len(b"stream")
+        start += 2 if content[start : start + 2] == b"\r\n" else 1
+        end = content.find(b"endstream", start)
+        if end == -1:
+            continue
+        try:
+            data = zlib.decompressobj().decompress(content[start:end], budget)
+        except zlib.error:
+            continue  # damaged stream: its pages stay unknown
+        budget -= len(data)
+        yield data
+
+
+def sniff_image_type(content: bytes) -> str | None:
+    """The image MIME type the bytes' signature shows, or None."""
+    return next((mime for mime in sorted(IMAGE_TYPES) if _signature_ok(mime, content)), None)
+
+
+def pdf_tokens(content: bytes) -> int:
+    """Upper-bound token estimate for a PDF: pages x PDF_TOKENS_PER_PAGE, the page count estimated
+    from the size when no page marker is visible."""
+    pages = pdf_page_count(content) or max(1, math.ceil(len(content) / PDF_BYTES_PER_PAGE_ESTIMATE))
+    return pages * PDF_TOKENS_PER_PAGE
+
+
+def image_tokens(mime: str, content: bytes) -> int:
+    """Upper-bound token estimate for an image from its header dimensions (the cap when unknown)."""
+    size = image_size(mime, content)
+    if size is None:
+        return IMAGE_TOKENS_MAX
+    width, height = size
+    tiles = math.ceil(width / IMAGE_TOKEN_TILE) * math.ceil(height / IMAGE_TOKEN_TILE)
+    return min(IMAGE_TOKENS_MAX, max(1, tiles))
+
+
+def estimated_tokens(mime: str, content: bytes) -> int:
+    mime = normalized_type(mime)
+    return pdf_tokens(content) if mime == "application/pdf" else image_tokens(mime, content)
 
 
 def _signature_ok(mime: str, content: bytes) -> bool:
@@ -221,8 +449,17 @@ def _structure_ok(mime: str, content: bytes) -> bool:
         declared = int.from_bytes(content[4:8], "little") + 8
         return len(content) >= 16 and declared <= len(content) + 1
     if mime == "application/pdf":
-        return b"%%EOF" in content[-1024:]
+        return _pdf_ok(content)
     return False
+
+
+def _pdf_ok(content: bytes) -> bool:
+    """The final `%%EOF` within the last 1 KiB and a `startxref` before it: a file cut short (or
+    with only a stray end marker) has no cross-reference pointer the reader can use."""
+    eof = content.rfind(b"%%EOF")
+    if eof == -1 or eof < len(content) - 1024:
+        return False
+    return content.rfind(b"startxref", 0, eof) != -1
 
 
 # colour type -> allowed bit depths (PNG specification, table 11.1)
@@ -271,7 +508,9 @@ def check_content(candidate: Candidate, content: bytes) -> Rejection | None:
         return Rejection.SIGNATURE_MISMATCH
     if not _structure_ok(mime, content):
         return Rejection.CORRUPT
-    if mime == "application/pdf" and len(_PDF_PAGE.findall(content)) > MODEL_MAX_PDF_PAGES:
+    if mime == "application/pdf" and _PDF_ENCRYPT.search(content):
+        return Rejection.ENCRYPTED
+    if mime == "application/pdf" and pdf_page_count(content) > MODEL_MAX_PDF_PAGES:
         return Rejection.PDF_TOO_MANY_PAGES
     if mime in IMAGE_TYPES:
         size = image_size(mime, content)

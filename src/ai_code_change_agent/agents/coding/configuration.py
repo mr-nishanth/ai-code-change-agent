@@ -1,5 +1,6 @@
 """Configuration and inputs of the coding agent."""
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
 
@@ -28,6 +29,9 @@ class CodingAgentConfig:
     browser_action_timeout_ms: int = 8_000
     browser_max_screenshots: int = 10  # distinct screenshots shown to the model per phase run
     browser_screenshots: bool = True
+    # The model provider ("anthropic" or "bedrock"): selects the whole-request size limit checked
+    # before the first model call (domain/attachments.py PROVIDER_REQUEST_LIMITS); None: unchecked.
+    provider: str | None = None
 
 
 @dataclass(frozen=True)
@@ -94,3 +98,8 @@ class StoryContext:
     # Credential REFERENCE names bound to the target hosts (never values): the agent may log in
     # with one of these through browser_login.
     browser_credentials: tuple[str, ...] = ()
+    # Set by the workflow: records attachments the model provider refused (probe and drop) so the
+    # delivered report states them. Not Story data; never shown to the model.
+    on_attachments_rejected: Callable[[tuple[StoryAttachment, ...]], Awaitable[None]] | None = (
+        field(default=None, repr=False, compare=False)
+    )

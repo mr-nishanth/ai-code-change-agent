@@ -52,6 +52,23 @@ Seen on KAN-57 (repository `mr-nishanth/reynolds_connector`). The repository mat
 3. `uv run ai-code-change costs --issue KEY` shows what was spent. `var/run-story/KEY.md` holds the last `run-story` result.
 4. Failure codes ending the attempt are final. File a new Story once the cause is fixed.
 
-## 4. Why the draft PR line can be empty in `run-story`
+## 4. Story attachments: skipped files and attachment failures
+
+The Jira comment lists "Story attachments not used by the agent" with a fixed reason per file; the full table is in `docs/S2137-MULTIMODAL-ATTACHMENTS.md` ("Reason codes").
+
+| Symptom | Cause | Action |
+|---|---|---|
+| `request_too_large_for_provider` on one file | its base64 would push the request over the provider limit (Bedrock 20 MB, Anthropic 32 MB, 1 MiB reserved) | fewer or smaller attachments; others were still used |
+| `exceeds_model_context_budget: estimated N tokens ...` | the file's estimated tokens (PDF: 4,600 per page; about 13 pages at the default 128k window) exceed half of `LLM_CONTEXT_TOKENS` together with earlier files; "page count unreadable" means the size-based estimate was used | split or trim the PDF; check `LLM_CONTEXT_TOKENS` matches the model |
+| attempt result says attachments were "summarised out of the conversation" | a very long run's summarisation removed the first message (log `attachments_evicted_from_context`) | review the result with that in mind; shorter phase or fewer tool outputs |
+| `encrypted_pdf` | password-protected PDF | attach an unprotected copy |
+| `rejected_by_model_provider` | the provider refused that one file (400) and the agent dropped it | re-export the file |
+| `duplicate` | same bytes as an earlier attachment | nothing (kept once) |
+| attempt failed `attachments_exceed_request_limit` | the request was too large for the provider (before the first call, during the run as screenshots and history grew, or a provider 413); log `model_request_too_large` names the largest block | terminal; new Story with fewer or smaller attachments, or fewer screenshots |
+| attempt failed `agent_error_contextoverflowerror` with attachments | should not occur within the context budget | lower `JIRA_ATTACHMENT_MAX_TOTAL_BYTES`; report it |
+
+A stored attachment that is missing or altered in S3 is fetched again automatically (log `jira_attachment_blob_unavailable_refetching`); a Jira timeout, 429 or 5xx while downloading fails the phase for the job's normal retry.
+
+## 5. Why the draft PR line can be empty in `run-story`
 
 `run-story` looks the PR up with the `gh` CLI. If `gh` is missing or not logged in, or GitHub search has not indexed the PR yet, the line prints empty or "none found" even when the PR exists. Check the repository's pull request list. (ACCA's own record of the PR URL is the reliable source; making `run-story` read it is a pending improvement.)

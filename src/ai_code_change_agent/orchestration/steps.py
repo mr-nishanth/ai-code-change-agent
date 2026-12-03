@@ -9,7 +9,7 @@ import asyncio
 import hashlib
 import re
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -284,6 +284,11 @@ RATE_LIMIT_CODES = frozenset({GITHUB_RATE_LIMITED, "provider_rate_limited"})
 GITHUB_REQUEST_BUDGET_EXCEEDED = "github_request_budget_exceeded"
 # Dependency preparation failures with a known operator remedy (execution/docker/dependencies.py).
 _CODE_ADVICE = {
+    "attachments_exceed_request_limit": (
+        "no, fix the cause first: the Story's attachments make the model request larger than the "
+        "provider accepts; remove or shrink attachments (or lower "
+        "JIRA_ATTACHMENT_MAX_TOTAL_BYTES). " + _NEW_STORY
+    ),
     "dependency_tls_certificate_error": (
         "no, fix the cause first: the package index certificate is not trusted (TLS inspection); "
         "set ACCA_CORPORATE_CA_FILE to the corporate root PEM. " + _NEW_STORY
@@ -671,9 +676,27 @@ class CodeChangeSteps:
                 multi_repo=brief,
                 attachments=attachments,
                 unavailable_attachments=unavailable,
+                on_attachments_rejected=self._attachment_rejection_recorder(a)
+                if attachments
+                else None,
             ),
             self._d.browser,
         )
+
+    def _attachment_rejection_recorder(
+        self, a: CodeChangeAttempt
+    ) -> Callable[[tuple[StoryAttachment, ...]], Awaitable[None]] | None:
+        """Moves attachments the model provider refused into the manifest's skipped notes, so the
+        delivered Jira report names them (the report reads only the manifest)."""
+        collector = self._d.attachments
+        if collector is None:
+            return None
+        scope = self._scope(a)
+
+        async def record(dropped: tuple[StoryAttachment, ...]) -> None:
+            await collector.record_rejected(scope, (d.attachment_id for d in dropped))
+
+        return record
 
     @asynccontextmanager
     async def _workspace(

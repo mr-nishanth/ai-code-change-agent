@@ -212,9 +212,11 @@ async def test_a_second_phase_reuses_the_stored_files_without_downloading(
     )
 
 
-async def test_a_stored_file_that_changed_is_not_given_to_the_agent(
+async def test_a_stored_file_that_disagrees_with_its_manifest_is_fetched_again_once(
     artifacts: ArtifactService, scope: ArtifactScope
 ) -> None:
+    """A hash mismatch is recovered like a missing object (it used to become a permanent
+    stored_hash_mismatch note and the agent lost the file)."""
     await _collector(_Reader(CONTENT), artifacts).collect(_issue(PNG), scope)
     manifest_meta = next(
         m for m in await artifacts.list(scope) if m.kind is ArtifactKind.JIRA_ATTACHMENTS
@@ -223,8 +225,13 @@ async def test_a_stored_file_that_changed_is_not_given_to_the_agent(
     manifest["stored"][0]["sha256"] = "0" * 64
     other = ArtifactScope(scope.request_id, scope.attempt_id)
     await artifacts.put(other, ArtifactKind.JIRA_ATTACHMENTS, json.dumps(manifest).encode())
-    bundle = await _collector(_Reader({}), artifacts).collect(_issue(PNG), scope)
-    assert bundle.inputs == () and [n.reason for n in bundle.notes] == ["stored_hash_mismatch"]
+    reader = _Reader(CONTENT)
+    bundle = await _collector(reader, artifacts).collect(_issue(PNG), scope)
+    assert reader.calls == ["10001"]  # one re-download through the authenticated path
+    assert [i.attachment_id for i in bundle.inputs] == ["10001"] and bundle.notes == ()
+    again = _Reader(CONTENT)
+    assert await _collector(again, artifacts).collect(_issue(PNG), scope) == bundle
+    assert again.calls == []  # the new manifest superseded the broken one
 
 
 async def test_the_manifest_records_hashes_ids_and_original_names(

@@ -19,7 +19,9 @@ nothing resumes an agent thread; only the parent workflow graph is checkpointed.
 
 import asyncio
 import base64
-from collections.abc import Callable, Sequence
+import json
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import replace
 from typing import Any
 
 from deepagents import (
@@ -30,6 +32,7 @@ from deepagents import (
 )
 from deepagents._models import get_model_provider
 from deepagents.backends import CompositeBackend, StateBackend
+from deepagents.middleware.summarization import create_summarization_middleware
 from langchain.agents.middleware import (
     AgentMiddleware,
     ClearToolUsesEdit,
@@ -39,7 +42,7 @@ from langchain.agents.middleware import (
 )
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.tools import BaseTool
 from pydantic import BaseModel, ValidationError
 
@@ -48,6 +51,7 @@ from ai_code_change_agent.agents.coding.configuration import (
     AgentPhase,
     CodingAgentConfig,
     StoryAttachment,
+    StoryAttachmentNote,
     StoryContext,
 )
 from ai_code_change_agent.agents.coding.prompts import (
@@ -58,14 +62,27 @@ from ai_code_change_agent.agents.coding.prompts import (
     planning_task,
 )
 from ai_code_change_agent.agents.coding.schemas import ImplementationPlan, ImplementationReport
+from ai_code_change_agent.agents.coding.token_estimate import (
+    count_tokens_without_attachments,
+    media_block,
+    summarization_token_counter,
+)
 from ai_code_change_agent.application.browser.ports import BrowserPort
 from ai_code_change_agent.application.errors import WorkflowError
+from ai_code_change_agent.core.logging import get_logger
+from ai_code_change_agent.domain.attachments import (
+    BLOCK_JSON_OVERHEAD_BYTES,
+    Rejection,
+    document_name,
+    request_limit,
+)
 from ai_code_change_agent.execution.docker.sandbox import DockerSandbox
 
 # The SDK keeps oversized tool results and summarised history as files. On the sandbox backend
 # those writes are refused (outside /workspace; everything in planning), so the content would stay
 # in the prompt. These routes keep them in graph state instead; commands still run in the sandbox.
 _SDK_STATE_ROUTES = ("/large_tool_results/", "/conversation_history/")
+_log = get_logger("agents.coding")
 
 
 def _single_agent_profile(model: BaseChatModel) -> None:
@@ -134,10 +151,130 @@ def task_message(task: str, attachments: tuple[StoryAttachment, ...] = ()) -> Hu
                     "type": "file",
                     "base64": data,
                     "mime_type": a.mime_type,
-                    "name": f"attachment-{a.attachment_id}",
+                    "name": document_name(a.attachment_id),
                 }
             )
     return HumanMessage(content=blocks)
+
+
+REQUEST_LIMIT_CODE = "attachments_exceed_request_limit"
+_TOO_LARGE_CODES = frozenset({"RequestEntityTooLarge", "RequestEntityTooLargeException"})
+_MESSAGE_OVERHEAD_BYTES = 64  # role and JSON punctuation of one message
+
+
+def _part_size(block: object) -> tuple[int, str | None]:
+    """(serialized bytes, media kind or None) of one content block, without building a copy of
+    its base64 text: a media block is its base64 length plus the block envelope."""
+    found = media_block(block)
+    if found is not None and found[2] is not None:
+        return len(found[2]) + BLOCK_JSON_OVERHEAD_BYTES, found[0]
+    if isinstance(block, str):
+        return len(block), None
+    return len(json.dumps(block, default=str)), None
+
+
+def request_bytes(messages: Sequence[BaseMessage]) -> tuple[int, str]:
+    """The approximate serialized size of a model request's messages (media as base64, text, tool
+    calls) and a description of its largest block (kind, message type, size; never content)."""
+    total = 0
+    largest, label = 0, "none"
+    for message in messages:
+        total += _MESSAGE_OVERHEAD_BYTES
+        parts = message.content if isinstance(message.content, list) else [message.content]
+        for part in parts:
+            size, kind = _part_size(part)
+            total += size
+            if size > largest:
+                largest, label = size, f"{kind or 'text'} in {message.type} message, {size} bytes"
+        if isinstance(message, AIMessage) and message.tool_calls:
+            total += len(json.dumps(message.tool_calls, default=str))
+    return total, label
+
+
+def request_size(message: HumanMessage) -> int:
+    """The serialized size of the task message alone (see `request_bytes`)."""
+    return request_bytes([message])[0]
+
+
+class AttachmentGuard(AgentMiddleware[Any, Any, Any]):
+    """Runs inside the summarisation middleware, so it sees each request exactly as it is sent.
+
+    - Request size: the whole request (attachments, screenshots in tool results, history) must
+      fit the provider's limit, also as it grows during the run; otherwise the run stops with the
+      non-retryable REQUEST_LIMIT_CODE before the provider is called, and the largest block is
+      logged (kind and size only).
+    - Attachment presence: the Story's attachments travel in the first message. If summarisation
+      (or its context-overflow fallback) removes them, `evicted` is set and the run's result
+      says so; the model is never left believing it still sees them without a trace."""
+
+    def __init__(self, limit: int | None) -> None:
+        super().__init__()
+        self.limit = limit
+        self.reset()
+
+    def reset(self) -> None:
+        """A new run of the agent (the retry after a drop sends fewer attachments on purpose)."""
+        self.expected = 0
+        self.evicted = False
+
+    def _check(self, request: Any) -> None:
+        messages = list(request.messages)
+        system = getattr(request, "system_message", None)
+        size, largest = request_bytes([system, *messages] if system is not None else messages)
+        if self.limit is not None and size > self.limit:
+            _log.warning(
+                "model_request_too_large", bytes=size, limit=self.limit, largest_block=largest
+            )
+            raise AgentRunError(REQUEST_LIMIT_CODE)
+        present = sum(
+            1
+            for m in messages
+            if isinstance(m, HumanMessage) and isinstance(m.content, list)
+            for b in m.content
+            if media_block(b) is not None
+        )
+        if present >= self.expected:
+            self.expected = present
+        elif not self.evicted:
+            self.evicted = True
+            _log.warning("attachments_evicted_from_context", expected=self.expected, seen=present)
+
+    def wrap_model_call(self, request: Any, handler: Callable[[Any], Any]) -> Any:
+        self._check(request)
+        return handler(request)
+
+    async def awrap_model_call(self, request: Any, handler: Callable[[Any], Awaitable[Any]]) -> Any:
+        self._check(request)
+        return await handler(request)
+
+
+_MAX_PENDING_GUARDS = 32
+_EVICTED_NOTE = (
+    "The Story's attachments were summarised out of the conversation during this run "
+    "(context limit); later steps did not see them"
+)
+
+
+def _is_request_too_large(exc: BaseException) -> bool:
+    """The provider refused the request for its size: HTTP 413, Anthropic error type
+    request_too_large, or Bedrock RequestEntityTooLarge. Only such a size signal counts (a 400
+    whose text merely says "too large" may be one attachment, which probe-and-drop handles). Not a
+    single-attachment problem, and retrying the same request cannot succeed."""
+    if getattr(exc, "status_code", None) == 413:
+        return True
+    body = getattr(exc, "body", None)
+    error = body.get("error") if isinstance(body, dict) else None
+    if isinstance(error, dict) and error.get("type") == "request_too_large":
+        return True
+    response = getattr(exc, "response", None)
+    if isinstance(response, dict):
+        code = response.get("Error")
+        meta = response.get("ResponseMetadata")
+        if isinstance(code, dict) and code.get("Code") in _TOO_LARGE_CODES:
+            return True
+        if isinstance(meta, dict) and meta.get("HTTPStatusCode") == 413:
+            return True
+    return False
 
 
 def _is_bad_request(exc: BaseException) -> bool:
@@ -165,6 +302,7 @@ class CodingAgent:
         self._config = config or CodingAgentConfig()
         self._tools = tools
         self._callbacks = callbacks
+        self._guards: dict[str, AttachmentGuard] = {}  # per phase run, by thread id
 
     def build(
         self,
@@ -187,10 +325,26 @@ class CodingAgent:
                     keep=5,
                     exclude_tools=("write_todos",),
                 )
-            ]
+            ],
+            # counts media by its estimate, never by its base64 length, and leaves the Story's
+            # attachments out: clearing tool outputs cannot shrink them (token_estimate.py)
+            token_counter=count_tokens_without_attachments,
         )
+        guard = AttachmentGuard(request_limit(self._config.provider))
+        self._guards[thread_id] = guard
+        while len(self._guards) > _MAX_PENDING_GUARDS:  # built but never run: drop the oldest
+            self._guards.pop(next(iter(self._guards)))
         middleware: list[AgentMiddleware[Any, Any, Any]] = [
+            # Same name as the SDK's built-in summarisation, so create_deep_agent replaces it in
+            # place (graph.py _apply_custom_middleware) instead of adding a second one. Built by
+            # the SDK's own factory with the same model and backend; only the token counter
+            # differs, so a PDF is no longer mistaken for ~len(base64)/4 tokens. It can still
+            # summarise the attachments away in a very long run: AttachmentGuard records that.
+            create_summarization_middleware(
+                self._model, backend, token_counter=summarization_token_counter(self._model)
+            ),
             trim_old_tool_outputs,
+            guard,
             BoundStructuredOutputRetries(),
             # With no checkpointer both limits count within this one run; a crashed phase
             # re-runs on a fresh thread and gets a fresh cap.
@@ -227,7 +381,12 @@ class CodingAgent:
         thread_id: str,
         schema: type[M],
         attachments: tuple[StoryAttachment, ...] = (),
+        on_rejected: Callable[[tuple[StoryAttachment, ...]], Awaitable[None]] | None = None,
+        retask: Callable[[tuple[StoryAttachment, ...]], str] | None = None,
     ) -> M:
+        """`retask(dropped)` rebuilds the task text without the attachments the provider refused
+        (they are listed as not available instead), for the one retry after a drop."""
+        guard = self._guards.pop(thread_id, None)
         phase = thread_id.split(":")[2] if thread_id.count(":") >= 2 else "agent"
         config: dict[str, Any] = {
             "recursion_limit": self._config.recursion_limit,
@@ -244,22 +403,34 @@ class CodingAgent:
         dropped: list[StoryAttachment] = []
         try:
             async with budget:
+                message = self._within_request_limit(task_message(task, attachments))
                 try:
-                    result = await agent.ainvoke(
-                        {"messages": [task_message(task, attachments)]}, config=config
-                    )
+                    result = await agent.ainvoke({"messages": [message]}, config=config)
                 except Exception as exc:
+                    if attachments and _is_request_too_large(exc):
+                        # the whole request is too big: no attachment is to blame on its own,
+                        # and the same request would fail again
+                        raise AgentRunError(REQUEST_LIMIT_CODE) from exc
                     if not (attachments and _is_bad_request(exc)):
                         raise
                     # A provider 400 may be one undecodable attachment. Find it (one tiny
                     # call per attachment), drop only that one, and run again once.
-                    dropped = await self._rejected(attachments, config)
+                    dropped, probe_error = await self._rejected(attachments, config)
                     if not dropped:
+                        if probe_error is not None:
+                            # a probe failed for another cause (throttling, 5xx): surface it so
+                            # the job's retry policy sees a temporary failure
+                            raise probe_error from exc
                         raise
+                    # recorded now, so a failing retry below does not lose it (and later job
+                    # retries do not send the refused file again)
+                    await self._record_rejected(dropped, on_rejected)
                     kept = tuple(a for a in attachments if a not in dropped)
-                    result = await agent.ainvoke(
-                        {"messages": [task_message(task, kept)]}, config=config
-                    )
+                    retry_task = retask(tuple(dropped)) if retask is not None else task
+                    message = self._within_request_limit(task_message(retry_task, kept))
+                    if guard is not None:
+                        guard.reset()
+                    result = await agent.ainvoke({"messages": [message]}, config=config)
         except AgentRunError:
             raise  # raised by our own middleware (e.g. structured-output retries exhausted)
         except Exception as exc:  # the SDK, the model provider or a recursion limit
@@ -280,29 +451,62 @@ class CodingAgent:
             out = raw if isinstance(raw, schema) else schema.model_validate(raw)
         except ValidationError as exc:
             raise AgentRunError("agent_output_invalid") from exc
-        if dropped:  # never silent: recorded in the structured result the humans and gates see
-            lines = [
-                f"Attachment {a.name} (Jira {a.attachment_id}) was rejected by the model provider "
-                "and not used"
-                for a in dropped
-            ]
+        lines = [  # never silent: recorded in the structured result the humans and gates see
+            f"Attachment {a.name} (Jira {a.attachment_id}) was rejected by the model provider "
+            "and not used"
+            for a in dropped
+        ]
+        if guard is not None and guard.evicted:
+            lines.append(_EVICTED_NOTE)
+        if lines:
             field = "risks" if hasattr(out, "risks") else "notes"
             out = out.model_copy(update={field: [*getattr(out, field), *lines][:50]})
         return out
 
+    @staticmethod
+    async def _record_rejected(
+        dropped: list[StoryAttachment],
+        on_rejected: Callable[[tuple[StoryAttachment, ...]], Awaitable[None]] | None,
+    ) -> None:
+        """The harness records the drop so the delivered Jira report states it (never left to the
+        model). Best effort: the risk line in the result remains either way."""
+        if on_rejected is None:
+            return
+        try:
+            await on_rejected(tuple(dropped))
+        except Exception as exc:
+            _log.warning("attachment_rejection_not_recorded", error=type(exc).__name__)
+
+    def _within_request_limit(self, message: HumanMessage) -> HumanMessage:
+        """The last guard before the provider: the task message alone must fit the provider's
+        request limit (the collector already budgets attachments with headroom; this catches a
+        configuration that bypassed it). Non-retryable: the same Story would fail again."""
+        limit = request_limit(self._config.provider)
+        if (
+            limit is not None
+            and isinstance(message.content, list)
+            and request_size(message) > limit
+        ):
+            raise AgentRunError(REQUEST_LIMIT_CODE)
+        return message
+
     async def _rejected(
         self, attachments: tuple[StoryAttachment, ...], config: dict[str, Any]
-    ) -> list[StoryAttachment]:
-        """The attachments the provider refuses on their own (a 400 for a one-attachment call)."""
+    ) -> tuple[list[StoryAttachment], Exception | None]:
+        """The attachments the provider refuses on their own (a 400 for a one-attachment call),
+        and the first probe failure that was not a refusal (e.g. throttling), if any."""
         probe = {"callbacks": config["callbacks"]} if "callbacks" in config else {}
         rejected: list[StoryAttachment] = []
+        other: Exception | None = None
         for a in attachments:
             try:
                 await self._model.ainvoke([task_message("Reply with OK.", (a,))], config=probe)  # type: ignore[arg-type]
             except Exception as exc:
                 if _is_bad_request(exc):
                     rejected.append(a)
-        return rejected
+                elif other is None:
+                    other = exc
+        return rejected, other
 
     def _browser_tools(
         self, story: StoryContext, browser: BrowserPort | None, thread_id: str
@@ -335,8 +539,10 @@ class CodingAgent:
             self._browser_tools(story, browser, thread_id),
         )  # fmt: skip
         return await self._run(
-            agent, planning_task(story), thread_id, ImplementationPlan, story.attachments
-        )
+            agent, planning_task(story), thread_id, ImplementationPlan, story.attachments,
+            story.on_attachments_rejected,
+            lambda dropped: planning_task(_without(story, dropped)),
+        )  # fmt: skip
 
     async def implement(
         self,
@@ -353,4 +559,26 @@ class CodingAgent:
             self._browser_tools(story, browser, thread_id),
         )  # fmt: skip
         task = implementation_task(story, plan, feedback)
-        return await self._run(agent, task, thread_id, ImplementationReport, story.attachments)
+        return await self._run(
+            agent, task, thread_id, ImplementationReport, story.attachments,
+            story.on_attachments_rejected,
+            lambda dropped: implementation_task(_without(story, dropped), plan, feedback),
+        )  # fmt: skip
+
+
+def _without(story: StoryContext, dropped: tuple[StoryAttachment, ...]) -> StoryContext:
+    """The Story as the retry after a drop presents it: the refused attachments are no longer
+    listed (or numbered) as sent, but as not available with the provider's refusal."""
+    return replace(
+        story,
+        attachments=tuple(a for a in story.attachments if a not in dropped),
+        unavailable_attachments=(
+            *story.unavailable_attachments,
+            *(
+                StoryAttachmentNote(
+                    a.attachment_id, a.name, a.mime_type, Rejection.PROVIDER_REJECTED.value
+                )
+                for a in dropped
+            ),
+        ),
+    )
