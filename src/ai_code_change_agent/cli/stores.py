@@ -19,7 +19,7 @@ from ai_code_change_agent.application.multirepo.coordinator import Coordinator
 from ai_code_change_agent.application.repositories.live_resolver import LiveRepositoryResolver
 from ai_code_change_agent.composition import (
     build_coordinator,
-    build_github_auth,
+    build_github_credentials,
     build_jira_reporter,
     build_live_repository_resolver,
 )
@@ -35,11 +35,13 @@ from ai_code_change_agent.persistence.dynamodb.usage_store import DynamoUsageSto
 
 
 class _NoToken:
-    """The live check without GITHUB_PAT_TOKEN: the same fixed failure the host would give."""
+    """The live check without any GitHub credential: no owner is configured (no request)."""
 
     async def read_repository(self, *, owner: str, name: str) -> ProviderRepositoryState:
         raise RepositoryAccessError(
-            "github_authentication_failed", advice="GITHUB_PAT_TOKEN is not set."
+            "github_owner_not_configured",
+            advice="Neither GITHUB_PAT_TOKENS nor GITHUB_PAT_TOKEN is set.",
+            hint=f"owner {owner}",
         )
 
 
@@ -54,9 +56,9 @@ class CliStores:
         self.usage = DynamoUsageStore(self.table)
 
     def live_resolver(self) -> LiveRepositoryResolver:
-        """The worker's own resolver (same extractor, same GET /repos/{owner}/{name} with the PAT);
-        read-only. Without a token every check fails as github_authentication_failed."""
-        auth = build_github_auth(self.settings)
+        """The worker's own resolver (same field selection, same GET /repos/{owner}/{name} with the
+        owner's PAT); read-only. Without a token every check is github_owner_not_configured."""
+        auth = build_github_credentials(self.settings)
         return (
             build_live_repository_resolver(auth, self.settings)
             if auth is not None

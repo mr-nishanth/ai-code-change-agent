@@ -1,6 +1,18 @@
 # GitHub setup (fine-grained personal access token)
 
-The worker reaches GitHub with one **fine-grained personal access token** (PAT), `GITHUB_PAT_TOKEN`. It replaced the GitHub App on 2026-12-01; there is no App code, no App setting and no fallback. Classic tokens (`ghp_...`) are refused at startup.
+The worker reaches GitHub with **fine-grained personal access tokens** (PATs), **one per repository owner** ([ADR-021](decisions/ADR-021-owner-scoped-credentials-and-jira-field-repository-selection.md)). GitHub limits a fine-grained PAT to a single resource owner (one user or one organisation; multi-organisation access is not supported), so a Story whose repositories belong to several owners needs a token for each owner. Tokens replaced the GitHub App on 2026-12-01; there is no App code, no App setting and no fallback. Classic tokens (`ghp_...`) are refused at startup.
+
+| Setting | Meaning |
+|---|---|
+| `GITHUB_PAT_TOKENS` (secret) | JSON object `{"owner": "github_pat_...", ...}`: one token per owner; owner keys are case-insensitive GitHub logins; one token never under two owners |
+| `GITHUB_PAT_TOKEN` (secret, legacy) | still supported, bound to exactly one owner and never used for another |
+| `GITHUB_PAT_TOKEN_OWNER` | **required with `GITHUB_PAT_TOKEN`** (startup error without it): the owner the token was created for. Never guessed: `GET /user` names the token's user, which for an organisation-owned token is not the resource owner. Must not repeat a `GITHUB_PAT_TOKENS` key |
+
+Owner logins with an underscore (GitHub Enterprise Managed Users, `name_shortcode`) are not accepted as keys (refused at startup, fail closed). The same owner configured twice is refused at startup (Settings), so no owner is served until it is fixed. A repository whose owner has no token is refused with `github_owner_not_configured` **before any request**; ACCA never tries another owner's token and has no global owner or default token.
+
+**PAT limits to plan for:** one owner per token; each organisation may require an administrator to approve the token (pending tokens read public resources only, and the token cannot query its own approval state); each token has its own expiry to rotate; at most 50 fine-grained tokens per user; the token's Pull requests grant cannot be read without writing (see "No probing").
+
+**GitHub App (future, out of scope):** an App would give one installation per owner and short-lived installation tokens behind the same `CredentialProvider.for_owner` seam. It is not implemented; see ADR-021.
 
 ## Create the token
 
@@ -8,7 +20,7 @@ GitHub > Settings > Developer settings > Personal access tokens > Fine-grained t
 
 | Item | Value |
 |---|---|
-| Resource owner | the account or organisation that owns the repositories |
+| Resource owner | the account or organisation that owns the repositories (one token per owner) |
 | Expiration | set one (for example 90 days) and rotate before it expires |
 | Repository access | **Only select repositories**: the repositories the platform may change. Granting a repository to the token is the whole onboarding step: the token's selection is the authorisation and nothing in the code lists repositories. Do not choose "All repositories" |
 | Repository permissions | **Metadata: Read-only**, **Contents: Read and write**, **Pull requests: Read and write**. Nothing else (no Workflows, Administration, Actions, Secrets) |
@@ -28,9 +40,9 @@ Why each permission is needed (GitHub REST docs, "Permissions required for fine-
 
 ## Give it to the worker
 
-- **Local development:** `GITHUB_PAT_TOKEN=github_pat_...` in `.env` (git-ignored; never commit, print or paste it). The worker and the CLI read it through `Settings` as a `SecretStr`.
-- **Staging and production:** store the token in **AWS Secrets Manager** (one secret, for example `acca/<env>/github-pat`) and inject it into the **worker** process environment as `GITHUB_PAT_TOKEN` at start. The worker IAM role gets `secretsmanager:GetSecretValue` on that one secret ARN only (plus `kms:Decrypt` on its key if a customer-managed key is used). The webhook ingress never receives it. This is documentation only: no Secrets Manager integration or infrastructure exists in this repository yet (see docs/aws/AWS-DEPLOYMENT-READINESS.md).
-- **Rotation:** generate a new token with the same repositories and permissions, replace the secret (or `.env` value), restart the worker, then revoke the old token.
+- **Local development:** `GITHUB_PAT_TOKENS={"acme":"github_pat_...","acme-labs":"github_pat_..."}` in `.env` (git-ignored; never commit, print or paste it), or the legacy `GITHUB_PAT_TOKEN` plus `GITHUB_PAT_TOKEN_OWNER` for a single owner. The worker and the CLI read them through `Settings` as `SecretStr`.
+- **Staging and production:** store the owner map in **AWS Secrets Manager** (one secret holding the JSON object, for example `acca/<env>/github-pat-tokens`) and inject it into the **worker** process environment as `GITHUB_PAT_TOKENS` at start (LIVE_ENVIRONMENT_UNVERIFIED). The worker IAM role gets `secretsmanager:GetSecretValue` on that one secret ARN only (plus `kms:Decrypt` on its key if a customer-managed key is used). The webhook ingress never receives it. This is documentation only: no Secrets Manager integration or infrastructure exists in this repository yet (see docs/aws/AWS-DEPLOYMENT-READINESS.md).
+- **Rotation:** per owner: generate a new token for that owner with the same repositories and permissions, replace its entry in the secret (or `.env` value), restart the worker, then revoke the old token. `uv run ai-code-change github verify` checks every owner's token.
 
 ## How the platform uses the token
 
@@ -48,9 +60,9 @@ Least privilege compared with the App: a PAT cannot be down-scoped per call, so 
 
 ## Live authorisation (how a repository becomes allowed)
 
-A Story only names `owner/repo` (`Repository: owner/repo`, see [GETTING-STARTED.md](GETTING-STARTED.md#naming-the-repository-in-a-story)). GitHub itself says whether the token may use it:
+A Story only names `owner/repo` values in its Jira "Target Repositories" field (`JIRA_REPOSITORY_FIELD`, see [GETTING-STARTED.md](GETTING-STARTED.md#naming-the-repository-in-a-story)). GitHub itself says whether the owner's token may use it:
 
-1. **Intake.** `LiveRepositoryResolver` makes one `GET /repos/{owner}/{repo}` with the PAT. A repository not selected in the token answers 404. On 200 the worker stores the authorised target on the request and the attempt: provider, canonical owner/name (GitHub's casing), immutable GitHub repository id, default branch and the time. The ACCA repository id is derived from the GitHub id, so keys, approval seals and the cost ledger stay stable. The token is never stored. Archived repositories and a primary language that is not Python are refused (`repository_profile_unsupported`); a repository that reports no language is accepted. The built-in default Python profile applies.
+1. **Intake (all-or-nothing preflight).** For every selected repository, the owner's credential is resolved (none: `github_owner_not_configured`, no request), then `LiveRepositoryResolver` makes one `GET /repos/{owner}/{repo}` with that owner's PAT. A private repository not selected in the token answers 404. A **public** repository is readable by any token, so ACCA also requires a public target in the owner's token's `GET /user/repos` list (all pages, read once per owner per job): absent is `repository_not_accessible`; a list that cannot be read fails closed (`github_grant_unverifiable`, or `github_rate_limited` / `github_unavailable`, retried). That `/user/repos` lists exactly a fine-grained token's selection is LIVE_ENVIRONMENT_UNVERIFIED. `permissions.pull` false is `github_access_denied`, `permissions.push` false is `github_push_permission_missing` (these flags reflect the token user's role, not the token's grants). One failure refuses the whole Story before any branch, clone or PR; a safe record per repository (owner, visible, pull, push, code; never the token) is logged and stored on the multi-repository parent. On 200 the worker stores the authorised target on the request and the attempt: provider, canonical owner/name (GitHub's casing), immutable GitHub repository id, default branch and the time. The ACCA repository id is derived from the GitHub id, so keys, approval seals and the cost ledger stay stable. The token is never stored. Archived repositories and a primary language that is not Python are refused (`repository_profile_unsupported`); a repository that reports no language is accepted. The built-in default Python profile applies.
 2. **Baseline read.** Every pin, workspace build and fresh validation baseline re-reads the repository **by id** (`GET /repositories/{id}`) and checks id, name, archived and the default branch. A removed grant is `repository_operation_not_authorized`; a rename or transfer is `repository_identity_changed`; an archive is `repository_archived`.
 3. **Before push.** The publisher re-checks before its first write (blobs, tree, commit, ref).
 4. **Before the pull request.** The publisher checks again immediately before `POST pulls` (only when a PR is to be created).
@@ -66,10 +78,13 @@ The Jira comment (or `make story-status`) carries `Reason: <code>`. `github veri
 
 | Code | Where | Meaning | Fix | Retried |
 |---|---|---|---|---|
-| `github_authentication_failed` | intake | 401 on the repository read | new token in `GITHUB_PAT_TOKEN`, restart the worker | no |
+| `github_owner_not_configured` | intake, baseline, delivery | no token for the repository's owner; no request was sent | add a token for that owner to `GITHUB_PAT_TOKENS`, restart the worker | no |
+| `github_grant_unverifiable` | intake | a public repository, and the owner's token's `GET /user/repos` list could not be read in full (403, malformed, more than 10,000 repositories) | check the token (organisation approval, SSO) | no |
+| `github_credential_invalid` | intake | 401 on the repository read with the owner's token | new token for that owner in `GITHUB_PAT_TOKENS`, restart the worker | no |
+| `github_push_permission_missing` | intake | `permissions.push` is false for the token user | grant write access | no |
 | `github_token_invalid` | baseline, delivery | 401 later in the run | same | no |
-| `github_access_denied` | intake | 403 | check selection and permissions; an organisation may need to approve the token | no |
-| `github_repository_inaccessible` | intake | 404 or another refusal: wrong name, deleted, or **repository not selected in the PAT** | fix the name, or add the repository under "Only select repositories" | no |
+| `github_access_denied` | intake | 403, or `permissions.pull` false | check selection and permissions; when GitHub hints at SAML SSO or approval (`X-GitHub-SSO`, "approv"/"saml" in the message; heuristic) an organisation owner must approve the token | no |
+| `repository_not_accessible` | intake | 404 or another refusal: wrong name, deleted, or **repository not selected in the owner's PAT** (GitHub answers the same for all) | fix the option, or add the repository under "Only select repositories" of that owner's token | no |
 | `github_rate_limited` | intake | 429 or rate-limited 403 | wait; honours `Retry-After` / `x-ratelimit-reset` (cap 900 s) | yes, automatically |
 | `github_unavailable` | intake | 5xx, timeout, transport error | wait for GitHub | yes, automatically |
 | `repository_operation_not_authorized` | baseline, publisher | 403/404 on a re-check: the grant was removed (or the repository deleted) after intake | restore the grant, then file a new Story | no |
@@ -78,13 +93,13 @@ The Jira comment (or `make story-status`) carries `Reason: <code>`. `github veri
 | `repository_archived` | baseline | archived after authorisation | unarchive | no |
 | `repository_profile_unsupported` | intake | archived or non-Python | see GETTING-STARTED | no |
 
-A repository change to the token takes effect immediately for the next check (no worker restart); changing `GITHUB_PAT_TOKEN` needs a worker restart. Rate-limit and outage retries use the job's `JOB_MAX_ATTEMPTS` (default 3); when they run out the attempt ends with `job_attempts_exhausted`.
+A repository change to a token takes effect immediately for the next check (no worker restart); changing `GITHUB_PAT_TOKENS` or `GITHUB_PAT_TOKEN` needs a worker restart. Rate-limit and outage retries use the job's `JOB_MAX_ATTEMPTS` (default 3); when they run out the attempt ends with `job_attempts_exhausted`.
 
 ## Limitations
 
 - **No Jira-project guard** beyond the webhook's `JIRA_PROJECT_KEYS` filter. Anyone who can create a Story in an accepted project can name any repository the PAT can reach. The PAT's selected repositories are the only repository authorisation: keep them minimal, and use a separate token per trust boundary.
 - **Python only.** One built-in default Python profile (toolchain, test command, limits) applies to every repository. There are no per-repository profiles.
-- **One repository per Story**, unless the Story uses the multi-repository format (several line-anchored `Repository:` declarations, see [MULTI-REPOSITORY.md](MULTI-REPOSITORY.md)); every declared repository is authorised by the same live check.
+- **Repositories come only from the Jira field.** One selected value is a single-repository Story; several are the multi-repository fan-out ([MULTI-REPOSITORY.md](MULTI-REPOSITORY.md)); every repository is authorised by the same live check with its owner's token.
 - **Archived and rename edge cases.** An archive after intake reports `repository_archived` from the baseline but `repository_inaccessible` from the publisher; a rename is reported as `repository_identity_changed` by the baseline read, but the publisher's by-name read sees a redirect and ends terminal with `provider_response_unexpected`. Redirects are never followed.
 - The built-in profile id is bound to its content: changing the standard profile makes in-flight attempts fail closed with `profile_version_unknown_rerun_the_story`.
 
@@ -92,11 +107,11 @@ A repository change to the token takes effect immediately for the next check (no
 
 ```bash
 uv run python -c "from ai_code_change_agent.core.config import Settings; print(Settings().github_configured)"
-uv run ai-code-change github verify            # read-only: owner, expiry, accessible repositories (same as `make github-verify`)
-uv run ai-code-change --json github verify     # one JSON document (login, expiry, repositories)
+uv run ai-code-change github verify            # read-only, per owner: login, expiry, accessible repositories (same as `make github-verify`)
+uv run ai-code-change --json github verify     # one JSON document ({"owners": {...}} with GITHUB_PAT_TOKENS)
 ```
 
-`github verify` issues GET requests only and never prints the token. It exits 0 when the token is valid and 1 with a fixed code (`github_token_invalid`, `github_access_forbidden`, `provider_*`) otherwise. It does not prove a repository is selectable for a Story: `make run-story ISSUE=... DRY_RUN=1` runs the worker's own live check. GitHub lists every public repository a fine-grained token can read, and its `permissions` object is the user's role, so neither proves the token's repository selection or write grants.
+`github verify` issues GET requests only and never prints a token. With `GITHUB_PAT_TOKENS` it checks every owner's token and prints how many listed repositories belong to that owner (none may mean the token still awaits organisation approval). It exits 0 when every token is valid and 1 with a fixed code (per owner) (`github_token_invalid`, `github_access_forbidden`, `provider_*`) otherwise. It does not prove a repository is selectable for a Story: `make run-story ISSUE=... DRY_RUN=1` runs the worker's own live check. GitHub lists every public repository a fine-grained token can read, and its `permissions` object is the user's role, so neither proves the token's repository selection or write grants.
 
 
 ## Rate limits and edge cases
@@ -120,7 +135,7 @@ Every `api.github.com` request of the worker goes through one request policy per
 - **Short waits.** A read whose wait is within `ACCA_GITHUB_RATE_LIMIT_INLINE_WAIT_SECONDS` (default 30) waits once, inline.
 - **Longer waits.** A longer wait raises a transient error that carries the delay. The job is rescheduled through the queue's retry path, and the worker slot is free in the meantime.
 - **Retries exhausted.** After `JOB_MAX_ATTEMPTS` attempts, the Story fails with `github_rate_limited`. The Jira note says when the limit resets.
-- **No thundering herd.** A rate limit closes a gate for the whole process until the reset. No other job sends a request into it.
+- **No thundering herd, per owner.** A rate limit closes a gate for that credential (one per owner) until the reset. No other job sends a request into it with the same token; other owners' requests are not held.
 - **Request budget.** Each job may send at most `ACCA_GITHUB_MAX_REQUESTS_PER_JOB` requests (default 300). Going over gives `github_request_budget_exceeded`, which is terminal.
 
 **Writes**
@@ -132,10 +147,10 @@ Every `api.github.com` request of the worker goes through one request policy per
 
 | Case | Code |
 |---|---|
-| 401 | `github_authentication_failed` / `github_token_invalid` (terminal) |
+| 401 | `github_credential_invalid` (intake) / `github_token_invalid` (later; terminal) |
 | 403 SAML SSO or organisation approval | `github_access_denied` (authorise the token for the organisation) |
 | 403 "Resource not accessible by personal access token" | `github_required_permission_missing` |
-| 404, 410, 451 | `github_repository_inaccessible` |
+| 404, 410, 451 | `repository_not_accessible` |
 | 301, 302 or 307 (renamed or transferred) | `repository_identity_changed`. The redirect is never followed; the new name is shown only as a hint. |
 | Canonical name differs from the request | `repository_identity_changed`. Casing differences are fine: the comparison is by repository id. |
 | Empty repository (no default branch) | `repository_empty` |

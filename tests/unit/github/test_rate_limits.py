@@ -14,6 +14,7 @@ import httpx
 import pytest
 
 from ai_code_change_agent.application.git_providers.ports import RepositoryAccessError
+from ai_code_change_agent.integrations.github.authentication import single_owner
 from ai_code_change_agent.integrations.github.http import (
     GitHubRateLimitedError,
     GitHubRequestBudgetError,
@@ -296,7 +297,9 @@ async def test_the_per_job_request_budget_is_enforced_and_scoped_to_the_job() ->
 async def read(*answers: Any, cap: float = 0.0) -> tuple[Any, Script]:
     script = Script(*answers)
     client = GitHubRepositoryClient(
-        auth=pat_auth(), transport=httpx.MockTransport(script), policy=policy(Clock(), cap=cap)
+        credentials=single_owner("acme", pat_auth()),
+        transport=httpx.MockTransport(script),
+        policy=policy(Clock(), cap=cap),
     )
     try:
         return await client.read_repository(owner="acme", name="shop-service"), script
@@ -307,18 +310,18 @@ async def read(*answers: Any, cap: float = 0.0) -> tuple[Any, Script]:
 @pytest.mark.parametrize(
     ("answer", "code"),
     [
-        (httpx.Response(401, json={"message": "Bad credentials"}), "github_authentication_failed"),
+        (httpx.Response(401, json={"message": "Bad credentials"}), "github_credential_invalid"),
         (httpx.Response(403, json={"message": "Resource protected by organization SAML enforcement."}),
          "github_access_denied"),
         (httpx.Response(403, headers={"x-github-sso": "required; url=https://github.com/x"},
                         json={"message": "forbidden"}), "github_access_denied"),
         (httpx.Response(403, json={"message": "Resource not accessible by personal access token"}),
          "github_required_permission_missing"),
-        (httpx.Response(404, json={"message": "Not Found"}), "github_repository_inaccessible"),
+        (httpx.Response(404, json={"message": "Not Found"}), "repository_not_accessible"),
         (httpx.Response(410, json={"message": "Repository access blocked"}),
-         "github_repository_inaccessible"),
+         "repository_not_accessible"),
         (httpx.Response(451, json={"message": "Unavailable for legal reasons"}),
-         "github_repository_inaccessible"),
+         "repository_not_accessible"),
         (httpx.Response(422, json={"message": "Validation Failed"}), "provider_response_unexpected"),
         (httpx.Response(307, headers={"location": "https://api.github.com/repositories/9"}),
          "repository_identity_changed"),

@@ -18,12 +18,17 @@ def test_the_suggested_verify_command_parses_with_the_real_cli() -> None:
 @pytest.mark.parametrize(
     ("code", "fix"),
     [
-        ("repository_selection_required", "Repository: owner/repo"),
-        ("repository_selection_ambiguous", "exactly one"),
+        ("repository_selection_required", "Choose at least one repository"),
+        ("repository_field_empty", "Target Repositories"),
+        ("repository_field_missing", "JIRA_REPOSITORY_FIELD"),
+        ("repository_reference_duplicate", "same repository twice"),
+        ("repository_selection_ambiguous", "choose fewer"),
+        ("github_owner_not_configured", "GITHUB_PAT_TOKENS"),
+        ("github_push_permission_missing", "write"),
         ("repository_reference_invalid", "no URL"),
-        ("github_authentication_failed", "GITHUB_PAT_TOKEN"),
+        ("github_credential_invalid", "GITHUB_PAT_TOKENS"),
         ("github_access_denied", "Only select repositories"),
-        ("github_repository_inaccessible", "Only select repositories"),
+        ("repository_not_accessible", "Only select repositories"),
         ("github_rate_limited", "run again"),
         ("github_unavailable", "run again"),
         ("repository_profile_unsupported", "Python"),
@@ -41,10 +46,10 @@ def test_live_guidance_for_an_unknown_code_uses_the_advice() -> None:
 
 
 async def test_run_story_preflight_prints_the_live_fix_without_registering() -> None:
-    github = _Github(RepositoryAccessError("github_repository_inaccessible", advice="x"))
+    github = _Github(RepositoryAccessError("repository_not_accessible", advice="x"))
     with pytest.raises(run_story.StopRun) as raised:
         await run_story.preflight(_settings(), _stores(github=github), _raw())
     message = str(raised.value)
-    assert "github_repository_inaccessible" in message and "Only select repositories" in message
+    assert "repository_not_accessible" in message and "Only select repositories" in message
     assert "repositories register" not in message
     assert raised.value.code == run_story.EXIT_REFUSED

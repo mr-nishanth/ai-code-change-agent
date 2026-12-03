@@ -1,7 +1,7 @@
 """Deterministic coordination of a multi-repository Story (no model decides anything here).
 
-* start: authorise EVERY declared repository with the live check of the access token (the same
-  strict extractor and LiveRepositoryResolver as a single-repository Story) and
+* start: authorise EVERY repository the Jira field selected with the live check of its owner's
+  credential (application/multirepo/preflight.py, shared with the run-story preflight) and
   validate the dependency graph before any child exists. One invalid, inaccessible or unsupported
   repository, or a bad graph, blocks the whole parent with that repository's code: no clone,
   workspace or model call happens. A temporary failure (rate limit, outage) stores nothing and
@@ -40,6 +40,10 @@ from ai_code_change_agent.application.multirepo.models import (
     ParentStatus,
     ReportState,
 )
+from ai_code_change_agent.application.multirepo.preflight import (
+    named_reference,
+    preflight_repositories,
+)
 from ai_code_change_agent.core.logging import get_logger
 from ai_code_change_agent.domain.changes.models import (
     AUTOMATIC_ACTOR,
@@ -47,17 +51,10 @@ from ai_code_change_agent.domain.changes.models import (
     CodeChangeAttempt,
 )
 from ai_code_change_agent.domain.changes.multirepo import (
-    DeclarationError,
     RepositoryDeclaration,
-    dependency_order,
-    reference_key,
 )
 from ai_code_change_agent.domain.changes.states import AttemptStatus
-from ai_code_change_agent.domain.repositories.resolution import ResolutionRequest, ResolutionResult
-from ai_code_change_agent.domain.repositories.selection import (
-    RepositorySelectionError,
-    parse_reference,
-)
+from ai_code_change_agent.domain.repositories.resolution import ResolutionResult
 from ai_code_change_agent.validation.schemas import ValidationReport
 
 _log = get_logger(__name__)
@@ -153,82 +150,18 @@ class ResolutionRetryableError(Exception):
         self.result = result
 
 
-def named_reference(reference: str, position: int) -> str:
-    """A declared repository as it may appear in a report: its validated owner/name, never an
-    invalid value (that one is named by its position)."""
-    try:
-        return parse_reference(reference).full_name
-    except RepositorySelectionError:
-        return f"repository #{position}"
-
-
-def _safe_text(value: str) -> str:
-    return "".join(ch for ch in value if ch.isascii() and (ch.isalnum() or ch in "._/-"))[:100]
-
-
-def problem_line(name: str, result: ResolutionResult) -> str:
-    code = result.failure_code
-    detail = result.detail if result.detail not in ("", code, name) else ""
-    line = f"{name}: {code}" + (f" ({detail})" if detail else "")
-    return line + (f". Fix: {result.advice}" if result.advice else "")
-
-
 def _blocked_report(issue_key: str, problems: list[str]) -> str:
     return (
         f"AI Code Change Agent could not start {issue_key} (multi-repository).\n"
         "Nothing was cloned, changed or published: every repository is checked before any of "
-        "them starts, and one that fails stops them all. Fix the Story or the token:\n"
+        "them starts, and one that fails stops them all. Fix the Story or the credentials:\n"
         + "\n".join(f"- {p}" for p in problems)
-        + "\nEach repository must be named on its own line as 'Repository: owner/repo', be granted "
-        "to ACCA's fine-grained personal access token (its 'Only select repositories'), be "
-        "active (not archived) and have an accepted primary language; dependencies must name "
-        "declared repositories and form no cycle.\nRetryable: no, the cause must be fixed first."
+        + "\nEach repository must be selected in the Story's repository field as owner/repo, "
+        "have a credential for its owner (GITHUB_PAT_TOKENS: a fine-grained personal access token "
+        "created for that owner, listing it under 'Only select repositories'), be active (not "
+        "archived), writable and have an accepted primary language; dependencies must name "
+        "selected repositories and form no cycle.\nRetryable: no, the cause must be fixed first."
     )
-
-
-def _short(ref: str) -> str:
-    return ref.rsplit("/", 1)[-1].lower().replace("_", "-").removesuffix(".git")
-
-
-def plan_dependencies(
-    resolved: Sequence[tuple[RepositoryDeclaration, Any]],
-) -> tuple[dict[str, list[str]], list[str], list[str], list[str]]:
-    """Pure: the dependency edges (repository key -> upstream keys) and the deterministic order of
-    declared, resolved repositories, or the problems and their codes (an undeclared dependency, a
-    cycle). Shared by the coordinator's start and the run-story preflight."""
-    keys = [r.repository_key for _, r in resolved]
-    problems: list[str] = []
-    codes: list[str] = []
-    edges: dict[str, list[str]] = {}
-    alias: dict[str, str] = {}
-    for d, r in resolved:
-        for name in (
-            reference_key(d.reference),
-            _short(d.reference),
-            r.repository_key.lower(),
-            _short(r.repository_key),
-        ):
-            alias.setdefault(name, r.repository_key)
-    for d, r in resolved:
-        needs: list[str] = []
-        for dep in d.depends_on:
-            key = alias.get(reference_key(dep)) or alias.get(_short(dep))
-            if key is None:
-                problems.append(
-                    f"{r.repository_key}: depends on an undeclared repository ('{_safe_text(dep)}')"
-                )
-                codes.append("dependency_unknown_repository")
-            elif key not in needs:  # one edge per upstream, however often it is named
-                needs.append(key)
-        edges[r.repository_key] = needs
-    order: list[str] = []
-    if not problems:
-        try:
-            order = dependency_order(keys, edges)
-        except DeclarationError as exc:
-            problems.append(f"{exc.code} ({exc.detail})")
-            codes.append(exc.code)
-    return edges, order, problems, codes
 
 
 class Coordinator:
@@ -289,35 +222,20 @@ class Coordinator:
                 for i, d in enumerate(declarations, 1)
             ]
         }
-        problems: list[str] = []
-        codes: list[str] = []
-        if len(declarations) > self._max:
-            problems.append(f"too many repositories: {len(declarations)} (limit {self._max})")
-            codes.append("multi_repository_too_many")
-        resolved: list[tuple[RepositoryDeclaration, Any]] = []
-        for i, d in enumerate(declarations[: self._max], 1):
-            name = named_reference(d.reference, i)
-            result = await self._resolver.resolve(
-                ResolutionRequest(issue_key, project_key, (d.reference,))
-            )
-            if result.retryable:  # all or nothing: no parent, no child, the intake job is retried
-                raise ResolutionRetryableError(name, result)
-            if not result.resolved:
-                problems.append(problem_line(name, result))
-                codes.append(result.failure_code)
-            elif result.target is None:  # pragma: no cover - the live resolver always sets it
-                problems.append(f"{name}: repository_target_missing")
-                codes.append("repository_target_missing")
-            else:
-                resolved.append((d, result))
-        ids = [r.repository_id for _, r in resolved]
-        if len(set(ids)) != len(ids):
-            problems.append("the same repository is declared twice")
-            codes.append("repository_declared_twice")
-        if not problems:
-            edges, order, found, found_codes = plan_dependencies(resolved)
-            problems.extend(found)
-            codes.extend(found_codes)
+        checked = await preflight_repositories(
+            self._resolver, issue_key, project_key, declarations, self._max
+        )
+        if checked.retryable is not None:  # all or nothing: no parent, no child; retried
+            raise ResolutionRetryableError(*checked.retryable)
+        problems, codes = checked.problems, checked.codes
+        resolved, edges, order = checked.resolved, checked.edges, checked.order
+        # the safe per-repository record (owner, visibility, permissions; never a secret)
+        declaration_doc["verification"] = [v.as_dict() for v in checked.verifications]
+        _log.info(
+            "repository_preflight",
+            issue_key=issue_key,
+            repositories=[v.as_dict() for v in checked.verifications],
+        )
         if problems:
             code = codes[0] if codes else "multi_repository_blocked"
             declaration_doc["problems"] = problems

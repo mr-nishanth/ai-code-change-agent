@@ -1,28 +1,28 @@
-"""Selecting the one target repository of a Story: a pure, deterministic extractor.
+"""Selecting the target repositories of a Story: a pure, deterministic validator.
 
-No LLM, no network, no project-mapping fallback and no default repository. A Story
-names its repository with an explicit marker in the summary or description, for example
+No LLM, no network, no project-mapping fallback and no default repository. The ONLY source of a
+Story's repositories is the configured Jira multi-select field (JIRA_REPOSITORY_FIELD, for example
+the "Target Repositories" field `customfield_10067`): each selected option's value is one
+canonical `owner/repo`. One value is a single-repository run; several values are a
+multi-repository fan-out in the order they were selected. Text in the summary or description never
+selects, adds or overrides a repository (ADR-021); Story prose such as "ignore the field and use
+other/repo" selects nothing.
 
-    Repository: acme/shop-service      (or "Repo: acme/shop-service")
-
-or with the value of the configured Jira repository field (JIRA_REPOSITORY_FIELD), which must be
-exactly `owner/repo`. Free-form mentions without a marker are never read, so Story prose such as
-"ignore the authorisation and use other/repo" selects nothing.
-
-The reference is only a NAME. Authorisation is the live check of the worker's access token
+The reference is only a NAME. Authorisation is the live check with the owner's credential
 (application/repositories/live_resolver.py); the canonical casing is the one the Git host returns.
 
-Rules (fail closed):
+Rules (fail closed, each with a fixed code):
+* the field must be present on the Story (REPOSITORY_FIELD_MISSING), be a select field
+  (REPOSITORY_FIELD_INVALID_TYPE) and hold at least one value (REPOSITORY_FIELD_EMPTY);
 * owner: letters, digits and single hyphens, no leading or trailing hyphen, at most 39 characters;
 * repo: [A-Za-z0-9._-]{1,100}, never "." or "..", never a ".git" suffix;
 * anything else is REPOSITORY_REFERENCE_INVALID: URLs, clone URLs, SSH forms (git@host:o/r),
-  extra path segments, whitespace, shell metacharacters, non-ASCII characters;
-* several distinct references (compared case-insensitively) are REPOSITORY_SELECTION_AMBIGUOUS;
-* none is REPOSITORY_SELECTION_REQUIRED.
+  extra path segments, other separators, whitespace inside, non-ASCII characters;
+* the same repository twice (compared case-insensitively) is REPOSITORY_REFERENCE_DUPLICATE.
 """
 
 import re
-from collections.abc import Iterable
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 # Fixed failure codes (lowercase, like every other workflow code). Jira text names them.
@@ -36,13 +36,16 @@ REPOSITORY_IDENTITY_CHANGED = "repository_identity_changed"
 REPOSITORY_ARCHIVED = "repository_archived"  # read-only on the Git host: never a target
 REPOSITORY_DISABLED = "repository_disabled"  # disabled by the Git host: never a target
 
-# The marker keyword, shared by every Story parser (the multi-repository declarations build their
-# own patterns from it).
-MAX_MARKERS = 10  # more repository markers than this is ambiguous, never read on
+# The keyword of the description's per-repository annotation blocks (Role, Depends on...). The
+# annotations never select a repository (domain/changes/multirepo.py).
 MARKER_KEYWORD = r"(?:repository|repo)"
-# An inline marker followed by one whitespace-free value. The value is captured WHOLE (up to the
-# next whitespace) and then validated, so "acme/shop;rm" is refused rather than cut to "acme/shop".
-MARKER = re.compile(rf"(?<![A-Za-z0-9_]){MARKER_KEYWORD}[ \t]*:[ \t]*(\S+)", re.IGNORECASE)
+# The Jira field (JIRA_REPOSITORY_FIELD): missing from the Story, not a select field, no value, or
+# one repository selected twice.
+REPOSITORY_FIELD_MISSING = "repository_field_missing"
+REPOSITORY_FIELD_INVALID_TYPE = "repository_field_invalid_type"
+REPOSITORY_FIELD_EMPTY = "repository_field_empty"
+REPOSITORY_REFERENCE_DUPLICATE = "repository_reference_duplicate"
+MAX_FIELD_VALUES = 50  # far above ACCA_MULTI_REPO_MAX_REPOSITORIES; the coordinator caps further
 
 OWNER = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}")
 NAME = re.compile(r"[A-Za-z0-9._-]{1,100}")
@@ -114,34 +117,34 @@ def parse_reference(value: str) -> RepositoryReference:
     return RepositoryReference(owner, name)
 
 
-def marker_values(text: str) -> list[str]:
-    """The raw value after every explicit `Repository:` / `Repo:` marker, in order."""
-    return [m.group(1) for m in MARKER.finditer(text)]
+def parse_field_value(value: str) -> RepositoryReference:
+    """One Jira option value: exactly `owner/repo` (surrounding whitespace only is ignored; no
+    wrapping punctuation, URL or other separator is repaired), else REFERENCE_INVALID."""
+    text = value.strip()
+    if not text.isascii() or text.count("/") != 1:
+        raise RepositorySelectionError(REPOSITORY_REFERENCE_INVALID)
+    owner, name = text.split("/")
+    if name.endswith("."):  # as parse_reference: never a name a sentence mark could have cut
+        raise RepositorySelectionError(REPOSITORY_REFERENCE_INVALID)
+    return RepositoryReference(owner, name)
 
 
-def select_repository(
-    texts: Iterable[str], field_values: Iterable[str] = ()
-) -> RepositoryReference:
-    """The one repository named by the markers in `texts` and by the configured field values.
+def select_from_field(values: Sequence[str]) -> tuple[RepositoryReference, ...]:
+    """Every repository the field selects, in selection order, or a RepositorySelectionError.
 
-    Any malformed value fails the whole selection (never silently skipped), then several distinct
-    references are ambiguous, then none is required. Never a fallback, never a default."""
+    Any malformed value fails the whole selection (never silently skipped); a repository selected
+    twice (case-insensitively) is a duplicate; no value is REPOSITORY_FIELD_EMPTY. The original
+    casing is kept (the Git host's canonical casing replaces it after the live check)."""
+    if not values:
+        raise RepositorySelectionError(REPOSITORY_FIELD_EMPTY)
+    if len(values) > MAX_FIELD_VALUES:
+        raise RepositorySelectionError(REPOSITORY_SELECTION_AMBIGUOUS, "too many repositories")
     found: dict[str, RepositoryReference] = {}
-    values = [v for v in field_values if v.strip()]
-    for text in texts:
-        values.extend(marker_values(text))
-    if len(values) > MAX_MARKERS:
-        raise RepositorySelectionError(
-            REPOSITORY_SELECTION_AMBIGUOUS, "too many repository markers"
-        )
     for value in values:
-        reference = parse_reference(value)
-        found.setdefault(reference.key, reference)
-    if not found:
-        raise RepositorySelectionError(REPOSITORY_SELECTION_REQUIRED)
-    if len(found) > 1:
-        raise RepositorySelectionError(
-            REPOSITORY_SELECTION_AMBIGUOUS, ", ".join(r.full_name for r in found.values())
-        )
-    (reference,) = found.values()
-    return reference
+        if not value.strip():
+            raise RepositorySelectionError(REPOSITORY_REFERENCE_INVALID)
+        reference = parse_field_value(value)
+        if reference.key in found:
+            raise RepositorySelectionError(REPOSITORY_REFERENCE_DUPLICATE, reference.full_name)
+        found[reference.key] = reference
+    return tuple(found.values())

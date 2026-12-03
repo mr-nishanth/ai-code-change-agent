@@ -14,6 +14,21 @@ TOKEN = "tok-0123456789abcdef-synthetic"
 EMAIL = "svc@corp.invalid"
 
 
+REPOSITORY_FIELD_ID = "customfield_10067"  # the synthetic "Target Repositories" multi-select
+
+
+def repository_options(*repositories: str) -> list[dict[str, str]]:
+    """The Jira REST shape of a multi-select value: one option object per selected repository."""
+    return [
+        {
+            "self": f"{BASE_URL}/rest/api/3/customFieldOption/{10020 + i}",
+            "value": r,
+            "id": str(10020 + i),
+        }
+        for i, r in enumerate(repositories)
+    ]
+
+
 def adf(*paragraphs: str) -> dict[str, Any]:
     return {
         "type": "doc",

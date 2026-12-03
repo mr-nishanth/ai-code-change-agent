@@ -1,18 +1,27 @@
-"""GitHub authentication: a fine-grained personal access token (PAT) read from Settings.
+"""GitHub authentication: owner-scoped fine-grained personal access tokens (PATs) from Settings.
 
-The token (GITHUB_PAT_TOKEN, a SecretStr) is the worker's only GitHub credential. It is used for
-REST calls to the fixed host api.github.com only, as `Authorization: Bearer <token>` with the
-GitHub JSON media type and a pinned API version. Access is bounded by what the token's owner
-granted it on github.com (repository selection and permissions: Metadata read, Contents read and
-write, Pull requests read and write); ACCA re-reads the repository live, by its immutable id, at
-the start of every operation.
+GitHub limits a fine-grained PAT to ONE resource owner (a user or one organisation), so ACCA keeps
+one token per owner: `GitHubCredentials.for_owner(owner)` returns that owner's `GitHubTokenAuth`,
+or fails closed with `github_owner_not_configured` before any request is sent. There is no
+default token, no fallback to another owner's token and no global owner. Tokens come from
+GITHUB_PAT_TOKENS (a JSON object owner -> token) and the legacy GITHUB_PAT_TOKEN, which is bound to
+exactly the owner named by GITHUB_PAT_TOKEN_OWNER (required with it; never guessed from the token's
+user, which for an organisation-owned token is not the resource owner).
 
-The token lives only in this object's memory: it is never logged, rendered by repr, put in a URL,
-an exception, an artifact or a subprocess, and never handed to the sandbox. There is no other
-GitHub credential and no fallback: without a valid token the GitHub adapters are not built.
+Each token is used for REST calls to the fixed host api.github.com only, as
+`Authorization: Bearer <token>` with the GitHub JSON media type and a pinned API version. Access is
+bounded by what the owner granted it on github.com (repository selection and permissions:
+Metadata read, Contents read and write, Pull requests read and write); ACCA re-reads the
+repository live, by its immutable id, at the start of every operation.
+
+Tokens live only in these objects' memory: never logged, rendered by repr, put in a URL, an
+exception, an artifact, a job payload, a prompt or a subprocess, and never handed to the sandbox.
+`CredentialProvider` is the small seam a future provider (for example GitHub App installation
+tokens, out of scope) would implement.
 """
 
-from typing import NoReturn
+from collections.abc import Mapping
+from typing import NoReturn, Protocol
 
 import httpx
 from pydantic import SecretStr
@@ -20,7 +29,15 @@ from pydantic import SecretStr
 from ai_code_change_agent.core.config import GITHUB_PAT_RE
 from ai_code_change_agent.integrations.github.http import API_BASE, classify
 
-__all__ = ["API_BASE", "GitHubTokenAuth", "rate_limited", "valid_token"]
+__all__ = [
+    "API_BASE",
+    "CredentialProvider",
+    "GitHubCredentials",
+    "GitHubTokenAuth",
+    "owner_key",
+    "rate_limited",
+    "valid_token",
+]
 
 HEADERS = {
     "Accept": "application/vnd.github+json",
@@ -28,6 +45,14 @@ HEADERS = {
     "User-Agent": "ai-code-change-agent",
 }
 INVALID_TOKEN = "github_token_invalid"  # noqa: S105 - a fixed failure code, not a credential
+# No credential is configured for the repository's owner: refused before any request.
+GITHUB_OWNER_NOT_CONFIGURED = "github_owner_not_configured"
+# The owner's credential was refused by GitHub (401: expired, revoked or mistyped).
+GITHUB_CREDENTIAL_INVALID = "github_credential_invalid"
+# The same owner is configured twice (GITHUB_PAT_TOKENS and GITHUB_PAT_TOKEN_OWNER): a build-time
+# configuration error (Settings refuses it first).
+GITHUB_OWNER_CONFIGURED_TWICE = "github_owner_configured_twice"
+GITHUB_OWNER_INVALID = "github_owner_invalid"
 
 
 class GitHubAuthError(Exception):
@@ -53,9 +78,14 @@ def valid_token(token: SecretStr | None) -> bool:
     return token is not None and GITHUB_PAT_RE.fullmatch(token.get_secret_value()) is not None
 
 
+def owner_key(owner: str) -> str:
+    """The case-insensitive identity of a GitHub owner (GitHub logins are case-insensitive)."""
+    return owner.strip().lower()
+
+
 class GitHubTokenAuth:
-    """The one GitHub authentication object of this process (built once in the composition root
-    and shared by the live repository check, the baseline reader and the publisher)."""
+    """One fine-grained PAT (one resource owner). Held by `GitHubCredentials`; never shared
+    across owners."""
 
     __slots__ = ("_token",)
 
@@ -76,3 +106,72 @@ class GitHubTokenAuth:
     def headers(self) -> dict[str, str]:
         """The request headers for one api.github.com call. Never for any other host."""
         return {**HEADERS, "Authorization": f"Bearer {self._token.get_secret_value()}"}
+
+
+class CredentialProvider(Protocol):
+    """The authentication of one owner's repositories. Raises GitHubAuthError with a fixed code
+    (`github_owner_not_configured` when the owner has no credential) and never sends a request
+    for an owner it has no credential for."""
+
+    async def for_owner(self, owner: str) -> GitHubTokenAuth: ...
+
+
+class GitHubCredentials:
+    """Owner-scoped PATs: owner (case-insensitive) -> GitHubTokenAuth. Immutable after build;
+    every owner is configured explicitly (no discovery, no default)."""
+
+    __slots__ = ("_by_owner",)
+
+    def __init__(
+        self,
+        tokens: Mapping[str, GitHubTokenAuth] | None = None,
+        *,
+        legacy: GitHubTokenAuth | None = None,
+        legacy_owner: str | None = None,
+    ) -> None:
+        by_owner: dict[str, GitHubTokenAuth] = {}
+        for owner, auth in (tokens or {}).items():
+            key = owner_key(owner)
+            if not key or key in by_owner:
+                raise GitHubAuthError(
+                    GITHUB_OWNER_CONFIGURED_TWICE if key else GITHUB_OWNER_INVALID
+                )
+            by_owner[key] = auth
+        if legacy is not None:
+            key = owner_key(legacy_owner or "")
+            if not key:  # the legacy token is bound to an explicit owner, never guessed
+                raise GitHubAuthError(GITHUB_OWNER_INVALID)
+            if key in by_owner:
+                raise GitHubAuthError(GITHUB_OWNER_CONFIGURED_TWICE)
+            by_owner[key] = legacy
+        self._by_owner = by_owner
+
+    def __repr__(self) -> str:
+        return f"GitHubCredentials(owners={sorted(self._by_owner)!r})"
+
+    def __reduce__(self) -> NoReturn:
+        raise TypeError("GitHubCredentials is never serialised")
+
+    @property
+    def owners(self) -> tuple[str, ...]:
+        """The owners with a credential (lower-cased)."""
+        return tuple(sorted(self._by_owner))
+
+    @property
+    def empty(self) -> bool:
+        return not self._by_owner
+
+    def configured(self, owner: str) -> bool:
+        """True when `owner` has a credential (no request is sent)."""
+        return owner_key(owner) in self._by_owner
+
+    async def for_owner(self, owner: str) -> GitHubTokenAuth:
+        found = self._by_owner.get(owner_key(owner))
+        if found is None:
+            raise GitHubAuthError(GITHUB_OWNER_NOT_CONFIGURED)
+        return found
+
+
+def single_owner(owner: str, auth: GitHubTokenAuth) -> GitHubCredentials:
+    """Credentials holding one owner's token (tests and one-owner tools)."""
+    return GitHubCredentials({owner: auth})

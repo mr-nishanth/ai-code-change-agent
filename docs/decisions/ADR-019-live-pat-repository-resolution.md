@@ -1,6 +1,6 @@
 # ADR-019: Live PAT repository resolution
 
-Status: accepted (2026-12-02). Builds on ADR-013 (multi-repository) and ADR-015 (persistence); ADR-020 removed the registry.
+Status: accepted (2026-12-02), amended by [ADR-021](ADR-021-owner-scoped-credentials-and-jira-field-repository-selection.md) (2026-12-03): repositories come only from the Jira field `JIRA_REPOSITORY_FIELD` (no `Repository:` lines), and the authority is the token **of the repository's owner** (`GITHUB_PAT_TOKENS`), checked all or nothing before anything starts; codes `github_authentication_failed` and `github_repository_inaccessible` are now `github_credential_invalid` and `repository_not_accessible`. Builds on ADR-013 (multi-repository) and ADR-015 (persistence); ADR-020 removed the registry.
 Details: [GETTING-STARTED.md](../GETTING-STARTED.md#naming-the-repository-in-a-story),
 [SETUP-GITHUB-PAT.md](../SETUP-GITHUB-PAT.md), [SECURITY.md](../SECURITY.md).
 
@@ -12,11 +12,13 @@ boundary GitHub enforces.
 
 ## Decision
 
-- **A Story names exactly one repository** (the multi-repository format, ADR-013, names several, each checked the same way): `Repository: owner/repo` (or `Repo:`), or the `JIRA_REPOSITORY_FIELD` value.
+- *Superseded by ADR-021: repositories now come only from the `JIRA_REPOSITORY_FIELD` multi-select; the text below is historical.* **A Story names exactly one repository** (the multi-repository format, ADR-013, names several, each checked the same way): `Repository: owner/repo` (or `Repo:`), or the `JIRA_REPOSITORY_FIELD` value.
   A pure extractor refuses URLs, clone/SSH forms, `.git`, bad characters and several distinct repositories
   (`repository_reference_invalid`, `repository_selection_ambiguous`, `repository_selection_required`). No model, no
   project-mapping fallback, no default repository.
-- **The PAT is the authority.** Intake reads `GET /repos/{owner}/{repo}`; a repository not selected answers 404
+- **The PAT is the authority** (*amended by ADR-021: the token of the repository's owner; the codes below are now
+  `repository_not_accessible` and `github_credential_invalid`; a public repository must also be in the token's grant
+  list*). Intake reads `GET /repos/{owner}/{repo}`; a repository not selected answers 404
   (`github_repository_inaccessible`). Other codes: `github_authentication_failed`, `github_access_denied`,
   `github_rate_limited` and `github_unavailable` (both retried, provider wait honoured), `repository_profile_unsupported`
   (archived or non-Python).

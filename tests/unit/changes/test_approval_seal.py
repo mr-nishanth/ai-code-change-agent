@@ -183,6 +183,7 @@ def test_staging_and_delivery_refuse_to_start_without_a_signing_key(
         code_change_delivery_enabled=True,
         github_pr_create_enabled=True,
         github_pat_token=FAKE_PAT,
+        github_pat_token_owner="acme",
     )
     with pytest.raises(ConfigurationError, match="APPROVAL_SIGNING_KEY"):
         open_change_service(local, lambda: None)  # type: ignore[arg-type, return-value]
@@ -208,6 +209,7 @@ def test_staging_and_delivery_refuse_to_start_without_a_signing_key(
         code_change_delivery_enabled=True,
         github_pr_create_enabled=True,
         github_pat_token=FAKE_PAT,
+        github_pat_token_owner="acme",
         approval_signing_key="short-key",
     )
     with pytest.raises(ConfigurationError, match="at least 32 bytes"):

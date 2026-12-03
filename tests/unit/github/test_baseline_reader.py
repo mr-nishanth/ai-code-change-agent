@@ -24,6 +24,7 @@ from ai_code_change_agent.application.git_providers.baseline import (
 from ai_code_change_agent.application.workspaces.errors import BaselineError
 from ai_code_change_agent.application.workspaces.paths import tree_hash
 from ai_code_change_agent.integrations.github import baseline as reader_module
+from ai_code_change_agent.integrations.github.authentication import single_owner
 from tests.support.fake_github import FAKE_PAT, Fault
 from tests.support.github_repos import FILES, IDENTITY, ReaderRig, blob_bytes, git, reader_rig
 
@@ -129,7 +130,9 @@ async def test_the_walk_is_bounded(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         (lambda h: setattr(h, "token", "github_pat_" + "X" * 40), {}, "github_token_invalid"),
         (lambda h: h.granted.update(contents="none"), {}, "provider_response_unexpected"),
         (lambda h: setattr(h, "full_name", "acme/renamed"), {}, "repository_identity_changed"),
-        (lambda h: None, {"owner": "other"}, "repository_identity_changed"),
+        # a stored owner without a credential: refused before any request (never another
+        # owner's token)
+        (lambda h: None, {"owner": "other"}, "github_owner_not_configured"),
         (lambda h: setattr(h, "archived", True), {}, "repository_archived"),
     ],
 )
@@ -528,7 +531,7 @@ async def test_a_non_json_answer_is_a_typed_failure(tmp_path: Path) -> None:
         return real(request)
 
     reader = reader_module.GitHubBaselineReader(
-        auth=rig.auth, transport=httpx.MockTransport(broken)
+        credentials=single_owner("acme", rig.auth), transport=httpx.MockTransport(broken)
     )
     with pytest.raises(BaselineError) as err:
         await reader.read(IDENTITY, rig.sha)

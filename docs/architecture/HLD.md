@@ -13,7 +13,7 @@ The system turns a Jira Story into a draft GitHub pull request for one Python re
 In scope (implemented on `main`):
 
 - Jira Cloud webhook intake for newly created Stories in configured projects.
-- Deterministic repository extraction (`Repository: owner/repo`) and live authorisation by the fine-grained PAT's repository selection; no registration, no repository registry and no static allowlist (ADR-020).
+- Deterministic repository selection from the Jira "Target Repositories" multi-select field only (`JIRA_REPOSITORY_FIELD`; one value single, several fan-out; the description is never a selection) and live, all-or-nothing authorisation by the repository selection of each owner's fine-grained PAT; no registration, no repository registry and no static allowlist (ADR-020, ADR-021).
 - One LangGraph workflow per attempt, with one Deep Agent used in two phases (planning, implementation) and a bounded repair loop.
 - Independent validation in fresh, network-less containers.
 - Delivery as a draft pull request through the GitHub REST API with a fine-grained personal access token (create-only branch, never merge).
@@ -43,7 +43,7 @@ Source: [diagrams/system-context.html](diagrams/system-context.html)
 Actors and systems around the agent:
 
 - **Jira Cloud** sends the webhook, is read through REST (read-only) and optionally receives one comment per outcome.
-- **GitHub** is reached only with one fine-grained personal access token (`GITHUB_PAT_TOKEN`; Metadata read, Contents read/write, Pull requests read/write) held by the worker. Its repository selection is the external access boundary; every operation re-reads the repository first. Writes exist only in the publisher, at delivery.
+- **GitHub** is reached only with owner-scoped fine-grained personal access tokens (`GITHUB_PAT_TOKENS`, one per owner, because GitHub limits a fine-grained PAT to one resource owner; legacy `GITHUB_PAT_TOKEN` bound to one owner; each with Metadata read, Contents read/write, Pull requests read/write) held by the worker (`GitHubCredentials.for_owner`; a missing owner fails closed before any request; never another owner's token). Each token's repository selection is the external access boundary; every operation re-reads the repository first with the stored owner's token. A GitHub App provider is future work, out of scope (ADR-021). Writes exist only in the publisher, at delivery.
 - **Model provider**: Anthropic (`ChatAnthropic`) for local development and tests, AWS Bedrock (`ChatBedrockConverse`) required in staging and production.
 - **Operator** uses the `ai-code-change` CLI to approve or reject in manual mode, inspect reports, jobs and costs.
 - **AWS** DynamoDB, SQS and S3 hold all state. Locally these are emulated by Floci.
@@ -75,7 +75,7 @@ Source: [diagrams/end-to-end-workflow.html](diagrams/end-to-end-workflow.html)
 2. **Record.** In one DynamoDB transaction the Lambda writes the delivery record, a permanent per-issue guard, the request (`RECEIVED`), a job dedupe guard and an intake job in the outbox. It answers 200 at once. Duplicate deliveries and duplicate Stories are detected by the conditional writes.
 3. **Relay.** The worker queries the outbox and sends `{"job_id": ...}` to SQS. DynamoDB holds the job's state; SQS only delivers the id.
 4. **Claim.** A worker receives the message and claims the job with a conditional update (lease, attempt count). A heartbeat extends the lease.
-5. **Intake.** The worker re-reads the Story from Jira, extracts one `owner/repo` and authorises it live with the PAT (stored on the request and attempt; retries keep that identity). One repository starts one attempt; several start a multi-repository parent with child jobs.
+5. **Intake.** The worker re-reads the Story from Jira, takes its repositories only from the "Target Repositories" field and preflights every one, all or nothing, with its owner's PAT (credential, visibility, pull/push; stored on the request and attempt; retries keep that identity). One repository starts one attempt; several start a multi-repository parent with child jobs (selection order for ties).
 6. **Prepare.** Checks that the profile's toolchain has an execution image and needs no network; pins the default-branch commit.
 7. **Plan.** The Deep Agent runs in a read-only sandbox and returns a structured implementation plan. The plan is stored as an artifact and its hash recorded.
 8. **Plan gate.** Automatic mode (default) decides by deterministic policy; manual mode pauses the workflow until an operator approves the exact plan hash.
@@ -174,7 +174,7 @@ Source: [diagrams/docker-execution-security.html](diagrams/docker-execution-secu
 ## 9. Operational considerations
 
 - **Processes:** the webhook Lambda (built with `scripts/build_lambda_package.py`, deployed behind the HTTP API) and one or more workers. `MAX_CONCURRENT_JOBS` (default 2) bounds jobs per worker. The worker needs a local Docker daemon and the execution image built in advance (`--pull never`).
-- **Startup checks:** the worker fails fast without Jira REST, `GITHUB_PAT_TOKEN`, workspace configuration, or ACTIVE DynamoDB tables. The webhook Lambda has no health or readiness endpoint; it builds its Settings, clients and service on the first invocation of an execution environment. When automatic mode cannot approve FINAL, startup logs `manual_final_approval_required` (6.1).
+- **Startup checks:** the worker fails fast without Jira REST, `JIRA_REPOSITORY_FIELD`, a GitHub token (`GITHUB_PAT_TOKENS` or `GITHUB_PAT_TOKEN`; malformed owner maps are refused by Settings), workspace configuration, or ACTIVE DynamoDB tables. The webhook Lambda has no health or readiness endpoint; it builds its Settings, clients and service on the first invocation of an execution environment. When automatic mode cannot approve FINAL, startup logs `manual_final_approval_required` (6.1).
 - **Shutdown:** the first SIGINT/SIGTERM stops claiming and gives a running job 30 s before releasing its lease (attempt refunded); a second signal cancels; a third or a 90 s deadline exits.
 - **Background work in the worker:** outbox relay every 30 s, lost-message sweep every 300 s, maintenance (dead hooks and Jira report retries) on the sweep cadence.
 - **Observability:** structured JSON logs to stdout with request ids; optional LangSmith tracing (worker only); per-attempt and per-session LLM cost reports. No metrics or alarms are defined in code.

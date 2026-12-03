@@ -46,6 +46,7 @@ from typing import Any
 
 import httpx
 import pytest
+from pydantic import SecretStr
 
 from ai_code_change_agent import composition
 from ai_code_change_agent.application.jobs.queue import JobStatus
@@ -528,6 +529,7 @@ async def refused_at_intake(rig: Rig, jira: FakeJira, code: str) -> uuid.UUID:
     """Webhook -> intake; the intake job ends DEAD with `code`, the request BLOCKED, and nothing
     else ran: no attempt, no workspace, no model call."""
     rig.world.jira.description = jira.description
+    rig.world.jira.repositories = jira.repositories
     settings = rig.settings
     changes = build_change_service(settings, rig.inspect)
     body = body_bytes(key=ISSUE_KEY, project=PROJECT, issue_id="10001", summary="Say goodbye")
@@ -555,14 +557,16 @@ async def refused_at_intake(rig: Rig, jira: FakeJira, code: str) -> uuid.UUID:
 
 
 async def test_a_story_without_a_repository_line_is_refused_without_a_workspace(rig: Rig) -> None:
-    no_line = FakeJira(description=("Change the greeting.", "- greet returns Goodbye"))
-    await refused_at_intake(rig, no_line, "repository_selection_required")
+    no_line = FakeJira(
+        description=("Change the greeting.", "Repository: acme/shop-service"), repositories=()
+    )  # the description line is never a selection
+    await refused_at_intake(rig, no_line, "repository_field_empty")  # no field value selected
     assert rig.world.hub.calls == []  # nothing was looked up, nothing guessed
 
 
 async def test_a_repository_the_token_cannot_read_is_refused_with_no_fallback(rig: Rig) -> None:
     rig.world.hub.accessible = set()  # not in the token's selected repositories: GitHub says 404
-    await refused_at_intake(rig, FakeJira(), "github_repository_inaccessible")
+    await refused_at_intake(rig, FakeJira(), "repository_not_accessible")
     assert rig.world.hub.calls == [("GET", "/repos/acme/shop-service")]  # one check, no other repo
 
 
@@ -684,11 +688,13 @@ async def test_poison_messages_go_to_the_dlq_and_the_worker_keeps_running(rig: R
 WEB_REPO_ID = 424243
 MULTI_STORY = (
     "Change the greeting in both services.",
-    "Repository: acme/shop-service",
-    "Repository: acme/web-app",
+    "Repository: evil/decoy-repo",  # never read: the field selects the repositories
     "Acceptance criteria:",
     "- greet returns Goodbye",
 )
+# Two owners: acme (the rig's legacy token, bound to acme) and globex (its own token).
+MULTI_REPOSITORIES = ("acme/shop-service", "globex/web-app")
+GLOBEX_PAT = "github_pat_" + "GLOBEX0TEST0TOKEN" * 4
 
 
 def small_planning_script(child: int) -> list[Any]:
@@ -712,21 +718,28 @@ def child_implementation_script(child: int) -> list[Any]:
     ]
 
 
+@pytest.mark.parametrize("revoke_second", [False, True], ids=["both-owners", "owner-b-revoked"])
 async def test_a_multi_repository_story_in_manual_mode_completes_its_parent_once(
-    rig: Rig, monkeypatch: pytest.MonkeyPatch
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, revoke_second: bool
 ) -> None:
-    """Two child repositories, each paused at its plan gate, approved through the CLI (plan, then
-    final); the children finish through their RESUME jobs and the parent completes with one
-    aggregated Jira comment (S2117 fix 1: no parent left RUNNING)."""
+    """A cross-owner Story (acme and globex, one token each): two children, each paused at its
+    plan gate, approved through the CLI (plan, then final); each child reads and publishes with
+    its own owner's token; the parent completes with one aggregated Jira comment (S2117 fix 1).
+    With owner B's token revoked after A's PR: B fails, publishes nothing, and the parent never
+    reports success."""
     started = time.monotonic()
-    settings = rig.settings
+    settings = rig.settings.model_copy(
+        update={"github_pat_tokens": SecretStr(json.dumps({"globex": GLOBEX_PAT}))}
+    )
     changes = build_change_service(settings, rig.inspect)
-    # two repositories reached with one PAT; Jira reporting on, through the fake transport
+    # two repositories of two owners, each answering only its owner's token
     web_bare = rig.res.root / "web.git"
     commit(web_bare, REPO_FILES)
-    web = FakeGitHub(web_bare, name="web-app", repo_id=WEB_REPO_ID)
+    web = FakeGitHub(
+        web_bare, owner="globex", name="web-app", repo_id=WEB_REPO_ID, token=GLOBEX_PAT
+    )
     shop = rig.world.hub
-    jira = FakeJira(description=MULTI_STORY)
+    jira = FakeJira(description=MULTI_STORY, repositories=MULTI_REPOSITORIES)
     model = ScriptedChatModel(
         script=small_planning_script(1)
         + small_planning_script(2)
@@ -791,6 +804,26 @@ async def test_a_multi_repository_story_in_manual_mode_completes_its_parent_once
             assert child.attempt_id is not None
             attempt = await changes.get_attempt(child.attempt_id)
             assert attempt.plan_sha256
+            if n == 1 and revoke_second:
+                assert len(shop.pulls) == 1  # A's PR exists, opened with acme's token
+                web.token_valid = False  # owner B's token revoked after the preflight
+                writes_before = len(web.writes())
+                await cli("changes", "approve", str(attempt.id), "--gate", "PLAN",
+                          "--sha256", attempt.plan_sha256)  # fmt: skip
+
+                async def b_ended(aid: uuid.UUID = attempt.id) -> AttemptStatus | None:
+                    status = await status_of(aid)
+                    if status is AttemptStatus.AWAITING_FINAL_APPROVAL:
+                        final = await changes.get_attempt(aid)
+                        assert final.manifest_sha256
+                        await cli("changes", "approve", str(aid), "--gate", "FINAL",
+                                  "--sha256", final.manifest_sha256)  # fmt: skip
+                        return None
+                    return status if status is AttemptStatus.FAILED else None
+
+                await until(b_ended, "child B FAILED after its owner's token was revoked", 240)
+                assert len(web.writes()) == writes_before and web.pulls == {}
+                continue
             await cli("changes", "approve", str(attempt.id), "--gate", "PLAN",
                       "--sha256", attempt.plan_sha256)  # fmt: skip
 
@@ -813,12 +846,27 @@ async def test_a_multi_repository_story_in_manual_mode_completes_its_parent_once
             if n == 0:  # the other child still waits at its gate: the parent keeps running
                 assert parent.status is ParentStatus.RUNNING and jira.comments == []
 
+        expected = ParentStatus.PARTIALLY_COMPLETED if revoke_second else ParentStatus.COMPLETED
+
         async def parent_reported() -> Any:
             found = await tree()
-            done = found[0].status is ParentStatus.COMPLETED and found[0].jira_report == "SUCCEEDED"
+            done = found[0].status is expected and found[0].jira_report == "SUCCEEDED"
             return found if done else None
 
-        parent, children = await until(parent_reported, "the parent COMPLETED and reported")
+        parent, children = await until(parent_reported, f"the parent {expected} and reported")
+        if revoke_second:
+            (comment,) = jira.comments
+            text = json.dumps(comment)
+            assert "Execution: COMPLETED" not in text and "web-app" in text
+            assert len(shop.pulls) == 1 and web.pulls == {}
+            by_key = {c.repository_key: c for c in children}
+            assert by_key["acme/shop-service"].status is ChildStatus.COMPLETED
+            assert by_key["globex/web-app"].status is ChildStatus.FAILED
+            assert by_key["globex/web-app"].pr_url is None
+            # every globex request carried globex's token, every acme request acme's
+            assert {r.headers["Authorization"] for r in web.requests} == {f"Bearer {GLOBEX_PAT}"}
+            assert {r.headers["Authorization"] for r in shop.requests} == {f"Bearer {FAKE_PAT}"}
+            return
 
         async def settled() -> bool:
             jobs = rig.jobs()
@@ -838,6 +886,9 @@ async def test_a_multi_repository_story_in_manual_mode_completes_its_parent_once
         *["code_change.resume"] * 4,
     ]  # no parent_report retry job: the single report POST succeeded
     assert len(shop.pulls) == 1 and len(web.pulls) == 1  # one draft PR per repository
+    # each owner's repository saw only its owner's token
+    assert {r.headers["Authorization"] for r in web.requests} == {f"Bearer {GLOBEX_PAT}"}
+    assert {r.headers["Authorization"] for r in shop.requests} == {f"Bearer {FAKE_PAT}"}
     for hub in (shop, web):
         (pr,) = hub.pulls.values()
         head = hub.ref(pr["head"]["ref"])

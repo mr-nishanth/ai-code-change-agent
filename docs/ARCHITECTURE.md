@@ -130,8 +130,10 @@ agent with its reason. They never enter the Docker sandbox. Details:
 
 ```
 Jira Story --webhook--> Lambda --job--> worker: IntakeHandler
-   one Repository: marker  -> single attempt (unchanged)
-   several markers         -> Coordinator (application/multirepo): resolve all, DAG, parent row
+   Jira field (JIRA_REPOSITORY_FIELD) is the only selection; every repository is preflighted
+   with its owner's PAT (GITHUB_PAT_TOKENS), all or nothing (ADR-021)
+   one selected repository -> single attempt (unchanged)
+   several selected        -> Coordinator (application/multirepo): preflight all, DAG, parent row
                                -> code_change.child jobs (one per repository, bounded parallel)
                                   -> same LangGraph workflow per child attempt (own workspace,
                                      Python execution image, Deep Agent thread, validation, draft PR)

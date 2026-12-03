@@ -21,7 +21,12 @@ _PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("aws_access_key", re.compile(r"\b(?:AKIA|ASIA|AIDA|AROA)[0-9A-Z]{16}\b")),
     (
         "github_token",
-        re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})\b"),
+        # classic, OAuth, user/server-to-server (ghs_: GitHub App installation, including the
+        # newer ghs_<app id>_<jwt> form) and fine-grained (github_pat_) tokens
+        # (github_pat_ from 20 characters, as Settings accepts 20..250)
+        re.compile(
+            r"(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9_.-]{30,}|github_pat_[A-Za-z0-9_]{20,})"
+        ),
     ),
     ("anthropic_key", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}")),
     ("api_key", re.compile(r"\bsk-[A-Za-z0-9]{24,}\b")),

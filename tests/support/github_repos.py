@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from ai_code_change_agent.application.git_providers.baseline import ProviderRepository
-from ai_code_change_agent.integrations.github.authentication import GitHubTokenAuth
+from ai_code_change_agent.integrations.github.authentication import GitHubTokenAuth, single_owner
 from ai_code_change_agent.integrations.github.baseline import GitHubBaselineReader
 from tests.support.fake_github import FakeGitHub, pat_auth
 
@@ -113,5 +113,7 @@ def reader_rig(
     async def no_sleep(seconds: float) -> None:
         sleeps.append(seconds)
 
-    reader = GitHubBaselineReader(auth=auth, transport=hub.transport(), sleep=no_sleep)
+    reader = GitHubBaselineReader(
+        credentials=single_owner("acme", auth), transport=hub.transport(), sleep=no_sleep
+    )
     return ReaderRig(hub, auth, reader, sha, bare, sleeps)

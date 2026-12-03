@@ -19,7 +19,7 @@ from ai_code_change_agent.application.jobs.queue import Job, JobFailedError, Job
 from ai_code_change_agent.composition import (
     build_baseline_provider,
     build_delivery_publishers,
-    build_github_auth,
+    build_github_credentials,
     build_jira_reader,
     build_jira_reporter,
     build_reference_tools,
@@ -69,7 +69,6 @@ async def test_intake_resolves_assigns_and_starts_exactly_one_attempt() -> None:
         jira=RepositoryJira(),
         resolver=resolver(),
         start=start,
-        repository_field_configured=False,
     )
     payload = {"code_change_request_id": str(request.id)}
     await handler(job(payload))
@@ -102,7 +101,6 @@ async def test_an_intake_re_run_resumes_its_attempt_without_reading_jira(
         jira=RepositoryJira(),
         resolver=resolver(),
         start=start,
-        repository_field_configured=False,
     )
     payload = {"code_change_request_id": str(request.id)}
     await handler(job(payload))
@@ -141,9 +139,7 @@ async def test_an_intake_retry_reuses_the_stored_target_and_only_re_checks_it_li
 
     service.start_attempt = crash_once  # type: ignore[method-assign]
     jira = RepositoryJira()
-    handler = IntakeHandler(
-        changes=service, jira=jira, resolver=access, start=start, repository_field_configured=False
-    )
+    handler = IntakeHandler(changes=service, jira=jira, resolver=access, start=start)
     payload = {"code_change_request_id": str(request.id)}
     with pytest.raises(RuntimeError):
         await handler(job(payload))
@@ -173,7 +169,6 @@ async def test_an_intake_retry_refuses_when_the_stored_name_now_is_another_repos
         jira=RepositoryJira(),
         resolver=live_resolver(repo_state("acme", "shop-service", repo_id=999)),  # recreated
         start=_never_started(),
-        repository_field_configured=False,
     )
     with pytest.raises(JobFailedError, match=r"^repository_identity_changed$"):
         await handler(job({"code_change_request_id": str(request.id)}))
@@ -196,7 +191,6 @@ async def test_a_rate_limited_or_unavailable_check_retries_the_job_with_the_prov
         jira=RepositoryJira(),
         resolver=live,
         start=_never_started(),
-        repository_field_configured=False,
     )
     with pytest.raises(JobRetryableError) as raised:
         await handler(job({"code_change_request_id": str(req.id)}))
@@ -220,13 +214,12 @@ async def test_a_refused_repository_is_reported_with_its_code_and_the_fix() -> N
         jira=RepositoryJira("acme/not-granted"),
         resolver=resolver(),
         start=_never_started(),
-        repository_field_configured=False,
         reporter=Reporter(),
     )
-    with pytest.raises(JobFailedError, match=r"^github_repository_inaccessible$"):
+    with pytest.raises(JobFailedError, match=r"^repository_not_accessible$"):
         await handler(job({"code_change_request_id": str(req.id)}))
     (text,) = reports
-    assert "github_repository_inaccessible (acme/not-granted)" in text and "Fix: grant it" in text
+    assert "repository_not_accessible (acme/not-granted)" in text and "Fix: grant it" in text
     assert (await changes.service().get_request(req.id)).status == "BLOCKED"
 
 
@@ -243,7 +236,6 @@ async def test_intake_refuses_bad_payloads_unknown_repos_and_moved_issues() -> N
             jira=jira,
             resolver=live,
             start=start,
-            repository_field_configured=False,
         )
 
     with pytest.raises(JobFailedError, match="payload_invalid"):
@@ -266,9 +258,8 @@ async def test_intake_refuses_bad_payloads_unknown_repos_and_moved_issues() -> N
         jira=NoRepositoryJira(),  # names no repository: no project mapping, no default
         resolver=live,
         start=start,
-        repository_field_configured=True,
     )
-    with pytest.raises(JobFailedError, match=r"^repository_selection_required$"):
+    with pytest.raises(JobFailedError, match=r"^repository_field_empty$"):
         await empty(job({"code_change_request_id": str(req.id)}))
 
 
@@ -316,7 +307,6 @@ async def test_a_permanent_jira_error_fails_intake_at_once_with_its_fixed_code(
         jira=jira,
         resolver=resolver(),
         start=_never_started(),
-        repository_field_configured=False,
     )
     with pytest.raises(JobFailedError) as failed:
         await handler(job({"code_change_request_id": str(req.id)}))
@@ -348,7 +338,6 @@ async def test_a_transient_jira_error_propagates_unchanged_so_the_queue_retries_
         jira=jira,
         resolver=resolver(),
         start=_never_started(),
-        repository_field_configured=False,
     )
     with pytest.raises(error) as raised:
         await handler(job({"code_change_request_id": str(req.id)}))
@@ -377,7 +366,6 @@ async def test_a_usually_transient_jira_response_is_retried_by_the_queue(
         jira=jira,
         resolver=resolver(),
         start=_never_started(),
-        repository_field_configured=False,
     )
     with pytest.raises(JobRetryableError) as raised:
         await handler(job({"code_change_request_id": str(req.id)}))
@@ -414,15 +402,16 @@ def test_composition_without_configuration_fails_fast_or_stays_disabled(tmp_path
         build_workspace_runtime(s)
     with pytest.raises(ConfigurationError):
         build_chat_model(s)
-    assert build_jira_reader(s) is None and build_github_auth(s) is None
+    assert build_jira_reader(s) is None and build_github_credentials(s) is None
     assert build_delivery_publishers(s, None).keys == ()
     assert repr(build_jira_reporter(s)) == "JiraOutcomeReporter(enabled=False)"
 
 
 def test_composition_wires_one_auth_object_and_least_privilege(tmp_path: Path) -> None:
-    rig = reader_rig(tmp_path)
+    reader_rig(tmp_path)
     s = settings(
         github_pat_token=FAKE_PAT,
+        github_pat_token_owner="acme",
         workspace_root=str(tmp_path / "ws"),
         workspace_image="img:1",
         llm_model="claude-test",
@@ -431,8 +420,8 @@ def test_composition_wires_one_auth_object_and_least_privilege(tmp_path: Path) -
         jira_email="a@b.c",
         jira_api_token="t",
     )
-    auth = build_github_auth(s)
-    assert auth is not None and rig.auth is not auth
+    auth = build_github_credentials(s)
+    assert auth is not None and auth.owners == ("acme",)  # bound to GITHUB_PAT_TOKEN_OWNER
     assert build_delivery_publishers(s, auth).keys == ()  # PR creation off
     on = settings(**(s.model_dump() | {"github_pr_create_enabled": True}))
     assert isinstance(build_delivery_publishers(on, auth).get("github"), GitHubPublisher)
@@ -464,14 +453,13 @@ async def test_an_unresolvable_repository_is_reported_to_jira_once() -> None:
         jira=UnregisteredRepositoryJira(),
         resolver=resolver(),
         start=start,
-        repository_field_configured=False,
         reporter=reporter,
     )
     with pytest.raises(JobFailedError, match=r"^repository_reference_invalid$"):
         await handler(job({"code_change_request_id": str(req.id)}))
     ((key, text),) = reporter.reports
     assert key == req.jira_issue_key and "could not start" in text and "Retryable: no" in text
-    assert "repository_reference_invalid" in text and "Repository: owner/repo" in text
+    assert "repository_reference_invalid" in text and "owner/repo" in text
     assert "not-registered" not in text  # an invalid value is never echoed
     # the request is terminal, not RECEIVED forever; a redelivered job changes nothing more
     assert (await changes.service().get_request(req.id)).status == "BLOCKED"
@@ -492,7 +480,6 @@ async def test_a_dead_intake_job_blocks_its_request_whatever_killed_it() -> None
         jira=FakeJira(),
         resolver=resolver(),
         start=_never_started(),
-        repository_field_configured=False,
     )
     await handler.on_dead(job({"code_change_request_id": str(req.id)}))
     await handler.on_dead(job({"code_change_request_id": str(req.id)}))  # idempotent
@@ -528,7 +515,6 @@ async def test_a_refusal_that_cannot_be_recorded_is_retried_before_jira_hears_of
         jira=UnregisteredRepositoryJira(),
         resolver=resolver(),
         start=_never_started(),
-        repository_field_configured=False,
         reporter=Reporter(),
     )
     with pytest.raises(RuntimeError):
@@ -619,7 +605,6 @@ async def test_a_request_with_a_stored_target_never_re_reads_the_story_for_repos
         jira=TwoRepositoriesJira(),
         resolver=resolver(),
         start=start,
-        repository_field_configured=False,
     )
     await handler(job({"code_change_request_id": str(request.id)}))
     assert len(started) == 1
@@ -634,7 +619,6 @@ async def test_a_request_assigned_without_a_target_is_refused_with_a_clear_code(
         jira=RepositoryJira(),
         resolver=resolver(),
         start=_never_started(),
-        repository_field_configured=False,
     )
     with pytest.raises(JobFailedError, match=r"^repository_target_missing$"):
         await handler(job({"code_change_request_id": str(request.id)}))

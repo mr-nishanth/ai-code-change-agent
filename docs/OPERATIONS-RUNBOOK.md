@@ -29,7 +29,23 @@ Commands for running ACCA locally (Floci + Docker, no ngrok) and the reasons beh
 
 ### Picking the repository
 
-A Story names its repository with `Repository: owner/repo` (or `Repo:`), in the summary or description, or in the configured Jira repository field. ACCA verifies it live with the fine-grained token (`GET /repos/{owner}/{name}`); there is no registry and no default. A bare name such as `Target Repository: my_repo` is rejected as `repository_reference_invalid` because it has no owner. The repository must be in the token's selected repositories. A Story that is not accepted can be edited and a **new** Story filed: an attempt that has ended, and its Story, are never restarted.
+A Story selects its repositories ONLY in the Jira "Target Repositories" field (`JIRA_REPOSITORY_FIELD`, option values `owner/repo`; ADR-021). A description line (`Repository:`, `Target Repository:`) is ignored. ACCA verifies each one live with the fine-grained token of its owner (`GITHUB_PAT_TOKENS`, `GET /repos/{owner}/{name}`), all or nothing; there is no registry and no default. A bare option such as `my_repo` is rejected as `repository_reference_invalid` because it has no owner. The repository must be in its owner's token's selected repositories.
+
+Owner credentials:
+
+```bash
+uv run ai-code-change github verify          # every owner's token: login, expiry, repositories (read-only)
+make run-story ISSUE=KAN-123 DRY_RUN=1       # the worker's own preflight: field, owner credential, visibility, pull/push
+```
+
+| Refusal | Operator action |
+|---|---|
+| `github_owner_not_configured` | add `{"<owner>": "github_pat_..."}` to `GITHUB_PAT_TOKENS` (a token created with that resource owner), restart the worker, file a new Story |
+| `github_credential_invalid` | that owner's token expired or was revoked: issue a new one, update the secret, restart |
+| `repository_not_accessible` | the repository is missing or not in that owner's token selection; an organisation may still have the token pending approval |
+| `github_push_permission_missing` | the token user has no write access to the repository |
+| `github_grant_unverifiable` | a public repository: the owner's token's repository list could not be read (403 pending approval/SSO, or more than 10,000 repositories) |
+| `repository_field_missing` / `repository_field_empty` | check `JIRA_REPOSITORY_FIELD` and that the Story selects at least one repository | A Story that is not accepted can be edited and a **new** Story filed: an attempt that has ended, and its Story, are never restarted.
 
 ## 2. Failure: `validation_failed` with `plan_scope: outside the approved plan: <test file>`
 

@@ -76,6 +76,17 @@ def _scalar(value: object) -> str | None:
     return None
 
 
+def _is_option(value: object) -> bool:
+    """A Jira select option object: a string `value` (labels are plain strings; users,
+    versions and components carry `accountId` or `name` instead)."""
+    return (
+        isinstance(value, dict)
+        and isinstance(value.get("value"), str)
+        and "accountId" not in value
+        and "name" not in value
+    )
+
+
 def _custom_field(field_id: str, value: object) -> JiraCustomField:
     if value is None:
         return JiraCustomField(field_id=field_id, kind="null")
@@ -103,12 +114,17 @@ def _custom_field(field_id: str, value: object) -> JiraCustomField:
             child = value.get("child")
             child_label = _str(child.get("value")) if isinstance(child, dict) else None
             text = f"{label} / {child_label}" if child_label else label
-            return JiraCustomField(field_id=field_id, kind="option", text=text)
+            return JiraCustomField(
+                field_id=field_id, kind="option", text=text, select_options=_is_option(value)
+            )
     if isinstance(value, list):
         members = [_scalar(member) for member in value]
         if all(m is not None for m in members):
             return JiraCustomField(
-                field_id=field_id, kind="options", values=tuple(m for m in members if m is not None)
+                field_id=field_id,
+                kind="options",
+                values=tuple(m for m in members if m is not None),
+                select_options=all(_is_option(member) for member in value),
             )
     return JiraCustomField(field_id=field_id, kind="unsupported")
 

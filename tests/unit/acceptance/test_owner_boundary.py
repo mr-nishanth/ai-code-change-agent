@@ -96,6 +96,7 @@ def test_production_delivery_still_requires_a_person(monkeypatch: pytest.MonkeyP
         code_change_delivery_enabled=True,
         github_pr_create_enabled=True,
         github_pat_token=FAKE_PAT,
+        github_pat_token_owner="acme",
     )
     assert loaded.manual_final_approval_required() is True
     assert decide(_filled(), catalog=CATALOG, local_only=True) == "APPROVED"

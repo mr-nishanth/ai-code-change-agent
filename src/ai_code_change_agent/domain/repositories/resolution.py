@@ -49,6 +49,39 @@ class ResolutionRequest:
     references: tuple[str, ...] = ()
 
 
+PULL_REQUESTS_NOT_OBSERVABLE = "not_observable_before_write"
+
+
+@dataclass(frozen=True)
+class RepositoryVerification:
+    """The safe record of one repository's preflight (never a token, a header or a body): which
+    owner's credential was used, whether the repository is visible to it and the read/write
+    permissions the Git host reports. A token's pull-request grant cannot be read without a
+    write, so it is never claimed (ADR-019: write access is never probed); it is re-checked live
+    just before the pull request is created."""
+
+    repository: str  # owner/name as selected (canonical once visible)
+    owner: str
+    owner_access: str  # the owner's credential: "configured", "missing" or "invalid"
+    visible: bool
+    pull: bool | None = None
+    push: bool | None = None
+    pull_requests: str = PULL_REQUESTS_NOT_OBSERVABLE
+    code: str = ""  # the failure code, or "" when the repository passed
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "repository": self.repository,
+            "owner": self.owner,
+            "owner_access": self.owner_access,
+            "visible": self.visible,
+            "pull": self.pull,
+            "push": self.push,
+            "pull_requests": self.pull_requests,
+            "code": self.code,
+        }
+
+
 @dataclass(frozen=True)
 class ResolutionResult:
     outcome: ResolutionOutcome
@@ -65,6 +98,7 @@ class ResolutionResult:
     retry_after_seconds: float | None = None
     advice: str | None = None  # what to fix, for the Jira report
     reset_at: datetime | None = None  # when a provider rate limit resets (UTC), if known
+    verification: RepositoryVerification | None = None  # the per-repository preflight record
 
     @property
     def failure_code(self) -> str:

@@ -4,6 +4,8 @@ One Jira Story can change several authorised **Python** repositories (for exampl
 
 ## Story format
 
+The repositories come **only** from the Story's Jira multi-select field (`JIRA_REPOSITORY_FIELD`, for example "Target Repositories"): two or more selected `owner/repo` values make a multi-repository Story, in the order they were selected; one keeps the single-repository flow ([ADR-021](decisions/ADR-021-owner-scoped-credentials-and-jira-field-repository-selection.md)). The description may annotate the selected repositories (free text is never read):
+
 ```text
 Repositories:
 
@@ -21,27 +23,26 @@ Dependencies:            (optional, same meaning as "Depends on")
 - python-client depends on backend-api
 ```
 
-- **Number of markers:**
-  - a marker is a `Repository: owner/name` or `Target Repository: owner/name` line; Role, Responsibility and Depends on are optional (no per-repository default is invented);
-  - one marker keeps the single-repository flow unchanged;
-  - two or more create a parent;
-  - at most `MULTI_REPO_MAX_REPOSITORIES` (default 5).
-- **What markers can name:** exactly `owner/name` (GitHub's character rules), one per `Repository:` line. A URL, a bare name or anything else is refused as `repository_reference_invalid`, and the invalid text is never echoed back.
-- **Live authorisation:** every declared repository is authorised the same way as a single-repository Story: one `GET /repos/{owner}/{name}` with the fine-grained PAT (`LiveRepositoryResolver`). The repository must be readable by the token, not archived or disabled, and its primary language must be in `ACCA_REPOSITORY_LANGUAGES` (default `Python`). There is no allowlist.
-- **All or nothing, before any child work:** every reference is resolved before a parent or child exists.
-  - One invalid, inaccessible, archived, disabled or unsupported reference fails the whole Story. The Jira comment lists each failing reference by name with its code (`github_repository_inaccessible`, `repository_archived`, `repository_profile_unsupported`, ...) and how to fix it. The job fails with the first code.
+- **Selection:**
+  - each field value is exactly `owner/repo` (GitHub's character rules; never repaired); a URL, a bare name, another separator or anything else is `repository_reference_invalid`, and the invalid text is never echoed back; the same repository twice (case-insensitive) is `repository_reference_duplicate`; an empty or missing field is `repository_field_empty` / `repository_field_missing`;
+  - at most `MULTI_REPO_MAX_REPOSITORIES` (default 5);
+  - a description block (`Repository:` or `Target Repository:` line with Role, Responsibility, Depends on) only **annotates** a selected repository; a block naming a repository the field does not select is ignored: the description can never add, remove or override a repository. It can still **refuse** a Story: a `Dependencies:` edge whose source is not a selected repository is `dependency_unknown_repository`, and a bare dependency name shared by two selected repositories (`acme/api`, `globex/api`: "Depends on: api") is `dependency_ambiguous_repository` (write `owner/name`). Dependency text reaches Jira only sanitised (letters, digits, `._-`).
+- **Owner-scoped authorisation:** every selected repository is authorised with the fine-grained PAT **of its owner** (`GITHUB_PAT_TOKENS`), one `GET /repos/{owner}/{name}` each (`LiveRepositoryResolver`). Repositories of several owners need one token per owner; an owner without one is `github_owner_not_configured` (no request sent). The repository must be visible to that token, readable and writable (`permissions.pull`, `permissions.push`), not archived or disabled, and its primary language must be in `ACCA_REPOSITORY_LANGUAGES` (default `Python`). There is no allowlist.
+- **All or nothing, before any child work** (`application/multirepo/preflight.py`, shared with `make run-story`): every repository is checked before a parent or child exists.
+  - One failing repository fails the whole Story. The Jira comment lists each failing repository by `owner/name` with its code (`github_owner_not_configured`, `github_credential_invalid`, `repository_not_accessible`, `github_access_denied`, `github_push_permission_missing`, `github_grant_unverifiable` (a public repository whose owner's grant list could not be read), `repository_archived`, `repository_profile_unsupported`, ...) and how to fix it; nothing is cloned, branched or published. The job fails with the first code.
   - A temporary failure (`github_rate_limited`, `github_unavailable`) stops the checks at once and stores nothing. The intake job is rescheduled through the queue's retry path, honouring GitHub's wait. When its `JOB_MAX_ATTEMPTS` are used up, the Story is refused with `github_rate_limited`, and the comment says when the limit resets (UTC) and to file a new Story after that.
-- **Duplicates and casing:** references that differ only in case (`Acme/API` and `acme/api`), or that repeat, name one repository. Two references that turn out to be the same GitHub repository id are refused. Each child stores GitHub's canonical `owner/name`, and children are ordered deterministically (dependency order, then by name).
-- **Authorised target per child:** each child (DynamoDB item) and each child attempt stores its own `repository_target` (provider, owner, name, provider repository id, default branch; never a token). The child's baseline download and its publish use that stored target and repeat the live check by id, exactly like a single-repository attempt.
-- **`make run-story`:** its preflight makes the same decision as the intake (same Story text, same `parse_story`). Several distinct markers: every repository is resolved live (read-only GETs, same cap and duplicate rules, same dependency validation), one failure refuses the run naming each failing reference with its code and fix, and the summary lists `Repositories: a (main), b (master)`. Draft PRs are looked up per repository; `story-status` shows the parent and each child.
-- **Single- vs multi-repository:** the worker always wires the coordinator, so any Story with two or more distinct `Repository:` lines uses this contract. An intake built without a coordinator refuses such a Story as `repository_selection_ambiguous` and never picks one of them.
-- **Dependencies:** they name declared repositories (key or repository name). They must form a DAG.
-- **Nothing is hard-coded:** the parser reads only these markers and never names a repository, owner, role or project.
+  - A safe verification record per repository (owner, credential configured, visible, pull, push, code; never a token) is stored on the parent's declaration and logged as `repository_preflight`. Pull-request permission cannot be observed without a write; it is re-checked live just before the PR is created.
+- **Duplicates and order:** two values that turn out to be the same GitHub repository id are refused. Each child stores GitHub's canonical `owner/name`; children run in dependency order, ties in the field's selection order.
+- **Authorised target per child:** each child (DynamoDB item) and each child attempt stores its own `repository_target` (provider, owner, name, provider repository id, default branch; never a token). The child's baseline download and its publish use that stored target, the owner's token and the live check by id, exactly like a single-repository attempt.
+- **`make run-story`:** its preflight makes the same decision as the intake (same field, same shared preflight). Several selected repositories: every one is resolved live (read-only GETs, same cap and duplicate rules, same dependency validation), one failure refuses the run naming each failing repository with its code and fix, and the summary lists `Repositories: a (main), b (master)`. Draft PRs are looked up per repository; `story-status` shows the parent and each child.
+- **Single- vs multi-repository:** the worker always wires the coordinator. An intake built without a coordinator refuses several selected repositories as `repository_selection_ambiguous` and never picks one of them.
+- **Dependencies:** they name selected repositories (key or repository name). They must form a DAG.
+- **Nothing is hard-coded:** no repository, owner, role or project is named in code.
 
 ## Lifecycle
 
 ```
-Story -> intake: parse markers -> resolve EVERY repository -> validate the dependency DAG
+Story -> intake: read the Jira field -> preflight EVERY repository (owner's token) -> validate the dependency DAG
       -> parent (code_change_parents) + one child per repository (code_change_children)
       -> queue the children whose dependencies are complete (job code_change.child, dedupe key)
 child: own attempt -> own workspace + sandbox (the Python execution image) -> own Deep Agent
@@ -54,7 +55,7 @@ parent: when every child is final -> COMPLETED | PARTIALLY_COMPLETED | FAILED
 - **Blocked before any work:** if any repository fails its live check (see above), or a dependency is unknown or cyclic, the parent is **BLOCKED** before anything runs (no download, workspace or model call). One Jira comment then lists exactly what to fix, and the parent stores the failure code so that a replay is refused the same way.
 - **Ordering:** independent children run in parallel, bounded by `MAX_CONCURRENT_JOBS`. A dependent child is queued only after every upstream child has **COMPLETED** (validated, PR created) **and** published a contract.
 - **Manual approval mode:** a child that stops at a gate leaves its `code_change.child` job SUCCEEDED and stays RUNNING. The `code_change.resume` job started by the approval finishes it: once the resumed attempt is terminal (COMPLETED, FAILED, REJECTED, or FAILED with `checkpoint_expired` when its checkpoint expired first) the child is recorded and the parent advanced, so the parent never stays RUNNING after its last child. A child still at a gate notifies nothing; a duplicate notification records nothing new and the parent is reported once. A late `code_change.resume` job for an old attempt that `retry-child` already unlinked from its child posts no comment of its own when its checkpoint has expired: the attempt's request has a parent, so it is never reported as a single-repository failure on the Story.
-- **Isolation:** each child has its own attempt, branch, workspace, sandbox, agent thread, validation and PR. Workspaces are never shared. The fine-grained PAT is used only by worker GitHub code; it is never stored, logged or shown to a model.
+- **Isolation:** each child has its own attempt, branch, workspace, sandbox, agent thread, validation and PR. Workspaces are never shared. Each child uses its owner's fine-grained PAT, only in worker GitHub code; no token is ever stored, logged, put in a job payload or shown to a model.
 
 ## Cross-repository contracts
 
@@ -66,7 +67,7 @@ parent: when every child is final -> COMPLETED | PARTIALLY_COMPLETED | FAILED
 
 ## Failures, retries and idempotency
 
-- **GitHub rate limits:** see [SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md#rate-limits-and-edge-cases). The whole fan-out shares one per-process rate-limit gate, and each job has its own request budget (`ACCA_GITHUB_MAX_REQUESTS_PER_JOB`).
+- **GitHub rate limits:** see [SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md#rate-limits-and-edge-cases). Each owner's token has its own per-process rate-limit gate (one owner's limit does not hold another's children), and each job has its own request budget (`ACCA_GITHUB_MAX_REQUESTS_PER_JOB`).
 
 - **Failed child:** its dependents are BLOCKED (`upstream_failed:<repository>`). Siblings that completed keep their PRs.
 - **Retry:** `uv run ai-code-change changes retry-child <child-id>` re-runs only that child, plus the children it blocked. It starts a new attempt and branch; history is kept. The parent then reports again in a new round.

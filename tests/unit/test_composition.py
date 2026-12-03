@@ -59,6 +59,7 @@ def floci_settings(**kw: object) -> Settings:
         "ACCA_DYNAMODB_CHECKPOINT_TABLE_NAME": "s2116-composition-ckpt",
         "ACCA_SQS_JOB_QUEUE_NAME": "s2116-composition-jobs",
         "ACCA_S3_BUCKET_NAME": "s2116-composition",
+        "jira_repository_field": "customfield_10067",
     }
     return Settings(_env_file=None, **(base | kw))  # type: ignore[arg-type]
 
@@ -135,8 +136,19 @@ async def test_the_worker_fails_fast_on_missing_jira_or_github_configuration(
         "jira_email": "a@b.c",
         "jira_api_token": "t",
     }
-    with pytest.raises(ConfigurationError, match="GITHUB_PAT_TOKEN is required"):
+    with pytest.raises(ConfigurationError, match=r"GITHUB_PAT_TOKENS \(or GITHUB_PAT_TOKEN\)"):
         async with worker_app(floci_settings(**jira)):
+            pass  # pragma: no cover - never entered
+    # the Jira repository field is the only repository selection: no field, no worker
+    with pytest.raises(ConfigurationError, match="JIRA_REPOSITORY_FIELD"):
+        async with worker_app(
+            floci_settings(
+                **jira,
+                jira_repository_field="",
+                github_pat_token=FAKE_PAT,
+                github_pat_token_owner="acme",
+            )
+        ):
             pass  # pragma: no cover - never entered
 
 
@@ -151,6 +163,7 @@ async def test_the_resume_handler_reports_through_the_cleanup_step_and_knows_the
         jira_email="a@b.c",
         jira_api_token="t",
         github_pat_token=FAKE_PAT,
+        github_pat_token_owner="acme",
         workspace_root=str(tmp_path / "ws"),
         artifact_root=str(tmp_path / "artifacts"),
         workspace_image="img:1",
@@ -227,6 +240,7 @@ def test_startup_warns_when_automatic_mode_cannot_approve_final(
         code_change_delivery_enabled=True,
         github_pr_create_enabled=True,
         github_pat_token=FAKE_PAT,
+        github_pat_token_owner="acme",
     )
     note_manual_final_approval(forced)
     assert events == ["manual_final_approval_required"]
@@ -239,6 +253,7 @@ def test_startup_warns_when_automatic_mode_cannot_approve_final(
         code_change_delivery_enabled=True,
         github_pr_create_enabled=True,
         github_pat_token=FAKE_PAT,
+        github_pat_token_owner="acme",
     )
     note_manual_final_approval(local)
     assert events == []
@@ -250,6 +265,7 @@ async def _worker_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reaper:
         jira_email="a@b.c",
         jira_api_token="t",
         github_pat_token=FAKE_PAT,
+        github_pat_token_owner="acme",
         workspace_root=str(tmp_path / "ws"),
         artifact_root=str(tmp_path / "artifacts"),
         workspace_image="img:1",

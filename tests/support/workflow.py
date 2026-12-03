@@ -24,7 +24,12 @@ from ai_code_change_agent.application.git_providers.delivery import (
     DeliveryReceipt,
     DeliveryRequest,
 )
-from ai_code_change_agent.application.jira.models import JiraIssue, JiraProject, JiraRichText
+from ai_code_change_agent.application.jira.models import (
+    JiraCustomField,
+    JiraIssue,
+    JiraProject,
+    JiraRichText,
+)
 from ai_code_change_agent.application.repositories.profile_reader import (
     LoadedProfile,
     ProfileReader,
@@ -176,21 +181,36 @@ class FakeJira:
 
 
 class NoRepositoryJira(FakeJira):
-    """A Story that names no repository (`repository_selection_required`)."""
+    """A Story whose repository field selects nothing (`repository_field_empty`); its
+    description's 'Repository:' line is never a selection."""
 
     async def get_issue(self, issue_ref: str) -> JiraIssue:
         issue = await super().get_issue(issue_ref)
-        text = "Acceptance criteria:\n- greet returns Goodbye"
-        return issue.model_copy(update={"description": JiraRichText(text=text)})
+        text = "Repository: acme/shop-service\nAcceptance criteria:\n- greet returns Goodbye"
+        empty = JiraCustomField(
+            field_id="customfield_10067", kind="options", values=(), select_options=True
+        )
+        return issue.model_copy(
+            update={"description": JiraRichText(text=text), "custom_fields": {"repository": empty}}
+        )
 
 
 class UnregisteredRepositoryJira(FakeJira):
-    """A Story whose repository line is not `owner/repo` (`repository_reference_invalid`)."""
+    """A Story whose field option is not `owner/repo` (`repository_reference_invalid`)."""
 
     async def get_issue(self, issue_ref: str) -> JiraIssue:
         issue = await super().get_issue(issue_ref)
+        bad = JiraCustomField(
+            field_id="customfield_10067",
+            kind="options",
+            values=("not-registered",),
+            select_options=True,
+        )
         return issue.model_copy(
-            update={"description": JiraRichText(text="Repository: not-registered\nSay goodbye")}
+            update={
+                "description": JiraRichText(text="Say goodbye"),
+                "custom_fields": {"repository": bad},
+            }
         )
 
 

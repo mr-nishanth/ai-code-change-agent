@@ -241,7 +241,6 @@ async def test_a_refused_intake_leaves_the_request_item_blocked(app_table: Table
         jira=UnregisteredRepositoryJira(),
         resolver=live_resolver(),
         start=never,
-        repository_field_configured=False,
     )
     intake = Job(uuid.uuid4(), "code_change.intake", {"code_change_request_id": str(rid)}, 1, 3)
     for _ in range(2):  # the second run is a redelivery: same outcome, no further write

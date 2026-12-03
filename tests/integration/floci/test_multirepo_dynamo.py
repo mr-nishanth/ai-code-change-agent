@@ -22,13 +22,13 @@ from ai_code_change_agent.application.multirepo.models import (
     ReportState,
 )
 from ai_code_change_agent.domain.changes.models import CodeChangeAttempt, CodeChangeRequest
-from ai_code_change_agent.domain.changes.multirepo import parse_story
 from ai_code_change_agent.domain.changes.states import AttemptStatus
 from ai_code_change_agent.domain.repositories.target import RepositoryTarget
 from ai_code_change_agent.orchestration.intake import ResumeHandler
 from ai_code_change_agent.persistence.dynamodb import PersistenceError, Table, keys
 from ai_code_change_agent.persistence.dynamodb.change_store import request_item
 from ai_code_change_agent.persistence.dynamodb.multirepo_store import DynamoMultiRepoStore
+from tests.support.live_repos import declare
 
 pytestmark = [pytest.mark.floci, pytest.mark.integration]
 T0 = datetime(2026, 11, 27, 9, 0, tzinfo=UTC)
@@ -421,7 +421,7 @@ async def test_children_resumed_after_their_gates_finish_the_parent_once(
         reporter=durable(reporter), max_repositories=5, max_job_attempts=3,
     )  # fmt: skip
     request_id = await seed_request(app_table)
-    parent = await coordinator.start(request_id, "SHOP-9", "SHOP", parse_story(TWO))
+    parent = await coordinator.start(request_id, "SHOP-9", "SHOP", declare(TWO))
     _, children = await store.load(parent.id)
     attempts: dict[str, CodeChangeAttempt] = {}
     for c in children:  # each CHILD job ran up to its plan gate and SUCCEEDED
@@ -463,3 +463,36 @@ async def test_children_resumed_after_their_gates_finish_the_parent_once(
     loaded, _ = await store.load(parent.id)
     assert loaded.jira_report == ReportState.SUCCEEDED.value
     assert len(reporter.texts) == 1 and "Reason: checkpoint_expired" in reporter.texts[0][1]
+
+
+async def test_the_owner_preflight_record_is_stored_without_any_token(app_table: Table) -> None:
+    """A cross-owner start through the real live check (owner-scoped tokens, mocked GitHub):
+    the parent item keeps the per-repository verification record and no token-shaped text."""
+    from ai_code_change_agent.application.repositories.live_resolver import (
+        LiveRepositoryResolver,
+    )
+    from ai_code_change_agent.domain.changes.multirepo import declarations_for
+    from ai_code_change_agent.integrations.github.repositories import GitHubRepositoryClient
+    from tests.unit.multirepo.test_multirepo import Queue, Reporter, durable
+    from tests.unit.multirepo.test_owner_preflight import CROSS, TOKENS, credentials, hub
+
+    h = hub(*CROSS)
+    client = GitHubRepositoryClient(
+        credentials=credentials("acme", "globex", "initech"), transport=h.transport()
+    )
+    store = DynamoMultiRepoStore(app_table)
+    coordinator = Coordinator(
+        store=store, changes=None, queue=Queue(), artifacts=None,  # type: ignore[arg-type]
+        resolver=LiveRepositoryResolver(client), reporter=durable(Reporter()),
+        max_repositories=5, max_job_attempts=3,
+    )  # fmt: skip
+    request_id = await seed_request(app_table)
+    parent = await coordinator.start(request_id, "SHOP-9", "SHOP", declarations_for(CROSS, ""))
+    loaded, children = await store.load(parent.id)
+    record = loaded.declaration["verification"]
+    assert [(v["repository"], v["owner"], v["owner_access"]) for v in record] == [
+        (n, n.split("/")[0], "configured") for n in CROSS
+    ]
+    raw = str(await all_items(app_table))
+    assert "github_pat_" not in raw and not any(t in raw for t in TOKENS)
+    assert len(children) == 3

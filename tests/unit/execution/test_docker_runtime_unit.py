@@ -266,7 +266,10 @@ async def test_the_github_token_never_reaches_a_sandbox_container_or_the_docker_
     """The worker holds GITHUB_PAT_TOKEN; neither the container (argv --env) nor the docker client
     process (its environment) ever receives it, whatever the command asks for."""
     pat = "github_pat_" + "S" * 60
+    owner_pat = "github_pat_" + "O" * 60
     monkeypatch.setenv("GITHUB_PAT_TOKEN", pat)
+    monkeypatch.setenv("GITHUB_PAT_TOKEN_OWNER", "acme")
+    monkeypatch.setenv("GITHUB_PAT_TOKENS", '{"globex": "' + owner_pat + '"}')
     runtime, fake, h = await created(tmp_path)
     cmd = ApprovedCommand(
         "tests", "python", CommandKind.TEST, ("pytest", "-q", "tests"), "src", 30, {"TZ": "UTC"}
@@ -274,11 +277,13 @@ async def test_the_github_token_never_reaches_a_sandbox_container_or_the_docker_
     await runtime.run_command(h, cmd)
     for cli in fake.runs():
         assert pat not in " ".join(cli) and "GITHUB_PAT_TOKEN" not in " ".join(cli)
+        assert owner_pat not in " ".join(cli)
     # A real child process (not a fake): proves SubprocessRunner's environment filtering end to
     # end, since the docker client inherits exactly what /usr/bin/env prints here.
     result = await SubprocessRunner().run(["/usr/bin/env"], deadline=10, max_output=65_536)
     assert result.exit_code == 0
     assert b"GITHUB_PAT_TOKEN" not in result.stdout and pat.encode() not in result.stdout
+    assert owner_pat.encode() not in result.stdout
 
 
 async def test_pytest_plugin_autoload_is_disabled_only_for_pytest(tmp_path: Path) -> None:

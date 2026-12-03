@@ -27,6 +27,8 @@ _AMBIENT_AWS = (
 # shell must never leak into, or change the outcome of, a test.
 _AMBIENT_GITHUB = (
     "GITHUB_PAT_TOKEN",
+    "GITHUB_PAT_TOKENS",
+    "GITHUB_PAT_TOKEN_OWNER",
     "GITHUB_PR_CREATE_ENABLED",
     "CODE_CHANGE_DELIVERY_ENABLED",
     "GITHUB_APP_ID",

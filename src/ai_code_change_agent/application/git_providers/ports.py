@@ -11,7 +11,7 @@ from typing import Protocol
 
 @dataclass(frozen=True)
 class ProviderRepositoryState:
-    """What the provider says, right now and with the worker's own access token, about one
+    """What the provider says, right now and with the owner's own credential, about one
     repository. Never carries the token or the raw response."""
 
     provider: str  # the adapter's provider key
@@ -23,6 +23,12 @@ class ProviderRepositoryState:
     primary_language: str | None  # None when the provider reports none (e.g. an empty repo)
     disabled: bool = False  # disabled by the provider: never a target
     fork: bool = False  # a fork is its own repository: the target is the fork, never its source
+    # GET /repos `permissions` (the token owner's role on the repository; GitHub exposes no
+    # fine-grained token grant here). None when the provider did not say.
+    pull: bool | None = None
+    push: bool | None = None
+    # None when the provider did not say: treated as public (the grant is then proven separately)
+    private: bool | None = None
 
 
 class RepositoryAccessError(Exception):
@@ -51,5 +57,6 @@ class RepositoryAccessError(Exception):
 
 class RepositoryAccess(Protocol):
     async def read_repository(self, *, owner: str, name: str) -> ProviderRepositoryState:
-        """Read the repository with the worker's token, or raise RepositoryAccessError."""
+        """Read the repository with its owner's credential, or raise RepositoryAccessError (an
+        owner without a credential fails before any request)."""
         ...

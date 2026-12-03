@@ -22,10 +22,11 @@ other exception, including an unknown one, stays terminal: the step fails the at
   and the live repository check's `RepositoryAccessError` when it is `retryable`
   (`github_rate_limited`, `github_unavailable`).
 
-Every other GitHub code is terminal: an invalid token (`github_token_invalid`,
-`github_authentication_failed`), refused or revoked access (`github_access_denied`,
-`github_repository_inaccessible`, `repository_operation_not_authorized`), a missing token
-permission (`github_required_permission_missing`) and an unsupported repository
+Every other GitHub code is terminal: no credential for the owner (`github_owner_not_configured`),
+an invalid token (`github_token_invalid`, `github_credential_invalid`), refused or revoked access
+(`github_access_denied`, `repository_not_accessible`, `repository_operation_not_authorized`), a
+missing token permission (`github_required_permission_missing`,
+`github_push_permission_missing`) and an unsupported repository
 (`repository_profile_unsupported`). Retrying cannot fix any of them."""
 
 from ai_code_change_agent.application.artifacts.errors import ArtifactStorageError

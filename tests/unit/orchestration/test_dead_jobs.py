@@ -173,7 +173,6 @@ def durable_intake(changes: MemoryChanges, jira: CommentJira, **kw: Any) -> Inta
         jira=FakeJira(),
         resolver=live_resolver(),
         start=never,
-        repository_field_configured=False,
         reporter=DurableJiraReporter(jira.reporter(), MemoryReportStore()),
         **kw,
     )
@@ -266,7 +265,6 @@ async def test_a_report_store_failure_in_a_refusal_retries_the_job_and_reports_o
         jira=UnregisteredRepositoryJira(),
         resolver=live_resolver(),
         start=lambda _: None,  # type: ignore[arg-type,return-value]
-        repository_field_configured=False,
         reporter=DurableJiraReporter(jira.reporter(), FlakyStore()),
     )
     payload = Job(uuid.uuid4(), "code_change.intake", {"code_change_request_id": str(req.id)}, 1, 3)
@@ -385,7 +383,6 @@ async def test_a_refusal_whose_request_got_an_attempt_meanwhile_posts_nothing() 
         jira=UnregisteredRepositoryJira(),
         resolver=live_resolver(),
         start=lambda _: None,  # type: ignore[arg-type,return-value]
-        repository_field_configured=False,
         reporter=DurableJiraReporter(jira.reporter(), MemoryReportStore()),
     )
     payload = Job(uuid.uuid4(), "code_change.intake", {"code_change_request_id": str(req.id)}, 1, 3)

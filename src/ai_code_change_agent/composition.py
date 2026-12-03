@@ -85,7 +85,10 @@ from ai_code_change_agent.execution.s3_artifacts import S3ArtifactStore
 from ai_code_change_agent.ingress.intake import app_table as app_table
 from ai_code_change_agent.ingress.intake import build_webhook_service as build_webhook_service
 from ai_code_change_agent.integrations.aws import AwsClients
-from ai_code_change_agent.integrations.github.authentication import GitHubTokenAuth
+from ai_code_change_agent.integrations.github.authentication import (
+    GitHubCredentials,
+    GitHubTokenAuth,
+)
 from ai_code_change_agent.integrations.github.baseline import PROVIDER_KEY as GITHUB_KEY
 from ai_code_change_agent.integrations.github.baseline import GitHubBaselineReader
 from ai_code_change_agent.integrations.github.http import GitHubRequestPolicy, request_budget
@@ -305,45 +308,50 @@ def build_github_policy(settings: Settings) -> GitHubRequestPolicy:
 
 
 def build_live_repository_resolver(
-    github_auth: GitHubTokenAuth,
+    credentials: GitHubCredentials,
     settings: Settings | None = None,
     policy: GitHubRequestPolicy | None = None,
 ) -> LiveRepositoryResolver:
-    """The intake's and the multi-repository coordinator's resolver: every Story owner/repo is
-    authorised by a live GET with the PAT."""
+    """The intake's and the multi-repository coordinator's resolver: every selected owner/repo is
+    authorised by a live GET with its owner's own PAT."""
     languages = settings.repository_language_list if settings is not None else ("Python",)
     return LiveRepositoryResolver(
-        GitHubRepositoryClient(auth=github_auth, policy=policy), languages=languages
+        GitHubRepositoryClient(credentials=credentials, policy=policy), languages=languages
     )
 
 
-def build_github_auth(settings: Settings) -> GitHubTokenAuth | None:
-    """The one GitHub authentication object of this process (shared by the live repository
-    check, the baseline reader and the publisher): the fine-grained PAT, or None without
-    GITHUB_PAT_TOKEN. There is no other GitHub credential and no fallback."""
-    if settings.github_pat_token is None:
+def build_github_credentials(settings: Settings) -> GitHubCredentials | None:
+    """The owner-scoped GitHub credentials of this process (shared by the live repository check,
+    the baseline reader and the publisher): one fine-grained PAT per owner from GITHUB_PAT_TOKENS,
+    plus the legacy GITHUB_PAT_TOKEN bound to GITHUB_PAT_TOKEN_OWNER (required with it). None
+    without any token. Never a default token and never another owner's token."""
+    if not settings.github_configured:
         return None
-    return GitHubTokenAuth(settings.github_pat_token)
+    return GitHubCredentials(
+        {owner: GitHubTokenAuth(token) for owner, token in settings.github_owner_tokens.items()},
+        legacy=GitHubTokenAuth(settings.github_pat_token) if settings.github_pat_token else None,
+        legacy_owner=settings.github_pat_token_owner,
+    )
 
 
 def build_baseline_provider(
-    github_auth: GitHubTokenAuth | None, policy: GitHubRequestPolicy | None = None
+    credentials: GitHubCredentials | None, policy: GitHubRequestPolicy | None = None
 ) -> TargetBaselineProvider:
     readers = BaselineReaders()
-    if github_auth is not None:
-        readers.register(GITHUB_KEY, GitHubBaselineReader(auth=github_auth, policy=policy))
+    if credentials is not None:
+        readers.register(GITHUB_KEY, GitHubBaselineReader(credentials=credentials, policy=policy))
     return TargetBaselineProvider(readers)
 
 
 def build_delivery_publishers(
     settings: Settings,
-    github_auth: GitHubTokenAuth | None,
+    credentials: GitHubCredentials | None,
     policy: GitHubRequestPolicy | None = None,
 ) -> DeliveryPublishers:
-    """The GitHub publisher is registered only with GITHUB_PR_CREATE_ENABLED (and the PAT)."""
+    """The GitHub publisher is registered only with GITHUB_PR_CREATE_ENABLED (and a PAT)."""
     publishers = DeliveryPublishers()
-    if settings.github_pr_create_enabled and github_auth is not None:
-        publishers.register(GITHUB_KEY, GitHubPublisher(auth=github_auth, policy=policy))
+    if settings.github_pr_create_enabled and credentials is not None:
+        publishers.register(GITHUB_KEY, GitHubPublisher(credentials=credentials, policy=policy))
     return publishers
 
 
@@ -648,9 +656,13 @@ async def worker_app(settings: Settings, aws: AwsClients | None = None) -> Async
     if jira is None:
         msg = "JIRA_BASE_URL, JIRA_EMAIL and JIRA_API_TOKEN are required for the worker"
         raise ConfigurationError(msg)
-    auth = build_github_auth(settings)
+    if settings.jira_repository_field is None:
+        # the Story's repositories come only from this field: no field, no run (no fallback)
+        msg = "JIRA_REPOSITORY_FIELD (customfield_<number>) is required for the worker"
+        raise ConfigurationError(msg)
+    auth = build_github_credentials(settings)
     if auth is None:
-        msg = "GITHUB_PAT_TOKEN is required for the worker"
+        msg = "GITHUB_PAT_TOKENS (or GITHUB_PAT_TOKEN) is required for the worker"
         raise ConfigurationError(msg)
     changes = build_change_service(settings, clients)
     runtime = build_workspace_runtime(settings)
@@ -762,7 +774,6 @@ async def worker_app(settings: Settings, aws: AwsClients | None = None) -> Async
             jira=jira,
             resolver=resolver,
             start=costs.around(runner.start),
-            repository_field_configured=settings.jira_repository_field is not None,
             reporter=deps.reporter,
             coordinator=coordinator,
             recovery=recovery,

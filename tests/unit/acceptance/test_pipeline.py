@@ -149,6 +149,7 @@ def test_delivery_flags_block_the_suite(tmp_path: Path) -> None:
         code_change_delivery_enabled=True,
         github_pr_create_enabled=True,
         github_pat_token=FAKE_PAT,
+        github_pat_token_owner="acme",
     )
     runner = FakeRunner()
     report = run_local(

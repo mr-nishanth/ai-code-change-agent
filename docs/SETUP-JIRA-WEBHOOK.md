@@ -12,6 +12,21 @@ Configure one Jira webhook that sends Story creation events to the webhook ingre
 | Callback URL | AWS: the `webhook_url` output of `infra/terraform/webhook-ingress` (validate-only, not deployed). Locally: `https://<ngrok-host>/webhooks/jira` through `ngrok http 4566 --host-header=<apiId>.execute-api.localhost.floci.io:4566` (`<apiId>` is printed by `scripts/deploy_webhook_lambda_floci.py`; `make tunnel-start` starts this tunnel and `make tunnel-status` prints the resulting URL). Never a plain `ngrok http 4566`, which exposes all of Floci |
 | HMAC secret | `JIRA_WEBHOOK_SECRET` (the same secret value as before; configure the same value in the Jira webhook "Secret" field) |
 
+## Target Repositories field
+
+The Story's repositories come **only** from a Jira multi-select custom field ([ADR-021](decisions/ADR-021-owner-scoped-credentials-and-jira-field-repository-selection.md)); the description is never read for a repository and there is no default.
+
+1. A Jira administrator creates a **Select List (multiple choices)** custom field, for example "Target Repositories", on the Story screen of every accepted project, with one option per repository whose **value is exactly `owner/repo`** (option ids are never used; renaming an option's value changes the target).
+2. Find its id read-only (GET only, nothing is changed):
+   - `GET /rest/api/3/field/search?query=Target%20Repositories` (or `GET /rest/api/3/field`): the entry's `id` (for example `customfield_10067`) and `schema.type: "array"`, `schema.items: "option"`, `schema.custom` ending in `:multiselect`;
+   - `GET /rest/api/3/issue/KAN-n?fields=customfield_10067`: the actual value shape is `[{"self": ".../customFieldOption/10020", "value": "owner/repo", "id": "10020"}, ...]`, and `null` when nothing is selected;
+   - `GET /rest/api/3/issue/KAN-n/editmeta` (Edit issues permission, no admin) lists the allowed options and proves the field is on the screen.
+3. Set `JIRA_REPOSITORY_FIELD=customfield_<number>` for the worker (required; validated at startup) and the local `make run-story`. The webhook Lambda does not need it.
+
+Refusals (one Jira comment, nothing started): `repository_field_missing` (Jira did not return the field: wrong id, or not on the issue's screen/context), `repository_field_empty`, `repository_field_invalid_type` (not a select field), `repository_reference_invalid` (a value that is not exactly `owner/repo`), `repository_reference_duplicate`.
+
+**Migration:** existing Stories that named a repository with a `Repository: owner/repo` description line must select it in the field (file a new Story); the line is ignored.
+
 ## Request contract
 
 - **Method and body:** `POST`, `Content-Type: application/json`, body at most `JIRA_WEBHOOK_MAX_BODY_BYTES`.

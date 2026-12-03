@@ -52,6 +52,9 @@ class JiraCustomField(_Model):
     text: str | None = None
     values: tuple[str, ...] = ()
     rich_text: JiraRichText | None = None
+    # True when the value was Jira select option object(s) ({"value": ..., "id": ...}): a select
+    # or multi-select field. False for labels, users, versions, components and plain strings.
+    select_options: bool = False
 
 
 class JiraAttachment(_Model):

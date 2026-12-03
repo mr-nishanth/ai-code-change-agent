@@ -12,8 +12,10 @@ and again immediately before the pull request is created: a grant revoked in bet
 delivery (`repository_operation_not_authorized`). A write refused with 403 is
 `github_required_permission_missing` with the operation whose permission is missing
 (`contents` or `pull_requests`); write access is never probed with a test branch or PR.
-Every request carries the worker's fine-grained PAT (`GitHubTokenAuth`); a 401 means the token is
-invalid, expired or revoked and fails at once (a write that got a 401 was not applied).
+Every request carries the fine-grained PAT of the target's owner (`CredentialProvider.for_owner`,
+chosen by the stored target's owner before any request; an owner without one fails with
+`github_owner_not_configured`); a 401 means the token is invalid, expired or revoked and fails at
+once (a write that got a 401 was not applied).
 """
 
 import base64
@@ -49,6 +51,8 @@ from ai_code_change_agent.integrations.github.authentication import (
     API_BASE,
     INVALID_TOKEN,
     UNEXPECTED_RESPONSE,
+    CredentialProvider,
+    GitHubAuthError,
     GitHubTokenAuth,
 )
 from ai_code_change_agent.integrations.github.gitobj import (
@@ -153,12 +157,12 @@ class GitHubPublisher:
     def __init__(
         self,
         *,
-        auth: GitHubTokenAuth,
+        credentials: CredentialProvider,
         transport: httpx.AsyncBaseTransport | None = None,
         timeout_seconds: float = 15.0,
         policy: GitHubRequestPolicy | None = None,
     ) -> None:
-        self._auth = auth
+        self._credentials = credentials
         self._transport = transport
         self._timeout = httpx.Timeout(timeout_seconds, connect=5.0)
         self._policy = policy or GitHubRequestPolicy()
@@ -168,13 +172,17 @@ class GitHubPublisher:
         self._preflight(request)  # no I/O before every local rule passes
         steps: list[DeliveryStep] = []
         try:
+            try:  # the stored owner's credential, before any request; never another owner's
+                auth = await self._credentials.for_owner(request.target.owner)
+            except GitHubAuthError as exc:
+                raise DeliveryError(exc.code) from None
             async with httpx.AsyncClient(
                 base_url=API_BASE,
                 transport=self._transport,
                 timeout=self._timeout,
                 follow_redirects=False,
             ) as client:
-                api = _Api(client, self._auth, self._policy)
+                api = _Api(client, auth, self._policy)
                 return await self._deliver(api, request, steps)
         except DeliveryError as exc:
             branch_exists = any(s.name == "ref" and s.status != "UNKNOWN" for s in steps)

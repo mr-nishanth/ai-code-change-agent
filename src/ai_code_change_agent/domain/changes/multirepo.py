@@ -1,6 +1,8 @@
-"""Multi-repository Stories: parsing the declarations and ordering the repositories.
+"""Multi-repository Stories: the declarations of the selected repositories and their order.
 
-A Story declares repositories with explicit markers only (free text is never read):
+The repositories come ONLY from the Jira repository field (domain/repositories/selection.py
+`select_from_field`), in selection order. The description may annotate a selected repository
+with a block (free text is never read):
 
     Repositories:
     - Repository: <owner>/backend-api
@@ -11,14 +13,11 @@ A Story declares repositories with explicit markers only (free text is never rea
       Role: frontend
       Depends on: backend-api
 
-An optional "Dependencies:" section may add edges as lines "- <a> depends on <b>[, <c>]".
-Each repository is written as `Repository: owner/repo` (or `Target Repository: owner/repo`) on its
-own line (the same strict form as a single-repository Story: no URL, no clone address, no '.git').
-One distinct repository keeps the single-repository path; two or more distinct ones
-(compared case-insensitively, so a repeated or re-cased line names one repository) make a
-multi-repository Story. Declarations only NAME
-repositories: the coordinator authorises every one with the same live check of the access token
-before any child exists (application/repositories/live_resolver.py), all or nothing."""
+and an optional "Dependencies:" section may add edges as lines "- <a> depends on <b>[, <c>]".
+An annotation block for a repository the field does not select is ignored: the description can
+never select, add or override a repository (ADR-021). Declarations only NAME repositories: the
+coordinator authorises every one with the live check of its owner's credential before any child
+exists (application/multirepo/preflight.py), all or nothing."""
 
 import re
 from collections.abc import Iterable, Mapping, Sequence
@@ -129,15 +128,44 @@ def _parse(text: str) -> tuple[list[RepositoryDeclaration], list[tuple[str, list
     return list(merged.values()), edges
 
 
-def parse_story(text: str) -> list[RepositoryDeclaration]:
-    declarations, edges = _parse(text)
+def annotations(text: str) -> list[RepositoryDeclaration]:
+    """The description's annotation blocks (Role, Responsibility, Depends on, Requirements), one
+    per annotated repository. Metadata only: never a repository selection."""
+    return _parse(text)[0]
+
+
+def declarations_for(references: Sequence[str], text: str) -> list[RepositoryDeclaration]:
+    """One declaration per repository the Jira field selected, in selection order, annotated from
+    the description (blocks and the Dependencies section). Blocks naming another repository are
+    ignored; an edge whose source is not a selected repository is `dependency_unknown_repository`
+    (a dependency on an unselected repository is reported by the coordinator's plan)."""
+    blocks, edges = _parse(text)
+    by_key = {reference_key(b.reference): b for b in blocks}
+    declarations: list[RepositoryDeclaration] = []
+    for reference in references:
+        block = by_key.get(reference_key(reference))
+        declarations.append(
+            RepositoryDeclaration(
+                reference,
+                role=block.role if block else None,
+                responsibility=block.responsibility if block else None,
+                depends_on=list(block.depends_on) if block else [],
+                requirements=block.requirements if block else None,
+            )
+        )
     by_ref = {reference_key(d.reference): d for d in declarations}
     for source, targets in edges:
         target = by_ref.get(reference_key(source)) or _match_name(source, declarations)
         if target is None:
-            raise DeclarationError("dependency_unknown_repository", source)
+            raise DeclarationError("dependency_unknown_repository", safe_detail(source))
         target.depends_on.extend(t for t in targets if t not in target.depends_on)
     return declarations
+
+
+def safe_detail(value: str) -> str:
+    """Untrusted Story text for a Jira report: letters, digits and `._-` only (no ':' or '/', so
+    never a link), at most 60 characters."""
+    return "".join(ch for ch in value if ch.isascii() and (ch.isalnum() or ch in "._-"))[:60]
 
 
 def _short(ref: str) -> str:
@@ -152,7 +180,8 @@ def _match_name(
 
 
 def dependency_order(nodes: Sequence[str], edges: Mapping[str, Sequence[str]]) -> list[str]:
-    """Topological order (Kahn); raises on an unknown node or a cycle. edges: node -> needs."""
+    """Topological order (Kahn, ties in node order); raises on an unknown node or a cycle.
+    edges: node -> needs."""
     known = set(nodes)
     for node, wanted in edges.items():
         for need in wanted:
@@ -163,7 +192,8 @@ def dependency_order(nodes: Sequence[str], edges: Mapping[str, Sequence[str]]) -
     remaining = {n: set(edges.get(n, ())) for n in nodes}
     order: list[str] = []
     while remaining:
-        ready = sorted(n for n, needs in remaining.items() if not needs)
+        # ties keep the given order (the Jira field's selection order): deterministic
+        ready = [n for n in remaining if not remaining[n]]
         if not ready:
             raise DeclarationError("dependency_cycle", ", ".join(sorted(remaining)))
         for n in ready:

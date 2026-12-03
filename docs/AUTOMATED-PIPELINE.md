@@ -6,8 +6,9 @@ An Ops user creates a Jira Story that names a repository. The platform plans, pr
 
 ```
 Jira issue_created ─► API (HMAC, dedupe) ─► intake job (DynamoDB + SQS)
-   ─► Jira GET issue ─► resolve "Repository: owner/repo" ─► live GET with the PAT (its selected
-      repositories are the authority; active Python repo; built-in profile)
+   ─► Jira GET issue ─► "Target Repositories" field (JIRA_REPOSITORY_FIELD) ─► live GET per repository
+      with its owner's PAT (GITHUB_PAT_TOKENS; selected repositories are the authority; all or
+      nothing; active, writable Python repo; built-in profile)
       └─ not resolvable ─► Jira comment "could not start" (no attempt)
    ─► attempt: pin default-branch commit (repository re-read with the GitHub PAT = access check)
    ─► PLAN  (Deep Agent, read-only sandbox, may fetch allow-listed docs)
@@ -100,12 +101,12 @@ Keep delivery and reporting **false** when evaluating a new model or repository.
 
 ## Onboarding a repository (no registration, no redeploy)
 
-The GitHub fine-grained PAT's **Only select repositories** list is the one authority ([ADR-019](decisions/ADR-019-live-pat-repository-resolution.md)). To onboard a repository:
+The **Only select repositories** list of the fine-grained PAT of the repository's owner is the one authority ([ADR-019](decisions/ADR-019-live-pat-repository-resolution.md), [ADR-021](decisions/ADR-021-owner-scoped-credentials-and-jira-field-repository-selection.md)). To onboard a repository:
 
-1. Add it to the PAT's selected repositories (Metadata read, Contents read and write, Pull requests read and write).
-2. Name it in the Story with exactly one line `Repository: <owner>/<repo>`.
+1. Add it to its owner's PAT selected repositories (Metadata read, Contents read and write, Pull requests read and write); a new owner needs its own token in `GITHUB_PAT_TOKENS`.
+2. Add `<owner>/<repo>` as an option of the Jira "Target Repositories" field and select it in the Story.
 
-The worker reads it live (`GET /repos/{owner}/{name}` with the PAT), refuses an archived or non-Python repository and uses the built-in Python profile (default test command `python -m pytest -q`). Nothing is registered, mapped or enabled, and there is no redeploy. `make run-story ISSUE=KAN-123 [DRY_RUN=1]` runs the same extractor and the same read-only live check in its preflight and prints the canonical `owner/repo`, the default branch and, on refusal, the fix per code (`repository_selection_required`: add the Story line; `github_repository_inaccessible`: add the repository to the PAT's selected repositories; `github_authentication_failed`: check `GITHUB_PAT_TOKEN`).
+The worker reads it live (`GET /repos/{owner}/{name}` with the owner's PAT), refuses an archived, read-only or non-Python repository and uses the built-in Python profile (default test command `python -m pytest -q`). Nothing is registered, mapped or enabled, and there is no redeploy. `make run-story ISSUE=KAN-123 [DRY_RUN=1]` runs the same field selection and the same read-only preflight and prints the canonical `owner/repo`, the default branch and, on refusal, the fix per code (`repository_field_empty`: select a repository; `github_owner_not_configured`: add the owner's token; `repository_not_accessible`: add the repository to that token's selected repositories; `github_credential_invalid`: replace that owner's token).
 
 There is no repository registry (removed, ADR-020). The PLAN gate still rejects a plan when the effective profile has no test command (`profile_defines_no_test_command`).
 

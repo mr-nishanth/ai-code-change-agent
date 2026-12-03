@@ -3,6 +3,7 @@ webhook send, worker start and monitoring, with every external system faked (no 
 GitHub, Docker or model)."""
 
 import json
+import re
 import shutil
 import subprocess
 import uuid
@@ -45,6 +46,7 @@ def _settings(**overrides: object) -> Settings:
         "jira_email": "bot@example.com",
         "jira_api_token": "jira-token-never-printed",
         "llm_model": "claude-haiku-5-5",
+        "jira_repository_field": FIELD_ID,
         **overrides,
     }
     return Settings(**values)  # type: ignore[arg-type]
@@ -60,11 +62,26 @@ def _adf(text: str | None) -> dict[str, Any] | None:
     }
 
 
+FIELD_ID = "customfield_10067"
+
+
+def _story(text: str | None) -> dict[str, Any]:
+    """A multi-repository case written as Story text: the field selects the repositories its
+    'Repository:' lines name (explicitly, here in the test) and the text is the description."""
+    return _raw(
+        description=text, repositories=tuple(re.findall(r"Repository:\s*(\S+)", text or ""))
+    )
+
+
 def _raw(
     key: str = "KAN-123",
     issue_id: str = "10123",
-    description: str | None = "Repository: MR-Nishanth/Automate_Connector",
+    description: str | None = "Add VIN checksum validation.\nRepository: evil/decoy-repo",
+    repositories: tuple[str, ...] = ("MR-Nishanth/Automate_Connector",),
 ) -> dict[str, Any]:
+    """A Jira issue whose Target Repositories field selects `repositories`. The default
+    description carries a decoy 'Repository:' line that must never be read."""
+    field = [{"value": r, "id": str(10020 + i)} for i, r in enumerate(repositories)] or None
     return {
         "id": issue_id,
         "key": key,
@@ -77,6 +94,7 @@ def _raw(
             "status": {"name": "To Do"},
             "labels": [],
             "components": [],
+            FIELD_ID: field,
         },
     }
 
@@ -208,14 +226,20 @@ def _denied(code: str) -> RepositoryAccessError:
 
 
 @pytest.mark.parametrize(
-    ("description", "github", "code", "fix"),
+    ("selection", "github", "code", "fix"),
     [
-        (None, _Github(), "repository_selection_required", "Repository: owner/repo"),
+        (None, _Github(), "repository_field_empty", "Choose at least one repository"),
         (
-            "Repository: a/b and Repository: c/d",
+            "Repository: a/b\nRepository: A/B",
             _Github(),
-            "repository_selection_ambiguous",
-            "exactly one",
+            "repository_reference_duplicate",
+            "same repository twice",
+        ),
+        (
+            "Repository: b/c",
+            _Github(_denied("github_owner_not_configured")),
+            "github_owner_not_configured",
+            "GITHUB_PAT_TOKENS",
         ),
         (
             "Repository: https://github.com/a/b",
@@ -225,14 +249,14 @@ def _denied(code: str) -> RepositoryAccessError:
         ),
         (
             "Repository: a/b",
-            _Github(_denied("github_repository_inaccessible")),
-            "github_repository_inaccessible",
+            _Github(_denied("repository_not_accessible")),
+            "repository_not_accessible",
             "Only select repositories",
         ),
         (
             "Repository: a/b",
-            _Github(_denied("github_authentication_failed")),
-            "github_authentication_failed",
+            _Github(_denied("github_credential_invalid")),
+            "github_credential_invalid",
             "GITHUB_PAT_TOKEN",
         ),
         (
@@ -256,12 +280,10 @@ def _denied(code: str) -> RepositoryAccessError:
     ],
 )
 async def test_preflight_refuses_with_the_live_fix_and_never_the_registry(
-    description: str | None, github: _Github, code: str, fix: str
+    selection: str | None, github: _Github, code: str, fix: str
 ) -> None:
     with pytest.raises(run_story.StopRun) as raised:
-        await run_story.preflight(
-            _settings(), _stores(github=github), _raw(description=description)
-        )
+        await run_story.preflight(_settings(), _stores(github=github), _story(selection))
     message = str(raised.value)
     assert code in message and fix in message
     assert "repositories register" not in message and "map-project" not in message
@@ -276,13 +298,29 @@ async def test_preflight_resolves_an_unregistered_repository_read_only() -> None
 
 
 async def test_preflight_reads_the_configured_repository_field() -> None:
-    raw = _raw(description=None)
-    raw["fields"]["customfield_10050"] = "acme/shop"
+    raw = _raw(description="Repository: evil/stolen-repo", repositories=())
+    raw["fields"]["customfield_10050"] = [{"value": "acme/shop", "id": "1"}]
     github = _Github()
     await run_story.preflight(
         _settings(jira_repository_field="customfield_10050"), _stores(github=github), raw
     )
-    assert github.calls == [("acme", "shop")]
+    assert github.calls == [("acme", "shop")]  # the description's marker is never read
+
+
+async def test_preflight_refuses_without_the_field_setting_or_with_a_text_field() -> None:
+    github = _Github()
+    with pytest.raises(run_story.StopRun, match="JIRA_REPOSITORY_FIELD is not set"):
+        await run_story.preflight(
+            _settings(jira_repository_field=None), _stores(github=github), _raw()
+        )
+    raw = _raw()
+    raw["fields"][FIELD_ID] = "acme/shop"  # a text field: wrong type, never parsed
+    with pytest.raises(run_story.StopRun, match="repository_field_invalid_type"):
+        await run_story.preflight(_settings(), _stores(github=github), raw)
+    raw["fields"].pop(FIELD_ID)
+    with pytest.raises(run_story.StopRun, match="repository_field_missing"):
+        await run_story.preflight(_settings(), _stores(github=github), raw)
+    assert github.calls == []
 
 
 async def test_preflight_refuses_an_exhausted_budget() -> None:
@@ -338,7 +376,7 @@ async def test_a_kan65_shaped_story_resolves_every_repository() -> None:
             "mr-nishanth/d": _repo(4, "develop"),
         }
     )
-    plan = await run_story.preflight(_settings(), _fleet_stores(fleet), _raw(description=KAN65))
+    plan = await run_story.preflight(_settings(), _fleet_stores(fleet), _story(KAN65))
     assert sorted(fleet.calls) == [("mr-nishanth", n) for n in "abcd"]  # one GET each
     assert plan.repositories == (
         ("mr-nishanth/a", "main"),
@@ -359,9 +397,7 @@ async def test_a_multi_repository_story_orders_by_its_dependencies() -> None:
         "Repository: o/client\nRole: client\nDepends on: api\n\nRepository: o/api\nRole: backend\n"
     )
     fleet = _Fleet({"o/client": _repo(1), "o/api": _repo(2, "master")})
-    plan = await run_story.preflight(
-        _settings(), _fleet_stores(fleet), _raw(description=description)
-    )
+    plan = await run_story.preflight(_settings(), _fleet_stores(fleet), _story(description))
     assert plan.repositories == (("o/api", "master"), ("o/client", "main"))
     assert (plan.repository, plan.base_branch) == ("o/api", "master")
 
@@ -370,36 +406,28 @@ async def test_one_inaccessible_repository_fails_the_whole_preflight_naming_it()
     fleet = _Fleet(
         {
             "mr-nishanth/a": _repo(1),
-            "mr-nishanth/b": _denied("github_repository_inaccessible"),
+            "mr-nishanth/b": _denied("repository_not_accessible"),
             "mr-nishanth/c": _repo(3, "master"),
             "mr-nishanth/d": _denied("github_access_denied"),
         }
     )
     with pytest.raises(run_story.StopRun) as raised:
-        await run_story.preflight(_settings(), _fleet_stores(fleet), _raw(description=KAN65))
+        await run_story.preflight(_settings(), _fleet_stores(fleet), _story(KAN65))
     message = str(raised.value)
     assert raised.value.code == run_story.EXIT_REFUSED
-    assert "mr-nishanth/b: github_repository_inaccessible" in message
+    assert "mr-nishanth/b: repository_not_accessible" in message
     assert "mr-nishanth/d: github_access_denied" in message
     assert "mr-nishanth/a:" not in message and "mr-nishanth/c:" not in message
     assert "Only select repositories" in message  # live guidance for each failure
     assert "nothing was sent" in message
 
 
-async def test_repositories_differing_only_in_case_or_repeated_are_one_repository() -> None:
+async def test_a_repository_selected_twice_in_any_case_is_refused_before_any_read() -> None:
     description = "Repository: Acme/API\nRepository: acme/api\nRepository: ACME/Web\n"
     fleet = _Fleet({"acme/api": _repo(1), "acme/web": _repo(2)})
-    plan = await run_story.preflight(
-        _settings(), _fleet_stores(fleet), _raw(description=description)
-    )
-    assert [name for name, _ in plan.repositories] == ["acme/api", "acme/web"]
-    assert len(fleet.calls) == 2  # the repeated one is not read twice
-    # only one distinct repository after the merge: the single-repository flow, unchanged
-    fleet = _Fleet({"acme/api": _repo(1)})
-    plan = await run_story.preflight(
-        _settings(), _fleet_stores(fleet), _raw(description="Repository: Acme/API\nrepo: acme/api")
-    )
-    assert plan.repositories == () and plan.repository == "acme/api"
+    with pytest.raises(run_story.StopRun, match="repository_reference_duplicate"):
+        await run_story.preflight(_settings(), _fleet_stores(fleet), _story(description))
+    assert fleet.calls == []
 
 
 async def test_two_names_for_one_github_repository_are_refused() -> None:
@@ -408,7 +436,7 @@ async def test_two_names_for_one_github_repository_are_refused() -> None:
         await run_story.preflight(
             _settings(),
             _fleet_stores(fleet),
-            _raw(description="Repository: o/old\nRepository: o/new"),
+            _story("Repository: o/old\nRepository: o/new"),
         )
 
 
@@ -416,7 +444,7 @@ async def test_the_repository_cap_is_respected() -> None:
     names = [f"o/r{i}" for i in range(4)]
     fleet = _Fleet({n: _repo(i) for i, n in enumerate(names, 1)})
     description = "\n".join(f"Repository: {n}" for n in names)
-    raw = _raw(description=description)
+    raw = _story(description)
     settings = _settings(multi_repo_max_repositories=3)
     with pytest.raises(run_story.StopRun, match=r"too many repositories: 4 \(limit 3\)"):
         await run_story.preflight(settings, _fleet_stores(fleet), raw)
@@ -442,15 +470,13 @@ async def test_dependency_errors_are_reported_as_the_intake_would(
 ) -> None:
     fleet = _Fleet({"o/a": _repo(1), "o/b": _repo(2)})
     with pytest.raises(run_story.StopRun, match=needle):
-        await run_story.preflight(_settings(), _fleet_stores(fleet), _raw(description=description))
+        await run_story.preflight(_settings(), _fleet_stores(fleet), _story(description))
 
 
 async def test_an_unknown_dependency_edge_is_an_invalid_declaration() -> None:
     description = "Repository: o/a\nRepository: o/b\nDependencies:\n- ghost depends on a"
-    with pytest.raises(run_story.StopRun, match="invalid repository declarations") as raised:
-        await run_story.preflight(
-            _settings(), _fleet_stores(_Fleet({})), _raw(description=description)
-        )
+    with pytest.raises(run_story.StopRun, match="invalid repository dependencies") as raised:
+        await run_story.preflight(_settings(), _fleet_stores(_Fleet({})), _story(description))
     assert "dependency_unknown_repository" in str(raised.value)
     assert raised.value.code == run_story.EXIT_REFUSED
 
@@ -459,7 +485,7 @@ async def test_an_invalid_reference_in_a_multi_story_is_named_by_position() -> N
     fleet = _Fleet({"o/a": _repo(1)})
     description = "Repository: o/a\nRepository: https://github.com/o/b"
     with pytest.raises(run_story.StopRun, match="repository_reference_invalid") as raised:
-        await run_story.preflight(_settings(), _fleet_stores(fleet), _raw(description=description))
+        await run_story.preflight(_settings(), _fleet_stores(fleet), _story(description))
     assert "github.com" not in str(raised.value)  # the invalid text is never echoed
 
 

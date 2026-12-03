@@ -22,6 +22,7 @@ def test_delivery_outside_development_and_test_requires_a_manual_final_gate(
         "code_change_delivery_enabled": True,
         "github_pr_create_enabled": True,
         "github_pat_token": FAKE_PAT,
+        "github_pat_token_owner": "acme",
         "workflow_approval_mode": "automatic",
     }
     for env in ("staging", "production"):

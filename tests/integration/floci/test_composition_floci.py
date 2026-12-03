@@ -103,6 +103,8 @@ def worker_settings(
             jira_email="a@b.c",
             jira_api_token="t",
             github_pat_token=FAKE_PAT,
+            github_pat_token_owner="acme",
+            jira_repository_field="customfield_10067",
             workspace_root=str(tmp_path / "ws"),
             artifact_root=str(tmp_path / "artifacts"),
             workspace_image="img:1",

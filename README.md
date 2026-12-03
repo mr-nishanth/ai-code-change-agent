@@ -17,7 +17,7 @@ Turns a Jira Story into **draft pull requests**, for one repository or several. 
 | Validation | Python, independent of the agent | Fresh offline container; runs the profile's Python commands |
 | Persistence | AWS DynamoDB, SQS, S3 (locally the Floci emulator) | DynamoDB: requests, attempts (with the authorised repository target), job state, cost ledger, LangGraph checkpoints; SQS (+ DLQ): job delivery; S3: artifacts and large checkpoints ([ADR-015](docs/decisions/ADR-015-dynamodb-sqs-s3-persistence.md)) |
 
-**Scope:** a Story names one repository (`Repository: owner/repo`), authorised live by the GitHub fine-grained PAT's repository selection; there is no registration and no repository registry. Multi-repository means several **Python** repositories per Story, each authorised the same way (for example a backend API and a Python client, SDK or worker). Node.js, React/Next.js, Android, Kotlin/Java, Flutter and iOS/Swift repositories are out of scope.
+**Scope:** a Story selects its repositories in the Jira "Target Repositories" field (`JIRA_REPOSITORY_FIELD`; one value: one repository), each authorised live by the repository selection of its owner's GitHub fine-grained PAT (`GITHUB_PAT_TOKENS`, one per owner); there is no registration and no repository registry. Multi-repository means several **Python** repositories per Story (several field values, possibly of different owners), each authorised the same way, all or nothing (for example a backend API and a Python client, SDK or worker). Node.js, React/Next.js, Android, Kotlin/Java, Flutter and iOS/Swift repositories are out of scope.
 
 ## Start here
 
@@ -40,7 +40,7 @@ Turns a Jira Story into **draft pull requests**, for one repository or several. 
 
 ## Quick start
 
-New machine: [fresh-clone checklist](docs/GETTING-STARTED.md#fresh-clone-checklist) (`make doctor`, `make install`, `make infra-up infra-bootstrap`, `make image-build`; grant the repository to the PAT and write `Repository: owner/repo` in the Story, no registration). One command per service (see `make help`):
+New machine: [fresh-clone checklist](docs/GETTING-STARTED.md#fresh-clone-checklist) (`make doctor`, `make install`, `make infra-up infra-bootstrap`, `make image-build`; grant the repository to its owner's PAT and select it in the Story's "Target Repositories" field, no registration). One command per service (see `make help`):
 
 ```bash
 make local-prepare                     # Floci + bootstrap + webhook Lambda/HTTP API (no worker, no ngrok)

@@ -128,7 +128,6 @@ async def test_an_intake_retry_after_an_unknown_delivery_resumes_deliver_without
         jira=UnreachableJira(),  # type: ignore[arg-type]
         resolver=None,  # type: ignore[arg-type]
         start=rig.runner.start,
-        repository_field_configured=False,
     )
     agent_runs = len(rig.agent.threads)
     await handler(

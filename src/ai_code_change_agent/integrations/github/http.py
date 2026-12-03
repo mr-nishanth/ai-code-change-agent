@@ -18,9 +18,12 @@ check, the baseline reader and the publisher, which all use the one fine-grained
   backoff) and the slot is free meanwhile. A write that was rate limited is never re-sent here:
   GitHub did not apply it, and the publisher's next run re-reads the remote state (branch, open
   pull request) before any write, so a retry never duplicates a pull request.
-* **No thundering herd.** A rate-limited answer closes a process-wide gate until the limit
-  resets: every other request of this process (any job) then waits inline (short) or is
-  rescheduled at once (long), without spending a request that GitHub would refuse anyway.
+* **No thundering herd, per owner.** GitHub counts a rate limit per credential, and ACCA has one
+  credential per repository owner (integrations/github/authentication.py). A rate-limited answer
+  closes that credential's gate until the limit resets: every other request of this process with
+  the same credential (any job) then waits inline (short) or is rescheduled at once (long),
+  without spending a request GitHub would refuse anyway. Another owner's requests are not held.
+  The gate is keyed by a one-way digest of the Authorization header, never by the token itself.
 * **Transient errors.** Idempotent reads (GET) are retried a bounded number of times on a 500,
   502, 503 or 504 and on timeouts or transport failures (DNS, TLS, connection reset), with
   jittered backoff; then the caller's own retryable code applies. Writes are never retried here
@@ -35,6 +38,7 @@ Nothing here logs or returns a token, a header value or a response body.
 import asyncio
 import contextlib
 import contextvars
+import hashlib
 import json as jsonlib
 import math
 import random
@@ -180,10 +184,12 @@ def classify(
 
 # ---- per-job request budget ------------------------------------------------------------------
 class _Budget:
-    __slots__ = ("left",)
+    __slots__ = ("grants", "left")
 
     def __init__(self, limit: int) -> None:
         self.left = limit
+        # per job (one intake = one preflight): each owner's granted repository ids, read once
+        self.grants: dict[str, frozenset[int]] = {}
 
     def spend(self) -> None:
         if self.left <= 0:
@@ -210,12 +216,25 @@ def request_budget(limit: int) -> Iterator[None]:
         _BUDGET.reset(token)
 
 
+def job_grants() -> dict[str, frozenset[int]] | None:
+    """The current job's cache of granted repository ids per owner (None outside a job)."""
+    budget = _BUDGET.get()
+    return None if budget is None else budget.grants
+
+
 def requests_left() -> int | None:
     budget = _BUDGET.get()
     return None if budget is None else budget.left
 
 
 # ---- the policy --------------------------------------------------------------------------------
+def gate_key(headers: dict[str, str]) -> str:
+    """The rate-limit gate of one credential: a one-way digest of its Authorization header (one
+    credential per owner), '' for an unauthenticated request. Never the token itself."""
+    value = headers.get("Authorization", "")
+    return hashlib.sha256(value.encode()).hexdigest()[:32] if value else ""
+
+
 class GitHubRequestPolicy:
     """Shared by every GitHub client of one process (see the module docstring)."""
 
@@ -233,25 +252,31 @@ class GitHubRequestPolicy:
         self._sleep = sleep
         self._clock = clock
         self._rand = rand
-        self._gate: RateLimit | None = None  # the latest limit seen by this process
-        self._gate_until = 0.0  # wall-clock epoch until which requests are not sent
+        # per credential (digest of the Authorization header): the latest limit and the wall-clock
+        # epoch until which no request is sent with that credential
+        self._gates: dict[str, tuple[float, RateLimit]] = {}
 
     @property
     def inline_wait_cap_seconds(self) -> float:
         return self._cap
 
-    def _note(self, limit: RateLimit) -> None:
+    def _note(self, key: str, limit: RateLimit) -> None:
         until = self._clock() + limit.wait_seconds
-        if until > self._gate_until:
-            self._gate_until, self._gate = until, limit
+        current = self._gates.get(key)
+        if current is None or until > current[0]:
+            self._gates[key] = (until, limit)
 
-    def _gated(self) -> RateLimit | None:
-        """The limit still in force for this process, with fresh jitter, or None."""
-        left = self._gate_until - self._clock()
-        if left <= 0 or self._gate is None:
+    def _gated(self, key: str) -> RateLimit | None:
+        """The limit still in force for this credential, with fresh jitter, or None."""
+        found = self._gates.get(key)
+        if found is None:
+            return None
+        left = found[0] - self._clock()
+        if left <= 0:
+            del self._gates[key]
             return None
         jitter = self._rand() * min(MAX_JITTER_SECONDS, max(1.0, left * 0.1))
-        return RateLimit(round(left + jitter, 3), self._gate.reset_at, self._gate.secondary)
+        return RateLimit(round(left + jitter, 3), found[1].reset_at, found[1].secondary)
 
     async def _backoff(self, retry: int) -> None:
         base = self._delays[retry]
@@ -271,10 +296,11 @@ class GitHubRequestPolicy:
         maps statuses); raises GitHubRateLimitedError, GitHubRequestBudgetError, or the httpx
         error of a write (or of a read whose retries ran out)."""
         idempotent = method == "GET"
+        key = gate_key(headers)
         waited = False
         retry = 0
         while True:
-            if (gate := self._gated()) is not None:
+            if (gate := self._gated(key)) is not None:
                 if waited or gate.wait_seconds > self._cap:
                     raise GitHubRateLimitedError(gate)  # nothing is sent into a known limit
                 await self._sleep(gate.wait_seconds)
@@ -295,7 +321,7 @@ class GitHubRequestPolicy:
                 raise
             limit = classify(response, now=self._clock(), rand=self._rand)
             if limit is not None:
-                self._note(limit)
+                self._note(key, limit)
                 _log.warning(
                     "github_rate_limited",
                     status=response.status_code,

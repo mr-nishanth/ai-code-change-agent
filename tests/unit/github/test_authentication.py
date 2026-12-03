@@ -1,12 +1,13 @@
 """GitHub authentication with a fine-grained personal access token (GITHUB_PAT_TOKEN)."""
 
+import asyncio
 import logging
 import pickle
 
 import pytest
 from pydantic import SecretStr, ValidationError
 
-from ai_code_change_agent.composition import build_github_auth
+from ai_code_change_agent.composition import build_github_credentials
 from ai_code_change_agent.core.config import Settings
 from ai_code_change_agent.integrations.github.authentication import (
     HEADERS,
@@ -23,11 +24,14 @@ def s(**kw: object) -> Settings:
 
 def test_the_pat_is_loaded_from_settings_as_a_secret(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GITHUB_PAT_TOKEN", FAKE_PAT)
+    monkeypatch.setenv("GITHUB_PAT_TOKEN_OWNER", "acme")
     loaded = s()
     assert isinstance(loaded.github_pat_token, SecretStr) and loaded.github_configured
     assert loaded.github_pat_token.get_secret_value() == FAKE_PAT
     assert FAKE_PAT not in repr(loaded) and FAKE_PAT not in str(loaded.model_dump())
-    auth = build_github_auth(loaded)
+    credentials = build_github_credentials(s())
+    assert credentials is not None and credentials.owners == ("acme",)
+    auth = asyncio.run(credentials.for_owner("ACME"))
     assert isinstance(auth, GitHubTokenAuth)
     assert auth.headers()["Authorization"] == f"Bearer {FAKE_PAT}"
 
@@ -48,11 +52,11 @@ def test_a_missing_or_empty_pat_builds_no_github_client_and_has_no_fallback(
 ) -> None:
     for name in ("GITHUB_APP_ID", "GITHUB_APP_INSTALLATION_ID", "GITHUB_APP_PRIVATE_KEY_PATH"):
         monkeypatch.setenv(name, "1")  # retired App variables are ignored, never a fallback
-    assert build_github_auth(s()) is None
+    assert build_github_credentials(s()) is None
     monkeypatch.setenv("GITHUB_PAT_TOKEN", "")
     loaded = s()
     assert loaded.github_pat_token is None and not loaded.github_configured
-    assert build_github_auth(loaded) is None
+    assert build_github_credentials(loaded) is None
     for retired in ("github_app_id", "github_app_installation_id", "github_app_private_key_path"):
         assert retired not in Settings.model_fields
 
@@ -60,7 +64,9 @@ def test_a_missing_or_empty_pat_builds_no_github_client_and_has_no_fallback(
 def test_pr_creation_needs_the_pat() -> None:
     with pytest.raises(ValidationError, match="GITHUB_PR_CREATE_ENABLED=true needs GITHUB_PAT"):
         s(github_pr_create_enabled=True)
-    assert s(github_pr_create_enabled=True, github_pat_token=FAKE_PAT).github_pr_create_enabled
+    assert s(
+        github_pr_create_enabled=True, github_pat_token=FAKE_PAT, github_pat_token_owner="acme"
+    ).github_pr_create_enabled
 
 
 @pytest.mark.parametrize(

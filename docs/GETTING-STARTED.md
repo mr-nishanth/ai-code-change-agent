@@ -12,7 +12,7 @@ make install                             # uv sync --locked
 cp .env.example .env && chmod 600 .env   # fill in values (section 2); never commit .env
 make infra-up infra-bootstrap            # Floci, then tables, queue + DLQ, bucket (idempotent); `make local-prepare` also deploys the webhook Lambda
 make image-build                         # execution image; skipped when the tag exists, FORCE=1 rebuilds; behind TLS inspection see "Corporate CA" below
-# no registration step: grant the repository to the GitHub PAT ("Only select repositories") and name it in the Story as `Repository: owner/repo`
+# no registration step: grant the repository to its owner's GitHub PAT ("Only select repositories", GITHUB_PAT_TOKENS) and select it in the Story's "Target Repositories" field (JIRA_REPOSITORY_FIELD)
 make worker-start                        # optional: make run-story starts the worker itself when none runs
 make run-story ISSUE=KAN-123 DRY_RUN=1   # checks + read-only preflight; sends nothing
 make run-story ISSUE=KAN-123             # sends the signed event; no terminal prompt, no retyped key
@@ -26,42 +26,42 @@ Notes:
 
 ### Naming the repository in a Story
 
-A Story needs no registration. The Story names **one** repository, and the GitHub fine-grained PAT decides whether ACCA may touch it (setup: [SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md)).
+A Story needs no registration. It selects its repositories in the Jira multi-select field configured as `JIRA_REPOSITORY_FIELD` (for example "Target Repositories", `customfield_10067`), and the fine-grained PAT **of each repository's owner** decides whether ACCA may touch it (setup: [SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md)). The description is never read for a repository ([ADR-021](decisions/ADR-021-owner-scoped-credentials-and-jira-field-repository-selection.md)).
 
-Put one line in the Story summary or description:
+- Each option's value is exactly `owner/repo`: owner of letters, digits and single hyphens (at most 39), repository `[A-Za-z0-9._-]` (1 to 100, never `.`, `..`, a trailing `.` or a `.git` suffix). A Jira administrator creates one option per repository.
+- **One** selected value is a single-repository run; **several** are a multi-repository fan-out in selection order ([MULTI-REPOSITORY.md](MULTI-REPOSITORY.md)).
+- Find the field id read-only: `GET /rest/api/3/field/search?query=Target%20Repositories` (or `GET /rest/api/3/issue/KAN-n?fields=customfield_10067`); see [SETUP-JIRA-WEBHOOK.md](SETUP-JIRA-WEBHOOK.md#target-repositories-field).
 
-```text
-Repository: acme/shop-service
-```
-
-`Repo: acme/shop-service` also works. Alternatively set `JIRA_REPOSITORY_FIELD` to a Jira custom field id (text, option or multi-select) whose value is exactly `owner/repo`. Example Story:
+Example Story:
 
 ```text
 Summary: Reject negative quantities in the cart API
+Target Repositories: acme/shop-service      (the Jira field, not a description line)
 Description:
-Repository: acme/shop-service
 Adding a negative quantity to the cart must return HTTP 422 instead of silently clamping it.
 Acceptance: a test in tests/test_cart.py covers it; existing tests still pass.
 ```
 
-Extraction rules (`domain/repositories/selection.py`; deterministic, no model, no network, no project-mapping fallback and no default repository):
+Selection rules (`domain/repositories/selection.py`; deterministic, no model, no network, no project-mapping fallback and no default repository): the canonical owner/name casing and the immutable GitHub repository id come from GitHub, not from the Story; a value is never repaired (no wrapping punctuation, URL or separator is stripped) and an invalid value is never echoed into Jira.
 
-- Only an explicit `Repository:` or `Repo:` marker (case-insensitive) or the configured field is read. Prose such as "use other/repo" selects nothing.
-- The value must be exactly `owner/repo`. Owner: letters, digits and single hyphens, at most 39 characters. Repository: `[A-Za-z0-9._-]`, 1 to 100 characters, never `.`, `..` or a `.git` suffix. One pair of wrapping punctuation (backticks, quotes, brackets, a trailing full stop or comma) is ignored.
-- Rejected as `repository_reference_invalid`: URLs (`https://github.com/o/r`), clone and SSH addresses, `.git`, extra path segments, spaces, shell characters, non-ASCII characters. The invalid value is never echoed into Jira.
-- More than one distinct repository (compared case-insensitively, whether from markers or the field) is `repository_selection_ambiguous`. One repository per Story. Two or more line-anchored `Repository:` declarations are the separate multi-repository format (each repository authorised by the same live check, see [MULTI-REPOSITORY.md](MULTI-REPOSITORY.md)); with multi-repository off that is refused as `multi_repository_disabled`.
-- The canonical owner/name casing and the immutable GitHub repository id come from GitHub, not from the Story.
+**Migrating existing Stories:** a Story that names its repository only with a `Repository: owner/repo` description line no longer starts (`repository_field_empty` or `repository_field_missing`). Select the repositories in the field and file a new Story; an existing description line is ignored (it can no longer override or add a repository).
 
 If intake cannot start, the Jira comment says `Reason: <code> (<owner/repo>)`, `Fix: ...` and `Retryable: no`. Codes and fixes:
 
 | Code | Cause | Fix |
 |---|---|---|
-| `repository_selection_required` | no marker and no field value | add `Repository: owner/repo` to the Story, then create a new Story |
-| `repository_selection_ambiguous` | several distinct repositories named | keep exactly one; make the field (if set) name the same one |
-| `repository_reference_invalid` | URL, `.git`, bad characters or shape | write `owner/repo` only |
-| `github_repository_inaccessible` | GitHub answered 404 (or another refusal): misspelt, deleted, or **not selected in the PAT** | fix the name; add the repository to the token's "Only select repositories" |
-| `github_access_denied` | 403 | check the token's selection and permissions; an organisation may need to approve the token |
-| `github_authentication_failed` | 401: expired, revoked or mistyped token | issue a new token, set `GITHUB_PAT_TOKEN`, restart the worker |
+| `repository_field_missing` | Jira did not return the field (wrong id, not on the screen or context) | fix `JIRA_REPOSITORY_FIELD` or the field's configuration |
+| `repository_field_empty` | no repository selected | select at least one, then create a new Story |
+| `repository_field_invalid_type` | the field is not a (multi-)select list | configure a multi-select field |
+| `repository_reference_invalid` | an option is a URL, `.git`, has another separator, bad characters or shape | a Jira administrator fixes the option to `owner/repo` |
+| `repository_reference_duplicate` | the same repository selected twice (case-insensitive) | select it once |
+| `github_owner_not_configured` | no token for the repository's owner (nothing was sent) | add a token for that owner to `GITHUB_PAT_TOKENS`, restart the worker |
+| `repository_not_accessible` | GitHub answered 404 (or another refusal): misspelt, deleted, or **not selected in the owner's PAT** (a public repository must also be in that token's list) | fix the option; add the repository to that token's "Only select repositories" |
+| `github_access_denied` | 403, or no read permission | check the token's selection and permissions; an organisation may need to approve the token |
+| `github_push_permission_missing` | GitHub reports no write permission for the token user | grant write access |
+| `github_grant_unverifiable` | a public repository, and the owner's token's repository list (`GET /user/repos`) could not be read | check the token (organisation approval, SSO) |
+| `dependency_ambiguous_repository` | a bare dependency name matches two selected repositories (`acme/api`, `globex/api`) | write `owner/name` in "Depends on" |
+| `github_credential_invalid` | 401: expired, revoked or mistyped token of that owner | issue a new token, update `GITHUB_PAT_TOKENS`, restart the worker |
 | `github_rate_limited` | 429, or 403 with a rate-limit signal | **retried automatically**; `Retry-After` / `x-ratelimit-reset` honoured (cap 900 s) |
 | `github_unavailable` | 5xx, timeout, transport error, unusable body | **retried automatically** |
 | `repository_profile_unsupported` | repository archived, or its primary language is reported as not Python | unarchive it or name a Python repository (a repository reporting no language is accepted) |
@@ -106,7 +106,8 @@ cp .env.example .env && chmod 600 .env      # fill in values; never commit .env;
 Minimum `.env` values:
 - **AWS (local Floci):** `ACCA_AWS_ENDPOINT_URL=http://127.0.0.1:4566` (required in development and test) and the `ACCA_*` table, queue and bucket names (the `.env.example` defaults match the bootstrap).
 - **Jira:** `JIRA_BASE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN`, `JIRA_WEBHOOK_SECRET`, `JIRA_PROJECT_KEYS`.
-- **GitHub:** `GITHUB_PAT_TOKEN` (fine-grained PAT: Metadata read, Contents read/write, Pull requests read/write).
+- **GitHub:** `GITHUB_PAT_TOKENS` (one fine-grained PAT per repository owner, JSON `{"owner":"github_pat_..."}`; each: Metadata read, Contents read/write, Pull requests read/write), or the legacy `GITHUB_PAT_TOKEN` with `GITHUB_PAT_TOKEN_OWNER`.
+- **Repository field:** `JIRA_REPOSITORY_FIELD` (the "Target Repositories" multi-select id, `customfield_<number>`; required by the worker).
 - **Model:** `LLM_PROVIDER=anthropic`, `LLM_MODEL=claude-haiku-5-5`, `ANTHROPIC_API_KEY`. For production use `LLM_PROVIDER=bedrock` with `BEDROCK_REGION` and AWS credentials.
 - **Workspaces:** `WORKSPACE_ROOT`, `ARTIFACT_ROOT` (absolute, `~/...` or `./...` in the checkout; the example ships `./var/workspaces` and `./var/artifacts`) and `WORKSPACE_IMAGE`.
 - **Delivery:** `CODE_CHANGE_DELIVERY_ENABLED=true`, `GITHUB_PR_CREATE_ENABLED=true`, `JIRA_REPORTING_ENABLED=true`.
@@ -146,8 +147,8 @@ Details are in [SETUP-JIRA-WEBHOOK.md](SETUP-JIRA-WEBHOOK.md).
 
 ## 5. Choose repositories (no registration)
 
-1. Create the fine-grained PAT with **Only select repositories** and add the repository to it ([SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md)). Granting it is the whole onboarding step for a single-repository Story.
-2. Name the repository in each Story with `Repository: owner/repo` (see "Naming the repository in a Story" above). The built-in default Python profile is used (there are no per-repository profiles, test commands or limits).
+1. Create a fine-grained PAT **per repository owner** with **Only select repositories** and add the repository to it ([SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md)); put it in `GITHUB_PAT_TOKENS` under that owner. Granting it is the whole onboarding step.
+2. Add the repository as an `owner/repo` option of the Jira "Target Repositories" field and select it in each Story (see "Naming the repository in a Story" above). The built-in default Python profile is used (there are no per-repository profiles, test commands or limits).
 3. Check the token read-only: `make github-verify`.
 
 ## 6. Run the worker
@@ -161,14 +162,13 @@ The worker refuses to start when the execution image is missing (`Run: make imag
 
 ## 7. Create a Story
 
-Single repository:
+Single repository: select one `owner/repo` in the "Target Repositories" field and describe the change:
 
 ```text
 Add a /health endpoint with a test.
-Repository: <owner>/<repo>
 ```
 
-Several repositories ([MULTI-REPOSITORY.md](MULTI-REPOSITORY.md)):
+Several repositories ([MULTI-REPOSITORY.md](MULTI-REPOSITORY.md)): select each one in the field (selection order is kept); the description may annotate them:
 
 ```text
 Repositories:

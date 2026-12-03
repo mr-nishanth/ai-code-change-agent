@@ -11,8 +11,9 @@ Steps, all through the existing components:
     Docker up, Floci reachable, webhook Lambda Active with its route, job queue idle;
  2. preflight (read-only): fetch the real Story (scripts/jira_webhook_simulator), check project and
     issue type, refuse a Story already accepted (its per-Story guard exists), resolve the target
-    repository exactly as the worker does (the same strict extractor and one read-only
-    GET /repos/{owner}/{name} with the PAT), read the campaign budget from its ledger;
+    repositories exactly as the worker does (only the Jira repository field, JIRA_REPOSITORY_FIELD;
+    the same all-or-nothing preflight with one read-only GET /repos/{owner}/{name} per repository
+    with its owner's PAT), read the campaign budget from its ledger;
  3. print the execution summary: Story, repository and base branch, model, budget, and whether the
     configuration lets the worker open a draft PR and post a Jira comment;
  4. --dry-run stops here and sends nothing. Otherwise the requested issue key is the target: no
@@ -62,17 +63,17 @@ from ai_code_change_agent.application.attachments.collector import (  # noqa: E4
     model_supports_attachments,
 )
 from ai_code_change_agent.application.jira.errors import JiraIntegrationError  # noqa: E402
-from ai_code_change_agent.application.multirepo.coordinator import (  # noqa: E402
-    named_reference,
-    plan_dependencies,
+from ai_code_change_agent.application.multirepo.models import ParentStatus  # noqa: E402
+from ai_code_change_agent.application.multirepo.preflight import (  # noqa: E402
+    preflight_repositories,
     problem_line,
 )
-from ai_code_change_agent.application.multirepo.models import ParentStatus  # noqa: E402
 from ai_code_change_agent.application.repositories.diagnostics import (  # noqa: E402
     live_guidance,
 )
 from ai_code_change_agent.application.repositories.live_resolver import (  # noqa: E402
-    story_references,
+    field_references,
+    selection_failure,
     story_text,
 )
 from ai_code_change_agent.application.workspaces.errors import (  # noqa: E402
@@ -84,12 +85,11 @@ from ai_code_change_agent.domain import attachments as rules  # noqa: E402
 from ai_code_change_agent.domain.changes.multirepo import (  # noqa: E402
     DeclarationError,
     RepositoryDeclaration,
-    parse_story,
+    declarations_for,
 )
 from ai_code_change_agent.domain.changes.states import AttemptStatus  # noqa: E402
-from ai_code_change_agent.domain.repositories.resolution import (  # noqa: E402
-    ResolutionRequest,
-    ResolutionResult,
+from ai_code_change_agent.domain.repositories.selection import (  # noqa: E402
+    RepositorySelectionError,
 )
 from ai_code_change_agent.integrations.jira.mapper import map_issue  # noqa: E402
 from ai_code_change_agent.orchestration.intake import REPOSITORY_FIELD  # noqa: E402
@@ -213,20 +213,36 @@ async def preflight(settings: Settings, stores: CliStores, raw: dict[str, Any]) 
             f"{issue.key} was already accepted (request {guard.get('request_id')}); a new delivery "
             "would be a duplicate. Create a new Story.",
         )
-    # The same decision as the worker's intake: the Story's declarations (parse_story) say whether
-    # it is one repository (the single live resolution) or several (every one resolved, all or
-    # nothing, then the dependencies validated by the coordinator's own pure function).
+    # The same decision as the worker's intake: the Jira repository field alone says whether it is
+    # one repository (the single live resolution) or several (every one resolved, all or nothing,
+    # by the coordinator's own preflight). The description never selects a repository.
+    if settings.jira_repository_field is None:
+        raise StopRun(
+            EXIT_REFUSED,
+            "JIRA_REPOSITORY_FIELD is not set: the Story's repositories come only from the Jira "
+            "repository field (customfield_<number>, e.g. 'Target Repositories').",
+        )
     try:
-        declarations = parse_story(story_text(issue))
-    except DeclarationError as exc:
-        raise StopRun(EXIT_REFUSED, f"invalid repository declarations: {exc}") from None
+        references = field_references(issue, REPOSITORY_FIELD)
+    except RepositorySelectionError as exc:
+        failed = selection_failure(exc)
+        raise StopRun(
+            EXIT_REFUSED,
+            f"repository not selected: {failed.failure_code}"
+            + (f" ({failed.detail})" if failed.detail != failed.failure_code else "")
+            + ".\n"
+            + "\n".join(f"  {line}" for line in live_guidance(failed)),
+        ) from None
     repositories: tuple[tuple[str, str], ...] = ()
-    if len(declarations) > 1:
+    if len(references) > 1:
+        try:
+            declarations = declarations_for([r.full_name for r in references], story_text(issue))
+        except DeclarationError as exc:
+            raise StopRun(EXIT_REFUSED, f"invalid repository dependencies: {exc}") from None
         repositories = await resolve_declared(settings, stores, issue, declarations)
         repository, base_branch = repositories[0]
     else:
-        field = REPOSITORY_FIELD if settings.jira_repository_field else None
-        result = await stores.live_resolver().resolve(story_references(issue, field))
+        result = await stores.live_resolver().authorise(references[0])
         target = result.target
         if not result.resolved or target is None:
             raise StopRun(
@@ -267,46 +283,42 @@ async def resolve_declared(
     issue: Any,
     declarations: list[RepositoryDeclaration],
 ) -> tuple[tuple[str, str], ...]:
-    """Every declared repository resolved live, exactly as the coordinator's start does (the same
-    resolver, one read-only GET each, the same cap, duplicate check and dependency validation).
-    All or nothing: one failure refuses the run and every failure is named with its fix.
+    """Every selected repository resolved live by the coordinator's own preflight
+    (application/multirepo/preflight.py: the owner's credential, one read-only GET each, the same
+    cap, duplicate check and dependency validation). All or nothing: one failure refuses the run
+    and every failure is named with its repository, owner, code and fix.
     Returns (owner/name, base branch) in dependency order."""
-    cap = settings.multi_repo_max_repositories
-    resolver = stores.live_resolver()
     project = issue.project.key if issue.project and issue.project.key else ""
-    problems: list[str] = []
-    resolved: list[tuple[RepositoryDeclaration, ResolutionResult]] = []
-    if len(declarations) > cap:
-        problems.append(f"too many repositories: {len(declarations)} (limit {cap})")
-    for position, declaration in enumerate(declarations[:cap], 1):
-        name = named_reference(declaration.reference, position)
-        result = await resolver.resolve(
-            ResolutionRequest(issue.key, project, (declaration.reference,))
-        )
-        if result.resolved and result.target is not None:
-            resolved.append((declaration, result))
-            continue
-        problems.append(
-            "\n".join(
-                [problem_line(name, result), *(f"    {line}" for line in live_guidance(result))]
-            )
-        )
-    ids = [result.repository_id for _, result in resolved]
-    if len(set(ids)) != len(ids):
-        problems.append("the same repository is declared twice")
-    if not problems:
-        _, order, found, _ = plan_dependencies(resolved)
-        problems.extend(found)
-    if problems:
+    checked = await preflight_repositories(
+        stores.live_resolver(),
+        issue.key,
+        project,
+        declarations,
+        settings.multi_repo_max_repositories,
+    )
+    if checked.retryable is not None:
+        name, result = checked.retryable
         raise StopRun(
             EXIT_REFUSED,
-            f"repositories not resolved ({len(declarations)} declared; one failure stops them "
+            f"repositories not resolved (temporary): {problem_line(name, result)}\n"
+            "  Run again later; nothing was sent.",
+        )
+    if not checked.ok:
+        lines = {problem_line(n, r): live_guidance(r) for n, r in checked.failures}
+        problems = [
+            "\n".join([p, *(f"    {line}" for line in lines.get(p, ()))]) for p in checked.problems
+        ]
+        raise StopRun(
+            EXIT_REFUSED,
+            f"repositories not resolved ({len(declarations)} selected; one failure stops them "
             "all, nothing was sent):\n" + "\n".join(f"  - {p}" for p in problems),
         )
     targets = {
-        result.repository_key: result.target for _, result in resolved if result.target is not None
+        result.repository_key: result.target
+        for _, result in checked.resolved
+        if result.target is not None
     }
-    return tuple((targets[key].full_name, targets[key].default_branch) for key in order)
+    return tuple((targets[key].full_name, targets[key].default_branch) for key in checked.order)
 
 
 def attachment_preview(settings: Settings, issue: Any) -> tuple[str, ...]:

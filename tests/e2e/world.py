@@ -114,6 +114,8 @@ def settings_document(
         "jira_email": jira_rest.EMAIL,
         "jira_api_token": jira_rest.TOKEN,
         "github_pat_token": FAKE_PAT,
+        "github_pat_token_owner": "acme",  # bound to one owner: no GET /user discovery
+        "jira_repository_field": jira_rest.REPOSITORY_FIELD_ID,
         "github_pr_create_enabled": True,
         "code_change_delivery_enabled": True,
         "approval_signing_key": "e2e-approval-signing-key-32-bytes!",
@@ -178,11 +180,12 @@ def implementation_script() -> list[AIMessage]:
     ]
 
 
-# The Story names its repository: the intake authorises it live (GET /repos/acme/shop-service on the
-# fake GitHub with the fake PAT) and stores the target.
+# The Story selects acme/shop-service in its Target Repositories field (FakeJira.repositories); the
+# description's decoy line is never read. The intake authorises the field value live
+# (GET /repos/acme/shop-service on the fake GitHub with acme's token) and stores the target.
 DESCRIPTION = (
     "Change the greeting.",
-    "Repository: acme/shop-service",
+    "Repository: evil/decoy-repo",
     "Acceptance criteria:",
     "- greet returns Goodbye",
 )
@@ -198,6 +201,9 @@ class FakeJira:
 
     calls: list[str] = field(default_factory=list)
     description: tuple[str, ...] = DESCRIPTION
+    # the Target Repositories field (JIRA_REPOSITORY_FIELD): set explicitly, never derived from
+    # the description (the worker never reads the description for a repository)
+    repositories: tuple[str, ...] = ("acme/shop-service",)
     comments: list[dict[str, Any]] = field(default_factory=list)
     post_failures: list[int] = field(default_factory=list)  # statuses for the next POSTs
     posts: int = 0
@@ -230,13 +236,18 @@ class FakeJira:
                     summary="Say goodbye",
                     description=jira_rest.adf(*self.description),
                     project={"id": "100", "key": PROJECT, "name": "Shop"},
+                    **{
+                        jira_rest.REPOSITORY_FIELD_ID: jira_rest.repository_options(
+                            *self.repositories
+                        )
+                    },
                 )
             )
         return jira_rest.json_response({"errorMessages": ["not found"]}, status=404)
 
 
 class MultiHub:
-    """Several `FakeGitHub` repositories reached with one fine-grained PAT over one transport:
+    """Several `FakeGitHub` repositories (each with its own owner and token) over one transport:
     each request goes to the repository it names (path or repository id)."""
 
     def __init__(self, *hubs: FakeGitHub) -> None:
@@ -284,13 +295,13 @@ def install(world: World, setattr_: Callable[[Any, str, Any], None]) -> None:
     def jira_reader(settings: Settings) -> JiraCloudIssueReader:
         return JiraCloudIssueReader(
             jira_rest.make_client(world.jira.handle),
-            field_map={},
+            field_map={"repository": jira_rest.REPOSITORY_FIELD_ID},
             comment_page_size=settings.jira_comment_page_size,
             max_comments=settings.jira_max_comments,
         )
 
     def baselines(auth: Any, policy: Any = None) -> TargetBaselineProvider:
-        reader = GitHubBaselineReader(auth=auth, transport=hub.transport(), policy=policy)
+        reader = GitHubBaselineReader(credentials=auth, transport=hub.transport(), policy=policy)
         return TargetBaselineProvider(BaselineReaders({"github": reader}))
 
     def live_resolver(
@@ -298,12 +309,12 @@ def install(world: World, setattr_: Callable[[Any, str, Any], None]) -> None:
     ) -> LiveRepositoryResolver:
         # the intake's live repository check reaches the fake GitHub, never api.github.com; the
         # worker's one shared request policy (rate limits, retries, budget) still applies
-        client = GitHubRepositoryClient(auth=auth, transport=hub.transport(), policy=policy)
+        client = GitHubRepositoryClient(credentials=auth, transport=hub.transport(), policy=policy)
         return LiveRepositoryResolver(client)
 
     def publishers(settings: Settings, auth: Any, policy: Any = None) -> DeliveryPublishers:
         assert settings.github_pr_create_enabled and auth is not None
-        publisher = GitHubPublisher(auth=auth, transport=hub.transport(), policy=policy)
+        publisher = GitHubPublisher(credentials=auth, transport=hub.transport(), policy=policy)
         return DeliveryPublishers({"github": publisher})
 
     def job_queue(settings: Settings, aws: Any) -> DynamoSqsJobQueue:

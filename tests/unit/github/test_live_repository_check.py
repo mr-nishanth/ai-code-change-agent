@@ -21,6 +21,7 @@ from ai_code_change_agent.domain.repositories.templates import (
     BUILTIN_PROFILE_SHA256,
     BUILTIN_PROFILE_VERSION_ID,
 )
+from ai_code_change_agent.integrations.github.authentication import single_owner
 from ai_code_change_agent.integrations.github.http import GitHubRequestPolicy
 from ai_code_change_agent.integrations.github.repositories import (
     GitHubRepositoryClient,
@@ -38,6 +39,7 @@ def body(**over: Any) -> dict[str, Any]:
         "default_branch": "main",
         "archived": False,
         "disabled": False,
+        "private": True,  # a public repository also needs the grant list (tested separately)
         "language": "Python",
         "permissions": {"admin": True, "push": True, "pull": True},
     }
@@ -56,7 +58,9 @@ def rig(answer: Answer) -> tuple[LiveRepositoryResolver, list[httpx.Request]]:
         return answer(request)
 
     client = GitHubRepositoryClient(
-        auth=pat_auth(), transport=httpx.MockTransport(handler), policy=no_wait_policy()
+        credentials=single_owner("acme", pat_auth()),
+        transport=httpx.MockTransport(handler),
+        policy=no_wait_policy(),
     )
     return LiveRepositoryResolver(client, clock=lambda: NOW), seen
 
@@ -112,7 +116,7 @@ LIMIT = {"x-ratelimit-remaining": "0", "retry-after": "30"}
     ("answer", "code", "outcome", "retryable"),
     [
         (lambda _: httpx.Response(401, json={"message": "Bad credentials"}),
-         "github_authentication_failed", ResolutionOutcome.ACCESS_REFUSED, False),
+         "github_credential_invalid", ResolutionOutcome.ACCESS_REFUSED, False),
         (lambda _: httpx.Response(403, json={"message": "Resource not accessible"}),
          "github_access_denied", ResolutionOutcome.ACCESS_REFUSED, False),
         (lambda _: httpx.Response(403, headers=LIMIT, json={"message": "rate limit"}),
@@ -120,7 +124,7 @@ LIMIT = {"x-ratelimit-remaining": "0", "retry-after": "30"}
         (lambda _: httpx.Response(429, headers={"retry-after": "7"}),
          "github_rate_limited", ResolutionOutcome.PROVIDER_UNAVAILABLE, True),
         (lambda _: httpx.Response(404, json={"message": "Not Found"}),
-         "github_repository_inaccessible", ResolutionOutcome.ACCESS_REFUSED, False),
+         "repository_not_accessible", ResolutionOutcome.ACCESS_REFUSED, False),
         (lambda _: httpx.Response(301, headers={"location": "https://api.github.com/x"}),
          "repository_identity_changed", ResolutionOutcome.ACCESS_REFUSED, False),
         (lambda _: httpx.Response(500), "github_unavailable",
@@ -186,23 +190,23 @@ async def test_no_or_several_references_never_reach_github() -> None:
     resolver, seen = rig(lambda _: httpx.Response(200, json=body()))
     none = await resolver.resolve(ResolutionRequest("SHOP-1", "SHOP", ()))
     two = await resolver.resolve(ResolutionRequest("SHOP-1", "SHOP", ("acme/a", "acme/b")))
-    assert none.failure_code == "repository_selection_required"
-    assert two.failure_code == "repository_selection_ambiguous" and two.detail == "acme/a, acme/b"
+    assert none.failure_code == "repository_field_empty"
+    assert two.failure_code == "repository_selection_ambiguous"
     assert seen == []
 
 
 async def test_the_adapter_itself_refuses_dot_segments_without_a_request() -> None:
     seen: list[httpx.Request] = []
     client = GitHubRepositoryClient(
-        auth=pat_auth(),
+        credentials=single_owner("acme", pat_auth()),
         transport=httpx.MockTransport(lambda r: seen.append(r) or httpx.Response(200)),  # type: ignore[func-returns-value]
     )
     from ai_code_change_agent.application.git_providers.ports import RepositoryAccessError
 
     with pytest.raises(RepositoryAccessError) as raised:
         await client.read_repository(owner="..", name="x")
-    assert raised.value.code == "github_repository_inaccessible" and seen == []
-    assert str(raised.value) == "github_repository_inaccessible"
+    assert raised.value.code == "repository_not_accessible" and seen == []
+    assert str(raised.value) == "repository_not_accessible"
 
 
 async def test_a_recheck_reads_the_stored_name_again() -> None:

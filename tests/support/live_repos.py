@@ -7,8 +7,13 @@ from ai_code_change_agent.application.git_providers.ports import (
     ProviderRepositoryState,
     RepositoryAccessError,
 )
-from ai_code_change_agent.application.jira.models import JiraIssue, JiraRichText
+from ai_code_change_agent.application.jira.models import JiraCustomField, JiraIssue, JiraRichText
 from ai_code_change_agent.application.repositories.live_resolver import LiveRepositoryResolver
+from ai_code_change_agent.domain.changes.multirepo import (
+    RepositoryDeclaration,
+    annotations,
+    declarations_for,
+)
 from tests.support.workflow import FakeJira
 
 
@@ -49,7 +54,7 @@ class ScriptedAccess:
         self.calls.append((owner, name))
         answer = self.answers.get(f"{owner}/{name}".lower())
         if answer is None:
-            raise RepositoryAccessError("github_repository_inaccessible", advice="grant it")
+            raise RepositoryAccessError("repository_not_accessible", advice="grant it")
         if isinstance(answer, RepositoryAccessError):
             raise answer
         return answer
@@ -59,16 +64,49 @@ def live_resolver(*answers: ProviderRepositoryState) -> LiveRepositoryResolver:
     return LiveRepositoryResolver(ScriptedAccess(*answers))
 
 
-class RepositoryJira(FakeJira):
-    """The workflow Story naming its repository (`Repository: acme/shop-service` by default)."""
+def declare(story: str) -> list[RepositoryDeclaration]:
+    """Test convenience: a Story whose Jira field selects exactly the repositories its
+    description annotates, in that order (the worker reads the field; see declarations_for)."""
+    return declarations_for([a.reference for a in annotations(story)], story)
 
-    def __init__(self, reference: str = "acme/shop-service") -> None:
+
+def selected(story: str) -> dict[str, JiraCustomField]:
+    """Test convenience: the mapped field selecting the repositories `story` annotates."""
+    return repository_field(*[a.reference for a in annotations(story)])
+
+
+FIELD_ID = "customfield_10067"  # the synthetic "Target Repositories" multi-select
+
+
+def repository_field(*values: str) -> dict[str, JiraCustomField]:
+    """The mapped Jira field (logical name `repository`) selecting these option values."""
+    return {
+        "repository": JiraCustomField(
+            field_id=FIELD_ID, kind="options", values=values, select_options=True
+        )
+    }
+
+
+class RepositoryJira(FakeJira):
+    """The workflow Story whose Target Repositories field selects its repository
+    (`acme/shop-service` by default; several values make a multi-repository Story)."""
+
+    def __init__(self, reference: str = "acme/shop-service", *more: str, text: str = "") -> None:
         self.reference = reference
+        self.references = (reference, *more)
+        # a decoy description line that must never be read as a repository
+        self.text = text or (
+            "Repository: evil/decoy-repo\nAcceptance criteria:\n- greet returns Goodbye"
+        )
 
     async def get_issue(self, issue_ref: str) -> JiraIssue:
         issue = await super().get_issue(issue_ref)
-        text = f"Repository: {self.reference}\nAcceptance criteria:\n- greet returns Goodbye"
-        return issue.model_copy(update={"description": JiraRichText(text=text)})
+        return issue.model_copy(
+            update={
+                "description": JiraRichText(text=self.text),
+                "custom_fields": repository_field(*self.references),
+            }
+        )
 
     async def get_comments(self, issue_ref: str) -> Any:  # pragma: no cover - unused
         raise NotImplementedError

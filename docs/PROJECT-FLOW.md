@@ -9,7 +9,7 @@ AI Code Change Agent turns a Jira Story into reviewed-ready **draft pull request
 | Webhook ingress | API Gateway HTTP API → native Python Lambda (`ingress/lambda_handler.py`); locally the same Lambda on Floci | Receives the Jira webhook, verifies its HMAC signature over the exact raw body, de-duplicates it and queues an intake job. Holds only the webhook secret ([ADR-016](decisions/ADR-016-native-lambda-webhook-ingress.md)) |
 | DynamoDB, SQS, S3 | AWS; locally the Floci container `acca-floci` | DynamoDB: requests, attempts, approvals, job state and outbox, parent/child executions, LLM usage ledger, LangGraph checkpoints. SQS (+ DLQ): job delivery. S3: artifacts and large checkpoint payloads ([ADR-015](decisions/ADR-015-dynamodb-sqs-s3-persistence.md)) |
 | Worker | `uv run ai-code-change worker` (host process; `make worker-start` / `make worker-stop`) | The trusted control plane: runs jobs, the workflow, Docker sandboxes, validation, GitHub delivery and Jira reporting. Holds the credentials |
-| Repository resolution | `application/repositories/live_resolver.py` | The Story's `Repository: owner/repo` line, checked live with the PAT (its selected repositories are the authority); the authorised target is stored on the request and attempt. No registry (ADR-020) |
+| Repository resolution | `application/repositories/live_resolver.py`, `application/multirepo/preflight.py` | The Story's Jira "Target Repositories" field (`JIRA_REPOSITORY_FIELD`; the description is never read), every repository checked live with its owner's PAT (`GITHUB_PAT_TOKENS`), all or nothing; the authorised target is stored on the request and attempt. No registry (ADR-020, ADR-021) |
 | Coding agent | `agents/coding` (Deep Agents) | Plans (read-only sandbox), then implements (writable sandbox). Has no network and no credentials |
 | Validation engine | `validation/` | Rebuilds a fresh workspace from the pinned commit plus the changeset and checks paths, limits and secrets. Runs the profile's test command offline and decides PR eligibility |
 | Multi-repo coordinator | `application/multirepo` | One child per repository of a Story: ordering, contracts, aggregation |
@@ -17,7 +17,7 @@ AI Code Change Agent turns a Jira Story into reviewed-ready **draft pull request
 ## Single-repository Story
 
 ```
-Jira Story created ("Repository: owner/repo")
+Jira Story created ("Target Repositories" field: owner/repo, ...)
   -> webhook -> HTTP API -> Lambda: verify HMAC, dedupe, store, queue "intake" job
   -> worker intake: re-read the Story from Jira (payload is never trusted)
        -> extract exactly one `owner/repo` (`Repository:` line), authorise it live with the PAT
@@ -58,7 +58,7 @@ Details: [MULTI-REPOSITORY.md](MULTI-REPOSITORY.md).
 
 ## Local run from a fresh clone
 
-`make doctor`, `make install`, `make infra-up infra-bootstrap`, `make image-build`, grant the repository to the PAT and name it in the Story (`Repository: owner/repo`; no registration, see [GETTING-STARTED.md](GETTING-STARTED.md#naming-the-repository-in-a-story)), then `make run-story ISSUE=KAN-n DRY_RUN=1` and `make run-story ISSUE=KAN-n`. The run needs no terminal prompt; if delivery and Jira reporting are enabled the worker makes real draft-PR and Jira writes. Exact commands, the repository error codes and the corporate-CA setup: [GETTING-STARTED.md](GETTING-STARTED.md#fresh-clone-checklist).
+`make doctor`, `make install`, `make infra-up infra-bootstrap`, `make image-build`, grant the repository to its owner's PAT (`GITHUB_PAT_TOKENS`) and select it in the Story's "Target Repositories" field (no registration, see [GETTING-STARTED.md](GETTING-STARTED.md#naming-the-repository-in-a-story)), then `make run-story ISSUE=KAN-n DRY_RUN=1` and `make run-story ISSUE=KAN-n`. The run needs no terminal prompt; if delivery and Jira reporting are enabled the worker makes real draft-PR and Jira writes. Exact commands, the repository error codes and the corporate-CA setup: [GETTING-STARTED.md](GETTING-STARTED.md#fresh-clone-checklist).
 
 ## Safety in one place
 

@@ -305,7 +305,7 @@ _CODE_ADVICE = {
     ),
 }
 # Git host refusals after the Story's repository was authorised (terminal; retrying cannot help).
-_PAT = "ACCA's fine-grained personal access token (GITHUB_PAT_TOKEN)"
+_PAT = "the fine-grained personal access token of the repository's owner (GITHUB_PAT_TOKENS)"
 _CODE_ADVICE.update(
     {
         REQUIRED_PERMISSION_MISSING: (
@@ -320,8 +320,26 @@ _CODE_ADVICE.update(
         ),
         "github_token_invalid": (
             "no, fix the cause first: GitHub rejected ACCA's access token (expired, revoked or "
-            "mistyped); an operator must issue a new fine-grained personal access token and set "
-            "GITHUB_PAT_TOKEN. " + _NEW_STORY
+            "mistyped); an operator must issue a new fine-grained personal access token for the "
+            "repository's owner and update GITHUB_PAT_TOKENS. " + _NEW_STORY
+        ),
+        "github_credential_invalid": (
+            "no, fix the cause first: GitHub rejected the access token of the repository's owner "
+            "(expired, revoked or mistyped); an operator must issue a new fine-grained personal "
+            "access token for that owner and update GITHUB_PAT_TOKENS. " + _NEW_STORY
+        ),
+        "github_owner_not_configured": (
+            "no, fix the cause first: ACCA has no GitHub credential for this repository's owner; "
+            "an operator must add a token created for that owner to GITHUB_PAT_TOKENS (another "
+            "owner's token is never used). " + _NEW_STORY
+        ),
+        "github_owner_configured_twice": (
+            "no, an operator must keep exactly one credential per owner (GITHUB_PAT_TOKENS and "
+            "GITHUB_PAT_TOKEN's owner name the same owner). " + _NEW_STORY
+        ),
+        "github_push_permission_missing": (
+            "no, fix the cause first: GitHub reports no write permission on this repository for "
+            "the owner's token user; grant write access. " + _NEW_STORY
         ),
         "repository_identity_changed": (
             "no, fix the cause first: the repository was renamed, transferred or replaced after "
@@ -345,7 +363,7 @@ _CODE_ADVICE.update(
             "organisation owner must approve the token (or its owner authorise it for SSO). "
             + _NEW_STORY
         ),
-        "github_repository_inaccessible": (
+        "repository_not_accessible": (
             f"no, fix the cause first: the repository is gone or not granted to {_PAT}. "
             + _NEW_STORY
         ),
