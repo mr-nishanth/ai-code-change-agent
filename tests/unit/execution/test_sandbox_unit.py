@@ -126,6 +126,11 @@ async def test_the_manager_cleans_up_a_failed_start(tmp_path: Path) -> None:
         await manager.start(handle, tmp_path, writable=True)
     assert runner.removals()
     runner.on_run = lambda argv: ProcessResult(0, b"id", b"", False, False)
+    with pytest.raises(WorkspaceRuntimeError, match="sandbox_start_failed"):
+        await manager.start(handle, tmp_path, writable=False)  # no keeper pid: refused, removed
+    runner.on_run = lambda argv: ProcessResult(
+        0, b"7\n" if argv[1] == "exec" else b"id", b"", False, False
+    )
     sb = await manager.start(handle, tmp_path, writable=False)
     await manager.stop(sb)
     assert runner.removals()[-1][-1] == sb.id

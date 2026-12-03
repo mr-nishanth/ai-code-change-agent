@@ -119,7 +119,7 @@ async def test_the_sandbox_is_isolated_and_bounded(
         big = sb.execute("python3 -c 'print(\"x\" * 100000)'")
         assert big.truncated and len(big.output.encode()) <= 2100
         fill = sb.execute("head -c 2000000 /dev/zero > /workspace/blob.bin")
-        assert "disk limit exceeded" in fill.output and sb.disk_limit_exceeded
+        assert "workspace limit exceeded" in fill.output and sb.disk_limit_exceeded
     finally:
         await box[1].stop(sb)
     assert leftovers() == []

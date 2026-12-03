@@ -60,12 +60,16 @@ attempt.
 **Orphan sandbox after a killed worker.** A worker killed with SIGKILL (or a host crash) cannot remove
 its sandbox. The container runs `sleep WORKSPACE_TIMEOUT_SECONDS` (default 7200 s) and exits on its own
 after that; it has no network. When a worker reclaims the job and resumes the attempt, crash recovery
-removes the attempt's old workspaces and containers first (`destroy_attempt_workspaces`). A job that
-never resumes (DEAD, cancelled attempt) leaves the sandbox for the full lifetime. To find one, list
-sandboxes with `docker ps --filter label=aica.role=agent-sandbox` and compare the `aica.attempt` label
-with attempts no worker is running (`changes show <attempt-id>`, job not `RUNNING`); then remove only
-that container: `docker rm -f $(docker ps -q --filter label=aica.attempt=<attempt-id>)`. Never remove
-a sandbox whose attempt is still running.
+kills the attempt's old containers, confirms they are gone and then removes its old workspaces
+(`destroy_attempt_workspaces`). For a job that never resumes, the workspace reaper (worker start-up
+and every maintenance round, docs/OPERATIONS-RUNBOOK.md) decides from the job item and the attempt:
+once the attempt is terminal or the job's lease released or expired for `WORKSPACE_REAPER_GRACE_SECONDS`,
+it kills the containers and deletes the workspace; a stopped sandbox whose workspace is gone is
+removed too (only containers labelled `aica.root` with this worker's workspace root). To inspect by
+hand, list sandboxes with `docker ps --filter label=aica.role=agent-sandbox` and compare the
+`aica.attempt` label with attempts no worker is running (`changes show <attempt-id>`, job not
+`RUNNING`); then remove only that container: `docker rm -f $(docker ps -q --filter
+label=aica.attempt=<attempt-id>)`. Never remove a sandbox whose attempt is still running.
 
 **Orphan dependency containers.** Resolver, installer and egress-proxy containers of a dead worker are removed automatically: at worker startup and before each dependency build, a worker removes those on its own host whose `aica.owner.pid` no longer exists. Containers of live workers and of other hosts are never touched.
 

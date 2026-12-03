@@ -135,9 +135,14 @@ class CommandResult:
 
 @dataclass(frozen=True)
 class CleanupResult:
+    """What a destroy really did. `directory_removed` is True only when the workspace directory was
+    verified gone; a directory that could not be deleted is moved aside (`quarantined`) and is never
+    reported as removed."""
+
     directory_removed: bool
     containers_removed: int
     runtime_available: bool
+    quarantined: bool = False
 
     @property
     def clean(self) -> bool:

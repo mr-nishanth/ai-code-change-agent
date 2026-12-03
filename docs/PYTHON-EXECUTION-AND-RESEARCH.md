@@ -28,7 +28,7 @@ Anything else (unknown toolchain, executable, flag or shape) fails closed. Every
 
 The coding sandbox and the validation container use the same hardening:
 - `--network none`, read-only root filesystem, all capabilities dropped, `no-new-privileges`, default seccomp profile, non-root user, no credentials;
-- limits: `WORKSPACE_CPU_LIMIT=1.0`, `WORKSPACE_MEMORY_LIMIT_MB=2048`, `WORKSPACE_PIDS_LIMIT=256`, `WORKSPACE_DISK_LIMIT_MB=1024`, `WORKSPACE_TIMEOUT_SECONDS=7200`, `DEEP_AGENT_EXECUTE_TIMEOUT_SECONDS=300` per agent command.
+- limits: `WORKSPACE_CPU_LIMIT=1.0`, `WORKSPACE_MEMORY_LIMIT_MB=2048`, `WORKSPACE_PIDS_LIMIT=256`, `WORKSPACE_DISK_LIMIT_MB=1024` (monitored total), `WORKSPACE_MAX_ENTRIES=100000`, `WORKSPACE_MAX_FILE_MB=256` (kernel `fsize`), `WORKSPACE_MIN_FREE_MB=1024`, `WORKSPACE_TIMEOUT_SECONDS=7200`, `DEEP_AGENT_EXECUTE_TIMEOUT_SECONDS=300` per agent command.
 
 ## Dependency preparation (ADR-010)
 

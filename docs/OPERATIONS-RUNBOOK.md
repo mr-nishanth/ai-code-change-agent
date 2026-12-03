@@ -72,3 +72,46 @@ A stored attachment that is missing or altered in S3 is fetched again automatica
 ## 5. Why the draft PR line can be empty in `run-story`
 
 `run-story` looks the PR up with the `gh` CLI. If `gh` is missing or not logged in, or GitHub search has not indexed the PR yet, the line prints empty or "none found" even when the PR exists. Check the repository's pull request list. (ACCA's own record of the PR URL is the reliable source; making `run-story` read it is a pending improvement.)
+
+## 6. Workspace limits and the workspace reaper
+
+What is enforced, per environment (sources: Docker run reference https://docs.docker.com/reference/cli/docker/container/run/, tmpfs https://docs.docker.com/engine/storage/tmpfs/, getrlimit(2) https://man7.org/linux/man-pages/man2/getrlimit.2.html):
+
+| Limit | macOS Docker Desktop | Generic Linux | Linux/EC2 with the optional xfs project quota |
+|---|---|---|---|
+| One file (`WORKSPACE_MAX_FILE_MB`, `--ulimit fsize`) | hard (kernel in the Docker VM) | hard | hard |
+| `/tmp` (tmpfs size, counted against the container memory limit) | hard | hard | hard |
+| Workspace total bytes (`WORKSPACE_DISK_LIMIT_MB`) and entries (`WORKSPACE_MAX_ENTRIES`) | monitored; overshoot up to interval + scan time + container kill time; not a bound under host overload | monitored; overshoot up to interval + scan time + container kill time; not a bound under host overload | hard by the quota (LIVE_ENVIRONMENT_UNVERIFIED) plus monitored |
+| Free space floor (`WORKSPACE_MIN_FREE_MB`) | monitored (the Docker VM disk is separate) | monitored | monitored |
+
+| Symptom | Cause | What to do |
+|---|---|---|
+| Attempt FAILED `workspace_limit_exceeded` | the agent's or a validation command wrote more than `WORKSPACE_DISK_LIMIT_MB` into the workspace (disk blocks, hard links counted once), or the tree could not be measured (log `reason=measurement_failed`, e.g. a directory made unreadable) | worker log `workspace_limit_exceeded`: `limit`, `measured`, `bytes`, `entries`, ids. Check the Story for generated or downloaded data; raise the limit only for a repository that needs it. File a new Story. |
+| Attempt FAILED `workspace_file_count_exceeded` | more than `WORKSPACE_MAX_ENTRIES` files and directories | same log line, `reason=entries` |
+| Attempt FAILED `workspace_disk_space_low` | the filesystem holding `WORKSPACE_ROOT` had less free space than `WORKSPACE_MIN_FREE_MB`: at create (new workspaces are refused), or while running, where only the workspace that grew most since its monitor started is stopped and the others continue (one at a time: the next is chosen only after that workspace was destroyed or free space recovered); when no workspace grew (log `workspace_disk_space_low_unattributed`: Docker images, logs) none is stopped. Trade-off: the stopped job may be a legitimate one that merely grew most, and running jobs can still fill the disk until it is full | free space on the worker host (Docker images, old workspaces in `.quarantine`); then file a new Story |
+| `workspace_reaper_decision decision=quarantine` in the log | a workspace whose owner cannot be proven (meta.json missing or unreadable, job unknown, attempt not terminal) and with no running container, older than `WORKSPACE_TIMEOUT_SECONDS` + grace; or a deletion that failed (`reason=delete_failed`) | see "Quarantine" below |
+| `workspace_monitor_stalled` and FAILED `workspace_limit_exceeded` (`reason=monitor_stalled`) | a scan did not finish within `WORKSPACE_MONITOR_STALL_SECONDS` (an overloaded or hung filesystem); fail closed | check host I/O; scans run on their own daemon threads, so busy sandbox commands do not cause it; a hung scan thread cannot be cancelled (it keeps one of 12 slots until the kernel call returns; never blocks the worker's exit) |
+| `workspace_destroyed ... reason=containers_not_confirmed_gone` | Docker did not confirm the workspace's containers were removed, so nothing was deleted | retried by the attempt's next run or the reaper; check Docker |
+| FAILED `workspace_limit_exceeded` with `reason=measurement_failed` | the tree could not be measured (an unreadable directory, nesting deeper than 128 levels) | fail closed by design; the agent cannot hide data from the monitor |
+| `decision=skip reason=state_unavailable` | DynamoDB (Floci locally) could not be read: the reaper never deletes on doubt | fix the store; the next maintenance round decides again |
+| `decision=skip reason=runtime_unavailable` / `containers_not_confirmed_gone` | Docker did not answer or a container survived `rm -f` | check `docker ps -a --filter label=aica.workspace=<ws id>` |
+| `decision=keep reason=lease_active` for an old workspace | its job is RUNNING with a lease in the future (possibly another worker's) | nothing; it is removed after the lease ends |
+| `workspace_destroyed ... quarantined=true` | the workspace directory could not be deleted (permissions, busy files); it was moved aside so the attempt can continue | see "Quarantine" below |
+
+Reaper decisions (start-up and every `JOB_SWEEP_SECONDS` maintenance round; never age alone, never TTL): KEEP (lease active, recent, or a running container with an unknown owner), REMOVE (attempt terminal, or the job's lease released or expired for `WORKSPACE_REAPER_GRACE_SECONDS`: containers killed and confirmed gone, state read again, directory claimed by rename into `.reaping`, deleted, verified), QUARANTINE, SKIP. The job lease is read strongly consistent from the job item and `lease_expires_at` is compared by the reaper, the same code on Floci and AWS (DynamoDB TTL may delete expired items only days later, https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/howitworks-ttl.html; GSI reads are never strongly consistent, https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/HowItWorks.ReadConsistency.html).
+
+### Quarantine: inspect and release by hand
+
+- List: `ls <WORKSPACE_ROOT>/.quarantine`; each `ws_<id>` directory has `ws_<id>.json` beside it (workspace, attempt and job ids, reason, time).
+- Check the owner: `uv run ai-code-change changes show <attempt-id>` (terminal?) and `make story-status ISSUE=...` (job not RUNNING), and `docker ps -a --filter label=aica.workspace=<ws id>` (no container).
+- Release: when all three say the owner is gone, delete both entries: `rm -rf <WORKSPACE_ROOT>/.quarantine/ws_<id> <WORKSPACE_ROOT>/.quarantine/ws_<id>.json` (if `rm` is refused, `chmod -R u+rwx` the directory first). Otherwise the reaper deletes it after `WORKSPACE_QUARANTINE_RETENTION_SECONDS` once its attempt is terminal or its job's lease released; an ambiguous one stays until an operator decides.
+- `<WORKSPACE_ROOT>/.reaping/ws_<id>.<epoch>` entries are deletions in progress; the reaper finishes them after the grace period.
+
+### Optional production hardening (NOT implemented, LIVE_ENVIRONMENT_UNVERIFIED): xfs project quota on Linux/EC2
+
+The monitor cannot bound a writer between two measurements. A hard per-workspace byte and inode bound on Linux needs a filesystem quota on the host directory; nothing in ACCA sets one up. Prerequisites, from xfs(5) https://man7.org/linux/man-pages/man5/xfs.5.html and xfs_quota(8) https://man7.org/linux/man-pages/man8/xfs_quota.8.html:
+
+1. `WORKSPACE_ROOT` on its own filesystem, e.g. a dedicated EBS volume formatted xfs (https://docs.aws.amazon.com/ebs/latest/userguide/ebs-using-volumes.html), mounted with `prjquota` (`pquota`) in /etc/fstab (accounting must be enabled at mount time). Keep the Docker data-root (`/var/lib/docker`) on another volume. A separate volume alone already keeps a full workspace disk away from the OS and Docker.
+2. Per workspace: a project id (never 0) assigned to the `ws_<id>` directory (`xfs_quota -x -c 'project -s -p <dir> <id>'`) and limits (`limit -p bhard=<bytes> ihard=<inodes> <id>`), done as root (a small privileged helper via sudoers; the worker stays non-root), removed after destroy.
+3. Whether the quota applies identically through a Docker bind mount is not documented; verify on the target AMI before relying on it.
+4. Disk alarms: CloudWatch agent `disk_used_percent` and `inodes_free` for the volume (https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/CloudWatch-Agent-Configuration-File-Details.html).

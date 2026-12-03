@@ -75,6 +75,9 @@ from ai_code_change_agent.application.repositories.live_resolver import (  # noq
     story_references,
     story_text,
 )
+from ai_code_change_agent.application.workspaces.errors import (  # noqa: E402
+    WORKSPACE_LIMIT_HINTS,
+)
 from ai_code_change_agent.cli.stores import CliStores  # noqa: E402
 from ai_code_change_agent.core.config import Settings  # noqa: E402
 from ai_code_change_agent.domain import attachments as rules  # noqa: E402
@@ -430,6 +433,9 @@ class Snapshot:
             text += f", attempt {self.attempt_id}: {self.attempt_status}"
         if self.failure_code:
             text += f" ({self.failure_code})"
+            hint = WORKSPACE_LIMIT_HINTS.get(self.failure_code)
+            if hint:  # plain language, never a host path
+                text += f"\n  hint: {hint}"
         return text
 
     @property

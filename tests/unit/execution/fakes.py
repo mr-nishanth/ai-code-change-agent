@@ -36,6 +36,8 @@ class FakeRunner:
         verb = cli[1] if len(cli) > 1 else ""
         if verb == "ps":
             return ProcessResult(0, "\n".join(self.containers).encode(), b"", False, False)
+        if verb == "rm":  # removed containers are gone from the next `ps`
+            self.containers = [c for c in self.containers if c not in cli[3:]]
         if verb in {"rm", "image", "version"}:
             return ProcessResult(0, b"1.2.3", b"", False, False)
         outcome = self.on_run(cli)

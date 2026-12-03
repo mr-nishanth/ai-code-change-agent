@@ -449,7 +449,7 @@ async def test_a_command_that_fills_the_disk_is_reported(tmp_path: Path) -> None
 
     fake.on_run = fill
     result = await runtime.run_command(h, PYTEST)
-    assert (result.status, result.reason) == (CommandStatus.ERROR, "workspace_size_exceeded")
+    assert (result.status, result.reason) == (CommandStatus.ERROR, "workspace_limit_exceeded")
 
 
 # ---- cleanup
@@ -469,16 +469,41 @@ async def test_destroy_removes_containers_and_files_and_is_idempotent(tmp_path: 
         await runtime.manifest(h)
 
 
-async def test_destroy_still_removes_files_when_docker_is_gone(tmp_path: Path) -> None:
+async def test_destroy_never_deletes_while_docker_cannot_confirm_the_containers_gone(
+    tmp_path: Path,
+) -> None:
+    """A sandbox may still write into the tree: nothing is deleted or unlocked, the result is
+    not clean, and a later destroy (Docker back) finishes the job."""
     runtime, fake, h = await created(tmp_path)
-    fake.on_run = lambda argv: FileNotFoundError("docker")
+    base = tmp_path / "ws" / str(h.attempt_id) / h.id
+    real_run = fake.run
 
     async def broken(argv, *, deadline, max_output):  # type: ignore[no-untyped-def]
         raise FileNotFoundError
 
     fake.run = broken  # type: ignore[method-assign]
     result = await runtime.destroy(h)
-    assert result.directory_removed and not result.runtime_available and not result.clean
+    assert not result.directory_removed and not result.runtime_available and not result.clean
+    assert base.is_dir() and not result.quarantined
+    fake.run = real_run  # type: ignore[method-assign]
+    assert (await runtime.destroy(h)).clean and not base.exists()
+
+
+async def test_destroy_never_deletes_when_a_container_survives_rm(tmp_path: Path) -> None:
+    runtime, fake, h = await created(tmp_path)
+    base = tmp_path / "ws" / str(h.attempt_id) / h.id
+    real_run = fake.run
+
+    async def stubborn(argv, *, deadline, max_output):  # type: ignore[no-untyped-def]
+        if argv[1] == "rm":
+            fake.calls.append(list(argv))
+            return ProcessResult(1, b"", b"device busy", False, False)  # rm -f did not take
+        return await real_run(argv, deadline=deadline, max_output=max_output)
+
+    fake.containers = ["abcdef123456"]
+    fake.run = stubborn  # type: ignore[method-assign]
+    result = await runtime.destroy(h)
+    assert not result.clean and not result.directory_removed and base.is_dir()
 
 
 async def test_a_symlink_in_place_of_the_workspace_directory_is_unlinked_not_followed(

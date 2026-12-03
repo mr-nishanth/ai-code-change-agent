@@ -10,7 +10,7 @@ import hashlib
 import re
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -65,7 +65,10 @@ from ai_code_change_agent.application.jira.ports import JiraIssueReader
 from ai_code_change_agent.application.jira.story import story_of
 from ai_code_change_agent.application.jobs.queue import JobRetryableError
 from ai_code_change_agent.application.repositories.profile_reader import ProfileReader
-from ai_code_change_agent.application.workspaces.errors import WorkspaceLimitError
+from ai_code_change_agent.application.workspaces.errors import (
+    WORKSPACE_LIMIT_HINTS,
+    WorkspaceLimitError,
+)
 from ai_code_change_agent.application.workspaces.models import (
     TreeEntry,
     TreeManifest,
@@ -137,6 +140,9 @@ class Runtime(Protocol):  # the parts of DockerWorkspaceRuntime the steps use
     async def destroy(self, handle: WorkspaceHandle) -> Any: ...
     async def destroy_attempt_workspaces(self, attempt_id: uuid.UUID) -> int: ...
     def tree_path(self, handle: WorkspaceHandle, tree: Any = "work") -> Path: ...
+    def watch(
+        self, handle: WorkspaceHandle, sandbox: Any = None
+    ) -> AbstractAsyncContextManager[Any]: ...
 
 
 class Agent(Protocol):
@@ -358,6 +364,10 @@ _CODE_ADVICE.update(
             "answered with a response ACCA cannot use (an unexpected status, an HTML page or a "
             "truncated or changed body). " + _NEW_STORY
         ),
+        **{
+            code: f"no, fix the cause first: {hint}. " + _NEW_STORY
+            for code, hint in WORKSPACE_LIMIT_HINTS.items()
+        },
         "profile_toolchain_missing": (
             "no, the repository profile names no toolchain, so no execution image can run it; an "
             "operator must fix the profile. " + _NEW_STORY
@@ -731,7 +741,10 @@ class CodeChangeSteps:
                 writable=writable,
                 toolchain=toolchain,  # the Python execution image
             )
-            yield handle, sandbox
+            # The workspace limits are monitored for the sandbox's whole life; a breach kills its
+            # containers and aborts the phase running under `monitor.guard`.
+            async with self._d.runtime.watch(handle, sandbox) as monitor:
+                yield handle, sandbox, monitor
         finally:
             if sandbox is not None:
                 await self._d.sandboxes.stop(sandbox)
@@ -792,7 +805,7 @@ class CodeChangeSteps:
             return StepResult(a.status.value)
         try:
             story = await self._story(a)
-            async with self._workspace(a, writable=False) as (handle, sandbox):
+            async with self._workspace(a, writable=False) as (handle, sandbox, monitor):
                 discovered = await asyncio.to_thread(
                     discover_repository_dependencies,
                     self._d.runtime.tree_path(handle, "baseline"),
@@ -811,14 +824,19 @@ class CodeChangeSteps:
                     run_story,
                     browser,
                 ):
-                    plan = await self._d.agent.plan(
-                        run_story,
-                        sandbox,
-                        thread_id=await self._agent_thread(  # fresh per run
-                            a.id, f"attempt:{a.id}:planning:{uuid.uuid4().hex[:8]}"
-                        ),
-                        browser=browser,
+                    plan = await monitor.guard(
+                        self._d.agent.plan(
+                            run_story,
+                            sandbox,
+                            thread_id=await self._agent_thread(  # fresh per run
+                                a.id, f"attempt:{a.id}:planning:{uuid.uuid4().hex[:8]}"
+                            ),
+                            browser=browser,
+                        )
                     )
+                breach = monitor.breach or getattr(sandbox, "breach", None)
+                if breach is not None:  # never a successful plan after a breach
+                    raise breach.error()
                 if not plan.needs_clarification:
                     baseline = await self._d.runtime.manifest(handle, "baseline")
                     plan = complete_plan_scope(plan, baseline.paths)
@@ -987,22 +1005,28 @@ class CodeChangeSteps:
                 raise DependencyPolicyError(DependencyFailureCode.BUNDLE_CHANGED)
             async with self._workspace(
                 a, writable=True, dependency_dir=bundle.site_dir if bundle else None
-            ) as (handle, sandbox):
+            ) as (handle, sandbox, monitor):
                 async with browser_for_phase(self._d.browser, story, self._evidence(a, story)) as (
                     run_story,
                     browser,
                 ):
-                    report = await self._d.agent.implement(
-                        run_story,
-                        plan,
-                        sandbox,
-                        feedback=feedback,
-                        thread_id=await self._agent_thread(  # a re-run after a crash starts clean
-                            a.id,
-                            f"attempt:{a.id}:implementation:{a.repair_count}:{uuid.uuid4().hex[:8]}",
-                        ),
-                        browser=browser,
+                    report = await monitor.guard(
+                        self._d.agent.implement(
+                            run_story,
+                            plan,
+                            sandbox,
+                            feedback=feedback,
+                            thread_id=await self._agent_thread(  # a re-run starts clean
+                                a.id,
+                                f"attempt:{a.id}:implementation:{a.repair_count}:"
+                                f"{uuid.uuid4().hex[:8]}",
+                            ),
+                            browser=browser,
+                        )
                     )
+                breach = monitor.breach or getattr(sandbox, "breach", None)
+                if breach is not None:  # never a successful phase after a breach
+                    raise breach.error()
                 if sandbox.disk_limit_exceeded:
                     raise WorkspaceLimitError
                 ops = changed_paths(
@@ -1116,6 +1140,11 @@ class CodeChangeSteps:
                 ):
                     # an infrastructure failure is not a code defect: no repair run
                     return await self._fail(attempt_id, "validation_infrastructure_unavailable")
+                limit = next((c for c in WORKSPACE_LIMIT_HINTS if c in reasons), None)
+                if limit is not None:
+                    # a validation command breached a workspace limit: terminal with its own code,
+                    # no repair run (the run was killed, not judged)
+                    return await self._fail(attempt_id, limit)
                 if "command_not_found" in reasons:
                     # the agent cannot install tools in the network-less sandbox: no repair run
                     return await self._fail(attempt_id, "validation_command_not_found")

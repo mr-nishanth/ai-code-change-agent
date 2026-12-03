@@ -32,7 +32,7 @@ from ai_code_change_agent.application.artifacts.errors import ArtifactStorageErr
 from ai_code_change_agent.application.delivery.errors import DeliveryError
 from ai_code_change_agent.application.git_providers.ports import RepositoryAccessError
 from ai_code_change_agent.application.jira.errors import JiraIntegrationError
-from ai_code_change_agent.application.workspaces.errors import BaselineError
+from ai_code_change_agent.application.workspaces.errors import BaselineError, WorkspaceLimitError
 from ai_code_change_agent.domain.webhooks.models import PersistenceError
 from ai_code_change_agent.providers.llm.factory import is_transient_model_error
 
@@ -50,6 +50,11 @@ _MAX_CAUSES = 5  # how far down a `raise ... from` chain to look
 
 
 def _transient(exc: BaseException) -> bool:
+    if isinstance(exc, WorkspaceLimitError):
+        # workspace_limit_exceeded, workspace_file_count_exceeded, workspace_disk_space_low:
+        # permanent; a retry of the same change hits the same limit (and a full host disk needs
+        # an operator), so the attempt fails with the code and its report hint.
+        return False
     if isinstance(exc, PersistenceError | ArtifactStorageError):
         return exc.transient
     if isinstance(exc, JiraIntegrationError):

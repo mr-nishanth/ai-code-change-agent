@@ -37,10 +37,12 @@ from typing import Any
 
 from ai_code_change_agent.application.jobs.queue import (
     Job,
+    JobClaim,
     JobFailedError,
     JobQueue,
     JobRetryableError,
     JobStatus,
+    claimed,
 )
 from ai_code_change_agent.core.logging import bound_log_context, get_logger
 
@@ -280,11 +282,14 @@ class Worker:
             raise _ShutdownCancelled
 
     async def _within(self, handler: Handler, job: Job) -> None:
-        if self._job_context is None:
-            await handler(job)
-            return
-        with self._job_context(job):
-            await handler(job)
+        # the claim is visible to the handler's code (a workspace records which job and lease
+        # owner created it, so the workspace reaper can ask the job item who holds it)
+        with claimed(JobClaim(job.id, self.owner)):
+            if self._job_context is None:
+                await handler(job)
+                return
+            with self._job_context(job):
+                await handler(job)
 
     async def _run(self, job: Job, handler: Handler, stop: asyncio.Event | None = None) -> None:
         work = asyncio.create_task(self._within(handler, job))

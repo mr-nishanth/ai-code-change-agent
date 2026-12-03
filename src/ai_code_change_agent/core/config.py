@@ -309,6 +309,18 @@ class Settings(BaseSettings):
     workspace_pids_limit: int = Field(default=256, ge=16, le=4096)
     workspace_disk_limit_mb: int = Field(default=1024, ge=16, le=65_536)
     workspace_timeout_seconds: int = Field(default=7200, ge=60, le=86_400)  # whole sandbox life
+    # Layer-1 workspace limits (execution/docker/workspace_monitor.py): measured by the host while
+    # commands run; a hard per-file bound is --ulimit fsize. Monitoring, not a filesystem quota.
+    workspace_monitor_interval_seconds: float = Field(default=1.0, ge=0.1, le=60)
+    # a scan that does not finish within this long fails the run closed (a hung filesystem)
+    workspace_monitor_stall_seconds: float = Field(default=30.0, ge=1, le=3600)
+    # at least the 5,000-file baseline cap, so a repository that fits can always be measured
+    workspace_max_entries: int = Field(default=100_000, ge=5_000, le=10_000_000)
+    workspace_min_free_mb: int = Field(default=1024, ge=1, le=1_048_576)  # 0 (off) is refused
+    workspace_max_file_mb: int = Field(default=256, ge=1, le=65_536)  # one file (fsize)
+    # Workspace reaper (worker start-up and every maintenance round)
+    workspace_reaper_grace_seconds: int = Field(default=900, ge=60, le=86_400)
+    workspace_quarantine_retention_seconds: int = Field(default=604_800, ge=3600, le=7_776_000)
     artifact_max_bytes: int = Field(default=5 * 1024 * 1024, ge=1024, le=64 * 1024 * 1024)
     artifact_max_attempt_bytes: int = Field(default=100 * 1024 * 1024, ge=1024, le=1024**3)
 
@@ -665,6 +677,27 @@ class Settings(BaseSettings):
         if self.job_sweep_seconds < self.job_relay_seconds:
             msg = "JOB_SWEEP_SECONDS must be at least JOB_RELAY_SECONDS"
             raise ValueError(msg)
+        if self.workspace_monitor_interval_seconds >= self.deep_agent_execute_timeout_seconds:
+            msg = (
+                "WORKSPACE_MONITOR_INTERVAL_SECONDS must be shorter than "
+                "DEEP_AGENT_EXECUTE_TIMEOUT_SECONDS"
+            )
+            raise ValueError(msg)
+        if self.workspace_monitor_stall_seconds <= self.workspace_monitor_interval_seconds:
+            msg = (
+                "WORKSPACE_MONITOR_STALL_SECONDS must be longer than "
+                "WORKSPACE_MONITOR_INTERVAL_SECONDS"
+            )
+            raise ValueError(msg)
+        if (
+            "workspace_max_file_mb" in self.model_fields_set
+            and self.workspace_max_file_mb > self.workspace_disk_limit_mb
+        ):
+            msg = "WORKSPACE_MAX_FILE_MB must not exceed WORKSPACE_DISK_LIMIT_MB"
+            raise ValueError(msg)
+        if self.workspace_quarantine_retention_seconds < self.workspace_reaper_grace_seconds:
+            msg = "WORKSPACE_QUARANTINE_RETENTION_SECONDS must be at least the reaper grace"
+            raise ValueError(msg)
         # Process-specific staging/production requirements live with the process, not here (least
         # privilege): the webhook Lambda refuses to start without its webhook configuration
         # (ingress/lambda_handler.py) and the worker without LLM_PROVIDER=bedrock (composition).
@@ -738,6 +771,12 @@ class Settings(BaseSettings):
     def reference_secondary_hosts(self) -> frozenset[str]:
         """Trusted hosts that search ranks after documentation (secondary_hosts in the file)."""
         return self._reference_secondary_hosts
+
+    @property
+    def workspace_file_size_bytes(self) -> int:
+        """--ulimit fsize: WORKSPACE_MAX_FILE_MB, never more than the workspace limit (a deployment
+        with a small WORKSPACE_DISK_LIMIT_MB and no WORKSPACE_MAX_FILE_MB keeps working)."""
+        return min(self.workspace_max_file_mb, self.workspace_disk_limit_mb) * 1024 * 1024
 
     @property
     def jira_rest_configured(self) -> bool:

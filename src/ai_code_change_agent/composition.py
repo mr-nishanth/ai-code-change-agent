@@ -12,6 +12,7 @@ import uuid
 from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -39,13 +40,18 @@ from ai_code_change_agent.application.costs.usage import UsageTracker
 from ai_code_change_agent.application.git_providers.baseline import BaselineReaders
 from ai_code_change_agent.application.git_providers.delivery import DeliveryPublishers
 from ai_code_change_agent.application.jira.reports import DurableJiraReporter
-from ai_code_change_agent.application.jobs.queue import Job, JobQueue
+from ai_code_change_agent.application.jobs.queue import Job, JobLeaseReader, JobQueue
 from ai_code_change_agent.application.jobs.worker import Worker
 from ai_code_change_agent.application.multirepo.coordinator import Coordinator
 from ai_code_change_agent.application.multirepo.models import MultiRepoStore
 from ai_code_change_agent.application.references.ports import SearchResult
 from ai_code_change_agent.application.repositories.live_resolver import LiveRepositoryResolver
 from ai_code_change_agent.application.repositories.profile_reader import ProfileReader
+from ai_code_change_agent.application.workspaces.reaper import (
+    ReapPolicy,
+    ServiceAttemptStatus,
+    StoreOwnershipReader,
+)
 from ai_code_change_agent.application.workspaces.target_baseline import TargetBaselineProvider
 from ai_code_change_agent.core.config import Settings
 from ai_code_change_agent.core.errors import ConfigurationError
@@ -72,6 +78,7 @@ from ai_code_change_agent.execution.docker.runtime import (
     ContainerLimits,
     DockerWorkspaceRuntime,
     check_image_present,
+    workspace_root_label,
 )
 from ai_code_change_agent.execution.docker.sandbox import SandboxLimits, SandboxManager
 from ai_code_change_agent.execution.s3_artifacts import S3ArtifactStore
@@ -373,6 +380,11 @@ def build_workspace_runtime(settings: Settings) -> DockerWorkspaceRuntime:
             cpus=settings.workspace_cpu_limit,
             pids=settings.workspace_pids_limit,
             max_workspace_bytes=settings.workspace_disk_limit_mb * 1024 * 1024,
+            max_entries=settings.workspace_max_entries,
+            min_free_bytes=settings.workspace_min_free_mb * 1024 * 1024,
+            monitor_interval_seconds=settings.workspace_monitor_interval_seconds,
+            monitor_stall_seconds=settings.workspace_monitor_stall_seconds,
+            file_size_bytes=settings.workspace_file_size_bytes,
         ),
         dependency_root=dependency_root(settings) if settings.artifact_root else None,
     )
@@ -502,9 +514,49 @@ def build_sandbox_manager(settings: Settings) -> SandboxManager:
             disk_bytes=settings.workspace_disk_limit_mb * 1024 * 1024,
             command_timeout_seconds=settings.deep_agent_execute_timeout_seconds,
             lifetime_seconds=settings.workspace_timeout_seconds,
+            max_entries=settings.workspace_max_entries,
+            min_free_bytes=settings.workspace_min_free_mb * 1024 * 1024,
+            file_size_bytes=settings.workspace_file_size_bytes,
         ),
         runner=SubprocessRunner(),
+        root_label=workspace_root_label(Path(settings.workspace_root))
+        if settings.workspace_root
+        else None,
     )
+
+
+def workspace_reap_policy(settings: Settings) -> ReapPolicy:
+    grace = settings.workspace_reaper_grace_seconds
+    return ReapPolicy(
+        grace_seconds=grace,
+        ambiguous_after_seconds=settings.workspace_timeout_seconds + grace,
+        quarantine_retention_seconds=settings.workspace_quarantine_retention_seconds,
+    )
+
+
+def build_workspace_reaper(
+    settings: Settings,
+    runtime: DockerWorkspaceRuntime,
+    leases: JobLeaseReader,
+    changes: CodeChangeService,
+) -> Callable[[], Coroutine[Any, Any, int]]:
+    """One reaper pass over WORKSPACE_ROOT, deciding from the job items and attempts (worker
+    start-up and the maintenance loop). Bounded; never raises."""
+    ownership = StoreOwnershipReader(
+        leases, ServiceAttemptStatus(changes), lambda: datetime.now(UTC)
+    )
+    policy = workspace_reap_policy(settings)
+
+    async def reap() -> int:
+        try:
+            return await asyncio.wait_for(
+                runtime.reap_stale_workspaces(ownership, policy), timeout=30.0
+            )
+        except Exception as exc:  # best effort: never stops start-up or the maintenance loop
+            _log.warning("workspace_reaper_failed", error=type(exc).__name__)
+            return 0
+
+    return reap
 
 
 # ---- worker ---------------------------------------------------------------------------------
@@ -648,8 +700,8 @@ async def worker_app(settings: Settings, aws: AwsClients | None = None) -> Async
         )
         preparer = build_dependency_preparer(settings)
         await _reap_dependency_orphans(preparer)
-        with contextlib.suppress(OSError, TimeoutError):  # best effort, like the orphan reaper
-            await asyncio.wait_for(runtime.reap_stale_workspaces(), timeout=30.0)
+        reap_workspaces = build_workspace_reaper(settings, runtime, queue, changes)
+        await reap_workspaces()  # start-up pass; then every maintenance round (periodic below)
         browser = build_browser_provider(settings, artifacts)
         if browser is not None:
             await _reap_browser_orphans()
@@ -743,7 +795,10 @@ async def worker_app(settings: Settings, aws: AwsClients | None = None) -> Async
                 CHILD: recovery.child_dead,
                 PARENT_REPORT: parent_report_dead(coordinator),
             },
-            periodic=[("jira_report_retry", reporter.retry_due)],
+            periodic=[
+                ("jira_report_retry", reporter.retry_due),
+                ("workspace_reaper", reap_workspaces),
+            ],
             # every job gets its own GitHub request budget (ACCA_GITHUB_MAX_REQUESTS_PER_JOB)
             job_context=lambda _job: request_budget(settings.github_max_requests_per_job),
         )

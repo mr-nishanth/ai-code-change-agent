@@ -79,6 +79,18 @@ The Lambda builds its webhook service from these variables plus `APP_ENV`, `LOG_
 
 Sandbox network is `--network none` in code (there is no `WORKSPACE_NETWORK_POLICY`).
 
+Workspace limits are enforced in two ways. Hard, by the kernel: `--ulimit fsize` (one file,
+`WORKSPACE_MAX_FILE_MB`), the `/tmp` tmpfs size, memory, CPU and PIDs. Monitored, by the worker:
+the total bytes (`WORKSPACE_DISK_LIMIT_MB`), the entry count (`WORKSPACE_MAX_ENTRIES`) and the free
+space of the workspace filesystem (`WORKSPACE_MIN_FREE_MB`), measured every
+`WORKSPACE_MONITOR_INTERVAL_SECONDS` and once more after every command. A breach kills the
+workspace's containers and fails the attempt; a fast writer can overshoot by what it writes in the
+interval plus the scan time plus the container kill time (not a bound under host overload; a scan
+not finished in `WORKSPACE_MONITOR_STALL_SECONDS` fails closed). Low free space stops only the workspace that grew most. Docker has no quota for a bind-mounted directory (`--storage-opt size` covers only a
+container's writable layer and needs overlay2 on xfs with `pquota`,
+https://docs.docker.com/reference/cli/docker/container/run/), so there is no hard total bound
+unless the host provides one (docs/OPERATIONS-RUNBOOK.md, optional xfs project quota).
+
 | Variable | Default | Secret | Read by | Purpose |
 |---|---|---|---|---|
 | `WORKSPACE_ROOT` | - |  | worker | **Required**. Absolute path, `~/...` or `./...` (relative to the repository checkout, not the current directory; `.env.example` ships `./var/workspaces`) of the directory for per-attempt repository workspaces. |
@@ -87,8 +99,15 @@ Sandbox network is `--network none` in code (there is no `WORKSPACE_NETWORK_POLI
 | `WORKSPACE_CPU_LIMIT` | `1.0` |  | worker | CPUs per sandbox container. |
 | `WORKSPACE_MEMORY_LIMIT_MB` | `2048` |  | worker | Memory per sandbox container, MiB. |
 | `WORKSPACE_PIDS_LIMIT` | `256` |  | worker | Processes per sandbox container. |
-| `WORKSPACE_DISK_LIMIT_MB` | `1024` |  | worker | Workspace size limit, MiB. |
+| `WORKSPACE_DISK_LIMIT_MB` | `1024` |  | worker | Total size of a workspace's writable tree, MiB of disk blocks (hard links once, symlinks not followed). Monitored while commands run (see below), not a filesystem quota. |
 | `WORKSPACE_TIMEOUT_SECONDS` | `7200` |  | worker | Maximum life of one sandbox container. |
+| `WORKSPACE_MONITOR_INTERVAL_SECONDS` | `1.0` |  | worker | Seconds between workspace measurements while a sandbox lives or a validation command runs (0.1-60; shorter than `DEEP_AGENT_EXECUTE_TIMEOUT_SECONDS`). |
+| `WORKSPACE_MONITOR_STALL_SECONDS` | `30.0` |  | worker | A workspace measurement not finished within this long fails the run closed (`reason=monitor_stalled`); longer than the interval. A hung scan thread cannot be cancelled; it is a daemon thread (never blocks the worker's exit). |
+| `WORKSPACE_MAX_ENTRIES` | `100000` |  | worker | Files plus directories allowed in a workspace's writable tree (`workspace_file_count_exceeded`); at least 5000 (the baseline file cap). **Release note:** a value below 5000 now fails at start-up. |
+| `WORKSPACE_MIN_FREE_MB` | `1024` |  | worker | Free space, MiB, the workspace filesystem must keep (`workspace_disk_space_low`); at least 1, there is no "off" value. |
+| `WORKSPACE_MAX_FILE_MB` | `256` |  | worker | Largest single file, MiB (`--ulimit fsize`, kernel-enforced); capped at `WORKSPACE_DISK_LIMIT_MB`, refused when set above it. |
+| `WORKSPACE_REAPER_GRACE_SECONDS` | `900` |  | worker | How long a job's lease must have been expired (and the workspace untouched) before the reaper removes a workspace. |
+| `WORKSPACE_QUARANTINE_RETENTION_SECONDS` | `604800` |  | worker | How long a quarantined workspace is kept; at least the reaper grace. |
 | `ARTIFACT_MAX_BYTES` | `5242880` |  | worker, CLI | Largest single artifact (5 MiB). |
 | `ARTIFACT_MAX_ATTEMPT_BYTES` | `104857600` |  | worker, CLI | All artifacts of one attempt (100 MiB). |
 | `DEPENDENCY_INDEX_URL` | `https://pypi.org/simple` |  | worker | The only package index the dependency resolver may use (https, no credentials). |

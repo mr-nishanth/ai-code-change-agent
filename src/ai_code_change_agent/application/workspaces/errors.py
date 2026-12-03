@@ -33,7 +33,41 @@ class WorkspaceNotFoundError(WorkspaceError):
 
 
 class WorkspaceLimitError(WorkspaceError):
+    """A workspace limit was reached: total bytes on disk (this code), or one of the subclasses
+    below. Permanent: retrying the same change hits the same limit (orchestration/transient.py)."""
+
     code = "workspace_limit_exceeded"
+
+
+class WorkspaceFileCountError(WorkspaceLimitError):
+    """More files and directories in the writable tree than WORKSPACE_MAX_ENTRIES."""
+
+    code = "workspace_file_count_exceeded"
+
+
+class WorkspaceDiskSpaceLowError(WorkspaceLimitError):
+    """The filesystem holding WORKSPACE_ROOT has less free space than WORKSPACE_MIN_FREE_MB."""
+
+    code = "workspace_disk_space_low"
+
+
+# Plain-language operator hints for the workspace limit codes (Jira report and run-story output).
+# They never name a host path.
+WORKSPACE_LIMIT_HINTS = {
+    WorkspaceLimitError.code: (
+        "the change or its commands wrote more data into the repository workspace than "
+        "WORKSPACE_DISK_LIMIT_MB allows (or the workspace could not be measured); the run was "
+        "stopped. Check for generated or downloaded files, or raise the limit"
+    ),
+    WorkspaceFileCountError.code: (
+        "the change or its commands created more files and directories in the repository "
+        "workspace than WORKSPACE_MAX_ENTRIES allows; the run was stopped"
+    ),
+    WorkspaceDiskSpaceLowError.code: (
+        "the worker host is low on disk space (less free than WORKSPACE_MIN_FREE_MB on the "
+        "workspace filesystem); an operator must free space on the worker host"
+    ),
+}
 
 
 class InvalidChangeError(WorkspaceError):

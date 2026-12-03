@@ -36,7 +36,12 @@ from typing import Any
 
 from botocore.exceptions import BotoCoreError, ClientError  # type: ignore[import-untyped]
 
-from ai_code_change_agent.application.jobs.queue import MAX_SHUTDOWN_REFUNDS, Job, JobStatus
+from ai_code_change_agent.application.jobs.queue import (
+    MAX_SHUTDOWN_REFUNDS,
+    Job,
+    JobLease,
+    JobStatus,
+)
 from ai_code_change_agent.core.logging import get_logger
 from ai_code_change_agent.persistence.dynamodb import keys
 from ai_code_change_agent.persistence.dynamodb.clock import Clock, SystemClock
@@ -664,6 +669,20 @@ class DynamoSqsJobQueue:
 
     def _now(self) -> str:
         return encode_timestamp(self._clock.now())
+
+    async def job_lease(self, job_id: uuid.UUID) -> JobLease | None:
+        """`JobLeaseReader`: the job item's status and lease, one strongly consistent GetItem on
+        the base table (never a GSI, never the item's TTL)."""
+        item = await self._table.get(keys.job(job_id), consistent=True)
+        if item is None:
+            return None
+        expires = item.get("lease_expires_at")
+        owner = item.get("lease_owner")
+        return JobLease(
+            status=decode_enum(JobStatus, item.get("status"), "status"),
+            owner=owner if isinstance(owner, str) else None,
+            expires_at=decode_timestamp(expires, "lease_expires_at") if expires else None,
+        )
 
     async def _reread(self, rows: list[Item]) -> list[tuple[uuid.UUID, Item | None]]:
         """The job items behind GSI3 hits, strongly consistent, in one `BatchGetItem` per 100
