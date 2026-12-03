@@ -72,7 +72,11 @@ from ai_code_change_agent.application.workspaces.models import (
     WorkspaceHandle,
     WorkspaceSpec,
 )
-from ai_code_change_agent.application.workspaces.paths import is_protected, validate_relative_path
+from ai_code_change_agent.application.workspaces.paths import (
+    is_protected,
+    plan_test_path,
+    validate_relative_path,
+)
 from ai_code_change_agent.application.workspaces.target_baseline import TargetBaselineProvider
 from ai_code_change_agent.core.logging import bind_log_context, get_logger
 from ai_code_change_agent.domain.changes.errors import InvalidTransitionError
@@ -533,6 +537,13 @@ def complete_plan_scope(plan: ImplementationPlan, existing: frozenset[str]) -> I
                 for path in paths(item):
                     if path in existing:
                         add(path, "modify", field)
+    for item in plan.tests:  # an entry that starts with a test-module path plans that file
+        lead = plan_test_path(item)
+        if lead and lead != item.strip() and _TEST_MODULE.fullmatch(lead):
+            if lead in existing:
+                add(lead, "modify", "tests")
+            elif _NEW_TEST_FILE.fullmatch(lead):
+                add(lead, "create", "tests")
     for item in filter(asks_change, plan.tests):
         for path in paths(item):
             if path in existing:

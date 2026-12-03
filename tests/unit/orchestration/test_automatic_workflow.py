@@ -827,7 +827,7 @@ def test_only_whole_change_verbs_without_a_negation_add_a_file() -> None:
             "Update app/m.py to expose the hook",  # an existing non-test file: never from tests
             "Update tests/helpers.py with a builder",  # not a test module
             "Update tests/conftest.py with a fixture",
-            "tests/test_n.py documents it",  # no change wording
+            "tests/test_n.py documents it",  # leading test path: planned even without a change verb
             "Add tests/test_new.py",
             "Do not add tests/test_never.py",
         ],
@@ -842,6 +842,7 @@ def test_only_whole_change_verbs_without_a_negation_add_a_file() -> None:
         ("app/greeting.py", "modify"),
         ("app/p.py", "modify"),
         ("app/q.py", "modify"),
+        ("tests/test_n.py", "modify"),  # a leading test-module path is planned without a verb
         ("tests/conftest.py", "modify"),
         ("tests/test_new.py", "create"),
     ]

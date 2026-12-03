@@ -8,6 +8,7 @@ from ai_code_change_agent.application.workspaces.models import ChangeOp, FileCha
 from ai_code_change_agent.application.workspaces.paths import (
     is_protected,
     is_test_harness_control,
+    plan_test_path,
     validate_relative_path,
 )
 from ai_code_change_agent.domain.repositories.profile import RepositoryProfile
@@ -65,9 +66,10 @@ def test_harness_controls(changes: Sequence[FileChange], plan: ImplementationPla
 
 def plan_scope(changes: Sequence[FileChange], plan: ImplementationPlan) -> CheckRecord:
     """Every change must be a file the approved plan named, with a compatible operation. Test
-    files the plan listed under `tests` may be created or modified."""
+    files the plan listed under `tests` (as the exact entry or as the entry's leading path) may
+    be created or modified."""
     allowed = {pc.path: pc.operation for pc in plan.changes}
-    tests = set(plan.tests)
+    tests = set(plan.tests) | {p for e in plan.tests if (p := plan_test_path(e))}
     bad = []
     for c in changes:
         op = allowed.get(c.path)

@@ -99,6 +99,9 @@ author must answer in `clarification_questions`, explain the gap in `summary`, a
 use it for details you can settle by reading the repository.
 PATHS: every path in the plan (`changes`, `tests`) is repository-relative, such as
 `app/main.py` or `tests/test_main.py`; never prefix it with /workspace or use an absolute path.
+Each `tests` entry must START with the repository-relative test file path, then a colon and what
+it covers, for example `tests/test_main.py: rejects an empty name`. When the repository already
+has tests, discover and follow its existing test layout and naming; never assume one.
 DEPENDENCIES: the platform automatically discovers and provisions runtime and test/dev
 dependencies declared in the repository's manifests (uv.lock, pyproject.toml, requirements*.txt)
 listed below when present. Check which Python packages are importable in the sandbox (for example
