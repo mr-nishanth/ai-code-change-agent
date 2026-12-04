@@ -44,6 +44,7 @@ from ai_code_change_agent.core.logging import get_logger
 from ai_code_change_agent.execution import fs
 from ai_code_change_agent.execution.docker.dependency_mount import dependency_args
 from ai_code_change_agent.execution.docker.process import ENV_PASSTHROUGH, ProcessRunner
+from ai_code_change_agent.execution.docker.pytest_env import pytest_env
 from ai_code_change_agent.execution.docker.workspace_monitor import (
     LimitBreach,
     WorkspaceQuota,
@@ -61,7 +62,6 @@ FIXED_ENV = {
     "HOME": "/tmp",  # noqa: S108 - a path inside the container
     "PYTHONDONTWRITEBYTECODE": "1",
     "PIP_NO_INDEX": "1",  # no network anyway; make the intent explicit to package tools
-    "PYTEST_ADDOPTS": "-p no:cacheprovider",
     "MYPY_CACHE_DIR": "/tmp/.mypy_cache",  # noqa: S108
     "RUFF_CACHE_DIR": "/tmp/.ruff_cache",  # noqa: S108
 }
@@ -176,7 +176,9 @@ def sandbox_run_argv(
         "--workdir",
         MOUNT_POINT,
     ]
-    for key, value in FIXED_ENV.items():
+    # The same pytest variables as validation, from the tree and bundle as they are at start.
+    env = {**FIXED_ENV, **pytest_env(work, handle.dependency_dir)}
+    for key, value in env.items():
         argv += ["--env", f"{key}={value}"]
     # --init: PID 1 reaps orphaned `docker exec` grandchildren so they cannot fill --pids-limit.
     return [*argv, "--init", image, "sleep", str(limits.lifetime_seconds)]

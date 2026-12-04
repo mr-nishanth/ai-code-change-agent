@@ -65,6 +65,7 @@ from ai_code_change_agent.execution.docker.process import (
     ProcessRunner,
     SubprocessRunner,
 )
+from ai_code_change_agent.execution.docker.pytest_env import BASE_ADDOPTS, pytest_env
 from ai_code_change_agent.execution.docker.resolver_network import OWNER_HOST as _OWNER_HOST
 from ai_code_change_agent.execution.docker.workspace_monitor import (
     ARBITER,
@@ -92,7 +93,7 @@ _FIXED_ENV = {
     "PYTHONDONTWRITEBYTECODE": "1",
     "MYPY_CACHE_DIR": f"{_CONTAINER_TMP}/.mypy_cache",
     "RUFF_CACHE_DIR": f"{_CONTAINER_TMP}/.ruff_cache",
-    "PYTEST_ADDOPTS": "-p no:cacheprovider",
+    "PYTEST_ADDOPTS": BASE_ADDOPTS,
 }
 
 
@@ -106,12 +107,14 @@ def _runs_pytest(argv: Sequence[str]) -> bool:
     return len(argv) >= 3 and head.startswith("python") and argv[1] == "-m" and argv[2] == "pytest"
 
 
-def _container_env(argv: Sequence[str], env: Mapping[str, str]) -> dict[str, str]:
+def _container_env(
+    argv: Sequence[str], env: Mapping[str, str], work: Path, dependency_dir: str | None
+) -> dict[str, str]:
     merged = {**_FIXED_ENV, **env}
     if _runs_pytest(argv):
-        # After the profile env, so a command cannot turn plugin autoload back on.
-        # `-p name` on the argv still loads a plugin the profile asked for.
-        merged["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+        # After the profile env, so a command cannot turn plugin autoload back on or choose
+        # which plugins load.
+        merged.update(pytest_env(work, dependency_dir))
     return merged
 
 
@@ -1093,7 +1096,7 @@ class DockerWorkspaceRuntime:
             "--workdir",
             workdir,
         ]
-        for key, value in _container_env(argv, env).items():
+        for key, value in _container_env(argv, env, work, handle.dependency_dir).items():
             cli += ["--env", f"{key}={value}"]
         return [*cli, image, *argv]
 
