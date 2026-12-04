@@ -29,9 +29,14 @@ from ai_code_change_agent.application.artifacts.errors import (
     ArtifactNotFoundError,
     ArtifactStorageError,
 )
-from ai_code_change_agent.application.artifacts.hashing import load_verified, store_model
+from ai_code_change_agent.application.artifacts.hashing import (
+    canonical_json,
+    load_verified,
+    store_model,
+)
 from ai_code_change_agent.application.artifacts.models import ArtifactKind, ArtifactScope
 from ai_code_change_agent.application.artifacts.ports import ScopedArtifacts
+from ai_code_change_agent.application.artifacts.redaction import find_secrets
 from ai_code_change_agent.application.attachments.report import attachment_report_section
 from ai_code_change_agent.application.browser.evidence import BrowserEvidenceContext
 from ai_code_change_agent.application.changes.service import CodeChangeService
@@ -96,11 +101,17 @@ from ai_code_change_agent.domain.changes.models import (
 )
 from ai_code_change_agent.domain.changes.revisions import RevisionStatus
 from ai_code_change_agent.domain.changes.states import TERMINAL, AttemptStatus
+from ai_code_change_agent.domain.dependencies.inventory import (
+    InventoryNotice,
+    RepositoryInventory,
+    compact_inventory,
+)
 from ai_code_change_agent.domain.dependencies.manifests import (
     CategorizedDependencies,
     ManifestDiscoveryResult,
     discover_repository_dependencies,
     merge_dependency_requests,
+    safe_policy_detail,
 )
 from ai_code_change_agent.domain.dependencies.policy import (
     DependencyFailureCode,
@@ -222,6 +233,10 @@ class SerializedDependencyRequest(BaseModel):
         )
 
 
+# The repository inventory is informational: it is stored cut to this size, never refused.
+MAX_STORED_INVENTORY_CHARS = 64_000
+
+
 class RepositoryDependenciesDoc(BaseModel):
     source_kind: Literal["uv.lock", "pyproject.toml", "requirements.txt", "none"] = "none"
     sources: list[str] = Field(default_factory=list)
@@ -231,6 +246,8 @@ class RepositoryDependenciesDoc(BaseModel):
     optional: dict[str, list[SerializedDependencyRequest]] = Field(default_factory=dict)
     build_system: list[str] = Field(default_factory=list)
     provisioned: list[SerializedDependencyRequest] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)  # fixed selection warning codes
+    inventory: RepositoryInventory = Field(default_factory=RepositoryInventory)
 
     @classmethod
     def from_result(cls, res: ManifestDiscoveryResult) -> "RepositoryDependenciesDoc":
@@ -246,6 +263,8 @@ class RepositoryDependenciesDoc(BaseModel):
             },
             build_system=list(res.build_system),
             provisioned=[SerializedDependencyRequest.from_request(r) for r in res.provisioned],
+            warnings=list(res.warnings),
+            inventory=_storable_inventory(res.inventory),
         )
 
     def to_result(self) -> ManifestDiscoveryResult:
@@ -260,7 +279,36 @@ class RepositoryDependenciesDoc(BaseModel):
             ),
             build_system=tuple(self.build_system),
             provisioned=tuple(r.to_request() for r in self.provisioned),
+            warnings=tuple(self.warnings),
+            inventory=self.inventory,
         )
+
+
+def _storable_inventory(inventory: RepositoryInventory) -> RepositoryInventory:
+    """The inventory as it is stored: bounded, and withheld whole should the artifact scanner
+    see a secret in it (the artifact is refuse-on-secret: it must never fail an attempt)."""
+    compacted = compact_inventory(inventory, MAX_STORED_INVENTORY_CHARS)
+    probe = canonical_json(RepositoryDependenciesDoc(inventory=compacted))
+    if find_secrets(probe.decode("ascii")):
+        _log.warning("repository_inventory_withheld")
+        return RepositoryInventory(warnings=(InventoryNotice("inventory_withheld"),))
+    return compacted
+
+
+def _discovery_summary(found: ManifestDiscoveryResult) -> dict[str, Any]:
+    """Counts and fixed codes only, for the one log line of a discovery."""
+    inventory = found.inventory
+    return {
+        "source_kind": found.source_kind,
+        "provisioned": len(found.provisioned),
+        "manifests": len(inventory.manifests),
+        "lockfiles": len(inventory.lockfiles),
+        "python_declarations": len(inventory.python_declarations),
+        "test_configs": len(inventory.test_configs),
+        "excluded": len(inventory.excluded),
+        "warnings": sorted({*found.warnings, *(n.code for n in inventory.warnings)}),
+        "conflicts": sorted({n.code for n in inventory.conflicts}),
+    }
 
 
 class AutomaticDecisionDoc(BaseModel):
@@ -331,6 +379,11 @@ _CODE_ADVICE = {
     "dependency_network_error": (
         "no, fix the cause first: the package index was not reachable; check the proxy and "
         "network. " + _NEW_STORY
+    ),
+    "dependency_manifest_conflict": (
+        "no, fix the cause first: the repository has both uv.lock and poetry.lock while "
+        "pyproject.toml configures Poetry; keep the lockfile of the package manager the "
+        "repository uses and remove the other. " + _NEW_STORY
     ),
 }
 # Git host refusals after the Story's repository was authorised (terminal; retrying cannot help).
@@ -959,12 +1012,21 @@ class CodeChangeSteps:
         try:
             story = await self._story(a)
             async with self._workspace(a, writable=False) as (handle, sandbox, monitor):
-                discovered = await asyncio.to_thread(
-                    discover_repository_dependencies,
-                    self._d.runtime.tree_path(handle, "baseline"),
-                    max_packages=self._d.max_dependency_packages,
-                    expected_index_url=self._d.dependency_index_url,
-                )
+                try:
+                    discovered = await asyncio.to_thread(
+                        discover_repository_dependencies,
+                        self._d.runtime.tree_path(handle, "baseline"),
+                        max_packages=self._d.max_dependency_packages,
+                        expected_index_url=self._d.dependency_index_url,
+                    )
+                except DependencyPolicyError as exc:
+                    _log.warning(
+                        "repository_dependencies_refused",
+                        code=exc.code,
+                        detail=safe_policy_detail(exc),
+                    )
+                    raise
+                _log.info("repository_dependencies_discovered", **_discovery_summary(discovered))
                 if discovered.provisioned:
                     story = replace(
                         story,

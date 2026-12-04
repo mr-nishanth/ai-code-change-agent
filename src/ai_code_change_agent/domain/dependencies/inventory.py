@@ -17,7 +17,7 @@ import shlex
 import tomllib
 import warnings
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from typing import Any, ClassVar, Literal, Protocol
 
 from packaging.requirements import InvalidRequirement, Requirement
@@ -186,6 +186,7 @@ _VERSION_TEXT_RE = re.compile(
 _PIN_RE = re.compile(
     r"(\d{1,4})(?:\.(\d{1,4}))?(?:\.\d{1,4})?(?:(?:a|b|rc)\d{1,4}|t|-dev|\.x|\.\*)?"
 )
+_LONG_BLANKS_RE = re.compile(r"(?<=\S)[^\S\r\n]{64,}")
 _MAX_VERSION_TEXT = 100
 _MAX_OPTION_LINE = 1024
 _MAX_ADDOPTS = 10_000
@@ -286,6 +287,40 @@ def failed_inventory() -> RepositoryInventory:
     return RepositoryInventory(warnings=(InventoryNotice("inventory_failed"),))
 
 
+_STORED_RECORD_CAPS = (100, 50, 25, 10, 5, 0)
+
+
+def compact_inventory(inventory: RepositoryInventory, max_chars: int) -> RepositoryInventory:
+    """`inventory` small enough to store: while its JSON is longer than `max_chars`, every list
+    is cut to fewer records (the shallowest paths are kept) and the cut is recorded."""
+
+    def head[T](records: tuple[T, ...], cap: int) -> tuple[T, ...]:
+        def depth(record: T) -> tuple[int, str]:
+            path = getattr(record, "path", None) or getattr(record, "source", None)
+            text = str(path or getattr(record, "root", ""))
+            return text.count("/"), text
+
+        kept = set(sorted(records, key=depth)[:cap])
+        return tuple(r for r in records if r in kept)
+
+    compacted = inventory
+    for cap in _STORED_RECORD_CAPS:
+        if len(json.dumps(asdict(compacted), separators=(",", ":"))) <= max_chars:
+            break
+        notice = InventoryNotice("inventory_truncated_for_storage")
+        compacted = RepositoryInventory(
+            manifests=head(inventory.manifests, cap),
+            lockfiles=head(inventory.lockfiles, cap),
+            python_declarations=head(inventory.python_declarations, cap),
+            test_configs=head(inventory.test_configs, cap),
+            excluded=head(inventory.excluded, cap),
+            warnings=tuple(sorted({notice, *head(inventory.warnings, cap)})),
+            conflicts=head(inventory.conflicts, cap),
+            entries_visited=inventory.entries_visited,
+        )
+    return compacted
+
+
 def scan_repository(reader: InventoryReader, env: TargetEnvironment) -> RepositoryInventory:
     """The inventory of everything ``reader`` can list. Never raises."""
     try:
@@ -298,7 +333,8 @@ def _scan(reader: InventoryReader, env: TargetEnvironment) -> RepositoryInventor
     return _Scanner(reader, env).run()
 
 
-def _storable(text: str) -> bool:
+def storable_path(text: str) -> bool:
+    """False for a path that could hold anything resembling a secret: it is omitted."""
     return len(text) <= MAX_RELPATH_LENGTH and _UNSTORABLE_RE.search(text) is None
 
 
@@ -357,13 +393,25 @@ def _load_json(text: str) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
-def _load_ini(text: str) -> configparser.ConfigParser | None:
+def load_ini(text: str) -> configparser.ConfigParser | None:
+    # configparser backtracks quadratically over a long run of blanks inside a line
+    text = _LONG_BLANKS_RE.sub(" ", text)
     parser = configparser.ConfigParser(interpolation=None, strict=False)
     try:
         parser.read_string(text)
     except (configparser.Error, ValueError, RecursionError):
         return None
     return parser
+
+
+def setup_cfg_declares_dependencies(parser: configparser.ConfigParser) -> bool:
+    """Whether a setup.cfg describes a distribution; otherwise it is only tool configuration."""
+    return (
+        parser.has_option("options", "install_requires")
+        or parser.has_option("options", "extras_require")
+        or parser.has_section("options.extras_require")
+        or parser.has_section("metadata")
+    )
 
 
 def _requirement_names(values: object) -> set[str]:
@@ -456,7 +504,7 @@ class _Scanner:
         self._warnings.add(InventoryNotice(code, root))
 
     def _exclude(self, path: str, reason: str) -> None:
-        if not _storable(path):
+        if not storable_path(path):
             self._warn("unstorable_path_omitted")
         elif len(self._excluded) >= MAX_INVENTORY_EXCLUSIONS:
             self._warn("exclusion_list_truncated")
@@ -498,7 +546,7 @@ class _Scanner:
                         self._warn("scan_truncated_depth")
                     else:
                         queue.append(path)
-                elif _storable(path):
+                elif storable_path(path):
                     self._files[path] = entry.size
                 elif _manifest_type(path) is not None or entry.name == "conftest.py":
                     self._warn("unstorable_path_omitted")
@@ -602,7 +650,7 @@ class _Scanner:
             self._locks[path] = (any(_table(e).get("hashes") for e in entries), names)
             return _Facts(bool(runtime), bool(develop), source=True)
         if kind == "setup_cfg":
-            parser = _load_ini(text)
+            parser = load_ini(text)
             return malformed if parser is None else self._setup_cfg(path, root, parser)
         if kind == "setup_py":
             return _Facts(  # a program: only its text is looked at, it is never imported or run
@@ -750,11 +798,6 @@ class _Scanner:
             declared.update(_requirement_names(value.splitlines()))
         if parser.has_option(options, "python_requires"):
             self._requires_python(path, root, parser.get(options, "python_requires"))
-        source = (
-            parser.has_option(options, "install_requires")
-            or parser.has_section("options.extras_require")
-            or parser.has_section("metadata")
-        )
         return _Facts(
             declares_dependencies=bool(install.strip()),
             declares_optional_or_dev=bool(extras) or bool(tests.strip()),
@@ -762,7 +805,7 @@ class _Scanner:
                 s != "metadata" and s != options and not s.startswith("options.")
                 for s in parser.sections()
             ),
-            source=source,
+            source=setup_cfg_declares_dependencies(parser),
         )
 
     def _requirements(self, path: str, root: str, text: str) -> _Facts:
@@ -825,7 +868,7 @@ class _Scanner:
             return
         if not exists:
             found.append("include_target_missing")
-        elif not _storable(target):
+        elif not storable_path(target):
             found.append("include_target_omitted")
         else:
             references.add(target)
@@ -1027,7 +1070,7 @@ class _Scanner:
 
     def _ini_config(self, record: TestConfigRecord, text: str) -> None:
         section = "tool:pytest" if record.kind == "setup.cfg" else "pytest"
-        parser = _load_ini(text)
+        parser = load_ini(text)
         if parser is None:
             self._configs.append(replace(record, parseable=False, warnings=("malformed",)))
         elif parser.has_section(section):
@@ -1085,7 +1128,7 @@ class _Scanner:
         for value in values:
             if (
                 shape.fullmatch(value)
-                and _storable(value)
+                and storable_path(value)
                 and not value.startswith("/")
                 and ".." not in value.split("/")
             ):

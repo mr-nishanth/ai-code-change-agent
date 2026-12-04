@@ -56,6 +56,7 @@ class DependencyFailureCode(StrEnum):
     PLATFORM_UNSUPPORTED = "dependency_platform_unsupported"
     HASH_MISMATCH = "dependency_hash_mismatch"
     METADATA_UNAVAILABLE = "dependency_metadata_unavailable"
+    MANIFEST_CONFLICT = "dependency_manifest_conflict"  # competing lockfiles, no safe choice
 
 
 class DependencyPolicyError(Exception):
