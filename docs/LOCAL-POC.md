@@ -86,7 +86,7 @@ GitHub or Jira itself. The worker does those things through the normal pipeline.
 
 | Level | Command | Proves | Does not prove |
 |---|---|---|---|
-| 1 Synthetic | `make webhook-synthetic [ISSUE_KEY=KAN-999]` | Lambda invocation, HMAC verification, project and issue-type checks, duplicate handling, DynamoDB intake | that a real Story exists (random id, synthetic summary; the job later fails at the worker) |
+| 1 Synthetic | `make webhook-synthetic [ISSUE_KEY=KAN-999]` | Lambda invocation, HMAC verification, project check (every issue type is accepted), duplicate handling, DynamoDB intake | that a real Story exists (random id, synthetic summary; the job later fails at the worker) |
 | 2 Local E2E | `make run-story ISSUE=KAN-123`, or the lower-level `make jira-sim ISSUE=..` | Jira authentication, real Story data, signing the exact bytes, API Gateway to Lambda, durable intake, outbox and SQS, worker, Deep Agent, sandbox, validation, draft PR, Jira report | that **Jira Cloud itself** delivers the webhook |
 | 3 Jira Cloud (optional) | `make tunnel-start`, then a Jira Cloud webhook pointing at the tunnel URL | real delivery from Jira Cloud | (needs the owner's authorisation to expose a public URL) |
 
@@ -148,7 +148,7 @@ Command table, clean-slate steps and the reasons behind known failures: [OPERATI
 
 ## Review revisions locally
 
-With a delivered Story (draft PR recorded) and the worker running, an authorised `/acca revise <feedback>` comment on that Story revises the same PR ([SETUP-JIRA-WEBHOOK.md](SETUP-JIRA-WEBHOOK.md#review-revisions-acca-revise)). It needs the tunnel and **Comment: created** on the Jira webhook, `JIRA_REVISION_ALLOWED_ACCOUNT_IDS` set (Lambda: redeploy with `make lambda-deploy`; worker: restart). Without Jira: `uv run python scripts/send_test_webhook.py --revise "<feedback>" --author <accountId> --issue-key KAN-n --issue-id <id>`; the worker still re-reads the comment from Jira, so a synthetic comment id that does not exist is refused (`revision_comment_unavailable`). Floci-backed tests: `uv run pytest -m floci tests/integration/floci/test_revision_dynamo.py -rs`.
+With a delivered Story (draft PR recorded) and the worker running, an `/acca revise <feedback>` comment by the issue's reporter or assignee revises the same PR (any issue type) ([SETUP-JIRA-WEBHOOK.md](SETUP-JIRA-WEBHOOK.md#review-revisions-acca-revise)). It needs the tunnel and **Comment: created** on the Jira webhook, no extra setting. Without Jira: `uv run python scripts/send_test_webhook.py --revise "<feedback>" --author <accountId> --issue-key KAN-n --issue-id <id>`; the worker still re-reads the comment from Jira, so a synthetic comment id that does not exist is refused (`revision_comment_unavailable`). Floci-backed tests: `uv run pytest -m floci tests/integration/floci/test_revision_dynamo.py -rs`.
 
 ## Known limitations
 

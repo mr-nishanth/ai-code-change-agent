@@ -32,9 +32,5 @@ def build_webhook_service(settings: Settings, aws: AwsClients) -> ReceiveJiraWeb
         policy=ScopePolicy(
             supported_event=settings.jira_webhook_event,
             allowed_project_keys=settings.jira_project_keys,
-            allowed_issue_types=settings.jira_story_issue_types,
-            revision_event=settings.jira_revision_event,
-            revision_allowed_account_ids=settings.jira_revision_allowed_account_ids,
-            revision_max_feedback_chars=settings.jira_revision_max_feedback_chars,
         ),
     )

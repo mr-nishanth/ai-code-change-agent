@@ -1,15 +1,15 @@
 """ReceiveJiraWebhook: verify -> validate -> scope -> record. Never starts agents.
 
-Two event kinds execute anything (both only through a recorded job, never here):
+Two event kinds execute anything (both only through a recorded job, never here), for every Jira
+issue type (Story, Bug, Task, Epic, custom types such as Feature; only the project is scoped):
 
-- the Story event (JIRA_WEBHOOK_EVENT, `jira:issue_created`): one change request per Story;
-- the revision comment event (JIRA_REVISION_EVENT, `comment_created`, ADR-022): a comment whose text
-  begins with `/acca` written by an account in JIRA_REVISION_ALLOWED_ACCOUNT_IDS (fail closed:
-  empty allows nobody; the author comes from the signed payload, never from the comment text)
-  becomes a revision job for the Story's existing request. Ordinary comments, the platform's own
-  reports, other authors, `comment_updated` and `comment_deleted` are recorded IGNORED and never
-  executed. Whether the feedback itself is valid is decided by the worker after it re-reads the
-  comment from Jira, so an authorised author always hears why a command was refused."""
+- the issue-created event (JIRA_WEBHOOK_EVENT, `jira:issue_created`): one change request per issue;
+- `comment_created` (ADR-022): a comment whose text is a valid `/acca revise <feedback>` command,
+  not the platform's own report, on an issue ACCA already has a request for (checked when it is
+  recorded) becomes a revision job. The Lambda does not authorise the author: the worker allows
+  only the issue's reporter or assignee, from Jira REST, and replies to anyone else. Ordinary
+  comments, invalid commands, `comment_updated` and `comment_deleted` are recorded IGNORED and
+  never executed."""
 
 import hashlib
 import re
@@ -37,7 +37,12 @@ from ai_code_change_agent.domain.webhooks.models import (
 )
 from ai_code_change_agent.domain.webhooks.policy import EventKind, ScopePolicy
 from ai_code_change_agent.domain.webhooks.ports import WebhookRepository, WebhookVerifier
-from ai_code_change_agent.domain.webhooks.revision_command import is_command, is_platform_report
+from ai_code_change_agent.domain.webhooks.revision_command import (
+    CommandError,
+    is_command,
+    is_platform_report,
+    parse_revise,
+)
 
 DELIVERY_ID_HEADER = "x-atlassian-webhook-identifier"
 RETRY_HEADER = "x-atlassian-webhook-retry"
@@ -159,9 +164,9 @@ class ReceiveJiraWebhook:
         return WebhookResult(outcome=outcome, delivery_id=delivery_id, reason=reason)
 
     def _revision(self, data: object) -> tuple[IssueRef, CommentRef, IgnoreReason | None]:
-        """A `comment_created` delivery: the scope of its issue, then the command prefix, the
-        platform's own report marker and the list of allowed authors (fail closed). Never
-        authorises by the comment's text."""
+        """A `comment_created` delivery: the project of its issue, the platform's own report
+        marker and a valid `/acca revise` command. No author check here (the worker authorises
+        against the issue's reporter and assignee); never authorises by the comment's text."""
         parsed = comment_event(data)
         issue = IssueRef(
             issue_id=parsed.issue_id,
@@ -170,11 +175,11 @@ class ReceiveJiraWebhook:
             issue_type=parsed.issue_type or "",
         )
         comment = parsed.comment
-        ignore = self._policy.check_comment_issue(parsed.project_key, parsed.issue_type)
+        ignore = self._policy.check_project(parsed.project_key)
         if ignore is None and is_platform_report(comment.text):
             ignore = IgnoreReason.COMMENT_FROM_BOT
         if ignore is None and not is_command(comment.text):
             ignore = IgnoreReason.COMMENT_NOT_A_COMMAND
-        if ignore is None and not self._policy.author_allowed(comment.author_account_id):
-            ignore = IgnoreReason.COMMENT_AUTHOR_NOT_ALLOWED
+        if ignore is None and isinstance(parse_revise(comment.text), CommandError):
+            ignore = IgnoreReason.COMMENT_COMMAND_INVALID
         return issue, comment, ignore

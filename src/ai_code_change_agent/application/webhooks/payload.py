@@ -38,7 +38,7 @@ class _IssueType(BaseModel):
 class _Fields(BaseModel):
     model_config = ConfigDict(extra="ignore")
     project: _Project
-    issuetype: _IssueType
+    issuetype: _IssueType | None = None  # recorded only: every issue type is accepted
 
 
 class _Issue(BaseModel):
@@ -80,7 +80,7 @@ def issue_ref(data: Any) -> IssueRef:
         issue_id=issue.id,
         issue_key=issue.key,
         project_key=issue.fields.project.key,
-        issue_type=issue.fields.issuetype.name,
+        issue_type=issue.fields.issuetype.name if issue.fields.issuetype else "",
     )
 
 

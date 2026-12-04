@@ -11,14 +11,14 @@ creates or edits a Jira issue, and it never falls back to a synthetic Story: whe
 nothing is sent.
 
 The body is serialized exactly once and those bytes are signed
-(`X-Hub-Signature: sha256=<HMAC-SHA256>` with JIRA_WEBHOOK_SECRET) and sent. The Story's project
-and issue type are checked against JIRA_PROJECT_KEYS and JIRA_STORY_ISSUE_TYPES before sending,
-like the webhook does. --target local-api (the default) posts to the invoke URL of the HTTP API
+(`X-Hub-Signature: sha256=<HMAC-SHA256>` with JIRA_WEBHOOK_SECRET) and sent. The issue's project
+is checked against JIRA_PROJECT_KEYS before sending, like the webhook does (every issue type is
+accepted). --target local-api (the default) posts to the invoke URL of the HTTP API
 deployed on Floci by scripts/deploy_webhook_lambda_floci.py; --url overrides it (loopback only).
 
 The webhook stores only the delivery and a job; the worker later re-reads the authoritative Story
 by its key. Credentials and the secret are never printed. Exit codes: 0 accepted or duplicate
-(or dry run), 1 failure, 2 refused before sending (bad key, project or issue type).
+(or dry run), 1 failure, 2 refused before sending (bad key or project).
 """
 
 import argparse
@@ -97,7 +97,7 @@ def fetch_issue(
 
 
 def check_story(issue: dict[str, Any], issue_key: str, settings: Settings) -> None:
-    """The fetched issue is the requested one, in an allowed project, of an allowed type."""
+    """The fetched issue is the requested one, in an allowed project (any issue type)."""
     fields = issue.get("fields")
     if not isinstance(fields, dict) or not issue.get("id") or not issue.get("key"):
         raise RefusedError("Jira returned an issue without id, key or fields")
@@ -105,13 +105,9 @@ def check_story(issue: dict[str, Any], issue_key: str, settings: Settings) -> No
         msg = f"Jira returned {issue['key']} for {issue_key} (moved issue?); use the new key"
         raise RefusedError(msg)
     project = (fields.get("project") or {}).get("key")
-    issue_type = (fields.get("issuetype") or {}).get("name")
     if project not in settings.jira_project_keys:
         allowed = ", ".join(sorted(settings.jira_project_keys)) or "none"
         raise RefusedError(f"project {project} is not in JIRA_PROJECT_KEYS ({allowed})")
-    if issue_type not in settings.jira_story_issue_types:
-        allowed = ", ".join(sorted(settings.jira_story_issue_types))
-        raise RefusedError(f"issue type {issue_type} is not in JIRA_STORY_ISSUE_TYPES ({allowed})")
 
 
 def printable(text: object, limit: int = 200) -> str:

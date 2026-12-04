@@ -5,7 +5,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from ai_code_change_agent.application.jira.models import JiraComment
+from ai_code_change_agent.application.jira.models import JiraComment, JiraIssue
 from ai_code_change_agent.domain.changes.revisions import Revision, RevisionStatus
 from ai_code_change_agent.domain.repositories.target import RepositoryTarget
 
@@ -45,7 +45,12 @@ class RevisionStore(Protocol):
 
 
 class CommentReader(Protocol):
+    """Jira REST reads of the revision flow: the comment, its issue (reporter and assignee are the
+    only accounts that may request a revision) and the platform's own account."""
+
     async def get_comment(self, issue_ref: str, comment_id: str) -> JiraComment: ...
+
+    async def get_issue(self, issue_ref: str) -> JiraIssue: ...
 
     async def get_current_account_id(self) -> str: ...
 

@@ -28,6 +28,7 @@ from ai_code_change_agent.application.jira.errors import (
     JiraPermissionError,
     JiraServiceUnavailableError,
 )
+from ai_code_change_agent.application.jira.models import JiraIssue
 from ai_code_change_agent.application.jobs.queue import Job, JobFailedError, JobRetryableError
 from ai_code_change_agent.domain.changes.models import ApprovalDecision, ApprovalGate
 from ai_code_change_agent.domain.changes.revisions import Revision, RevisionStatus
@@ -37,13 +38,14 @@ from ai_code_change_agent.orchestration.revision import REVISE, ReviseHandler
 from ai_code_change_agent.orchestration.steps import CodeChangeSteps
 from tests.support.revisions import (
     ALLOWED,
+    ASSIGNEE,
     BOT,
     FakeComments,
     FakePullRequests,
     MemoryRevisionStore,
     RecordingReporter,
 )
-from tests.support.workflow import PLAN, FakeAgent, RecordingPublisher, Rig, make_rig
+from tests.support.workflow import PLAN, FakeAgent, FakeJira, RecordingPublisher, Rig, make_rig
 
 S = AttemptStatus
 R = RevisionStatus
@@ -122,12 +124,29 @@ class Ctx:
         return [rid for _, _, rid in self.reporter.reports]
 
 
+class TypedJira(FakeJira):
+    """The workflow's issue as any Jira issue type (Story, Bug, Task, Feature, Epic...)."""
+
+    def __init__(self, issue_type: str) -> None:
+        self.issue_type = issue_type
+
+    async def get_issue(self, issue_ref: str) -> JiraIssue:
+        issue = await super().get_issue(issue_ref)
+        return issue.model_copy(update={"issue_type": self.issue_type})
+
+
 async def delivered(
-    tmp_path: Path, *, max_revisions: int = 3, then: dict[str, Any] | None = None, **kw: Any
+    tmp_path: Path,
+    *,
+    max_revisions: int = 3,
+    then: dict[str, Any] | None = None,
+    issue_type: str = "Story",
+    **kw: Any,
 ) -> Ctx:
     """The first attempt delivered (automatic gates), then `then` applied to the step
     dependencies for the revision (for example manual gates)."""
     rig = await make_rig(tmp_path, approval_mode="automatic", **kw)
+    rig.deps.jira = TypedJira(issue_type)
     store, reporter, agent, publisher = (
         MemoryRevisionStore(), RecordingReporter(), RevisionAgent(), RevisionPublisher()
     )  # fmt: skip
@@ -143,6 +162,7 @@ async def delivered(
     steps = CodeChangeSteps(rig.deps)
     prs = FakePullRequests(HEAD, str(first.pr_branch))
     comments = FakeComments()
+    comments.issue_type = issue_type
     handler = ReviseHandler(
         changes=rig.deps.changes,
         revisions=store,
@@ -150,9 +170,7 @@ async def delivered(
         pull_requests=prs,
         start=rig.runner.start,
         reporter=reporter,
-        allowed_account_ids=frozenset({ALLOWED}),
         max_revisions=max_revisions,
-        max_feedback_chars=4000,
         recovery=AttemptRecovery(
             changes=rig.deps.changes,
             report=steps.cleanup,
@@ -366,20 +384,75 @@ async def test_a_permanent_jira_error_fails_the_job(tmp_path: Path) -> None:
         await ctx.handler(ctx.job(revision))
 
 
-async def test_the_bots_own_comment_and_a_no_longer_allowed_author_are_silent(
-    tmp_path: Path,
-) -> None:
+async def test_the_bots_own_comment_is_silent(tmp_path: Path) -> None:
     ctx = await delivered(tmp_path)
     before = len(ctx.reporter.reports)
     ctx.comments.author = BOT
     bot = await ctx.revise("20001")
-    ctx.comments.author = "557058:someone-else"
-    other = await ctx.revise("20002")
-    assert (bot.reason, other.reason) == (
-        "revision_comment_from_bot",
-        "revision_author_not_allowed",
-    )
+    assert bot.reason == "revision_comment_from_bot"
     assert len(ctx.reporter.reports) == before and len(await ctx.attempts()) == 1
+
+
+@pytest.mark.parametrize("who", ["reporter", "assignee"])
+async def test_the_issues_reporter_or_assignee_may_request_a_revision(
+    tmp_path: Path, who: str
+) -> None:
+    """Dynamic authorisation (ruling R13): read from Jira REST at revision time; no list."""
+    ctx = await delivered(tmp_path)
+    ctx.comments.author = ALLOWED if who == "reporter" else ASSIGNEE
+    revision = ctx.store.add(ctx.request_id, author=ctx.comments.author)
+    await ctx.handler(ctx.job(revision))
+    assert (await ctx.stored(revision)).status is R.REVISION_DELIVERED
+
+
+async def test_anyone_else_is_refused_with_a_reply_that_names_no_account(tmp_path: Path) -> None:
+    ctx = await delivered(tmp_path)
+    outsider = "557058:someone-else"
+    ctx.comments.author = outsider
+    runs = len(ctx.agent.stories)
+    revision = ctx.store.add(ctx.request_id, author=outsider)
+    await ctx.handler(ctx.job(revision))
+    stored = await ctx.stored(revision)
+    assert stored.status is R.REVISION_REJECTED and stored.reason == "revision_not_authorized"
+    assert len(await ctx.attempts()) == 1 and len(ctx.agent.stories) == runs  # no model call
+    text = ctx.reporter.reports[-1][1]
+    assert ctx.ids()[-1] == f"revision-{revision.id}-rejected"
+    assert "reporter or assignee" in text
+    assert not any(a in text for a in (outsider, ALLOWED, ASSIGNEE, "557058"))
+
+
+async def test_an_issue_without_reporter_or_assignee_authorises_nobody(tmp_path: Path) -> None:
+    ctx = await delivered(tmp_path)
+    ctx.comments.reporter = ctx.comments.assignee = None
+    revision = await ctx.revise()
+    assert revision.reason == "revision_not_authorized"
+
+
+async def test_a_comment_whose_author_differs_from_the_signed_event_is_refused(
+    tmp_path: Path,
+) -> None:
+    ctx = await delivered(tmp_path)
+    ctx.comments.author = ASSIGNEE  # Jira's copy names another author than the webhook did
+    revision = await ctx.revise()  # recorded author: the reporter
+    assert revision.reason == "revision_not_authorized"
+
+
+async def test_issue_lookup_failures_are_handled_like_the_comments(tmp_path: Path) -> None:
+    ctx = await delivered(tmp_path)
+    ctx.comments.issue_error = JiraServiceUnavailableError()
+    revision = ctx.store.add(ctx.request_id)
+    with pytest.raises(JobRetryableError):
+        await ctx.handler(ctx.job(revision))
+    ctx.comments.issue_error = JiraIssueNotFoundError()
+    await ctx.handler(ctx.job(revision, attempts=2))
+    assert (await ctx.stored(revision)).reason == "revision_comment_unavailable"
+
+
+@pytest.mark.parametrize("issue_type", ["Story", "Bug", "Task", "Feature", "Epic"])
+async def test_every_issue_type_is_delivered_and_revised(tmp_path: Path, issue_type: str) -> None:
+    ctx = await delivered(tmp_path, issue_type=issue_type)
+    revision = await ctx.revise()
+    assert revision.status is R.REVISION_DELIVERED and len(ctx.publisher.updates) == 1
 
 
 @pytest.mark.parametrize(
@@ -561,7 +634,7 @@ async def paused_at_final(tmp_path: Path) -> tuple[Ctx, Revision, Any]:
 @pytest.mark.parametrize(
     ("change", "code", "final"),
     [
-        ("author_removed", "revision_author_not_allowed", R.REVISION_FAILED),
+        ("author_removed", "revision_not_authorized", R.REVISION_FAILED),
         ("comment_deleted", "revision_comment_unavailable", R.REVISION_FAILED),
         ("comment_edited", "revision_comment_edited", R.REVISION_FAILED),
         ("pr_closed", "revision_pr_closed", R.REVISION_FAILED),
@@ -573,8 +646,8 @@ async def test_author_and_pr_are_rechecked_right_before_the_push(
 ) -> None:
     """Security review L4: a revision held at a gate is re-checked before any GitHub write."""
     ctx, revision, second = await paused_at_final(tmp_path)
-    if change == "author_removed":
-        ctx.handler._allowed = frozenset()
+    if change == "author_removed":  # reassigned and reported by someone else meanwhile
+        ctx.comments.reporter, ctx.comments.assignee = "557058:new-reporter", None
     elif change == "comment_deleted":
         ctx.comments.error = JiraIssueNotFoundError()
     elif change == "comment_edited":

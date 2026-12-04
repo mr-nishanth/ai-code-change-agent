@@ -14,17 +14,22 @@ ever created refs and pull requests.
 
 ## Decision
 
-- **Trigger.** A Jira `comment_created` webhook (`JIRA_REVISION_EVENT`) whose text begins with
-  `/acca revise <feedback>` (case-insensitive command, feedback required, at most
-  `JIRA_REVISION_MAX_FEEDBACK_CHARS`). Ordinary comments, `comment_updated` and `comment_deleted` are recorded
-  IGNORED and never executed; a processed comment is never re-run.
-- **Authorisation (fail closed).** `JIRA_REVISION_ALLOWED_ACCOUNT_IDS` lists Jira accountIds; empty allows nobody.
-  The Lambda checks the HMAC-covered `comment.author.accountId`; the worker re-reads the comment through REST
-  (`GET /rest/api/3/issue/{key}/comment/{id}`) and checks again, drops the platform account's own comments
-  (`GET /rest/api/3/myself` and the report marker) and refuses deleted, invisible, visibility-restricted or
-  edited (`updated` != `created`: `revision_comment_edited`) comments; it repeats these checks and the pull request
-  check immediately before the push. Comment text is never authorisation. `JIRA_REVISION_EVENT` accepts only
-  `comment_created`.
+- **Trigger.** A Jira `comment_created` webhook (fixed in code, not configurable) whose text begins with
+  `/acca revise <feedback>` (case-insensitive command, feedback required, at most 4000 characters, fixed), on an
+  issue of **any type** (Story, Bug, Task, Epic, custom types) that ACCA already has a request for. Ordinary
+  comments, invalid commands, `comment_updated` and `comment_deleted` are recorded IGNORED and never executed; a
+  processed comment is never re-run.
+- **Authorisation (dynamic; ruling R13, 2026-12-04, supersedes R5's account list).** No configured list and no
+  Lambda check: the Lambda forwards a valid command only for an issue with a request (the `JIRAISSUE#` guard), which
+  bounds spam. The worker re-reads the comment through REST (`GET /rest/api/3/issue/{key}/comment/{id}`), requires
+  its author to equal the signed event's, drops the platform account's own comments (`GET /rest/api/3/myself` and
+  the report marker), refuses deleted, invisible, visibility-restricted or edited (`updated` != `created`:
+  `revision_comment_edited`) comments, and allows the author only if they are the issue's current **reporter or
+  assignee** (`GET /rest/api/3/issue/{key}`); anyone else gets one reply, `revision_not_authorized`, naming no
+  account, with no model call. It repeats these checks and the pull request check immediately before the push.
+  Comment text is never authorisation. Settings removed: `JIRA_REVISION_ALLOWED_ACCOUNT_IDS`,
+  `JIRA_REVISION_EVENT`, `JIRA_REVISION_MAX_FEEDBACK_CHARS` and `JIRA_STORY_ISSUE_TYPES` (every issue type is
+  accepted; `JIRA_PROJECT_KEYS` scopes). `AGENT_MAX_REVIEW_REVISIONS` is the only revision setting.
 - **Idempotency.** The Lambda writes, in one transaction with the delivery item: `JIRACOMMENT#<comment_id>/GUARD`
   (content hash; same id + another body = `COMMENT_CONFLICT`, never re-run), the revision record
   `REQ#<rid>/REV#<revision_id>` (revision id = uuid5 of issue and comment id) and the job `code_change.revise`
@@ -56,8 +61,8 @@ ever created refs and pull requests.
   AWAITING_HUMAN_INTERVENTION, REVISION_REJECTED(reason); legal transitions in `domain/changes/revisions.py`, every
   write conditional and idempotent.
 - **Reporting.** One result comment per revision through the durable reporter (`revision-<id>-result`), or one
-  short rejection (`revision-<id>-rejected`) for an authorised but refused command; nothing for ordinary comments,
-  unauthorised authors or the bot. A report never says the feedback was applied unless the pull request update was
+  short rejection (`revision-<id>-rejected`) for a refused command (including `revision_not_authorized`); nothing for ordinary comments,
+  or the bot. A report never says the feedback was applied unless the pull request update was
   confirmed by a re-read.
 - **Scope.** Single-repository Stories only in v1; a multi-repository Story is refused with
   `revision_multirepo_unsupported`. No new agent role, no new service.

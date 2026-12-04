@@ -1,14 +1,14 @@
 # Jira webhook setup
 
-Configure one Jira webhook that sends Story creation events to the webhook ingress: an API Gateway HTTP API route `POST /webhooks/jira` that invokes the native Python webhook Lambda ([ADR-016](decisions/ADR-016-native-lambda-webhook-ingress.md)).
+Configure one Jira webhook that sends issue creation events (every issue type) to the webhook ingress: an API Gateway HTTP API route `POST /webhooks/jira` that invokes the native Python webhook Lambda ([ADR-016](decisions/ADR-016-native-lambda-webhook-ingress.md)).
 
 | Item | Value |
 |---|---|
 | Jira site | `JIRA_BASE_URL` |
 | Project keys | `JIRA_PROJECT_KEYS` (comma-separated; there is no repository mapping: the Story names its repositories in the field below) |
-| Story issue type | `Story` (`JIRA_STORY_ISSUE_TYPES`) |
-| Events | `jira:issue_created` (`JIRA_WEBHOOK_EVENT`); optionally **Comment: created** (`comment_created`, `JIRA_REVISION_EVENT`) for review revisions ([below](#review-revisions-acca-revise)). Leave **Comment: updated / deleted** unticked (they are recorded and ignored anyway) |
-| Webhook name and JQL | Not visible to this project; check in Jira (Settings, System, WebHooks). Recommended JQL: `project in (<your keys>) AND issuetype = Story` (the same filter scopes comment events to comments on those Stories) |
+| Issue types | **All**: Story, Bug, Task, Epic and custom types (for example Feature). Only `JIRA_PROJECT_KEYS` scopes; there is no issue-type setting |
+| Events | `jira:issue_created` (`JIRA_WEBHOOK_EVENT`); optionally **Comment: created** (`comment_created`, fixed; no setting) for review revisions ([below](#review-revisions-acca-revise)). Leave **Comment: updated / deleted** unticked (they are recorded and ignored anyway) |
+| Webhook name and JQL | Not visible to this project; check in Jira (Settings, System, WebHooks). Recommended JQL: `project in (<your keys>)` (every issue type is supported; add an `issuetype in (...)` clause only if you want to limit which types Jira sends; the same filter scopes comment events) |
 | Callback URL | AWS: the `webhook_url` output of `infra/terraform/webhook-ingress` (validate-only, not deployed). Locally: `https://<ngrok-host>/webhooks/jira` through `ngrok http 4566 --host-header=<apiId>.execute-api.localhost.floci.io:4566` (`<apiId>` is printed by `scripts/deploy_webhook_lambda_floci.py`; `make tunnel-start` starts this tunnel and `make tunnel-status` prints the resulting URL). Never a plain `ngrok http 4566`, which exposes all of Floci |
 | HMAC secret | `JIRA_WEBHOOK_SECRET` (the same secret value as before; configure the same value in the Jira webhook "Secret" field) |
 
@@ -45,8 +45,8 @@ Refusals (one Jira comment, nothing started): `repository_field_missing` (Jira d
 | Same delivery id again, **different body** (checked after the signature, by SHA-256) | 422 `delivery_id_conflict` (not 409: Jira retries 409 up to five times). No job, outbox entry or guard is created or changed; a warning `webhook_delivery_id_reused` logs the delivery id, issue key and the first 12 characters of both hashes (never the body). Atlassian documents the identifier as the same across retries but not that retried bodies are identical; 422 is not in its retry list, so a conflicting delivery is not re-sent. |
 | New delivery id for the same Story | 200 `duplicate`. Recorded as `DUPLICATE_ISSUE`; no second request or job. |
 | Out of scope (project, type or event) | 200 `ignored`, with the reason recorded |
-| Comment: ordinary text, platform report, author not allowed, `comment_updated`/`comment_deleted`, Story without a request | 200 `ignored` (`comment_not_a_command`, `comment_from_bot`, `comment_author_not_allowed`, `comment_event_not_executed`, `revision_request_unknown`); never executed |
-| Comment: authorised `/acca` command | 200 `accepted`: comment guard, revision record and `code_change.revise` job in one transaction |
+| Comment: ordinary text, invalid `/acca` command, platform report, `comment_updated`/`comment_deleted`, issue without a request | 200 `ignored` (`comment_not_a_command`, `comment_command_invalid`, `comment_from_bot`, `comment_event_not_executed`, `revision_request_unknown`); never executed |
+| Comment: valid `/acca revise` on a known issue (any author; the worker authorises) | 200 `accepted`: comment guard, revision record and `code_change.revise` job in one transaction |
 | Same comment again (new delivery id) | 200 `duplicate` (`DUPLICATE_COMMENT`), no second job |
 | Same comment id with **another body** | 200 `conflict` (`COMMENT_CONFLICT`, warning `webhook_comment_conflict`), never re-run |
 | Bad or missing signature | 401 with a generic body |
@@ -67,14 +67,14 @@ Refusals (one Jira comment, nothing started): `repository_field_missing` (Jira d
 
 ## Review revisions (`/acca revise`)
 
-[ADR-022](decisions/ADR-022-same-pr-review-revision.md). After ACCA opened a draft pull request for a Story, an authorised reviewer can ask for a change **on the same pull request** with a Jira comment on that Story:
+[ADR-022](decisions/ADR-022-same-pr-review-revision.md). After ACCA opened a draft pull request for an issue (any type), its reporter or assignee can ask for a change **on the same pull request** with a Jira comment on that issue:
 
 ```
 /acca revise Rename greet() to farewell() and update its test
 ```
 
-- **Syntax:** the comment must **begin** with `/acca revise` (case-insensitive), followed by the feedback (required, at most `JIRA_REVISION_MAX_FEEDBACK_CHARS`, default 4000; it may span lines). Any other `/acca` word, or no feedback, is refused with a short reply. Text that merely contains `/acca revise` later in the comment is an ordinary comment.
-- **Who:** only Jira accounts listed in `JIRA_REVISION_ALLOWED_ACCOUNT_IDS` (comma-separated accountIds, for example `557058:f58131cb-...`; find one with `GET /rest/api/3/user/search?query=<name>` or from the person's profile URL). Empty (the default) = nobody. Set it for the Lambda and the worker. The author comes from the signed payload and is re-checked from Jira's REST copy; naming an account in the comment does nothing. ACCA's own account is always ignored.
+- **Syntax:** the comment must **begin** with `/acca revise` (case-insensitive), followed by the feedback (required, at most 4000 characters, fixed; it may span lines). Any other `/acca` word, no feedback or a longer one is ignored by the webhook (recorded `comment_command_invalid`, no job). Text that merely contains `/acca revise` later in the comment is an ordinary comment.
+- **Who (dynamic, no setting):** only the issue's **reporter or assignee**, read from Jira REST when the worker runs the revision and again right before the push. Anyone else gets one short reply (`revision_not_authorized`) and nothing runs. The author comes from the signed payload and must match Jira's REST copy; naming an account in the comment does nothing. ACCA's own account is always ignored. No accountId list needs to be configured: enabling **Comment: created** on the webhook is the only setup.
 - **Jira setup:** tick **Comment: created** on the same admin webhook (same URL, same secret, same JQL). Leave updated/deleted unticked. The REST account needs **Browse Projects** to re-read the comment and **Add Comments** for the reply (reporting enabled).
 - **Same Story vs new Story:** a revision is for follow-up review findings on the open draft PR of a single-repository Story: same Story, same branch, one new commit, no second PR. File a **new Story** for new scope, for a closed or merged PR, for a multi-repository Story (refused with `revision_multirepo_unsupported`), when the revision limit is reached, or when someone pushed to the PR branch (`pr_head_changed`: a person decides first).
 - **What happens:** the worker re-reads the comment, checks the PR is open and still at the head ACCA delivered, claims a revision slot (`AGENT_MAX_REVIEW_REVISIONS`, default 3 per PR), runs a new attempt from the PR head with the feedback as untrusted input (plan, gates, validation, FINAL gate as configured), fast-forwards the branch (never a force push) and posts one result comment (`revision-<id>-result`). A refused authorised command gets one short reply (`revision-<id>-rejected`).

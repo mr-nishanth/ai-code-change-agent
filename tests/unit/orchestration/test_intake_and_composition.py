@@ -622,3 +622,27 @@ async def test_a_request_assigned_without_a_target_is_refused_with_a_clear_code(
     )
     with pytest.raises(JobFailedError, match=r"^repository_target_missing$"):
         await handler(job({"code_change_request_id": str(request.id)}))
+
+
+@pytest.mark.parametrize("issue_type", ["Story", "Bug", "Task", "Feature", "Epic"])
+async def test_intake_starts_an_attempt_for_every_issue_type(issue_type: str) -> None:
+    """No issue-type filter anywhere on the intake path (Lambda policy or worker)."""
+
+    class TypedRepositoryJira(RepositoryJira):
+        async def get_issue(self, issue_ref: str) -> Any:
+            issue = await super().get_issue(issue_ref)
+            return issue.model_copy(update={"issue_type": issue_type})
+
+    changes = MemoryChanges()
+    request = changes.add_request()
+    started: list[uuid.UUID] = []
+
+    async def start(attempt_id: uuid.UUID) -> None:
+        started.append(attempt_id)
+
+    handler = IntakeHandler(
+        changes=changes.service(), jira=TypedRepositoryJira(), resolver=resolver(), start=start
+    )
+    await handler(job({"code_change_request_id": str(request.id)}))
+    assert len(started) == 1
+    assert (await changes.service().get_request(request.id)).target is not None

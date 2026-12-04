@@ -161,13 +161,7 @@ def lambda_environment(settings: Settings) -> dict[str, str]:
         "JIRA_WEBHOOK_SECRET": secret.get_secret_value(),
         "JIRA_WEBHOOK_EVENT": settings.jira_webhook_event,
         "JIRA_PROJECT_KEYS": ",".join(sorted(settings.jira_project_keys)),
-        "JIRA_STORY_ISSUE_TYPES": ",".join(sorted(settings.jira_story_issue_types)),
         "JIRA_WEBHOOK_MAX_BODY_BYTES": str(settings.jira_webhook_max_body_bytes),
-        "JIRA_REVISION_EVENT": settings.jira_revision_event,
-        "JIRA_REVISION_ALLOWED_ACCOUNT_IDS": ",".join(
-            sorted(settings.jira_revision_allowed_account_ids)
-        ),
-        "JIRA_REVISION_MAX_FEEDBACK_CHARS": str(settings.jira_revision_max_feedback_chars),
         "ACCA_JIRA_DELIVERY_RETENTION_DAYS": str(settings.jira_delivery_retention_days),
         "JOB_MAX_ATTEMPTS": str(settings.job_max_attempts),
     }

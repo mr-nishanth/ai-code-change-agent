@@ -792,9 +792,7 @@ async def worker_app(settings: Settings, aws: AwsClients | None = None) -> Async
             pull_requests=deps.publishers.get(GITHUB_KEY),  # type: ignore[arg-type]
             start=costs.around(runner.start),
             reporter=deps.reporter,
-            allowed_account_ids=settings.jira_revision_allowed_account_ids,
             max_revisions=settings.agent_max_review_revisions,
-            max_feedback_chars=settings.jira_revision_max_feedback_chars,
             recovery=recovery,
         )
         deps.revision_check = revise.precheck  # author and PR re-checked right before the push

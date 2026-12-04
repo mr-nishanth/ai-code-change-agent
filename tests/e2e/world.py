@@ -109,7 +109,6 @@ def settings_document(
         "jira_webhook_secret": SECRET,
         "jira_webhook_event": EVENT,
         "jira_project_keys": PROJECT,
-        "jira_story_issue_types": "Story",
         "jira_base_url": jira_rest.BASE_URL,
         "jira_email": jira_rest.EMAIL,
         "jira_api_token": jira_rest.TOKEN,

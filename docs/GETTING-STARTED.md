@@ -244,7 +244,7 @@ The whole flow runs locally with no real AWS: Jira → ngrok → Floci HTTP API 
    - the function `acca-local-jira-webhook` (python3.12, 256 MB, 10 s). It reaches DynamoDB at `http://acca-floci:4566` from its container on the `acca-floci` network;
    - the HTTP API `acca-local-webhook`: `POST /webhooks/jira`, AWS_PROXY payload 2.0, auto-deploy `$default` stage.
 
-   The function's `JIRA_WEBHOOK_SECRET`, `JIRA_PROJECT_KEYS`, `JIRA_STORY_ISSUE_TYPES`, `JIRA_WEBHOOK_EVENT`, `JOB_MAX_ATTEMPTS`, `LOG_LEVEL` and `ACCA_DYNAMODB_TABLE_NAME` come from your Settings (`.env`). The secret is never printed. The script prints the function ARN, the API id, the local invoke URLs and the ngrok command:
+   The function's `JIRA_WEBHOOK_SECRET`, `JIRA_PROJECT_KEYS`, `JIRA_WEBHOOK_EVENT`, `JOB_MAX_ATTEMPTS`, `LOG_LEVEL` and `ACCA_DYNAMODB_TABLE_NAME` come from your Settings (`.env`). The secret is never printed. The script prints the function ARN, the API id, the local invoke URLs and the ngrok command:
 
    ```text
    invoke URL (path form): POST http://127.0.0.1:4566/execute-api/<apiId>/$default/webhooks/jira
@@ -270,7 +270,7 @@ The whole flow runs locally with no real AWS: Jira → ngrok → Floci HTTP API 
    uv run python scripts/send_test_webhook.py --url https://<id>.ngrok-free.dev/webhooks/jira   # through the tunnel
    ```
 
-   Options: `--project` (default: the alphabetically first of `JIRA_PROJECT_KEYS`), `--issue-key`, `--issue-id`, `--issue-type` (default `Story`). The script never calls Jira or GitHub. The worker does: it reads the issue from Jira. With the worker running, pass a real Story's key and id. A random issue key gives a job that fails.
+   Options: `--project` (default: the alphabetically first of `JIRA_PROJECT_KEYS`), `--issue-key`, `--issue-id`, `--issue-type` (default `Story`; any type is accepted). The script never calls Jira or GitHub. The worker does: it reads the issue from Jira. With the worker running, pass a real Story's key and id. A random issue key gives a job that fails.
 
 6. **Watch the job.** The worker logs `job_claimed` for the `code_change.intake` job, and the request is in DynamoDB on Floci:
 

@@ -32,7 +32,6 @@ def _settings(**overrides: object) -> Settings:
         "ACCA_DYNAMODB_TABLE_NAME": "acca-local-app",
         "jira_webhook_secret": jira.SECRET,
         "jira_project_keys": "KAN,ABC",
-        "jira_story_issue_types": "Story,Bug",
         **overrides,
     }
     return Settings(**values)  # type: ignore[arg-type]
@@ -73,11 +72,7 @@ def test_function_environment_targets_floci_from_the_docker_network() -> None:
         "JIRA_WEBHOOK_SECRET": jira.SECRET,
         "JIRA_WEBHOOK_EVENT": "jira:issue_created",
         "JIRA_PROJECT_KEYS": "ABC,KAN",
-        "JIRA_STORY_ISSUE_TYPES": "Bug,Story",
         "JIRA_WEBHOOK_MAX_BODY_BYTES": "1048576",
-        "JIRA_REVISION_EVENT": "comment_created",
-        "JIRA_REVISION_ALLOWED_ACCOUNT_IDS": "",
-        "JIRA_REVISION_MAX_FEEDBACK_CHARS": "4000",
         "ACCA_JIRA_DELIVERY_RETENTION_DAYS": "30",
         "JOB_MAX_ATTEMPTS": "3",
     }

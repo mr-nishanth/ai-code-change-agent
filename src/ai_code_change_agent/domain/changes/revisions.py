@@ -77,7 +77,9 @@ class RevisionRejection(StrEnum):
     codes: never comment text or a provider message."""
 
     COMMAND_INVALID = "revision_command_invalid"
-    AUTHOR_NOT_ALLOWED = "revision_author_not_allowed"
+    # The comment's author is neither the issue's reporter nor its assignee (Jira REST, ADR-022
+    # ruling R13), or is not the author the signed event named.
+    NOT_AUTHORIZED = "revision_not_authorized"
     COMMENT_FROM_BOT = "revision_comment_from_bot"
     COMMENT_UNAVAILABLE = "revision_comment_unavailable"  # deleted, or not visible to the bot
     COMMENT_RESTRICTED = "revision_comment_restricted"  # a role/group-restricted comment
@@ -100,9 +102,7 @@ class RevisionRejection(StrEnum):
 
 # Codes the comment author is told about: an authorised command that was refused. Never the
 # silent ones (unauthorised author, the bot's own comment).
-SILENT_REJECTIONS = frozenset(
-    {RevisionRejection.AUTHOR_NOT_ALLOWED, RevisionRejection.COMMENT_FROM_BOT}
-)
+SILENT_REJECTIONS = frozenset({RevisionRejection.COMMENT_FROM_BOT})
 
 _REVISION_NAMESPACE = uuid.UUID("6f1d8a52-0f7e-4c58-9a3b-1d2c4e5f6a7b")
 _COMMENT_ID = re.compile(r"[0-9]{1,20}")

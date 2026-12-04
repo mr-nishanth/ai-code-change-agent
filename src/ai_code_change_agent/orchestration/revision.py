@@ -4,9 +4,10 @@ The webhook recorded an authorised `/acca` comment as a revision record and this
 trusts nothing from the webhook beyond the ids:
 
 1. it re-reads the comment from Jira (deleted or no longer visible: refused; a role/group
-   restricted comment: refused), re-checks its author against JIRA_REVISION_ALLOWED_ACCOUNT_IDS
-   and drops the platform account's own comments (`/myself`, report marker), then parses the
-   command from that authoritative text;
+   restricted or edited comment: refused), drops the platform account's own comments (`/myself`,
+   report marker), authorises the author dynamically (only the issue's reporter or assignee, read
+   from Jira REST at revision time; anyone else: `revision_not_authorized`, a short reply that
+   names no account), then parses the command from that authoritative text. Any issue type;
 2. it resolves the Story's request (single repository only; a multi-repository Story is refused
    with `revision_multirepo_unsupported`) and the latest COMPLETED attempt that recorded a pull
    request pointer (none: `revision_pr_missing`); any active attempt refuses it
@@ -20,8 +21,8 @@ trusts nothing from the webhook beyond the ids:
    REVISION_RUNNING) and runs the normal workflow (plan, gates, implement, validation, final gate,
    fast-forward delivery to the same branch, report).
 
-Refusals of an authorised command are reported once (`revision-<id>-rejected`); an unauthorised
-author and the bot's own comment are recorded silently. Transient Jira/GitHub failures retry the
+Refusals are reported once (`revision-<id>-rejected`); only the bot's own comment is recorded
+silently. Transient Jira/GitHub failures retry the
 job; when its attempts run out, `on_dead` refuses the revision (or ends its attempt) and reports.
 Every write is idempotent: a redelivered job resumes the revision's attempt, never starts a second
 one, and a terminal revision is never re-run."""
@@ -61,6 +62,7 @@ from ai_code_change_agent.domain.changes.revisions import (
     newest_delivered,
 )
 from ai_code_change_agent.domain.webhooks.revision_command import (
+    MAX_FEEDBACK_CHARS,
     CommandError,
     is_platform_report,
     parse_revise,
@@ -75,6 +77,10 @@ Rj = RevisionRejection
 _EXPLAIN: dict[str, str] = {
     Rj.COMMAND_INVALID: "the comment is not a valid '/acca revise <feedback>' command",
     Rj.COMMENT_UNAVAILABLE: "the comment was deleted or is not visible to ACCA's Jira account",
+    Rj.NOT_AUTHORIZED: (
+        "only the issue's reporter or assignee may request a revision; ask one of them to post "
+        "the '/acca revise <feedback>' comment"
+    ),
     Rj.COMMENT_EDITED: (
         "the comment was edited after it was posted; post a new '/acca revise <feedback>' "
         "comment instead of editing one"
@@ -106,7 +112,7 @@ _EXPLAIN: dict[str, str] = {
 _COMMAND_DETAIL = {
     CommandError.UNKNOWN_COMMAND: "unknown /acca command; use '/acca revise <feedback>'",
     CommandError.FEEDBACK_MISSING: "feedback is required after '/acca revise'",
-    CommandError.FEEDBACK_TOO_LONG: "the feedback is longer than JIRA_REVISION_MAX_FEEDBACK_CHARS",
+    CommandError.FEEDBACK_TOO_LONG: f"the feedback is longer than {MAX_FEEDBACK_CHARS} characters",
     CommandError.NOT_A_COMMAND: "the comment does not start with /acca",
 }
 
@@ -145,9 +151,7 @@ class ReviseHandler:
         pull_requests: PullRequestReader | None,
         start: Launch,
         reporter: Any,
-        allowed_account_ids: frozenset[str],
         max_revisions: int,
-        max_feedback_chars: int,
         recovery: Any = None,  # dead_jobs.AttemptRecovery
     ) -> None:
         if not 1 <= max_revisions <= 10:
@@ -158,9 +162,7 @@ class ReviseHandler:
         self._prs = pull_requests
         self._start = start
         self._reporter = reporter
-        self._allowed = allowed_account_ids
         self._max = max_revisions
-        self._max_chars = max_feedback_chars
         self._recovery = recovery
 
     async def __call__(self, job: Job) -> None:
@@ -274,8 +276,9 @@ class ReviseHandler:
         text = comment.body.text if comment.body else ""
         if author is None or author == bot or is_platform_report(text):
             raise _Refuse(Rj.COMMENT_FROM_BOT)
-        if author not in self._allowed or author != revision.author_account_id:
-            raise _Refuse(Rj.AUTHOR_NOT_ALLOWED)
+        if author != revision.author_account_id:
+            raise _Refuse(Rj.NOT_AUTHORIZED)  # not the author the signed event named
+        await self._authorise(revision, author)
         if comment.restricted:
             raise _Refuse(Rj.COMMENT_RESTRICTED)
         if (
@@ -284,10 +287,30 @@ class ReviseHandler:
             and comment.updated_at != comment.created_at
         ):
             raise _Refuse(Rj.COMMENT_EDITED)  # never run text the signed event did not carry
-        parsed = parse_revise(text, max_chars=self._max_chars)
+        parsed = parse_revise(text, max_chars=MAX_FEEDBACK_CHARS)
         if isinstance(parsed, CommandError):
             raise _Refuse(Rj.COMMAND_INVALID, detail=_COMMAND_DETAIL[parsed])
         return parsed.feedback
+
+    async def _authorise(self, revision: Revision, author: str) -> None:
+        """Dynamic authorisation (ADR-022 ruling R13): the author must be the issue's current
+        reporter or assignee, read from Jira REST now (and again right before the push). No
+        configured list; the comment text is never authorisation."""
+        try:
+            issue = await self._comments.get_issue(revision.jira_issue_key)
+        except (JiraIssueNotFoundError, JiraPermissionError):
+            raise _Refuse(Rj.COMMENT_UNAVAILABLE) from None
+        except JiraIntegrationError as exc:
+            if exc.retryable:
+                raise JobRetryableError(exc.code) from None
+            raise JobFailedError(exc.code) from None
+        owners = {
+            user.account_id
+            for user in (issue.reporter, issue.assignee)
+            if user is not None and user.account_id
+        }
+        if author not in owners:
+            raise _Refuse(Rj.NOT_AUTHORIZED)
 
     async def _check_pull_request(self, target: Any, number: int, branch: str, head: str) -> None:
         """The pull request is open and still exactly where ACCA left it: `branch` of the target

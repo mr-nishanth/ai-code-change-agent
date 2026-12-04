@@ -12,10 +12,9 @@ class ProcessingStatus(StrEnum):
 class IgnoreReason(StrEnum):
     EVENT_NOT_SUPPORTED = "event_not_supported"
     PROJECT_OUT_OF_SCOPE = "project_out_of_scope"
-    ISSUE_TYPE_OUT_OF_SCOPE = "issue_type_out_of_scope"
     # Comment events (ADR-022). Recorded, never executed.
     COMMENT_NOT_A_COMMAND = "comment_not_a_command"  # an ordinary comment
-    COMMENT_AUTHOR_NOT_ALLOWED = "comment_author_not_allowed"  # not an allowed revision author
+    COMMENT_COMMAND_INVALID = "comment_command_invalid"  # /acca but not a valid revise command
     COMMENT_FROM_BOT = "comment_from_bot"  # the platform's own report
     COMMENT_EVENT_NOT_EXECUTED = "comment_event_not_executed"  # comment_updated / _deleted
     REVISION_REQUEST_UNKNOWN = "revision_request_unknown"  # no change request for the Story

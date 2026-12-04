@@ -19,7 +19,7 @@ from tests.support.apigw import post
 from tests.support.dynamo import JobQueues, create_table, local_clients
 from tests.support.fake_github import FAKE_PAT
 from tests.support.floci import FLOCI_ENDPOINT, unique_name
-from tests.support.jira import EVENT, ISSUE_TYPE, PROJECT, SECRET, body_bytes, headers
+from tests.support.jira import EVENT, PROJECT, SECRET, body_bytes, headers
 
 pytestmark = [pytest.mark.floci, pytest.mark.integration]
 
@@ -53,7 +53,6 @@ def handler(floci: str, app_table: Table) -> Iterator[WebhookHandler]:
         ACCA_DYNAMODB_TABLE_NAME=app_table.name,
         jira_webhook_secret=SECRET,
         jira_project_keys=PROJECT,
-        jira_story_issue_types=ISSUE_TYPE,
         jira_webhook_event=EVENT,
     )
     h = WebhookHandler.from_settings(cfg)

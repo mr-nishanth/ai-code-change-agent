@@ -156,7 +156,8 @@ A revision is a new attempt on the same Story (`make story-status` shows attempt
 
 | Symptom | Cause | What to do |
 |---|---|---|
-| comment ignored, no reply | ordinary comment, author not in `JIRA_REVISION_ALLOWED_ACCOUNT_IDS` (empty = nobody), ACCA's own comment, an edit/deletion, or **Comment: created** not ticked on the Jira webhook | check the delivery item's `ignore_reason`; add the accountId to the list (Lambda and worker) or tick the event |
+| comment ignored, no reply | ordinary comment, invalid `/acca` command (`comment_command_invalid`), ACCA's own comment, an edit/deletion, an issue ACCA has no request for, or **Comment: created** not ticked on the Jira webhook | check the delivery item's `ignore_reason`; tick the event |
+| reply `revision_not_authorized` | the author is neither the issue's reporter nor its assignee (read from Jira at revision time; no list) | ask the reporter or assignee to comment, or reassign the issue |
 | reply `revision_command_invalid` | not `/acca revise <feedback>`, empty or too long feedback | post a corrected comment |
 | reply `revision_pr_closed` / `revision_pr_missing` | the PR is closed or merged, or the Story has no recorded PR (delivered before ADR-022, or never delivered) | file a new Story |
 | `AWAITING_HUMAN_INTERVENTION`, `pr_head_changed` | someone pushed to the PR branch (before or during the revision); nothing was written | review the branch; continue by hand or file a new Story; ACCA never overwrites it |
@@ -164,7 +165,7 @@ A revision is a new attempt on the same Story (`make story-status` shows attempt
 | `REVISION_LIMIT_REACHED` (reason `revision_limit_reached`) | `AGENT_MAX_REVIEW_REVISIONS` slots used (failed revisions count) | a person takes over; raising the limit only for new revisions |
 | reply `revision_comment_edited` | the comment was edited after it was posted (before the run, or before the push) | post a new `/acca revise` comment; never edit one |
 | reply `revision_parent_stale` | another revision of the PR was delivered while this one was checked; no model run happened | comment again if still needed |
-| revision attempt FAILED with `revision_author_not_allowed` / `revision_comment_*` / `revision_pr_closed`, or `pr_head_changed`, and no push | the push-time re-check (`revision_push_refused` log): the author left the list, the comment changed or went away, or the PR moved while the attempt waited at a gate | fix the cause; comment again |
+| revision attempt FAILED with `revision_not_authorized` / `revision_comment_*` / `revision_pr_closed`, or `pr_head_changed`, and no push | the push-time re-check (`revision_push_refused` log): the author is no longer reporter or assignee, the comment changed or went away, or the PR moved while the attempt waited at a gate | fix the cause; comment again |
 | reply `revision_multirepo_unsupported` | a multi-repository Story | file a new Story per follow-up |
 | `REVISION_FAILED`, result comment says "NOT applied" | validation or the agent failed; nothing was pushed | read the attempt's validation report like any failed attempt |
 | `revision_job_failed` | Jira or GitHub unavailable through every job retry | check the services; comment again |

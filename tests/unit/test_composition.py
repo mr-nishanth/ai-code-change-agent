@@ -171,9 +171,7 @@ async def test_the_resume_handler_reports_through_the_cleanup_step_and_knows_the
         llm_provider="anthropic",
         llm_model="claude-test",
         anthropic_api_key="sk-test",
-        jira_revision_allowed_account_ids="557058:aaaa",
         agent_max_review_revisions=2,
-        jira_revision_max_feedback_chars=1234,
     )
     aws = AwsClients(s)
     # the real checkpointer touches S3 on construction (lifecycle policy): no network here
@@ -209,11 +207,9 @@ async def test_the_resume_handler_reports_through_the_cleanup_step_and_knows_the
     # recovery and change service; its precheck runs right before every revision push
     revise = handlers[REVISE]
     assert isinstance(revise, ReviseHandler) and on_dead[REVISE] == revise.on_dead
-    assert (revise._allowed, revise._max, revise._max_chars) == (
-        frozenset({"557058:aaaa"}),
-        2,
-        1234,
-    )
+    assert revise._max == 2
+    # the comments reader is the Jira REST reader: reporter/assignee authorise (no account list)
+    assert revise._comments is intake._jira  # type: ignore[comparison-overlap]
     assert revise._reporter is intake._reporter and revise._recovery is recovery
     assert revise._changes is app.changes
     deps = report.__self__._d  # type: ignore[attr-defined]

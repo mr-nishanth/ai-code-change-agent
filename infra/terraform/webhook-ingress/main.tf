@@ -40,11 +40,7 @@ resource "aws_lambda_function" "webhook" {
       LOG_JSON                          = tostring(var.log_json)
       JIRA_WEBHOOK_SECRET               = var.jira_webhook_secret
       JIRA_PROJECT_KEYS                 = join(",", var.jira_project_keys)
-      JIRA_STORY_ISSUE_TYPES            = join(",", var.jira_story_issue_types)
       JIRA_WEBHOOK_EVENT                = var.jira_webhook_event
-      JIRA_REVISION_EVENT               = var.jira_revision_event
-      JIRA_REVISION_ALLOWED_ACCOUNT_IDS = join(",", var.jira_revision_allowed_account_ids)
-      JIRA_REVISION_MAX_FEEDBACK_CHARS  = tostring(var.jira_revision_max_feedback_chars)
       JIRA_WEBHOOK_MAX_BODY_BYTES       = tostring(var.jira_webhook_max_body_bytes)
       ACCA_JIRA_DELIVERY_RETENTION_DAYS = tostring(var.jira_delivery_retention_days)
       JOB_MAX_ATTEMPTS                  = tostring(var.job_max_attempts)

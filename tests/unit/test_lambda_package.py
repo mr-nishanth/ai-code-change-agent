@@ -179,7 +179,6 @@ s = Settings.model_validate({
     "app_env": "test",
     "jira_webhook_secret": SECRET,
     "jira_project_keys": PROJECT,
-    "jira_story_issue_types": ISSUE_TYPE,
     "jira_webhook_event": EVENT,
 })
 service = build_webhook_service(s, AwsClients(s))

@@ -97,11 +97,7 @@ The Lambda builds its webhook service from these variables plus `APP_ENV`, `LOG_
 |---|---|---|---|---|
 | `JIRA_WEBHOOK_SECRET` | - | **yes** | Lambda | Required: for the Lambda (in staging/production it refuses to start without it); never by the worker or CLI. HMAC secret configured on the Jira webhook; without it (or JIRA_PROJECT_KEYS) the Lambda answers 503 webhook_not_configured. The Lambda holds only this secret. |
 | `JIRA_PROJECT_KEYS` | (empty) |  | Lambda | Required: for the Lambda (in staging/production it refuses to start without it); never by the worker or CLI. Comma-separated Jira project keys the webhook accepts (the only Jira-side scope: there is no Jira-project guard on repositories; the PAT's selected repositories authorise them). |
-| `JIRA_STORY_ISSUE_TYPES` | `Story` |  | Lambda | Comma-separated issue types the webhook accepts. |
-| `JIRA_WEBHOOK_EVENT` | `jira:issue_created` |  | Lambda | The Story event that creates a change request; other events are ignored (except `JIRA_REVISION_EVENT`). |
-| `JIRA_REVISION_EVENT` | `comment_created` |  | Lambda | The comment event that may carry an `/acca revise <feedback>` command for the Story's existing draft PR (ADR-022). `comment_updated` / `comment_deleted` are recorded, never executed. Only `comment_created` is accepted (startup error otherwise). |
-| `JIRA_REVISION_ALLOWED_ACCOUNT_IDS` | (empty) |  | Lambda, worker | Comma-separated Jira accountIds allowed to run `/acca revise`. Empty = nobody (fail closed). The Lambda checks the signed payload's `comment.author.accountId`; the worker re-reads the comment from Jira and checks again. Comment text is never authorisation. |
-| `JIRA_REVISION_MAX_FEEDBACK_CHARS` | `4000` |  | Lambda, worker | Longest `/acca revise` feedback accepted (100..8000); longer is refused with a short Jira reply. |
+| `JIRA_WEBHOOK_EVENT` | `jira:issue_created` |  | Lambda | The issue-created event that creates a change request, for **every issue type** (Story, Bug, Task, Epic, custom types such as Feature; only `JIRA_PROJECT_KEYS` scopes). Other events are ignored, except `comment_created`, which may carry `/acca revise` (ADR-022; fixed, not a setting). |
 | `JIRA_WEBHOOK_MAX_BODY_BYTES` | `1048576` |  | Lambda | Largest webhook body (1024..10485760); larger is 413 payload_too_large. |
 | `ACCA_JIRA_DELIVERY_RETENTION_DAYS` | `30` |  | Lambda | Days a Jira delivery dedupe record lives (DynamoDB TTL, 1..365); the Story guard is permanent. |
 
@@ -346,7 +342,7 @@ The Floci container itself is configured only with documented `FLOCI_*` variable
 The local scripts read the same Settings and add no keys:
 - `scripts/send_test_webhook.py` (`make webhook-synthetic`) needs `JIRA_WEBHOOK_SECRET` and `JIRA_PROJECT_KEYS`.
 - `scripts/jira_webhook_simulator` (`make jira-sim ISSUE=..`) also needs `JIRA_BASE_URL`, `JIRA_EMAIL` and
-  `JIRA_API_TOKEN` (read-only REST), and honours `JIRA_STORY_ISSUE_TYPES` and `JIRA_REPOSITORY_FIELD`.
+  `JIRA_API_TOKEN` (read-only REST), and honours `JIRA_PROJECT_KEYS` and `JIRA_REPOSITORY_FIELD` (any issue type).
 - `scripts/local_status.py` (`make local-status`) reads `SQS_JOB_QUEUE_NAME` from Settings (fallback: shell `ACCA_SQS_JOB_QUEUE_NAME`, default `acca-local-jobs`).
 - `scripts/run_story.py` (`make run-story ISSUE=..`) reads the same Settings. Its summary shows `LLM_PROVIDER`, `LLM_MODEL`, `LLM_CAMPAIGN_ID` and `LLM_CAMPAIGN_BUDGET_USD` with the spend from the ledger, `WORKFLOW_APPROVAL_MODE`, and whether `CODE_CHANGE_DELIVERY_ENABLED` + `GITHUB_PR_CREATE_ENABLED` (draft PR) and `JIRA_REPORTING_ENABLED` (Jira comment) are on.
 

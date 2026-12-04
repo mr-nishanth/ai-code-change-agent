@@ -65,8 +65,8 @@ code, not AWS behaviour.
    the deployment milestone).
 2. **IAM roles** per process as in [SECURITY.md](../SECURITY.md#aws-access-iam): the webhook Lambda only on
    intake items of the application table (defined in `infra/terraform/webhook-ingress`; ADR-022 adds the `JIRACOMMENT#*`
-   leading key for review-revision comment guards and three revision variables, `jira_revision_event`,
-   `jira_revision_allowed_account_ids`, `jira_revision_max_feedback_chars`: Terraform changed, not applied); the worker on both tables, the queue and the bucket, including
+   leading key for review-revision comment guards; no new variable, and `jira_story_issue_types` was removed
+   because every issue type is accepted: Terraform changed, not applied); the worker on both tables, the queue and the bucket, including
    `s3:PutObjectTagging` on `checkpoints/*` and `s3:GetLifecycleConfiguration`/`s3:PutLifecycleConfiguration` for the checkpoint saver and no
    `s3:DeleteObject` on `artifacts/`.
 3. **Real Bedrock:** model access, the model or inference-profile id and its prices (`LLM_PRICING_FILE`).
@@ -80,7 +80,7 @@ code, not AWS behaviour.
 9. **Review revisions (ADR-022):** the Jira admin webhook must add **Comment: created**; the worker's
    fine-grained PATs need no new permission (Contents write covers the fast-forward `PATCH git/refs`), but real
    GitHub PATCH-ref behaviour with a fine-grained PAT and the real `comment_created` payload are
-   LIVE_ENVIRONMENT_UNVERIFIED. `JIRA_REVISION_ALLOWED_ACCOUNT_IDS` must be set on both the Lambda and the worker.
+   LIVE_ENVIRONMENT_UNVERIFIED. Authorisation is dynamic (the issue's reporter or assignee, read by the worker); nothing to configure.
 10. **Enabling `FLOCI_SERVICES_IAM_ENFORCEMENT_ENABLED`, `FLOCI_TLS_ENABLED` or
    `FLOCI_SERVICES_ECS_TASK_ROLE_CREDENTIALS_ENABLED`** (not needed for the tests; they change Floci behaviour).
 

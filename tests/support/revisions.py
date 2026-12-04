@@ -8,7 +8,12 @@ from typing import Any
 
 from ai_code_change_agent.application.delivery.errors import DeliveryError
 from ai_code_change_agent.application.jira.errors import JiraIntegrationError
-from ai_code_change_agent.application.jira.models import JiraComment, JiraRichText, JiraUser
+from ai_code_change_agent.application.jira.models import (
+    JiraComment,
+    JiraIssue,
+    JiraRichText,
+    JiraUser,
+)
 from ai_code_change_agent.application.revisions.ports import PullRequestState, RevisionConflictError
 from ai_code_change_agent.domain.changes.revisions import (
     Revision,
@@ -17,7 +22,8 @@ from ai_code_change_agent.domain.changes.revisions import (
     revision_id_for,
 )
 
-ALLOWED = "557058:aaaa-bbbb-cccc"
+ALLOWED = "557058:aaaa-bbbb-cccc"  # the issue's reporter in these fakes
+ASSIGNEE = "557058:assignee-0001"
 BOT = "557058:bot-0000"
 POSTED = datetime(2026, 12, 4, 10, 0, tzinfo=UTC)
 
@@ -75,13 +81,18 @@ class MemoryRevisionStore:
 
 
 class FakeComments:
-    """Jira's authoritative comment (`get_comment`) and the platform account (`/myself`)."""
+    """Jira's authoritative comment (`get_comment`), its issue (`get_issue`: reporter and assignee,
+    the only accounts allowed to request a revision) and the platform account (`/myself`)."""
 
     def __init__(self, text: str = "/acca revise Say Bye instead", author: str = ALLOWED) -> None:
         self.text = text
         self.author = author
         self.restricted = False
         self.edited = False  # Jira's updated != created
+        self.reporter: str | None = ALLOWED
+        self.assignee: str | None = ASSIGNEE
+        self.issue_type = "Story"
+        self.issue_error: JiraIntegrationError | None = None
         self.error: JiraIntegrationError | None = None
         self.calls = 0
 
@@ -96,6 +107,17 @@ class FakeComments:
             restricted=self.restricted,
             created_at=POSTED,
             updated_at=POSTED + timedelta(minutes=5) if self.edited else POSTED,
+        )
+
+    async def get_issue(self, issue_ref: str) -> JiraIssue:
+        if self.issue_error is not None:
+            raise self.issue_error
+        return JiraIssue(
+            id="10001",
+            key=issue_ref,
+            issue_type=self.issue_type,
+            reporter=JiraUser(account_id=self.reporter) if self.reporter else None,
+            assignee=JiraUser(account_id=self.assignee) if self.assignee else None,
         )
 
     async def get_current_account_id(self) -> str:

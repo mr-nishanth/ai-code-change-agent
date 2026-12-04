@@ -12,7 +12,7 @@ The system turns a Jira Story into a draft GitHub pull request for one Python re
 
 In scope (implemented on `main`):
 
-- Jira Cloud webhook intake for newly created Stories in configured projects.
+- Jira Cloud webhook intake for newly created issues of every type (Story, Bug, Task, Epic, custom types such as Feature) in configured projects; there is no issue-type filter.
 - Deterministic repository selection from the Jira "Target Repositories" multi-select field only (`JIRA_REPOSITORY_FIELD`; one value single, several fan-out; the description is never a selection) and live, all-or-nothing authorisation by the repository selection of each owner's fine-grained PAT; no registration, no repository registry and no static allowlist (ADR-020, ADR-021).
 - One LangGraph workflow per attempt, with one Deep Agent used in two phases (planning, implementation) and a bounded repair loop.
 - Independent validation in fresh, network-less containers.
@@ -28,7 +28,7 @@ Out of scope: non-Python toolchains, automatic merging, Jira transitions or fiel
 
 | Aspect | Description |
 |---|---|
-| Trigger | Jira webhook `POST /webhooks/jira`, event `jira:issue_created` (configurable), signed with HMAC-SHA256; optionally `comment_created` carrying `/acca revise` from an allowed account (ADR-022) |
+| Trigger | Jira webhook `POST /webhooks/jira`, event `jira:issue_created` (configurable), signed with HMAC-SHA256; optionally `comment_created` carrying `/acca revise` (ADR-022); every Jira issue type |
 | Inputs | The Story (re-read from Jira REST by the worker; the webhook payload is not trusted), the repository named in the Story (checked live against the PAT) with the built-in default Python profile, the repository's default-branch commit read through the GitHub API |
 | Processing | Intake job, then the LangGraph workflow: prepare, plan, plan gate, implement, validate (with repair), final gate, deliver, report, cleanup |
 | Outputs | A draft pull request on a new `aica/...` branch; write-once artifacts in S3 (plan, changeset, reports, manifest); one Jira comment per outcome; an LLM cost ledger in DynamoDB |
@@ -87,7 +87,7 @@ Source: [diagrams/end-to-end-workflow.html](diagrams/end-to-end-workflow.html)
 13. **Report.** One Jira comment per attempt outcome, through a durable, deduplicated report (only when `JIRA_REPORTING_ENABLED=true`).
 14. **Cleanup.** Sandboxes and workspaces are removed; a failed or rejected attempt is reported once.
 
-**Review revision (ADR-022).** After step 13, an authorised reviewer may comment `/acca revise <feedback>` on the Story. The Lambda checks the signed author against `JIRA_REVISION_ALLOWED_ACCOUNT_IDS` (empty = nobody) and records a `JIRACOMMENT#` guard, a revision record and a `code_change.revise` job in one transaction (ordinary comments, edits and deletions are recorded, never executed). The worker re-reads the comment from Jira and re-checks its author, finds the newest delivered attempt's PR pointer, verifies the PR live (open, same branch, head unchanged), claims a revision slot and starts a NEW attempt linked to the delivered one whose baseline is the PR head. Steps 6-14 run unchanged (the feedback is framed untrusted input; gates as configured); delivery adds one commit to the PR branch by a fast-forward ref update (`force: false`), or stops with `pr_head_changed` when the branch moved. One result comment per revision.
+**Review revision (ADR-022).** After step 13, the issue's reporter or assignee may comment `/acca revise <feedback>` on the issue (any type). For a valid command on an issue ACCA has a request for, the Lambda records a `JIRACOMMENT#` guard, a revision record and a `code_change.revise` job in one transaction (ordinary comments, edits and deletions are recorded, never executed). The worker re-reads the comment and the issue from Jira and allows the author only if they are the issue's reporter or assignee (else one reply, `revision_not_authorized`; no list to configure), finds the newest delivered attempt's PR pointer, verifies the PR live (open, same branch, head unchanged), claims a revision slot and starts a NEW attempt linked to the delivered one whose baseline is the PR head. Steps 6-14 run unchanged (the feedback is framed untrusted input; gates as configured); delivery adds one commit to the PR branch by a fast-forward ref update (`force: false`), or stops with `pr_head_changed` when the branch moved. One result comment per revision.
 
 ### 6.1 Approval gates
 
@@ -118,7 +118,7 @@ Operator approvals also store `caller_identity` from STS `GetCallerIdentity` on 
 | Failure report could not be stored | `FailureReportError` retries the job or the dead-job hook. The report id is `attempt-<id>`; the first stored text wins, so a repeat does not post twice. The attempt outcome does not change |
 | Worker crash | Lease expires; another claim calls `WorkflowRunner.start` on thread `attempt:<id>`. If a checkpoint exists, that call resumes with `Command(resume=True)`. A gate interrupt re-reads the approval from DynamoDB. A step that raised before it finished is entered again from the last checkpoint. When that attempt next opens a workspace, `destroy_attempt_workspaces` kills the previous workspaces' containers, confirms they are gone and removes those workspaces. Workspaces of attempts that never resume are decided by the workspace reaper (start-up and every maintenance round) from the job lease and attempt status. Agent phase threads are separate and are not resumed (section 11) |
 | Job attempts exhausted | Job `DEAD`. The kind's dead hook ends a non-terminal attempt as `FAILED` with `job_attempts_exhausted`, or `delivery_outcome_unknown` when it died in `DELIVERING` without a stored pull-request-created result. An attempt already in `REPORTING` completes through the report step. The failure comment says automatic retries were exhausted on a temporary cause. The same Jira issue does not start another attempt; its webhook guard is permanent |
-| Review revision refused (comment invalid, deleted or restricted; PR closed, missing or moved; another attempt running; limit reached; multi-repository Story) | Revision record `REVISION_REJECTED` / `REVISION_LIMIT_REACHED` / `AWAITING_HUMAN_INTERVENTION` with a fixed reason, one short Jira reply for an authorised author, no attempt and no GitHub write (ADR-022) |
+| Review revision refused (comment invalid, deleted or restricted; PR closed, missing or moved; another attempt running; limit reached; multi-repository Story) | Revision record `REVISION_REJECTED` / `REVISION_LIMIT_REACHED` / `AWAITING_HUMAN_INTERVENTION` with a fixed reason, one short Jira reply (none for the bot's own comments), no attempt and no GitHub write (ADR-022) |
 | Dependencies need network | Attempt `BLOCKED` |
 | Story unclear | Attempt `FAILED` (`story_needs_clarification`) |
 | Agent cost, call, step or time budget exceeded | Phase fails with `agent_cost_budget_exceeded`, `agent_model_call_limit`, `agent_tool_call_limit` (`AGENT_MAX_TOOL_CALLS_PER_RUN`), `agent_recursion_limit` or `agent_run_timeout`; terminal, never a repair cycle or job retry |

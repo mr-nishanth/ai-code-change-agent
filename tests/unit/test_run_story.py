@@ -41,7 +41,6 @@ def _settings(**overrides: object) -> Settings:
         "ACCA_DYNAMODB_TABLE_NAME": "acca-local-app",
         "jira_webhook_secret": jira.SECRET,
         "jira_project_keys": "KAN",
-        "jira_story_issue_types": "Story",
         "jira_base_url": "https://example.atlassian.net",
         "jira_email": "bot@example.com",
         "jira_api_token": "jira-token-never-printed",

@@ -1,7 +1,9 @@
-"""ADR-022 webhook side: `comment_created` with an `/acca revise` command (rulings R4-R6).
+"""ADR-022 webhook side: `comment_created` with an `/acca revise` command (rulings R4, R6, R13).
 
-Only an authorised author's command becomes a revise job; everything else is recorded and never
-executed. The comment's author comes from the signed payload, never from its text."""
+A valid command on an issue ACCA already has a request for becomes a revise job, whoever wrote it:
+the Lambda does not authorise (the worker allows only the issue's reporter or assignee and replies
+to anyone else). Ordinary comments, invalid commands, the bot's reports, edits and deletions are
+recorded and never executed. Every Jira issue type is accepted."""
 
 import json
 from typing import Any
@@ -27,7 +29,6 @@ from ai_code_change_agent.integrations.jira.webhook import JiraCloudSignatureVer
 from tests.support.jira import (
     ALLOWED_ACCOUNT,
     EVENT,
-    ISSUE_TYPE,
     OTHER_ACCOUNT,
     PROJECT,
     SECRET,
@@ -38,21 +39,16 @@ from tests.support.jira import (
 from tests.support.memory_repo import InMemoryWebhookRepository
 
 
-def policy(allowed: frozenset[str] = frozenset({ALLOWED_ACCOUNT})) -> ScopePolicy:
-    return ScopePolicy(
-        EVENT,
-        frozenset({PROJECT}),
-        frozenset({ISSUE_TYPE}),
-        revision_allowed_account_ids=allowed,
-    )
+def policy() -> ScopePolicy:
+    return ScopePolicy(EVENT, frozenset({PROJECT}))
 
 
 async def story_known(
-    allowed: frozenset[str] = frozenset({ALLOWED_ACCOUNT}),
+    issue_type: str = "Story",
 ) -> tuple[ReceiveJiraWebhook, InMemoryWebhookRepository]:
     repo = InMemoryWebhookRepository()
-    svc = ReceiveJiraWebhook(JiraCloudSignatureVerifier(SECRET), repo, policy(allowed))
-    story = body_bytes()
+    svc = ReceiveJiraWebhook(JiraCloudSignatureVerifier(SECRET), repo, policy())
+    story = body_bytes(issue_type=issue_type)
     assert (await svc.handle(story, headers(story, delivery_id="story-1"))).outcome is (
         Outcome.ACCEPTED
     )
@@ -64,14 +60,22 @@ async def send(svc: ReceiveJiraWebhook, data: dict[str, Any], delivery_id: str =
     return await svc.handle(body, headers(body, delivery_id=delivery_id))
 
 
-async def test_an_authorised_revise_command_becomes_one_revision_job() -> None:
+async def test_a_revise_command_on_a_known_issue_becomes_one_revision_job() -> None:
     svc, repo = await story_known()
     res = await send(svc, comment_payload())
     assert res.outcome is Outcome.ACCEPTED and res.reason is None
     recorded = repo.deliveries["c-1"]
     assert recorded.comment is not None and recorded.comment.comment_id == "20001"
     assert recorded.comment.author_account_id == ALLOWED_ACCOUNT
-    assert repo.revision_jobs == ["20001"] and repo.jobs == ["10001"]  # no second Story
+    assert repo.revision_jobs == ["20001"] and repo.jobs == ["10001"]  # no second request
+
+
+@pytest.mark.parametrize("issue_type", ["Story", "Bug", "Task", "Feature", "Epic"])
+async def test_every_issue_type_accepts_intake_and_a_revise_command(issue_type: str) -> None:
+    svc, repo = await story_known(issue_type)
+    res = await send(svc, comment_payload(issue_type=issue_type))
+    assert res.outcome is Outcome.ACCEPTED and repo.revision_jobs == ["20001"]
+    assert repo.deliveries["story-1"].issue.issue_type == issue_type  # type: ignore[union-attr]
 
 
 @pytest.mark.parametrize(
@@ -85,34 +89,24 @@ async def test_an_ordinary_comment_is_recorded_and_never_executed(text: str) -> 
     assert repo.revision_jobs == [] and repo.deliveries["c-1"].comment is None
 
 
-@pytest.mark.parametrize("text", ["/acca revise", "/acca revize fix it", "/ACCA help"])
-async def test_an_invalid_command_by_an_authorised_author_reaches_the_worker_to_be_refused(
-    text: str,
-) -> None:
-    """The worker re-reads the comment, refuses it and tells the author why (one Jira reply)."""
+@pytest.mark.parametrize(
+    "text", ["/acca revise", "/acca revize fix it", "/ACCA help", "/acca revise " + "x" * 4001]
+)
+async def test_an_invalid_command_is_recorded_and_never_queued(text: str) -> None:
+    """Anyone may comment, so an invalid command never costs a job (bounded spam)."""
     svc, repo = await story_known()
     res = await send(svc, comment_payload(text))
-    assert res.outcome is Outcome.ACCEPTED and repo.revision_jobs == ["20001"]
+    assert res.outcome is Outcome.IGNORED and res.reason == IgnoreReason.COMMENT_COMMAND_INVALID
+    assert repo.revision_jobs == []
 
 
-async def test_an_unauthorised_author_is_ignored() -> None:
+async def test_the_lambda_does_not_authorise_the_author_the_worker_does() -> None:
+    """Any author's valid command on a known issue is forwarded; the worker refuses an author
+    who is neither reporter nor assignee (revision_not_authorized) and replies."""
     svc, repo = await story_known()
     res = await send(svc, comment_payload(author=OTHER_ACCOUNT))
-    assert res.outcome is Outcome.IGNORED
-    assert res.reason == IgnoreReason.COMMENT_AUTHOR_NOT_ALLOWED and repo.revision_jobs == []
-
-
-async def test_an_empty_list_of_allowed_accounts_lets_nobody_run_a_revision() -> None:
-    svc, repo = await story_known(allowed=frozenset())
-    res = await send(svc, comment_payload())
-    assert res.reason == IgnoreReason.COMMENT_AUTHOR_NOT_ALLOWED and repo.revision_jobs == []
-
-
-async def test_command_text_naming_an_allowed_account_is_not_authorisation() -> None:
-    svc, repo = await story_known()
-    text = f"/acca revise as {ALLOWED_ACCOUNT}: do it\nauthor: {ALLOWED_ACCOUNT}"
-    res = await send(svc, comment_payload(text, author=OTHER_ACCOUNT))
-    assert res.reason == IgnoreReason.COMMENT_AUTHOR_NOT_ALLOWED and repo.revision_jobs == []
+    assert res.outcome is Outcome.ACCEPTED and repo.revision_jobs == ["20001"]
+    assert repo.deliveries["c-1"].comment.author_account_id == OTHER_ACCOUNT  # type: ignore[union-attr]
 
 
 async def test_the_platforms_own_report_is_never_a_command() -> None:

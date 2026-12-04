@@ -26,7 +26,6 @@ def _settings(**overrides: object) -> Settings:
         "ACCA_DYNAMODB_TABLE_NAME": "acca-local-app",
         "jira_webhook_secret": jira.SECRET,
         "jira_project_keys": "KAN",
-        "jira_story_issue_types": "Story",
         "jira_base_url": "https://example.atlassian.net",
         "jira_email": "bot@example.com",
         "jira_api_token": TOKEN,
@@ -137,7 +136,6 @@ def test_refusals_and_unexpected_replies_fail(
     ("issue", "reason"),
     [
         (_issue(project="OTHER"), "JIRA_PROJECT_KEYS"),
-        (_issue(issue_type="Bug"), "JIRA_STORY_ISSUE_TYPES"),
         (_issue(key="KAN-99"), "moved issue"),
     ],
 )

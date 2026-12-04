@@ -13,10 +13,10 @@ from ai_code_change_agent.domain.webhooks.models import (
 )
 from ai_code_change_agent.domain.webhooks.policy import ScopePolicy
 from ai_code_change_agent.integrations.jira.webhook import JiraCloudSignatureVerifier
-from tests.support.jira import EVENT, ISSUE_TYPE, PROJECT, SECRET, body_bytes, headers, payload
+from tests.support.jira import EVENT, PROJECT, SECRET, body_bytes, headers, payload
 from tests.support.memory_repo import InMemoryWebhookRepository
 
-POLICY = ScopePolicy(EVENT, frozenset({PROJECT}), frozenset({ISSUE_TYPE}))
+POLICY = ScopePolicy(EVENT, frozenset({PROJECT}))
 
 
 def make(
@@ -63,7 +63,6 @@ async def test_unsupported_event_ignored_without_issue() -> None:
     ("kw", "reason"),
     [
         ({"project": "OTHER"}, IgnoreReason.PROJECT_OUT_OF_SCOPE),
-        ({"issue_type": "Bug"}, IgnoreReason.ISSUE_TYPE_OUT_OF_SCOPE),
     ],
 )
 async def test_out_of_scope_is_ignored(kw: dict[str, Any], reason: IgnoreReason) -> None:
@@ -196,3 +195,13 @@ async def test_persistence_error_propagates() -> None:
     body = body_bytes()
     with pytest.raises(PersistenceError):
         await svc.handle(body, headers(body))
+
+
+@pytest.mark.parametrize("issue_type", ["Story", "Bug", "Task", "Feature", "Epic"])
+async def test_every_issue_type_starts_a_change_request(issue_type: str) -> None:
+    svc, repo = make()
+    body = body_bytes(issue_type=issue_type)
+    res = await svc.handle(body, headers(body))
+    assert res.outcome is Outcome.ACCEPTED and repo.jobs == ["10001"]
+    assert repo.deliveries["delivery-0001"].issue is not None
+    assert repo.deliveries["delivery-0001"].issue.issue_type == issue_type

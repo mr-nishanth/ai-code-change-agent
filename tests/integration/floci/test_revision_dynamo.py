@@ -268,3 +268,15 @@ async def test_the_pointer_and_the_revision_link_round_trip(app_table: Table) ->
     other = RevisionLink(uuid.uuid4(), 2, aid, 7, url, branch, HEAD)
     with pytest.raises(ActiveAttemptError):
         await svc.start_attempt(rid, revision=other)  # one revision at a time
+
+
+@pytest.mark.parametrize("issue_type", ["Bug", "Task", "Feature", "Epic"])
+async def test_every_issue_type_records_intake_and_a_revision(
+    repo: DynamoWebhookRepository, app_table: Table, issue_type: str
+) -> None:
+    typed = replace(ISSUE, issue_type=issue_type)
+    assert await repo.record(replace(story(), issue=typed)) is Outcome.ACCEPTED
+    assert await repo.record(revision_delivery(issue=typed)) is Outcome.ACCEPTED
+    grouped = by_entity(app_table)
+    assert len(grouped["revision"]) == 1 and len(grouped["job"]) == 2
+    assert {d["jira_issue_type"] for d in grouped["jira_delivery"]} == {issue_type}
