@@ -111,6 +111,14 @@ from ai_code_change_agent.orchestration.langgraph.ports import (
     StepResult,
     checked_thread_id,
 )
+from ai_code_change_agent.orchestration.repair import (
+    REPAIR_NO_PROGRESS,
+    RepairCycle,
+    is_actionable,
+    no_progress,
+    repair_evidence,
+    repair_feedback,
+)
 from ai_code_change_agent.orchestration.transient import GITHUB_TRANSIENT_CODES, transient_cause
 from ai_code_change_agent.validation.engine import ValidationEngine, ValidationInput
 from ai_code_change_agent.validation.git_inspector import (
@@ -386,6 +394,20 @@ _CODE_ADVICE.update(
             code: f"no, fix the cause first: {hint}. " + _NEW_STORY
             for code, hint in WORKSPACE_LIMIT_HINTS.items()
         },
+        REPAIR_NO_PROGRESS: (
+            "no, the agent's correction produced the same change and the same validation failure "
+            "again, so further repair cycles would repeat it; fix the cause first (the Story's "
+            "requirements, the repository profile or the tests). " + _NEW_STORY
+        ),
+        "agent_tool_call_limit": (
+            "no, the agent used its tool-call budget for one phase run "
+            "(AGENT_MAX_TOOL_CALLS_PER_RUN) without finishing; an operator must check why before "
+            "raising it. " + _NEW_STORY
+        ),
+        "agent_recursion_limit": (
+            "no, the agent reached its step limit for one phase run (DEEP_AGENT_RECURSION_LIMIT) "
+            "without finishing; an operator must check why before raising it. " + _NEW_STORY
+        ),
         "profile_toolchain_missing": (
             "no, the repository profile names no toolchain, so no execution image can run it; an "
             "operator must fix the profile. " + _NEW_STORY
@@ -416,6 +438,7 @@ _STAGES = (
     ("dependency", "dependency preparation"),
     ("agent", "agent"),
     ("validation", "validation"),
+    ("repair", "validation"),
     ("delivery", "delivery"),
     ("publish", "delivery"),
     ("repository", "repository authorisation"),
@@ -483,7 +506,7 @@ class StepDependencies:
     reporter: Reporter
     delivery_enabled: bool = False
     pr_create_enabled: bool = False
-    max_repairs: int = 1
+    max_repairs: int = 1  # AGENT_MAX_REPAIR_CYCLES - 1: repair cycles after the first one
     toolchains: frozenset[str] = frozenset({"python"})  # families with an execution image
     max_changed_file_bytes: int = 1024 * 1024
     dependencies: DependencyPreparer | None = None
@@ -654,6 +677,35 @@ class CodeChangeSteps:
         except Exception as exc:
             _log.warning("agent_thread_not_indexed", attempt_id=str(attempt_id), code=_code(exc))
         return thread_id
+
+    async def _record_usage(self, attempt_id: uuid.UUID, thread_id: str) -> None:
+        """Add the finished (or failed) phase run's model and tool calls to the attempt's durable
+        counters. Best effort, like the thread index: a lost count never fails a phase whose
+        work is done (the run's cost is in the usage ledger either way)."""
+        usage_of = getattr(self._d.agent, "run_usage", None)
+        usage = usage_of(thread_id) if callable(usage_of) else None
+        if usage is None or (usage.model_calls == 0 and usage.tool_calls == 0):
+            return
+        try:
+            await self._d.changes.record_agent_usage(
+                attempt_id, usage.model_calls, usage.tool_calls
+            )
+        except Exception as exc:
+            _log.warning("agent_usage_not_recorded", attempt_id=str(attempt_id), code=_code(exc))
+
+    async def _previous_summary(self, a: CodeChangeAttempt) -> str | None:
+        """The agent's own summary of the cycle that just failed validation (best effort)."""
+        try:
+            latest = await self._latest_optional(a, ArtifactKind.IMPLEMENTATION_REPORT)
+            if latest is None:
+                return None
+            report = await load_verified(
+                self._d.artifacts, self._scope(a), latest[0], latest[1], ImplementationReport
+            )
+        except Exception as exc:
+            _log.warning("previous_summary_unavailable", attempt_id=str(a.id), code=_code(exc))
+            return None
+        return report.summary
 
     def _evidence(self, a: CodeChangeAttempt, story: StoryContext) -> BrowserEvidenceContext:
         """Where this phase run's browser screenshots are stored: this attempt's artifacts."""
@@ -842,16 +894,17 @@ class CodeChangeSteps:
                     run_story,
                     browser,
                 ):
-                    plan = await monitor.guard(
-                        self._d.agent.plan(
-                            run_story,
-                            sandbox,
-                            thread_id=await self._agent_thread(  # fresh per run
-                                a.id, f"attempt:{a.id}:planning:{uuid.uuid4().hex[:8]}"
-                            ),
-                            browser=browser,
-                        )
+                    thread_id = await self._agent_thread(  # fresh per run
+                        a.id, f"attempt:{a.id}:planning:{uuid.uuid4().hex[:8]}"
                     )
+                    try:
+                        plan = await monitor.guard(
+                            self._d.agent.plan(
+                                run_story, sandbox, thread_id=thread_id, browser=browser
+                            )
+                        )
+                    finally:
+                        await self._record_usage(a.id, thread_id)
                 breach = monitor.breach or getattr(sandbox, "breach", None)
                 if breach is not None:  # never a successful plan after a breach
                     raise breach.error()
@@ -1028,20 +1081,23 @@ class CodeChangeSteps:
                     run_story,
                     browser,
                 ):
-                    report = await monitor.guard(
-                        self._d.agent.implement(
-                            run_story,
-                            plan,
-                            sandbox,
-                            feedback=feedback,
-                            thread_id=await self._agent_thread(  # a re-run starts clean
-                                a.id,
-                                f"attempt:{a.id}:implementation:{a.repair_count}:"
-                                f"{uuid.uuid4().hex[:8]}",
-                            ),
-                            browser=browser,
-                        )
+                    thread_id = await self._agent_thread(  # a re-run starts clean
+                        a.id,
+                        f"attempt:{a.id}:implementation:{a.repair_count}:{uuid.uuid4().hex[:8]}",
                     )
+                    try:
+                        report = await monitor.guard(
+                            self._d.agent.implement(
+                                run_story,
+                                plan,
+                                sandbox,
+                                feedback=feedback,
+                                thread_id=thread_id,
+                                browser=browser,
+                            )
+                        )
+                    finally:
+                        await self._record_usage(a.id, thread_id)
                 breach = monitor.breach or getattr(sandbox, "breach", None)
                 if breach is not None:  # never a successful phase after a breach
                     raise breach.error()
@@ -1166,10 +1222,7 @@ class CodeChangeSteps:
                 if "command_not_found" in reasons:
                     # the agent cannot install tools in the network-less sandbox: no repair run
                     return await self._fail(attempt_id, "validation_command_not_found")
-                if a.repair_count < self._d.max_repairs:
-                    a = await self._d.changes.transition(attempt_id, S.IMPLEMENTING)
-                    return StepResult(a.status.value, feedback=report.feedback())
-                return await self._fail(attempt_id, "validation_failed")
+                return await self._repair_or_fail(a, report, cs_sha)
             manifest = await self._manifest(a, cs_ref, cs_sha, stored.ref, stored.sha256, changes)
             m = await store_model(
                 self._d.artifacts, scope, ArtifactKind.DELIVERY_MANIFEST, manifest
@@ -1179,6 +1232,50 @@ class CodeChangeSteps:
             return StepResult(a.status.value)
         except Exception as exc:
             return await self._fail_unless_transient(attempt_id, exc)
+
+    async def _repair_or_fail(
+        self, a: CodeChangeAttempt, report: ValidationReport, changeset_sha256: str
+    ) -> StepResult:
+        """A code failure: another implementation cycle with repair feedback while the budget
+        (AGENT_MAX_REPAIR_CYCLES, the first cycle included) lasts and the agent makes progress;
+        otherwise FAILED. Never a pass: the attempt only reaches the final gate through a passed
+        validation report."""
+        if not is_actionable(report):
+            # nothing the agent could act on (no failed check, no failed command): no cycle
+            return await self._fail(a.id, "validation_failed")
+        if a.repair_count >= self._d.max_repairs:
+            _log.warning("repair_budget_exhausted", attempt_id=str(a.id), cycles=a.repair_count + 1)
+            return await self._fail(a.id, "validation_failed")
+        cycle = RepairCycle(failed_cycle=a.repair_count + 1, max_cycles=self._d.max_repairs + 1)
+        evidence = repair_evidence(report, changeset_sha256, cycle)
+        if no_progress(
+            a.repair_fingerprint, a.repair_changeset_sha256, evidence.fingerprint, changeset_sha256
+        ):
+            # the repair produced the same changeset and the same failure: another cycle would
+            # repeat it (no blind loop)
+            _log.warning(
+                REPAIR_NO_PROGRESS,
+                attempt_id=str(a.id),
+                cycle=cycle.failed_cycle,
+                fingerprint=evidence.fingerprint[:16],
+            )
+            return await self._fail(a.id, REPAIR_NO_PROGRESS)
+        feedback = repair_feedback(
+            report,
+            cycle,
+            previous_summary=await self._previous_summary(a),
+            previous_fingerprint=a.repair_fingerprint,
+        )
+        a = await self._d.changes.transition(a.id, S.IMPLEMENTING, repair=evidence)
+        _log.info(
+            "repair_cycle_started",
+            attempt_id=str(a.id),
+            cycle=cycle.next_cycle,
+            max_cycles=cycle.max_cycles,
+            fingerprint=evidence.fingerprint[:16],
+            note=evidence.note,
+        )
+        return StepResult(a.status.value, feedback=feedback)
 
     async def _manifest(
         self,
@@ -1518,7 +1615,7 @@ class CodeChangeSteps:
         checks with their fixed detail, commands that did not pass; never file content or command
         output), or the planner's questions for a Story that needs clarification. Empty for every
         other outcome."""
-        if (a.failure_code or "").startswith("validation"):
+        if (a.failure_code or "").startswith("validation") or a.failure_code == REPAIR_NO_PROGRESS:
             return await self._validation_detail(a)
         if a.failure_code == REQUIRED_PERMISSION_MISSING:
             return await self._permission_detail(a)

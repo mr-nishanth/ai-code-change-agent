@@ -107,6 +107,23 @@ class CodeChangeRequest:
 
 
 @dataclass(frozen=True)
+class RepairEvidence:
+    """Why a failed validation starts another implementation cycle (recorded with the
+    VALIDATING -> IMPLEMENTING transition): the failure's fingerprint, the hash of the changeset
+    that failed and a one-line note."""
+
+    fingerprint: str
+    changeset_sha256: str
+    note: str
+
+    def __post_init__(self) -> None:
+        if not SHA256.fullmatch(self.fingerprint) or not SHA256.fullmatch(self.changeset_sha256):
+            raise ChangeValidationError("repair_evidence_invalid")
+        if not REASON.fullmatch(self.note):
+            raise ChangeValidationError("repair_note_invalid")
+
+
+@dataclass(frozen=True)
 class CodeChangeAttempt:
     id: uuid.UUID
     request_id: uuid.UUID
@@ -123,6 +140,15 @@ class CodeChangeAttempt:
     failure_code: str | None = None
     row_version: int = 1
     target: RepositoryTarget | None = None  # copied from the request; never changes
+    # Durable agent-loop counters (additive; absent on older items = 0 / None). Model and tool
+    # calls are summed over every agent phase run of this attempt (planning, implementation and
+    # repairs, a run a crash repeated included). The repair evidence is the last repair cycle's:
+    # the failure fingerprint, the changeset it judged and the why-another-cycle note.
+    model_call_count: int = 0
+    tool_call_count: int = 0
+    repair_fingerprint: str | None = None
+    repair_changeset_sha256: str | None = None
+    repair_note: str | None = None
 
     @property
     def terminal(self) -> bool:
@@ -151,6 +177,7 @@ class CodeChangeAttempt:
         *,
         max_repairs: int = 0,
         failure_code: str | None = None,
+        repair: RepairEvidence | None = None,
     ) -> "CodeChangeAttempt":
         if not can_transition(self.status, target):
             raise InvalidTransitionError(f"{self.status.value}->{target.value}")
@@ -169,10 +196,17 @@ class CodeChangeAttempt:
             and self.valid_approval(ApprovalGate.PLAN, list(approvals)) is None
         ):
             raise ApprovalRequiredError("plan_approval_required")
+        evidence = (
+            self.repair_fingerprint,
+            self.repair_changeset_sha256,
+            self.repair_note,
+        )
         if target is S.IMPLEMENTING and self.status is S.VALIDATING:
             if repairs >= max_repairs:
                 raise InvalidTransitionError("repair_budget_exhausted")
             repairs += 1
+            if repair is not None:
+                evidence = (repair.fingerprint, repair.changeset_sha256, repair.note)
         if target is S.AWAITING_FINAL_APPROVAL and not self.manifest_sha256:
             raise ChangeValidationError("manifest_missing")
         if (
@@ -187,6 +221,22 @@ class CodeChangeAttempt:
             status=target,
             repair_count=repairs,
             failure_code=failure_code if target in (S.FAILED, S.BLOCKED) else self.failure_code,
+            repair_fingerprint=evidence[0],
+            repair_changeset_sha256=evidence[1],
+            repair_note=evidence[2],
+            row_version=self.row_version + 1,
+        )
+
+    def record_usage(self, model_calls: int, tool_calls: int) -> "CodeChangeAttempt":
+        """Add one agent phase run's model and tool calls to the durable counters."""
+        if self.terminal:
+            raise InvalidTransitionError("attempt_immutable")
+        if model_calls < 0 or tool_calls < 0:
+            raise ChangeValidationError("usage_invalid")
+        return replace(
+            self,
+            model_call_count=self.model_call_count + model_calls,
+            tool_call_count=self.tool_call_count + tool_calls,
             row_version=self.row_version + 1,
         )
 

@@ -21,7 +21,7 @@ import asyncio
 import base64
 import json
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any
 
 from deepagents import (
@@ -39,6 +39,7 @@ from langchain.agents.middleware import (
     ContextEditingMiddleware,
     ModelCallLimitMiddleware,
     TodoListMiddleware,
+    ToolCallLimitMiddleware,
 )
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -96,6 +97,47 @@ def _single_agent_profile(model: BaseChatModel) -> None:
 
 class AgentRunError(WorkflowError):
     code = "agent_run_failed"
+
+
+# Stable codes of the per-run budgets (never job-retried, never a repair cycle).
+MODEL_CALL_LIMIT_CODE = "agent_model_call_limit"
+TOOL_CALL_LIMIT_CODE = "agent_tool_call_limit"
+RECURSION_LIMIT_CODE = "agent_recursion_limit"
+
+
+@dataclass
+class AgentRunUsage:
+    """What one phase run spent: provider calls made and tool calls executed. Read by the
+    workflow after the run (also after a failed run) and added to the attempt's durable
+    counters."""
+
+    model_calls: int = 0
+    tool_calls: int = 0
+
+
+class RunUsageCounter(AgentMiddleware[Any, Any, Any]):
+    """Counts the model calls that reach the provider and the tool calls that execute. Placed
+    after the limit middleware, so a call a limit refused is not counted."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.usage = AgentRunUsage()
+
+    def wrap_model_call(self, request: Any, handler: Callable[[Any], Any]) -> Any:
+        self.usage.model_calls += 1
+        return handler(request)
+
+    async def awrap_model_call(self, request: Any, handler: Callable[[Any], Awaitable[Any]]) -> Any:
+        self.usage.model_calls += 1
+        return await handler(request)
+
+    def wrap_tool_call(self, request: Any, handler: Callable[[Any], Any]) -> Any:
+        self.usage.tool_calls += 1
+        return handler(request)
+
+    async def awrap_tool_call(self, request: Any, handler: Callable[[Any], Awaitable[Any]]) -> Any:
+        self.usage.tool_calls += 1
+        return await handler(request)
 
 
 _SO_ERROR = "Error: Failed to parse structured output"
@@ -303,6 +345,12 @@ class CodingAgent:
         self._tools = tools
         self._callbacks = callbacks
         self._guards: dict[str, AttachmentGuard] = {}  # per phase run, by thread id
+        self._usage: dict[str, RunUsageCounter] = {}  # per phase run, by thread id
+
+    def run_usage(self, thread_id: str) -> AgentRunUsage | None:
+        """The usage of the phase run built for `thread_id` (once; None if none was built)."""
+        counter = self._usage.pop(thread_id, None)
+        return None if counter is None else counter.usage
 
     def build(
         self,
@@ -334,6 +382,10 @@ class CodingAgent:
         self._guards[thread_id] = guard
         while len(self._guards) > _MAX_PENDING_GUARDS:  # built but never run: drop the oldest
             self._guards.pop(next(iter(self._guards)))
+        counter = RunUsageCounter()
+        self._usage[thread_id] = counter
+        while len(self._usage) > _MAX_PENDING_GUARDS:  # never read: drop the oldest
+            self._usage.pop(next(iter(self._usage)))
         middleware: list[AgentMiddleware[Any, Any, Any]] = [
             # Same name as the SDK's built-in summarisation, so create_deep_agent replaces it in
             # place (graph.py _apply_custom_middleware) instead of adding a second one. Built by
@@ -353,6 +405,11 @@ class CodingAgent:
                 thread_limit=self._config.max_model_calls,
                 exit_behavior="error",
             ),
+            # Every tool, one budget per run (no checkpointer: run_limit only). "error" ends the
+            # run with ToolCallLimitExceededError -> agent_tool_call_limit; never "continue",
+            # which would let the model keep looping on refused calls.
+            ToolCallLimitMiddleware(run_limit=self._config.max_tool_calls, exit_behavior="error"),
+            counter,
         ]
         if not planning:
             middleware.append(TodoListMiddleware())
@@ -442,7 +499,11 @@ class CodingAgent:
             ):
                 raise AgentRunError(guard) from exc
             if type(exc).__name__ == "ModelCallLimitExceededError":
-                raise AgentRunError("agent_model_call_limit") from exc
+                raise AgentRunError(MODEL_CALL_LIMIT_CODE) from exc
+            if type(exc).__name__ == "ToolCallLimitExceededError":
+                raise AgentRunError(TOOL_CALL_LIMIT_CODE) from exc
+            if type(exc).__name__ == "GraphRecursionError":  # DEEP_AGENT_RECURSION_LIMIT
+                raise AgentRunError(RECURSION_LIMIT_CODE) from exc
             if budget.expired():  # the phase's wall-clock budget, not a provider timeout
                 raise AgentRunError("agent_run_timeout") from None
             raise AgentRunError(f"agent_error_{type(exc).__name__.lower()}"[:64]) from exc

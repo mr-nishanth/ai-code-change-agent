@@ -10,6 +10,7 @@ from typing import Any
 
 from langgraph.checkpoint.memory import MemorySaver
 
+from ai_code_change_agent.agents.coding.agent import AgentRunUsage
 from ai_code_change_agent.agents.coding.configuration import StoryContext
 from ai_code_change_agent.agents.coding.schemas import ImplementationPlan, ImplementationReport
 from ai_code_change_agent.application.artifacts.service import ArtifactService
@@ -124,6 +125,11 @@ class FakeAgent:
         self.threads: list[str] = []
         self.stories: list[StoryContext] = []  # the story each run received
         self.browsers: list[Any] = []  # the browser port each run received (None: no browser)
+        # What each phase run reports as spent (CodingAgent.run_usage); None: nothing counted.
+        self.usage_per_run: AgentRunUsage | None = None
+
+    def run_usage(self, thread_id: str) -> AgentRunUsage | None:
+        return self.usage_per_run
 
     async def plan(
         self,

@@ -17,6 +17,7 @@ from ai_code_change_agent.domain.changes.models import (
     ApprovalDecision,
     ApprovalGate,
     CodeChangeAttempt,
+    RepairEvidence,
 )
 from ai_code_change_agent.domain.changes.states import TERMINAL, TRANSITIONS, AttemptStatus
 
@@ -125,6 +126,31 @@ def test_repairs_are_bounded() -> None:
     assert once.repair_count == 1
     with pytest.raises(InvalidTransitionError):
         replace(once, status=S.VALIDATING).transition(S.IMPLEMENTING, max_repairs=1)
+
+
+def test_a_repair_records_its_evidence_and_later_transitions_keep_it() -> None:
+    evidence = RepairEvidence("f" * 64, "e" * 64, "cycle 2/3; failed checks: plan_scope")
+    a = attempt(status=S.VALIDATING).transition(S.IMPLEMENTING, max_repairs=2, repair=evidence)
+    assert (a.repair_count, a.repair_fingerprint, a.repair_changeset_sha256) == (
+        1,
+        "f" * 64,
+        "e" * 64,
+    )
+    assert a.repair_note == evidence.note
+    kept = a.transition(S.VALIDATING).transition(S.FAILED, failure_code="validation_failed")
+    assert (kept.repair_fingerprint, kept.repair_note) == ("f" * 64, evidence.note)
+    # evidence is only recorded by a repair transition
+    other = attempt(status=S.IMPLEMENTING).transition(S.VALIDATING, repair=evidence)
+    assert other.repair_fingerprint is None
+
+
+def test_agent_usage_adds_up_and_stops_at_a_terminal_attempt() -> None:
+    a = attempt(status=S.PLANNING).record_usage(4, 7).record_usage(1, 0)
+    assert (a.model_call_count, a.tool_call_count, a.row_version) == (5, 7, 3)
+    with pytest.raises(ChangeValidationError, match="usage_invalid"):
+        a.record_usage(-1, 0)
+    with pytest.raises(InvalidTransitionError, match="attempt_immutable"):
+        attempt(status=S.FAILED, failure_code="x").record_usage(1, 1)
 
 
 def test_failure_and_blocked_need_a_code_and_artifacts_need_their_stage() -> None:

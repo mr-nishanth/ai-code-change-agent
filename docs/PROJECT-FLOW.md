@@ -37,7 +37,7 @@ Jira Story created ("Target Repositories" field: owner/repo, ...)
   5 implement  Deep Agent in a writable offline sandbox: edits, runs tests, reports
   6 validate   independent engine: fresh rebuild, harness-control check, test command offline
                with pytest plugin autoload disabled
-               -> failed code -> one bounded correction run (MAX_REPAIR_ATTEMPTS) -> validate again
+               -> failed code -> bounded correction runs (AGENT_MAX_REPAIR_CYCLES) -> validate again
                -> Git host outage during the baseline fetch -> retried inside this step
   7 FINAL gate development/test: the approval mode. staging/production with both delivery flags:
                a person must approve. policy:automatic cannot publish

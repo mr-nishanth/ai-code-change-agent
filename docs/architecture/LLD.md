@@ -320,7 +320,7 @@ See 4.6. Worker dispatcher task: relay every `JOB_RELAY_SECONDS` (30), sweep eve
 - `JobFailedError`: `DEAD` at once. Any other exception: retry with backoff `min(30 * 2^(attempts-1), 900)` seconds, raised to a handler's `retry_after_seconds` hint (`application/jobs/queue.py:29-46`; `worker.py:292-320`).
 - Retry sets `QUEUED`, `available_at = now + delay`, removes the lease and reuses the same SQS message by setting its visibility to the delay (`job_queue.py:435-466`). With no attempts left the job becomes `DEAD`, goes to GSI3 `DEADHOOK` and its message is deleted (`job_queue.py:467-488`).
 - Unknown kind: `DEAD` `no_handler` (`worker.py:222-228`).
-- This budget is the job's. It is not `MAX_REPAIR_ATTEMPTS`, not `LLM_MAX_RETRIES`, and not the structured-output retry limit. Workflow steps opt into it by raising `JobRetryableError` (`TransientStepError`, `DeliveryOutcomeUnknownError`, `FailureReportError`). A `JobFailedError` is `DEAD` at once. Which exceptions count as transient is `orchestration/transient.py`. The dead-hook outcomes are in 5.7 and [HLD.md section 6.2](HLD.md#62-refusal-retry-and-failure-paths).
+- This budget is the job's. It is not `AGENT_MAX_REPAIR_CYCLES`, not `LLM_MAX_RETRIES`, and not the structured-output retry limit. Workflow steps opt into it by raising `JobRetryableError` (`TransientStepError`, `DeliveryOutcomeUnknownError`, `FailureReportError`). A `JobFailedError` is `DEAD` at once. Which exceptions count as transient is `orchestration/transient.py`. The dead-hook outcomes are in 5.7 and [HLD.md section 6.2](HLD.md#62-refusal-retry-and-failure-paths).
 
 ### 5.5 DLQ
 
@@ -390,7 +390,7 @@ Runner (`orchestration/langgraph/runner.py:11-42`): thread `attempt:<aid>`; `sta
 | plan | read-only workspace and sandbox; discover dependencies; `agent.plan` (fresh thread); complete plan scope; store `repository_dependencies` and `implementation_plan`; clarification needed: `FAILED` `story_needs_clarification`; record plan hash; `-> AWAITING_PLAN_APPROVAL` | `:524-570` |
 | gate | valid approval for the current hash: approved, unless it is a `policy:automatic` FINAL approval while `manual_final_approval` is set; rejected or terminal: rejected; automatic mode calls `_decide_automatically` except for FINAL when that flag is set; otherwise pending | `CodeChangeSteps.gate` |
 | implement | `-> IMPLEMENTING` (domain re-checks approval); optional dependency bundle and `dependency_lock`; writable workspace; `agent.implement`; disk check; changeset extracted from baseline vs work manifests; store `implementation_report`, `changeset`; `-> VALIDATING` | `:669-741` |
-| validate | `ValidationEngine` with a fresh baseline (Git host retries 2 s, 8 s); store `validation_report`; infrastructure failure: `FAILED` `validation_infrastructure_unavailable`; `command_not_found`: `FAILED` `validation_command_not_found`; failure with repair budget left: `-> IMPLEMENTING` with feedback; else `FAILED` `validation_failed`; pass: `delivery_manifest`, record its hash, `-> AWAITING_FINAL_APPROVAL` | `:743-833` |
+| validate | `ValidationEngine` with a fresh baseline (Git host retries 2 s, 8 s); store `validation_report`; infrastructure failure: `FAILED` `validation_infrastructure_unavailable`; `command_not_found`: `FAILED` `validation_command_not_found`; an actionable failure with cycles left (`AGENT_MAX_REPAIR_CYCLES`, first cycle included): `-> IMPLEMENTING` with repair feedback and `RepairEvidence` (`orchestration/repair.py`); the same failure fingerprint and the same changeset as the previous cycle: `FAILED` `repair_no_progress`; no cycle left or nothing actionable: `FAILED` `validation_failed`; pass: `delivery_manifest`, record its hash, `-> AWAITING_FINAL_APPROVAL` | `:743-833` |
 | deliver | both delivery flags off: pseudo-status `DELIVERY_DISABLED` (attempt stays `AWAITING_FINAL_APPROVAL`); while `AWAITING_FINAL_APPROVAL`, `_final_publish_blocked` returns before `DELIVERING` and before `_publish` when the override is on and the latest FINAL approval is missing or `policy:automatic`; if already `DELIVERING` and that check fails: `FAILED` `manual_final_approval_required` and `_publish` does not run; else publish and store `delivery_result`; `PULL_REQUEST_CREATED -> REPORTING`; `DELIVERY_OUTCOME_UNKNOWN` raises `DeliveryOutcomeUnknownError` (attempt stays `DELIVERING`, job retried); GitHub transient read codes raise `TransientStepError`; any other receipt fails the attempt | `CodeChangeSteps.deliver`, `_publish` |
 | report | Jira text with branch, draft PR URL, validation commands; `-> COMPLETED` | `:972-1007` |
 | cleanup | a terminal, non-`COMPLETED` attempt is reported once | `:1009-1019` |
@@ -405,7 +405,7 @@ An automatic decision stores an `automatic_decision` artifact and an approval wi
 ### 6.3 Approvals
 
 - `CodeChangeService.decide` binds a decision to the exact artifact hash; a rejection makes the attempt `REJECTED` at once; a `code_change.resume` job is enqueued (`application/changes/service.py:246-273`; `cli/operations.py:210-223`).
-- Domain invariants: `IMPLEMENTING` from the plan gate requires a valid PLAN approval for the current plan hash; `DELIVERING` requires a valid FINAL approval; repair budget enforced; `FAILED`/`BLOCKED` require a `failure_code` (`domain/changes/models.py:121-165`).
+- Domain invariants: `IMPLEMENTING` from the plan gate requires a valid PLAN approval for the current plan hash; `DELIVERING` requires a valid FINAL approval; repair budget enforced (`repair_budget_exhausted`), and the repair transition records the cycle's `RepairEvidence` (`repair_fingerprint`, `repair_changeset_sha256`, `repair_note`); `record_usage` adds a phase run's `model_call_count` / `tool_call_count` (refused on a terminal attempt); `FAILED`/`BLOCKED` require a `failure_code` (`domain/changes/models.py:121-165`).
 - Actor pattern `[a-z]{2,16}:...`. CLI actor stays `cli:<os user>` (`cli/operations.py` `_actor`). `caller_identity` is a separate optional field: the STS Arn, or `unverified:<os user>` in development and test when STS fails. `actor_verified` is true only when `caller_identity` starts with `arn:`. An old item without the attribute loads as null (`change_store.py` `_opt_str`). Staging and production raise `ApproverIdentityError` and write nothing when STS fails (`_approver`). `AwsClients.sts` uses the same session, region and `endpoint_url` as the other clients (`integrations/aws/clients.py`, `integrations/aws/identity.py` `caller_arn`). Delivery does not require `actor_verified`. When `APPROVAL_SIGNING_KEY` is configured, a DynamoDB writer without that key cannot forge a seal `authorize_delivery` accepts (F1).
 
 ### 6.4 The Deep Agent
@@ -431,7 +431,7 @@ An automatic decision stores an `automatic_decision` artifact and an approval wi
   - Transient download or storage errors fail the phase for a job retry. Permanent per-file problems become notes that the prompt lists. A model other than Claude gets the note `model_lacks_multimodal_input`.
 - `fetch_reference`: HTTPS only, exact allow-listed hosts from `config/reference_sources.yaml`, public IPs only, redirects re-checked, GET only, size cap (`integrations/web/fetcher.py:1-21`).
 - Middleware: `ContextEditingMiddleware` (`ClearToolUsesEdit`, trigger `LLM_CONTEXT_TOKENS // 2`, keep 5), `BoundStructuredOutputRetries` (limit 3), `ModelCallLimitMiddleware` (run limit `DEEP_AGENT_MAX_MODEL_CALLS`, exit `error`) (`agent.py:144-157`).
-- Limits per phase: `DEEP_AGENT_RECURSION_LIMIT` (250), wall clock `DEEP_AGENT_RUN_TIMEOUT_SECONDS` (5400) through `asyncio.timeout` (`agent.py:175-201`). Error codes: `agent_cost_budget_exceeded`, `agent_model_call_limit`, `agent_run_timeout`, `agent_output_invalid` (`agent.py:192-207`).
+- Limits per phase: `DEEP_AGENT_RECURSION_LIMIT` (250), wall clock `DEEP_AGENT_RUN_TIMEOUT_SECONDS` (5400) through `asyncio.timeout` (`agent.py:175-201`). Tool calls per run: `ToolCallLimitMiddleware(run_limit=AGENT_MAX_TOOL_CALLS_PER_RUN, exit_behavior="error")`; `RunUsageCounter` counts the model calls that reach the provider and the tool calls that execute, read by the step through `CodingAgent.run_usage(thread_id)` and added to the attempt (`record_agent_usage`, best effort, also after a failed run). Error codes: `agent_cost_budget_exceeded`, `agent_model_call_limit`, `agent_tool_call_limit`, `agent_recursion_limit` (`GraphRecursionError`), `agent_run_timeout`, `agent_output_invalid` (`agent.py`). All are terminal for the attempt: no job retry, no repair cycle.
 
 ### 6.5 Model providers
 
@@ -633,7 +633,7 @@ stateDiagram-v2
     AWAITING_PLAN_APPROVAL --> IMPLEMENTING: valid PLAN approval for plan hash
     AWAITING_PLAN_APPROVAL --> REJECTED
     IMPLEMENTING --> VALIDATING
-    VALIDATING --> IMPLEMENTING: repair (budget MAX_REPAIR_ATTEMPTS left)
+    VALIDATING --> IMPLEMENTING: repair (AGENT_MAX_REPAIR_CYCLES not used up, progress made)
     VALIDATING --> AWAITING_FINAL_APPROVAL
     AWAITING_FINAL_APPROVAL --> DELIVERING: valid FINAL approval for manifest hash
     AWAITING_FINAL_APPROVAL --> REJECTED
@@ -874,7 +874,9 @@ Env names are case-insensitive. No values of secrets are shown; secrets are `Sec
 | `JOB_RELAY_SECONDS` | `30.0` | no | no | W | outbox relay interval (:233) |
 | `JOB_SWEEP_SECONDS` | `300.0` | no | no | W | sweep and maintenance interval, at least the relay interval (:234) |
 | `MULTI_REPO_MAX_REPOSITORIES` | `5` | no | no | W | repositories per Story (:235) |
-| `MAX_REPAIR_ATTEMPTS` | `1` | no | no | W | repair runs, 0 to 3 (:236) |
+| `AGENT_MAX_REPAIR_CYCLES` | `3` | no | no | W | validated implementation cycles per attempt incl. the first, 1 to 5; `max_repair_attempts` = cycles - 1 is derived |
+| `MAX_REPAIR_ATTEMPTS` | (unset) | no | no | W | deprecated alias (repairs only, 0 to 4): read as cycles = value + 1; a disagreeing `AGENT_MAX_REPAIR_CYCLES` is refused |
+| `AGENT_MAX_TOOL_CALLS_PER_RUN` | `200` | no | no | W | tool calls per agent phase run, 10 to 5000 (`ToolCallLimitMiddleware`, `agent_tool_call_limit`) |
 
 ### 12.2 Cross-field rules (`core/config.py:343-453`)
 

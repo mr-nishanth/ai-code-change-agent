@@ -135,3 +135,17 @@ The monitor cannot bound a writer between two measurements. A hard per-workspace
 2. Per workspace: a project id (never 0) assigned to the `ws_<id>` directory (`xfs_quota -x -c 'project -s -p <dir> <id>'`) and limits (`limit -p bhard=<bytes> ihard=<inodes> <id>`), done as root (a small privileged helper via sudoers; the worker stays non-root), removed after destroy.
 3. Whether the quota applies identically through a Docker bind mount is not documented; verify on the target AMI before relying on it.
 4. Disk alarms: CloudWatch agent `disk_used_percent` and `inodes_free` for the volume (https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/CloudWatch-Agent-Configuration-File-Details.html).
+
+## 7. Agent loop: repair cycles, budgets and retries
+
+The agent runs a ReAct loop (model call, tool calls, model call ...) inside one phase run. Separate counters bound it; see [CONFIGURATION.md](CONFIGURATION.md#agent-loop-semantics). `make story-status` shows the attempt's failure code; the attempt item also holds `repair_count`, `model_call_count`, `tool_call_count` and the last `repair_note` (why the last repair cycle ran). The worker log has `repair_cycle_started` (cycle, max, fingerprint prefix, note) per cycle.
+
+| Symptom | Cause | What to do |
+|---|---|---|
+| FAILED `validation_failed`, `repair_count` = `AGENT_MAX_REPAIR_CYCLES` - 1 | every cycle failed validation; the Jira comment lists the last cycle's failed checks and commands | read the last `validation_report`; fix the Story, profile or tests; file a new Story. Raise `AGENT_MAX_REPAIR_CYCLES` (at most 5) only when the log shows each cycle making progress |
+| FAILED `validation_failed` with `repair_count` 0 and `AGENT_MAX_REPAIR_CYCLES` > 1 | the report had nothing the agent could act on, or `AGENT_MAX_REPAIR_CYCLES=1` | check the report; nothing to repair |
+| FAILED `repair_no_progress` | a repair produced the same changeset and the same failure fingerprint as the cycle before (log `repair_no_progress`); another cycle would repeat it | the cause is outside the agent's reach (unclear requirement, a test that cannot pass, a plan that is too narrow: a repair never widens the plan); fix it and file a new Story |
+| FAILED `agent_model_call_limit` / `agent_tool_call_limit` / `agent_recursion_limit` | one phase run used `DEEP_AGENT_MAX_MODEL_CALLS`, `AGENT_MAX_TOOL_CALLS_PER_RUN` or `DEEP_AGENT_RECURSION_LIMIT`; terminal, no repair cycle, no job retry | look at the run's trace or cost ledger (`costs --issue`) for a loop before raising a limit; file a new Story |
+| FAILED `validation_infrastructure_unavailable` / `validation_command_not_found`, `repair_count` 0 | Docker or the image, not the change; no cycle is spent | fix Docker or the profile/image; file a new Story |
+| job retried, attempt still `IMPLEMENTING` with the same `repair_count` | a transient provider or infrastructure failure during a run: a job attempt (`JOB_MAX_ATTEMPTS`), not a repair cycle | nothing; after the job's attempts the dead hook ends it `job_attempts_exhausted` |
+| startup error `MAX_REPAIR_ATTEMPTS is deprecated and disagrees with AGENT_MAX_REPAIR_CYCLES` | an old `.env` sets `MAX_REPAIR_ATTEMPTS` (repairs only) and a different `AGENT_MAX_REPAIR_CYCLES` | remove `MAX_REPAIR_ATTEMPTS`; `AGENT_MAX_REPAIR_CYCLES` = old value + 1 |

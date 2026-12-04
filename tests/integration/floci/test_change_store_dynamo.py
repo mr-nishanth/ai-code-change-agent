@@ -25,6 +25,7 @@ from ai_code_change_agent.domain.changes.models import (
     ApprovalGate,
     CodeChangeAttempt,
     CodeChangeRequest,
+    RepairEvidence,
 )
 from ai_code_change_agent.domain.changes.states import AttemptStatus as S
 from ai_code_change_agent.orchestration.intake import IntakeHandler
@@ -104,6 +105,42 @@ async def test_the_store_round_trips_the_lifecycle(app_table: Table) -> None:
     assert request.status == "IMPLEMENTING" and request.current_attempt_id == aid
     (guard,) = await collection(app_table, attempt.request_id, keys.SK_ACTIVE)
     assert guard["attempt_id"] == str(aid)
+
+
+async def test_agent_loop_counters_and_repair_evidence_round_trip(app_table: Table) -> None:
+    """The additive attempt fields survive a reload (a resumed or re-leased job reads them back);
+    an item written before they existed reads as zero counters and no evidence."""
+    svc, aid = await attempt_at_plan_approval(app_table)
+    await svc.record_agent_usage(aid, 4, 7)  # the planning run
+    await svc.decide(aid, ApprovalGate.PLAN, PLAN, ApprovalDecision.APPROVED, "cli:op")
+    await svc.transition(aid, S.IMPLEMENTING)
+    await svc.record_agent_usage(aid, 9, 30)
+    await svc.transition(aid, S.VALIDATING)
+    evidence = RepairEvidence("f" * 64, "e" * 64, "cycle 2/2; failed checks: plan_scope")
+    repaired = await svc.transition(aid, S.IMPLEMENTING, repair=evidence)
+    stored = await svc.get_attempt(aid)
+    assert stored == repaired and stored is not None
+    assert (stored.repair_count, stored.model_call_count, stored.tool_call_count) == (1, 13, 37)
+    assert (stored.repair_fingerprint, stored.repair_changeset_sha256, stored.repair_note) == (
+        "f" * 64,
+        "e" * 64,
+        evidence.note,
+    )
+    await svc.transition(aid, S.VALIDATING)
+    with pytest.raises(InvalidTransitionError, match="repair_budget_exhausted"):
+        await svc.transition(aid, S.IMPLEMENTING, repair=evidence)  # max_repairs=1: 2 cycles
+    failed = await svc.transition(aid, S.FAILED, failure_code="validation_failed")
+    assert (await svc.get_attempt(aid)) == failed and failed.repair_note == evidence.note
+
+    item = await app_table.get(keys.attempt(failed.request_id, aid), consistent=True)
+    assert item is not None
+    for name in ("model_call_count", "tool_call_count", "repair_fingerprint",
+                 "repair_changeset_sha256", "repair_note"):  # fmt: skip
+        item.pop(name)
+    await app_table.put(item)
+    older = await svc.get_attempt(aid)
+    assert older is not None and (older.model_call_count, older.tool_call_count) == (0, 0)
+    assert older.repair_fingerprint is None and older.repair_note is None
 
 
 async def test_the_live_resolved_target_round_trips_on_request_and_attempt(

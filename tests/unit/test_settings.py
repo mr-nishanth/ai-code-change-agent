@@ -57,6 +57,37 @@ def test_defaults_are_safe() -> None:
     assert d.jira_story_issue_types == frozenset({"Story"})
 
 
+def test_repair_cycles_and_tool_calls_are_bounded() -> None:
+    d = s()
+    assert (d.agent_max_repair_cycles, d.max_repair_attempts) == (3, 2)
+    assert d.agent_max_tool_calls_per_run == 200
+    for cycles in (1, 5):
+        assert s(agent_max_repair_cycles=cycles).max_repair_attempts == cycles - 1
+    for cycles in (0, 6):
+        with pytest.raises(ValidationError, match="agent_max_repair_cycles"):
+            s(agent_max_repair_cycles=cycles)
+    for calls in (9, 5001):
+        with pytest.raises(ValidationError, match="agent_max_tool_calls_per_run"):
+            s(agent_max_tool_calls_per_run=calls)
+
+
+def test_the_deprecated_repair_attempts_name_maps_to_cycles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MAX_REPAIR_ATTEMPTS", "1")  # the old default: one repair run
+    assert (s().agent_max_repair_cycles, s().max_repair_attempts) == (2, 1)
+    monkeypatch.setenv("AGENT_MAX_REPAIR_CYCLES", "2")  # agreeing values are accepted
+    assert s().agent_max_repair_cycles == 2
+    monkeypatch.setenv("AGENT_MAX_REPAIR_CYCLES", "3")
+    with pytest.raises(ValidationError, match="MAX_REPAIR_ATTEMPTS is deprecated"):
+        s()
+    monkeypatch.setenv("MAX_REPAIR_ATTEMPTS", "")  # empty = unset (the .env.example line)
+    assert s().agent_max_repair_cycles == 3
+    monkeypatch.setenv("MAX_REPAIR_ATTEMPTS", "5")
+    with pytest.raises(ValidationError):
+        s()
+
+
 def test_unprefixed_names_are_read_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("JIRA_PROJECT_KEYS", "SHOP, OPS")
     monkeypatch.setenv("MAX_CONCURRENT_JOBS", "4")

@@ -16,7 +16,7 @@ Jira issue_created ─► API (HMAC, dedupe) ─► intake job (DynamoDB + SQS)
    ─► dependency bundle (wheels only, hash-locked, offline install, cached) ─ fail ─► FAILED
    ─► IMPLEMENT (writable sandbox, bundle read-only at /opt/deps, --network none)
    ─► independent VALIDATION (fresh container, profile commands; tests must run and pass)
-        └─ failed ─► bounded repair (MAX_REPAIR_ATTEMPTS) ─► still failing ─► FAILED ─► Jira comment
+        └─ failed ─► bounded repair (AGENT_MAX_REPAIR_CYCLES) ─► still failing ─► FAILED ─► Jira comment
    ─► FINAL gate (automatic in development/test; manual in staging/production when delivery is on)
    ─► DELIVER: the FINAL check again, then create-only branch, commit, draft PR
       (unknown write outcome retries the job; never force-pushes)
@@ -52,7 +52,7 @@ The rebuilt tree must equal baseline + changes. Also checked: path safety, prote
 | LLM timeouts, 429/5xx | SDK retries (`LLM_MAX_RETRIES`; Anthropic SDK backoff, botocore standard retries on Bedrock); per-phase wall-clock budget `DEEP_AGENT_RUN_TIMEOUT_SECONDS` → `agent_run_timeout` |
 | Story needs clarification | The planner may answer a vague or ambiguous Story with `needs_clarification` and up to 10 questions instead of a plan. The attempt stops before any approval, in both approval modes: FAILED `story_needs_clarification`, no implementation, no pull request, and the Jira comment lists the questions. Not retryable until the Story is updated |
 | Dependency failure | `dependency_*` code (wheel unavailable, conflict, Python unsupported, limit, corrupted bundle) → attempt FAILED, Jira comment; nothing falls back to network |
-| Validation failure | A code failure (a check or command failed, or a command exceeded the profile's per-command timeout) gets one bounded repair with the validator's feedback, then FAILED (`validation_failed`). A timeout counts as a code failure because the change itself is the usual cause (a hang, or a call blocking under `--network none`). Nothing is published |
+| Validation failure | A code failure (a check or command failed, or a command exceeded the profile's per-command timeout) gets further implementation cycles with the validator's feedback, up to `AGENT_MAX_REPAIR_CYCLES` in total (default 3, the first included), then FAILED (`validation_failed`); a repair that repeats the same failure with the same change ends FAILED `repair_no_progress`. A timeout counts as a code failure because the change itself is the usual cause (a hang, or a call blocking under `--network none`). Nothing is published |
 | Validation infrastructure failure | Docker unavailable, a container that did not start (exit 125/126), or a sandbox or workspace runtime failure, when the engine returns that code in the report: FAILED `validation_infrastructure_unavailable` with no repair run and no job retry. A transient exception raised before that report is a job retry (`JOB_MAX_ATTEMPTS`). After this failure the attempt is terminal; a later try is a new Story |
 | Validation command not found | A profile command's executable is missing from the image (exit 127): FAILED `validation_command_not_found` with no repair run (the agent cannot install tools in the network-less sandbox); not retryable until the profile or image is fixed |
 | Known limitation: 126/127 caused by the change | Exit 126 and 127 are classified without looking at the change. A profile command that runs a repository script (`./scripts/test.sh`) which the change deleted (127) or made non-executable (126) is reported as `validation_command_not_found` or `validation_infrastructure_unavailable` and gets no repair run, although the change caused it; a retry of the 126 case fails the same way. Profile commands are usually tools from the image, so this is rare |
@@ -94,7 +94,7 @@ DEPENDENCY_MAX_BYTES=314572800
 DEPENDENCY_TIMEOUT_SECONDS=600
 REFERENCE_MAX_FETCHES=20
 DEEP_AGENT_RUN_TIMEOUT_SECONDS=5400
-MAX_REPAIR_ATTEMPTS=1
+AGENT_MAX_REPAIR_CYCLES=2
 ```
 
 Keep delivery and reporting **false** when evaluating a new model or repository. The pipeline then stops before publishing, with the attempt waiting at the FINAL gate.

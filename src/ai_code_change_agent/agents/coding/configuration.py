@@ -21,6 +21,9 @@ class CodingAgentConfig:
     # Hard guards against runaway loops, for any model: model calls per phase run (the SDK's
     # recursion limit counts graph steps, not paid calls) and a USD budget per phase run.
     max_model_calls: int = 80
+    # Tool calls per phase run (ToolCallLimitMiddleware, exit_behavior="error"): a run past it
+    # ends with agent_tool_call_limit instead of looping on tools (AGENT_MAX_TOOL_CALLS_PER_RUN).
+    max_tool_calls: int = 200
     max_phase_cost_usd: float | None = 2.0
     # Browser tools (only injected for a Story with a website target): actions per phase and the
     # per-command timeouts passed to the runner.

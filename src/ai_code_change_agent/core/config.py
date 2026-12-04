@@ -55,6 +55,7 @@ MAX_GITHUB_OWNERS = 50
 _LANGUAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 +#.'-]{0,39}")
 _IMAGE = re.compile(r"[a-z0-9][a-z0-9._/-]{0,199}(:[A-Za-z0-9._-]{1,128})?(@sha256:[0-9a-f]{64})?")
 _EMPTY_IS_UNSET = (
+    "legacy_max_repair_attempts",
     "jira_base_url",
     "browser_credentials_file",
     "corporate_ca_file",
@@ -359,7 +360,7 @@ class Settings(BaseSettings):
     llm_pricing_file: Path | None = None
     deep_agent_recursion_limit: int = Field(default=250, ge=10, le=5000)
     # Cost safety for any model: model calls and USD per agent phase run (planning,
-    # implementation, correction). An attempt has at most 1 + MAX_REPAIR_ATTEMPTS + 1 phases.
+    # implementation, correction). An attempt has at most 1 + AGENT_MAX_REPAIR_CYCLES phases.
     deep_agent_max_model_calls: int = Field(default=80, ge=5, le=1000)
     llm_max_cost_per_phase_usd: float = Field(default=2.0, gt=0, le=1000)
     # Shared ceiling across jobs. The phase cap above still applies. A new id starts a new
@@ -494,7 +495,23 @@ class Settings(BaseSettings):
     job_relay_seconds: float = Field(default=30.0, ge=1, le=3600)
     job_sweep_seconds: float = Field(default=300.0, ge=10, le=86_400)
     multi_repo_max_repositories: int = Field(default=5, ge=2, le=20)  # per Story
-    max_repair_attempts: int = Field(default=1, ge=0, le=3)
+    # Validated implementation cycles per attempt, the first implementation included (ruling R1):
+    # 3 = the first run plus at most two repair runs. The one source of truth for the repair
+    # budget; `max_repair_attempts` is derived from it.
+    agent_max_repair_cycles: int = Field(default=3, ge=1, le=5)
+    # Deprecated name: it counted repair runs only. Still read so an existing .env keeps its
+    # behaviour (cycles = value + 1); setting it and a different AGENT_MAX_REPAIR_CYCLES is refused.
+    legacy_max_repair_attempts: int | None = Field(
+        default=None, ge=0, le=4, validation_alias="MAX_REPAIR_ATTEMPTS"
+    )
+    # Tool calls per agent phase run (LangChain ToolCallLimitMiddleware, exit_behavior="error"):
+    # a run past it ends with agent_tool_call_limit. Never disabled.
+    agent_max_tool_calls_per_run: int = Field(default=200, ge=10, le=5000)
+
+    @property
+    def max_repair_attempts(self) -> int:
+        """Repair runs an attempt may spend: every cycle after the first one."""
+        return self.agent_max_repair_cycles - 1
 
     # ---- validators ----------------------------------------------------------------------------
     @field_validator("repository_languages")
@@ -770,6 +787,18 @@ class Settings(BaseSettings):
         if self.job_heartbeat_seconds * 2 > self.job_lease_seconds:
             msg = "JOB_HEARTBEAT_SECONDS must be at most half of JOB_LEASE_SECONDS"
             raise ValueError(msg)
+        if self.legacy_max_repair_attempts is not None:
+            derived = self.legacy_max_repair_attempts + 1
+            if (
+                "agent_max_repair_cycles" in self.model_fields_set
+                and self.agent_max_repair_cycles != derived
+            ):
+                msg = (
+                    "MAX_REPAIR_ATTEMPTS is deprecated and disagrees with AGENT_MAX_REPAIR_CYCLES "
+                    "(cycles = repairs + 1); set only AGENT_MAX_REPAIR_CYCLES"
+                )
+                raise ValueError(msg)
+            self.agent_max_repair_cycles = derived
         if self.job_sweep_seconds < self.job_relay_seconds:
             msg = "JOB_SWEEP_SECONDS must be at least JOB_RELAY_SECONDS"
             raise ValueError(msg)

@@ -113,7 +113,8 @@ The Lambda builds its webhook service from these variables plus `APP_ENV`, `LOG_
 | `JOB_MAX_ATTEMPTS` | `3` |  | worker, Lambda, CLI | Attempts per job before it is dead (1..10). |
 | `JOB_RELAY_SECONDS` | `30` |  | worker | Outbox relay interval (fallback for unsent jobs; each tick is one DynamoDB GSI3 Query; 1..3600). See [DYNAMODB-DATA-MODEL.md](aws/DYNAMODB-DATA-MODEL.md) section 13. |
 | `JOB_SWEEP_SECONDS` | `300` |  | worker | Lost-message sweep interval (10..86400); at least JOB_RELAY_SECONDS. |
-| `MAX_REPAIR_ATTEMPTS` | `1` |  | worker, CLI | Correction runs after a failed validation (0..3). |
+| `AGENT_MAX_REPAIR_CYCLES` | `3` |  | worker, CLI | Validated implementation cycles per attempt, the first one included (1..5): `3` is the first run plus at most two repair runs. Only a validation failure with actionable feedback spends a cycle; infrastructure, workspace-limit, missing-tool, provider, credential and approval failures never do. A repair that repeats the same failure with the same change stops early with `repair_no_progress`. See [Agent loop semantics](#agent-loop-semantics). |
+| `MAX_REPAIR_ATTEMPTS` | (unset) |  | worker, CLI | **Deprecated**, replaced by `AGENT_MAX_REPAIR_CYCLES`. It counted repair runs only (0..4); when set it is read as `AGENT_MAX_REPAIR_CYCLES = MAX_REPAIR_ATTEMPTS + 1` (the old default `1` equals `AGENT_MAX_REPAIR_CYCLES=2`). Setting both to disagreeing values refuses to start. |
 | `MULTI_REPO_MAX_REPOSITORIES` | `5` |  | worker, CLI | Repositories per Story (2..20). |
 | `WORKFLOW_APPROVAL_MODE` | `automatic` |  | worker | automatic: policy decides the PLAN and FINAL gates; manual: an operator approves with the CLI. staging/production with both delivery flags on keep a manual FINAL gate either way. Not a bypass of the production FINAL gate: `manual_final_approval_required()` forces a person there, and there is no variable to override it. Start-up logs `manual_final_approval_required` when automatic mode cannot approve FINAL. See [architecture/HLD.md](architecture/HLD.md#61-approval-gates). |
 | `APPROVAL_SIGNING_KEY` | - | **yes** | worker, CLI | Required: staging/production, and when both delivery flags are true. HMAC key (at least 32 bytes of random data) that seals and verifies approvals; never written to DynamoDB. The worker refuses to start without it in those cases. `actor_verified` is still only attribution. |
@@ -290,6 +291,7 @@ Cost guards apply to every model. Usage is always recorded to the usage ledger i
 | Variable | Default | Secret | Read by | Purpose |
 |---|---|---|---|---|
 | `DEEP_AGENT_MAX_MODEL_CALLS` | `80` |  | worker | Model calls per agent phase run. |
+| `AGENT_MAX_TOOL_CALLS_PER_RUN` | `200` |  | worker | Tool calls per agent phase run (10..5000; LangChain `ToolCallLimitMiddleware`, exit behaviour `error`). A run past it ends with `agent_tool_call_limit`; never disabled. |
 | `LLM_MAX_COST_PER_PHASE_USD` | `2.0` |  | worker | USD per agent phase run; Bedrock ids use the matching Claude list price. |
 | `LLM_CAMPAIGN_BUDGET_USD` | `1.00` |  | worker | Shared USD ceiling for every job of the campaign, checked before each model call (retries count; missing usage keeps the worst-case reservation). Reserved at the worst-case price of the next call, then replaced by the priced cost. A store failure refuses the call. |
 | `LLM_CAMPAIGN_ID` | `s2131` |  | worker | Campaign counter id; a new id starts a new counter but does not raise the ceiling. DynamoDB counter item `CAMP#<id>`. |
@@ -302,6 +304,26 @@ Agent harness (from the Deep Agents docs review):
 - `write_todos` is available in the implementation phase only.
 - Every phase run gets a fresh agent thread, so a crash re-run never appends to stale history.
 
+
+## Agent loop semantics
+
+Five counters bound one Story; none of them resets another, and none is a substitute for another.
+
+| Counter | Setting | Counts | When it is spent | At the limit |
+|---|---|---|---|---|
+| Model calls | `DEEP_AGENT_MAX_MODEL_CALLS` (80) | provider calls in one agent phase run (the Deep Agent's ReAct loop: model call, tool calls, model call ...) | every model call | the run ends `agent_model_call_limit` |
+| Tool calls | `AGENT_MAX_TOOL_CALLS_PER_RUN` (200) | tool calls in one agent phase run | every tool call the model asks for | the run ends `agent_tool_call_limit` |
+| Graph steps | `DEEP_AGENT_RECURSION_LIMIT` (250) | LangGraph super-steps in one agent phase run | every step | the run ends `agent_recursion_limit` |
+| Repair cycles | `AGENT_MAX_REPAIR_CYCLES` (3) | validated implementation cycles of one attempt, the first included | a validation failure with actionable feedback starts the next cycle | `FAILED` `validation_failed` |
+| Job attempts | `JOB_MAX_ATTEMPTS` (3) | runs of one job after a transient infrastructure or provider failure | a retryable failure (`TransientStepError`, unknown delivery outcome) | the job is `DEAD`; the attempt ends `job_attempts_exhausted` |
+
+- A phase run also stops at `LLM_MAX_COST_PER_PHASE_USD` and `DEEP_AGENT_RUN_TIMEOUT_SECONDS`. Every per-run stop is terminal for the attempt (`FAILED`), never a job retry and never a repair cycle.
+- A repair cycle is a fresh implementation run on a workspace rebuilt from the pinned baseline. Its prompt carries the Story's acceptance criteria and the repair feedback (budget left, failed checks, commands, failing test names, files changed, the agent's previous summary, trimmed and redacted output; at most 8,000 characters, inside an untrusted-data frame).
+- Only validation failures the agent can act on spend a cycle. Validation infrastructure failures (`validation_infrastructure_unavailable`), workspace limits and a missing executable (`validation_command_not_found`) end the attempt without one; provider, credential and approval failures keep the job's transient/permanent path.
+- No blind loop: when a repair produces the same changeset and the same failure fingerprint (failed checks, failing test ids or normalised error head) as the cycle before, the attempt ends `repair_no_progress` before the budget is used up.
+- Delivery still requires a passed validation report; an attempt never reaches the final gate on a failed cycle.
+- The attempt record keeps `repair_count`, the summed `model_call_count` and `tool_call_count` of every phase run, and the last cycle's `repair_fingerprint`, `repair_changeset_sha256` and `repair_note` (why the cycle ran). `changes show` prints the repair count.
+- A review revision (a reviewer asking for changes on a delivered pull request) is a new attempt with its own repair cycles, not a repair cycle of the delivered attempt.
 
 ## Local only: not settings
 

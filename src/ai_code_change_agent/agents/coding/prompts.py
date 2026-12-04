@@ -256,8 +256,14 @@ def implementation_task(
         + plan.model_dump_json(indent=1)
     )
     if feedback:
+        criteria = "\n".join(f"- {c}" for c in story.acceptance_criteria) or "(none given)"
         text += (
-            "\nINDEPENDENT VALIDATION FAILED ON YOUR PREVIOUS RESULT (repair it):\n"
+            "\nINDEPENDENT VALIDATION FAILED ON YOUR PREVIOUS RESULT (repair it). The workspace "
+            "starts again from the baseline: re-apply your change with the fix. Fix only what "
+            "validation reported and regressions it caused, keep within the approved plan, and "
+            "keep satisfying the Story's requirements:\n"
+            + frame_untrusted(f"Jira Story {story.issue_key} acceptance criteria", criteria)
+            + "\n"
             + frame_untrusted("independent validation feedback", feedback[:8000])
         )
     return text

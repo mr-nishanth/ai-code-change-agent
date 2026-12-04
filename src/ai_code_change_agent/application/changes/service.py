@@ -27,6 +27,7 @@ from ai_code_change_agent.domain.changes.models import (
     ApprovalGate,
     CodeChangeAttempt,
     CodeChangeRequest,
+    RepairEvidence,
 )
 from ai_code_change_agent.domain.changes.states import AttemptStatus
 from ai_code_change_agent.domain.repositories.target import RepositoryTarget
@@ -237,14 +238,25 @@ class CodeChangeService:
         )
 
     async def transition(
-        self, attempt_id: uuid.UUID, target: AttemptStatus, *, failure_code: str | None = None
+        self,
+        attempt_id: uuid.UUID,
+        target: AttemptStatus,
+        *,
+        failure_code: str | None = None,
+        repair: RepairEvidence | None = None,
     ) -> CodeChangeAttempt:
         return await self._mutate(
             attempt_id,
             lambda a, ap: a.transition(
-                target, ap, max_repairs=self._max_repairs, failure_code=failure_code
+                target, ap, max_repairs=self._max_repairs, failure_code=failure_code, repair=repair
             ),
         )
+
+    async def record_agent_usage(
+        self, attempt_id: uuid.UUID, model_calls: int, tool_calls: int
+    ) -> CodeChangeAttempt:
+        """Add one agent phase run's calls to the attempt's durable counters."""
+        return await self._mutate(attempt_id, lambda a, _: a.record_usage(model_calls, tool_calls))
 
     async def pin_baseline(self, attempt_id: uuid.UUID, commit_sha: str) -> CodeChangeAttempt:
         return await self._mutate(attempt_id, lambda a, _: a.pin_baseline(commit_sha))

@@ -68,7 +68,12 @@ _OPTIONAL_ATTEMPT_FIELDS = (
     "manifest_ref",
     "manifest_sha256",
     "failure_code",
+    "repair_fingerprint",
+    "repair_changeset_sha256",
+    "repair_note",
 )
+# Additive counters: absent on items written before them, read as 0.
+_COUNTER_ATTEMPT_FIELDS = ("model_call_count", "tool_call_count")
 
 
 def _str(item: Item, name: str) -> str:
@@ -162,6 +167,11 @@ def _attempt(item: Item) -> CodeChangeAttempt:
         manifest_sha256=_opt_str(item, "manifest_sha256"),
         repair_count=decode_int(item.get("repair_count"), "repair_count"),
         failure_code=_opt_str(item, "failure_code"),
+        model_call_count=decode_int(item.get("model_call_count", 0), "model_call_count"),
+        tool_call_count=decode_int(item.get("tool_call_count", 0), "tool_call_count"),
+        repair_fingerprint=_opt_str(item, "repair_fingerprint"),
+        repair_changeset_sha256=_opt_str(item, "repair_changeset_sha256"),
+        repair_note=_opt_str(item, "repair_note"),
         row_version=decode_int(item.get(VERSION), VERSION),
         target=_target(item),
     )
@@ -225,6 +235,8 @@ def _write_attempt_fields(item: Item, attempt: CodeChangeAttempt) -> None:
     """The mutable attempt fields (identity, number, repository and profile never change)."""
     item["status"] = attempt.status.value
     item["repair_count"] = attempt.repair_count
+    for name in _COUNTER_ATTEMPT_FIELDS:
+        item[name] = getattr(attempt, name)
     for name in _OPTIONAL_ATTEMPT_FIELDS:
         _set_optional(item, name, getattr(attempt, name))
 
