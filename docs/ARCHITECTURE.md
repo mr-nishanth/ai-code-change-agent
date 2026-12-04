@@ -49,7 +49,7 @@ sequenceDiagram
     G-->>G: PLAN gate on the plan hash (default automatic policy; manual: interrupt, operator approves via CLI)
     G->>A: implementation phase (writable sandbox, no network)
     G->>V: changeset -> fresh workspace -> profile commands -> decision
-    V-->>G: PASSED (manifest) / FAILED (bounded repair or fail)
+    V-->>G: PASSED (manifest) / FAILED (bounded repair or fail) / BLOCKED (could not prove anything: BLOCKED, no repair)
     G-->>G: FINAL gate on the manifest hash (automatic in development/test; manual in staging/production when both delivery flags are on)
     G->>GH: re-verify repository access (live, PAT), create-only branch/commit, draft PR, re-read
     G->>J: one outcome comment per attempt, success or failure (only if JIRA_REPORTING_ENABLED)
@@ -79,7 +79,7 @@ sequenceDiagram
 
 `PENDING -> PREPARING -> PLANNING -> AWAITING_PLAN_APPROVAL -> IMPLEMENTING -> VALIDATING -> AWAITING_FINAL_APPROVAL -> DELIVERING -> REPORTING -> COMPLETED`
 
-- A bounded repair loops `VALIDATING -> IMPLEMENTING`.
+- A bounded repair loops `VALIDATING -> IMPLEMENTING`, only after a FAILED validation. A validation that could not prove anything (a BLOCKED report) and a `dependency_*` policy failure end the attempt `BLOCKED` with a reason code and no repair cycle (LLD 7.4).
 - An attempt waiting at an approval gate can become `FAILED` only with `checkpoint_expired`: its LangGraph checkpoint expired (`ACCA_CHECKPOINT_TTL_DAYS`) before the approval, so it cannot resume.
 - Terminal states: `COMPLETED`, `BLOCKED`, `FAILED`, `CANCELLED`, `REJECTED`.
 - Every transition goes through the domain (`CodeChangeAttempt.transition`).

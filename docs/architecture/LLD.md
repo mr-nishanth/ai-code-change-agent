@@ -399,15 +399,16 @@ Runner (`orchestration/langgraph/runner.py:11-42`): thread `attempt:<aid>`; `sta
 | plan | read-only workspace and sandbox; discover dependencies; `agent.plan` (fresh thread); complete plan scope; store `repository_dependencies` and `implementation_plan`; clarification needed: `FAILED` `story_needs_clarification`; record plan hash; `-> AWAITING_PLAN_APPROVAL` | `:524-570` |
 | gate | valid approval for the current hash: approved, unless it is a `policy:automatic` FINAL approval while `manual_final_approval` is set; rejected or terminal: rejected; automatic mode calls `_decide_automatically` except for FINAL when that flag is set; otherwise pending | `CodeChangeSteps.gate` |
 | implement | `-> IMPLEMENTING` (domain re-checks approval); optional dependency bundle and `dependency_lock`; writable workspace; `agent.implement`; disk check; changeset extracted from baseline vs work manifests; store `implementation_report`, `changeset`; `-> VALIDATING` | `:669-741` |
-| validate | `ValidationEngine` with a fresh baseline (Git host retries 2 s, 8 s); store `validation_report`; infrastructure failure: `FAILED` `validation_infrastructure_unavailable`; `command_not_found`: `FAILED` `validation_command_not_found`; an actionable failure with cycles left (`AGENT_MAX_REPAIR_CYCLES`, first cycle included): `-> IMPLEMENTING` with repair feedback and `RepairEvidence` (`orchestration/repair.py`); the same failure fingerprint and the same changeset as the previous cycle: `FAILED` `repair_no_progress`; no cycle left or nothing actionable: `FAILED` `validation_failed`; pass: `delivery_manifest`, record its hash, `-> AWAITING_FINAL_APPROVAL` | `:743-833` |
+| validate | `ValidationEngine` with a fresh baseline (Git host retries 2 s, 8 s); store `validation_report`; a report that did not pass is routed by `_not_passed` (section 7.4.3): infrastructure (`BLOCKED` `validation_infrastructure_unavailable`), a workspace limit (`BLOCKED` with the limit code), `command_not_found` (`BLOCKED` `validation_command_not_found`), any other `BLOCKED` decision (`BLOCKED` with its first blocking reason code), all without a repair cycle; a `FAILED` decision goes to `_repair_or_fail`: an actionable failure with cycles left (`AGENT_MAX_REPAIR_CYCLES`, first cycle included): `-> IMPLEMENTING` with repair feedback and `RepairEvidence` (`orchestration/repair.py`); the same failure fingerprint and the same changeset as the previous cycle: `FAILED` `repair_no_progress`; no cycle left or nothing actionable: `FAILED` `validation_failed`; pass: `delivery_manifest`, record its hash, `-> AWAITING_FINAL_APPROVAL`. A `dependency_*` policy failure in any step ends the attempt `BLOCKED` (`_fail`) | `CodeChangeSteps.validate`, `_not_passed`, `_repair_or_fail` |
 | deliver | both delivery flags off: pseudo-status `DELIVERY_DISABLED` (attempt stays `AWAITING_FINAL_APPROVAL`); while `AWAITING_FINAL_APPROVAL`, `_final_publish_blocked` returns before `DELIVERING` and before `_publish` when the override is on and the latest FINAL approval is missing or `policy:automatic`; if already `DELIVERING` and that check fails: `FAILED` `manual_final_approval_required` and `_publish` does not run; else publish and store `delivery_result`; `PULL_REQUEST_CREATED -> REPORTING`; `DELIVERY_OUTCOME_UNKNOWN` raises `DeliveryOutcomeUnknownError` (attempt stays `DELIVERING`, job retried); GitHub transient read codes raise `TransientStepError`; any other receipt fails the attempt | `CodeChangeSteps.deliver`, `_publish` |
-| report | Jira text with branch, draft PR URL, validation commands; `-> COMPLETED` | `:972-1007` |
+| report | Jira text with branch, draft PR URL, each validation command's outcome; `-> COMPLETED` | `:972-1007` |
 | cleanup | a terminal, non-`COMPLETED` attempt is reported once | `:1009-1019` |
 
 Automatic gate policy reasons (`steps.py:606-655`):
 
 - PLAN: dependency policy error, `plan_exceeds_changed_file_limit`, `plan_path_invalid`, `plan_touches_protected_path`, `profile_defines_no_test_command`.
-- FINAL: `independent_validation_not_passed`, `manifest_plan_mismatch`, `tests_not_executed_and_passed`.
+- FINAL: `independent_validation_not_passed`, `manifest_plan_mismatch`, `tests_not_executed_and_passed` (no test command, or a test command whose outcome is not `PASSED`; a run that exited 0 without executing a test is `BLOCKED`).
+- Publishing (`_publish`) refuses a manifest whose validation report did not pass (`FAILED` `validation_not_passed`, no GitHub write), for a revision too; a manual FINAL approval cannot override it, and a report that did not pass never gets a manifest to approve.
 
 An automatic decision stores an `automatic_decision` artifact and an approval with actor `policy:automatic` (`steps.py:572-604`).
 
@@ -511,11 +512,69 @@ Default seccomp, no Docker socket, no host paths, no credentials (`sandbox.py:7-
 
 `ValidationEngine` (`validation/engine.py`) rebuilds a fresh workspace from the baseline, applies the changeset, proves tree = baseline + changes, runs the profile commands in new containers (`docker run --rm`, same hardening, `--tmpfs /tmp:rw,noexec,nosuid,size=64m`), checks protected paths, test-harness control files and secrets (`validation/rules.py`; `validation/security_scanner.py`) and decides. Static checks run before any command. A static failure skips command execution.
 
-Pytest plugin autoload is off for sandbox pytest only. `_container_env` sets `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` after the profile environment when `_runs_pytest` matches `pytest`, `py.test`, or `python* -m pytest` (including `python3`). The profile cannot turn that variable off. A `-p` argument on the command still loads that plugin. Other commands do not get the variable. `PYTEST_ADDOPTS=-p no:cacheprovider` remains on every command. This repository's `uv run pytest` is not a sandbox command and still autoloads plugins. The built-in profile, if it needed a plugin such as pytest-asyncio must pass `-p <plugin>` on the command.
-
-`is_test_harness_control` matches the file name, lowercased, at any depth: `conftest.py`, `pytest.ini`, `tox.ini`, `setup.cfg`, `pyproject.toml`, `noxfile.py`. These names are not in `is_protected`, so a plan may list them. `test_harness_controls` fails when a changed path is one of those names and that exact path is not in `plan.changes` or `plan.tests`. The check detail is `test_harness_control_unapproved: <paths>`. `CheckKind.TEST_HARNESS` is `test_harness`. Listing `tests/conftest.py` does not approve `tests/unit/conftest.py`. `plan_scope` allows a test file when its path equals a `plan.tests` entry or the entry's leading path (`tests/test_x.py: what it covers`, from `plan_test_path`; never for delete, traversal, absolute, protected or negated entries), and `complete_plan_scope` adds such a leading test-module path to `changes`. `complete_plan_scope` can add a path that the plan text says changes when the path is not `is_protected`. A harness file is not protected, so a plan that names one can pick it up before approval; the approved plan then lists it and this check allows it.
+`is_test_harness_control` matches the file name, lowercased, at any depth: `conftest.py`, `pytest.ini`, `pytest.toml`, `tox.ini`, `setup.cfg`, `pyproject.toml`, `noxfile.py`. These names are not in `is_protected`, so a plan may list them. `test_harness_controls` fails when a changed path is one of those names and that exact path is not in `plan.changes` or `plan.tests`. The check detail is `test_harness_control_unapproved: <paths>`. `CheckKind.TEST_HARNESS` is `test_harness`. Listing `tests/conftest.py` does not approve `tests/unit/conftest.py`. `plan_scope` allows a test file when its path equals a `plan.tests` entry or the entry's leading path (`tests/test_x.py: what it covers`, from `plan_test_path`; never for delete, traversal, absolute, protected or negated entries), and `complete_plan_scope` adds such a leading test-module path to `changes`. `complete_plan_scope` can add a path that the plan text says changes when the path is not `is_protected`. A harness file is not protected, so a plan that names one can pick it up before approval; the approved plan then lists it and this check allows it.
 
 Commands come only from the platform `CommandPolicy` (python toolchain; kinds test, build, lint, format_check, install; allowed env `CI`, `PYTHONHASHSEED`, `TZ`, `LANG`) (`domain/repositories/command_policy.py`).
+
+#### 7.4.1 Pytest plugins
+
+One function, `execution/docker/pytest_env.py::pytest_env`, builds the pytest environment of both the agent sandbox (`sandbox.py`) and validation containers (`runtime.py::_container_env`, for `pytest`, `py.test` and `python* -m pytest`), applied after the profile environment so a profile cannot change it:
+
+- `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`: an installed wheel never registers a plugin by itself.
+- `PYTEST_ADDOPTS=-p no:cacheprovider`, plus `-p <entry>` (sorted) for each platform allow-listed plugin: `pytest-asyncio` (`-p asyncio`), `pytest-cov` (`-p pytest_cov`), `anyio` (`-p anyio`). A plugin is loaded only when the verified dependency bundle contains that distribution's `dist-info` declaring exactly that `pytest11` entry for the allow-listed module (once in the whole bundle). No bundle: no plugin flag. Unreadable bundle metadata: no plugin at all.
+- A plugin is skipped when the repository already loads it by module name: the module string appears in the workspace root `pytest.toml`, `.pytest.toml`, `pytest.ini`, `.pytest.ini`, `pyproject.toml`, `tox.ini`, `setup.cfg`, `conftest.py` or `tests/conftest.py` (bounded reads, no symlinks; an unreadable file counts as not mentioned).
+- `COVERAGE_FILE=/tmp/.coverage` when pytest-cov is in the bundle.
+- Other commands get `PYTEST_ADDOPTS=-p no:cacheprovider` only. A profile cannot pass `-p`: the command policy refuses the flag, and `PYTEST_ADDOPTS` is not an allowed profile variable. This repository's own `uv run pytest` is not a sandbox command.
+
+Limits: the sandbox environment is fixed when the sandbox starts, so a module-form load the agent adds during that implementation run (for example `pytest_plugins = ["pytest_asyncio.plugin"]` in `conftest.py`) can make pytest in that sandbox abort while validation, computed from the final tree, skips the flag. Detection reads only the files listed above: a module-form load elsewhere (a nested `conftest.py`, `pytest_plugins` in a test module, a subdirectory configuration) still registers the plugin twice and ends `BLOCKED` `pytest_plugin_conflict`. A plugin present only in the image, not in the bundle, is not loaded. pytest-cov is exercised against real metadata in a subprocess but not in the real execution image (its native extension); pytest-asyncio is exercised in the image (`tests/integration/test_pytest_plugins_docker.py`).
+
+#### 7.4.2 Outcomes and aggregation
+
+Classification is deterministic code (`validation/classification.py::classify`), never a model; command output is untrusted, and every pattern can only move a result toward `BLOCKED` or `FAILED` (exit 0 is the only way to `PASSED`).
+
+| Outcome | Meaning | Repair |
+|---|---|---|
+| `PASSED` | ran and proved the check | none needed |
+| `FAILED` | ran and found a defect the change can fix | eligible (the only outcome with `repair_eligible=true`) |
+| `BLOCKED` | could not run to a verdict (environment, runtime, policy, missing runner, plugin or third-party module, configuration the change did not touch, nothing collected); never a verdict on the change; needs `reason_code` | never |
+| `SKIPPED` | did not run; needs a reason code or detail; never a pass | never |
+
+`CommandRecord` keeps `status` (execution: `PASSED`, `FAILED`, `TIMED_OUT`, `BLOCKED`, `ERROR`) and `reason` (runtime code) and adds `outcome`, `reason_code`, `repair_eligible` and `required` (default true; every profile command is required today). A record without `outcome` (stored before outcomes existed) is judged as before: anything but `PASSED` is `FAILED`. `CheckRecord` adds `reason_code`; `mandatory` checks decide, the non-mandatory `acceptance_evidence` is `INFO` only.
+
+Aggregation (`validation/decision.py`): `required_tests` and `commands` are `FAILED` if any required command `FAILED`, else `BLOCKED` (first blocking reason code) if any did not pass, else `PASSED`; no test command is `BLOCKED` `profile_defines_no_test_command`. The decision is `FAILED` if any mandatory check `FAILED`, else `BLOCKED` if any mandatory check is `BLOCKED` or `SKIPPED` (a mandatory check is never silently skipped), else `PASSED`; no checks at all is `BLOCKED` `no_checks_recorded`. There is no overall `SKIPPED`. Only `PASSED` makes `report.passed` true.
+
+| Reason code | Outcome | When |
+|---|---|---|
+| `tests_failed` | FAILED | pytest exit 1 with failing tests |
+| `command_failed` | FAILED | a non-pytest command (ruff, mypy) exited non-zero |
+| `command_timeout` | FAILED | the profile's per-command timeout (deliberately repairable: the change is the usual cause) |
+| `tests_collection_error` | FAILED | exit 2 with a first-party import or syntax error; exit 4 `ImportError while loading conftest` of a first-party module |
+| `tests_internal_error` / `test_configuration_invalid` | FAILED | exit 3 / exit 4 when the change touched a test-harness control file |
+| `changeset_tests_not_collected` | FAILED | exit 5 when the change added, modified or deleted a test file or touched harness configuration |
+| `no_tests_executed` | BLOCKED | exit 0 but nothing ran (only skipped or deselected, or collect-only) |
+| `tests_present_not_collected` | BLOCKED | exit 5, the baseline has `test_*.py`/`*_test.py` files, the change touched none |
+| `no_tests_found` | BLOCKED | exit 5, no test files at all |
+| `test_runner_missing` | BLOCKED | `No module named pytest` from the interpreter, no test summary |
+| `pytest_plugin_unavailable` | BLOCKED | every failure is "async def functions are not natively supported", `Missing required plugins`, or unrecognised `--cov`/`--asyncio` arguments the change did not add |
+| `pytest_plugin_conflict` | BLOCKED | "Plugin already registered under a different name" |
+| `missing_python_module` | BLOCKED | exit 2 or 4 where every missing module is third-party (not a `<name>.py` or `<name>/` of the baseline or change), even if the change added the import |
+| `pytest_internal_error` / `invalid_test_path` / `test_configuration_invalid` | BLOCKED | exit 3, a missing test path, or invalid configuration the change did not touch |
+| `command_killed` | BLOCKED | a signal (exit >= 128) or no exit code |
+| `command_error` / `command_blocked` / runtime codes | BLOCKED | the runtime's own codes are passed through: `command_not_found` (127), `container_start_failed` (125/126), `execution_image_missing`, `command_rejected_by_policy`, workspace limit codes |
+| `profile_defines_no_test_command`, `no_checks_recorded` | BLOCKED | profile or engine |
+| `static_checks_failed` | SKIPPED | commands not run because a static check failed (that check is `FAILED`) |
+| `rebuilt_tree_differs` | FAILED | the rebuilt tree does not equal baseline + changes |
+| any `WorkspaceError` code during the fresh run | BLOCKED | for example `docker_unavailable`, `workspace_disk_space_low`, a Git host refusal such as `repository_archived`; only `unsafe_path`, `protected_path`, `invalid_change`, `workspace_limit_exceeded` and `unsupported_file_entry` raised while applying the change stay `FAILED` |
+
+Exit 5 is never `PASSED` or `SKIPPED`: there is no approved policy to skip tests.
+
+#### 7.4.3 Repair eligibility and routing
+
+`CodeChangeSteps._not_passed`: infrastructure (`docker_unavailable`, `container_start_failed`, `execution_image_missing`, `workspace_runtime_failed`, `sandbox_start_failed`, Git host `INFRA_CODES`, in a mandatory check's detail or reason code or a command's reason) wins over a command that failed in the same run: `BLOCKED` `validation_infrastructure_unavailable`. Then a workspace limit code (a command's reason, or a `BLOCKED` check such as low host disk at workspace creation): `BLOCKED` with that code. Then `command_not_found`: `BLOCKED` `validation_command_not_found`. Then a `BLOCKED` decision: `BLOCKED` with `blocking_reason` (the first mandatory `BLOCKED` check's code, else the first `SKIPPED` one's). None of these spends a cycle, changes `repair_count` or the repair evidence, or writes a manifest; `BLOCKED` is terminal like `FAILED`. Only a `FAILED` decision reaches `_repair_or_fail` (budget, no-progress guard, actionability unchanged). Repair feedback, the note, the fingerprint and `is_actionable` use only `FAILED` checks and commands whose outcome is `FAILED`: `BLOCKED` and `SKIPPED` output never reaches the agent. A transient exception raised before a report exists is still a job retry.
+
+#### 7.4.4 Jira wording
+
+A `BLOCKED` attempt that validation ended is reported as `Outcome: BLOCKED at the validation stage`, its reason code, then the fixed line "Validation could not be completed (BLOCKED). This is not a verdict on the generated code." and `Hint (<code>): <fixed hint>` (`application/jira/comment_lines.py::BLOCKED_HINTS`). Dependency blocks are reported at the dependency preparation stage, `no_execution_image_for_toolchain` at preparation. The validation detail lists at most 8 lines, then `[... N more results omitted]`: `FAILED` checks as `<kind>: <detail>`, then `blocked check <kind> (<code>): <detail>`, `skipped check <kind> (not run, not a pass): <code>`, `command <id>: <status>` for a failed command, `blocked command <id> (exit N): <code>` and `skipped command <id> (not run, not a pass)`. Never command output; each line is scanned and withheld when it looks like a secret. The success comment lists each command's outcome, not its exit status. A multi-repository parent shows the same notice and detail for a child that validation blocked (the child is `FAILED` there; `ChildStatus.BLOCKED` still means an upstream failed) and for `repair_no_progress`.
 
 ### 7.5 Dependency provisioning and egress proxy
 
@@ -644,10 +703,13 @@ stateDiagram-v2
     PREPARING --> PLANNING
     PREPARING --> BLOCKED
     PLANNING --> AWAITING_PLAN_APPROVAL
+    PLANNING --> BLOCKED: dependency policy
     AWAITING_PLAN_APPROVAL --> IMPLEMENTING: valid PLAN approval for plan hash
     AWAITING_PLAN_APPROVAL --> REJECTED
     IMPLEMENTING --> VALIDATING
-    VALIDATING --> IMPLEMENTING: repair (AGENT_MAX_REPAIR_CYCLES not used up, progress made)
+    IMPLEMENTING --> BLOCKED: dependency policy
+    VALIDATING --> IMPLEMENTING: repair after FAILED (AGENT_MAX_REPAIR_CYCLES not used up, progress made)
+    VALIDATING --> BLOCKED: validation could not prove anything (no cycle)
     VALIDATING --> AWAITING_FINAL_APPROVAL
     AWAITING_FINAL_APPROVAL --> DELIVERING: valid FINAL approval for manifest hash
     AWAITING_FINAL_APPROVAL --> REJECTED

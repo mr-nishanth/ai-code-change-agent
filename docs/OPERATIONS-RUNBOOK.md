@@ -146,9 +146,30 @@ The agent runs a ReAct loop (model call, tool calls, model call ...) inside one 
 | FAILED `validation_failed` with `repair_count` 0 and `AGENT_MAX_REPAIR_CYCLES` > 1 | the report had nothing the agent could act on, or `AGENT_MAX_REPAIR_CYCLES=1` | check the report; nothing to repair |
 | FAILED `repair_no_progress` | a repair produced the same changeset and the same failure fingerprint as the cycle before (log `repair_no_progress`); another cycle would repeat it | the cause is outside the agent's reach (unclear requirement, a test that cannot pass, a plan that is too narrow: a repair never widens the plan); fix it and file a new Story |
 | FAILED `agent_model_call_limit` / `agent_tool_call_limit` / `agent_recursion_limit` | one phase run used `DEEP_AGENT_MAX_MODEL_CALLS`, `AGENT_MAX_TOOL_CALLS_PER_RUN` or `DEEP_AGENT_RECURSION_LIMIT`; terminal, no repair cycle, no job retry | look at the run's trace or cost ledger (`costs --issue`) for a loop before raising a limit; file a new Story |
-| FAILED `validation_infrastructure_unavailable` / `validation_command_not_found`, `repair_count` 0 | Docker or the image, not the change; no cycle is spent | fix Docker or the profile/image; file a new Story |
+| BLOCKED `validation_infrastructure_unavailable` / `validation_command_not_found`, `repair_count` unchanged | Docker, the execution image (`execution_image_missing` in the detail: build it) or the profile, not the change; no cycle is spent | fix Docker or the profile/image; file a new Story |
+| BLOCKED with a validation reason code (Jira: "Validation could not be completed (BLOCKED). This is not a verdict on the generated code.") | validation could not run to a verdict; no cycle is spent and nothing is delivered; the comment's `Hint (<code>)` line and "Validation detail" name the cause | see the table below; fix the repository or environment; file a new Story |
+| BLOCKED `dependency_*` (stage "dependency preparation") | the dependency bundle could not be prepared offline (policy, wheels, hashes, platform) | see [DYNAMIC-DEPENDENCY-PROVISIONING.md](DYNAMIC-DEPENDENCY-PROVISIONING.md); file a new Story |
 | job retried, attempt still `IMPLEMENTING` with the same `repair_count` | a transient provider or infrastructure failure during a run: a job attempt (`JOB_MAX_ATTEMPTS`), not a repair cycle | nothing; after the job's attempts the dead hook ends it `job_attempts_exhausted` |
 | startup error `MAX_REPAIR_ATTEMPTS is deprecated and disagrees with AGENT_MAX_REPAIR_CYCLES` | an old `.env` sets `MAX_REPAIR_ATTEMPTS` (repairs only) and a different `AGENT_MAX_REPAIR_CYCLES` | remove `MAX_REPAIR_ATTEMPTS`; `AGENT_MAX_REPAIR_CYCLES` = old value + 1 |
+
+### Validation BLOCKED: reason codes
+
+`make story-status` shows the attempt BLOCKED with the code; the `validation_report` artifact holds each command's `outcome`, `reason_code` and a redacted output tail (never in Jira). Full classification: [LLD 7.4.2](architecture/LLD.md#742-outcomes-and-aggregation).
+
+| Code | Cause | What to do |
+|---|---|---|
+| `no_tests_found` | pytest collected nothing (exit 5) and the repository has no `test_*.py`/`*_test.py` files | add tests to the repository (the change did not touch tests; when it does, exit 5 is `FAILED` `changeset_tests_not_collected` and repaired) |
+| `tests_present_not_collected` | exit 5 although test files exist | check `testpaths`, `python_files` and the test file naming |
+| `no_tests_executed` | exit 0 but every test was skipped or deselected | check skip markers and `-k`/`-m` options in the repository's configuration |
+| `test_runner_missing` | pytest is not importable in the container | declare pytest as a test dependency so the bundle carries it |
+| `pytest_plugin_unavailable` | async tests without pytest-asyncio, `Missing required plugins`, or `--cov`/`--asyncio*` options without the plugin | declare the plugin as a test dependency; only pytest-asyncio, pytest-cov and anyio are loaded by the platform |
+| `pytest_plugin_conflict` | "Plugin already registered under a different name": the repository loads a plugin by module name where the platform cannot see it (nested `conftest.py`, `pytest_plugins` in a test module, a subdirectory configuration) | load it in the root configuration, `conftest.py` or `tests/conftest.py` (then the platform does not load it again), or drop the module-form load |
+| `missing_python_module` | a third-party module the tests import is not installed (even if the change added the import) | declare the dependency |
+| `pytest_internal_error`, `test_configuration_invalid`, `invalid_test_path` | pytest exit 3, an invalid configuration, or a test path that does not exist, none touched by the change | fix the repository's pytest configuration or the profile |
+| `command_killed` | a signal or out of memory | check `WORKSPACE_MEMORY_LIMIT_MB` and the test suite |
+| `command_rejected_by_policy`, `command_blocked` | the command policy refused a profile command | fix the profile |
+| `workspace_disk_space_low`, `workspace_limit_exceeded`, `workspace_file_count_exceeded` | the host or a validation command hit a workspace limit | free disk on the worker host, or check what the commands write |
+| a Git host code (`repository_archived`, `github_access_denied`, ...) | the baseline could not be read again while validating | fix the repository access (see the Retryable line) |
 
 ## 8. Review revisions (`/acca revise`, ADR-022)
 
@@ -167,7 +188,7 @@ A revision is a new attempt on the same Story (`make story-status` shows attempt
 | reply `revision_parent_stale` | another revision of the PR was delivered while this one was checked; no model run happened | comment again if still needed |
 | revision attempt FAILED with `revision_not_authorized` / `revision_comment_*` / `revision_pr_closed`, or `pr_head_changed`, and no push | the push-time re-check (`revision_push_refused` log): the author is no longer reporter or assignee, the comment changed or went away, or the PR moved while the attempt waited at a gate | fix the cause; comment again |
 | reply `revision_multirepo_unsupported` | a multi-repository Story | file a new Story per follow-up |
-| `REVISION_FAILED`, result comment says "NOT applied" | validation or the agent failed; nothing was pushed | read the attempt's validation report like any failed attempt |
+| `REVISION_FAILED`, result comment says "NOT applied" | validation failed or was BLOCKED, or the agent failed; nothing was pushed and the pull request is untouched | read the attempt's validation report like any failed attempt; a BLOCKED revision spent no repair cycle but does spend its revision slot |
 | `revision_job_failed` | Jira or GitHub unavailable through every job retry | check the services; comment again |
 
 ### Stuck revision slot (every new `/acca revise` is refused `revision_already_running`)
