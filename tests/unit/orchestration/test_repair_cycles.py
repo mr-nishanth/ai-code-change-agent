@@ -49,8 +49,8 @@ async def kinds(rig: Rig) -> list[ArtifactKind]:
     return [m.kind for m in await rig.artifacts.list(CodeChangeSteps._scope(att))]
 
 
-def assert_not_delivered(rig: Rig, att: Any) -> None:
-    assert att.status is S.FAILED and att.manifest_sha256 is None
+def assert_not_delivered(rig: Rig, att: Any, status: AttemptStatus = S.FAILED) -> None:
+    assert att.status is status and att.manifest_sha256 is None
     assert rig.publisher.requests == []
     ((_, text),) = rig.reporter.reports
     assert "could not complete" in text and "Draft PR" not in text
@@ -162,7 +162,7 @@ async def test_a_permanent_validation_failure_stops_at_once(tmp_path: Path) -> N
     att = await run(rig)
     assert att.failure_code == "validation_command_not_found" and att.repair_count == 0
     assert len(rig.agent.feedback) == 1
-    assert_not_delivered(rig, att)
+    assert_not_delivered(rig, att, S.BLOCKED)  # it could not validate: never a verdict
 
 
 async def test_an_infrastructure_failure_does_not_spend_a_cycle(tmp_path: Path) -> None:
@@ -173,6 +173,7 @@ async def test_an_infrastructure_failure_does_not_spend_a_cycle(tmp_path: Path) 
     att = await run(rig)
     assert att.failure_code == "validation_infrastructure_unavailable" and att.repair_count == 0
     assert len(rig.agent.feedback) == 1
+    assert_not_delivered(rig, att, S.BLOCKED)
 
 
 async def test_a_transient_failure_in_a_repair_run_is_a_job_retry_not_a_cycle(

@@ -2,10 +2,13 @@
 guard, the one-line why-another-cycle note, and the repair feedback the next implementation cycle
 receives.
 
-Pure functions over the stored validation report; the workflow step decides. Only a validation
-failure with actionable feedback reaches these: infrastructure, workspace-limit and missing-tool
-failures never spend a cycle (`CodeChangeSteps.validate`), and provider, credential and approval
-failures keep the job's transient/permanent path.
+Pure functions over the stored validation report; the workflow step decides. Only a FAILED
+validation reaches these: a BLOCKED one (infrastructure, workspace limits, a missing tool, runner or
+plugin, nothing collected) ends the attempt BLOCKED without a cycle (`CodeChangeSteps.validate`),
+and provider, credential and approval failures keep the job's transient/permanent path. Even in a
+FAILED report only FAILED checks and commands whose outcome is FAILED are evidence: BLOCKED and
+SKIPPED results never enter the feedback, the note or the fingerprint (the agent cannot repair
+them by changing the repository).
 """
 
 import hashlib
@@ -16,6 +19,7 @@ from dataclasses import dataclass
 
 from ai_code_change_agent.application.artifacts.redaction import redact_text
 from ai_code_change_agent.domain.changes.models import REASON_MAX, RepairEvidence
+from ai_code_change_agent.validation.decision import command_outcome
 from ai_code_change_agent.validation.schemas import CheckStatus, ValidationReport
 
 REPAIR_NO_PROGRESS = "repair_no_progress"
@@ -65,11 +69,12 @@ def error_head(output: str, lines: int = 3) -> list[str]:
 
 
 def _failed_commands(report: ValidationReport) -> list[tuple[str, str, list[str], str]]:
-    """(command id, status, failing tests, output tail) of every command that did not pass."""
+    """(command id, status, failing tests, output tail) of every command whose outcome is FAILED
+    (a record without an outcome: any status but PASSED, as before)."""
     return [
         (c.command_id, c.status, failing_tests(c.output_tail), c.output_tail)
         for c in report.commands
-        if c.status != "PASSED"
+        if command_outcome(c) is CheckStatus.FAILED
     ]
 
 
@@ -91,7 +96,8 @@ def failure_fingerprint(report: ValidationReport) -> str:
 
 
 def is_actionable(report: ValidationReport) -> bool:
-    """A failed report the agent can act on: a failed check or a failed command it can read."""
+    """A failed report the agent can act on: a FAILED check or a command whose outcome is FAILED
+    (BLOCKED and SKIPPED results are never actionable)."""
     return bool(
         any(c.status is CheckStatus.FAILED for c in report.checks) or _failed_commands(report)
     )

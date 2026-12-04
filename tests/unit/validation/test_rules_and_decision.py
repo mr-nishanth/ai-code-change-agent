@@ -328,3 +328,26 @@ async def test_the_engine_refuses_a_profile_without_a_test_command(tmp_path: Pat
     tests = next(c for c in report.checks if c.kind is CheckKind.REQUIRED_TESTS)
     assert tests.status is CheckStatus.BLOCKED and tests.detail == "profile_defines_no_test_command"
     assert tests.reason_code == "profile_defines_no_test_command"
+
+
+def test_the_blocking_reason_is_the_first_mandatory_blocked_or_skipped_code() -> None:
+    from ai_code_change_agent.validation.decision import blocking_reason
+    from ai_code_change_agent.validation.schemas import CheckRecord
+
+    def check(
+        kind: CheckKind, status: CheckStatus, code: str | None, mandatory: bool = True
+    ) -> Any:
+        return CheckRecord(
+            kind=kind, status=status, reason_code=code, detail="d", mandatory=mandatory
+        )
+
+    info = check(CheckKind.ACCEPTANCE_EVIDENCE, CheckStatus.BLOCKED, "info_only", mandatory=False)
+    tests = check(CheckKind.REQUIRED_TESTS, CheckStatus.BLOCKED, "no_tests_found")
+    commands = check(CheckKind.COMMANDS, CheckStatus.BLOCKED, "command_killed")
+    skipped = check(CheckKind.COMMANDS, CheckStatus.SKIPPED, "static_checks_failed")
+    assert blocking_reason([info, tests, commands]) == "no_tests_found"
+    assert blocking_reason([skipped, commands]) == "command_killed"  # BLOCKED before SKIPPED
+    assert blocking_reason([skipped]) == "static_checks_failed"
+    assert blocking_reason([]) == "no_checks_recorded"
+    no_code = check(CheckKind.COMMANDS, CheckStatus.SKIPPED, None)
+    assert blocking_reason([no_code]) == "validation_blocked"

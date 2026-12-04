@@ -65,7 +65,7 @@ async def test_a_validation_command_over_the_entry_cap_fails_without_a_repair(
     runner.on_run = flood
     await rig.runner.start(rig.attempt_id)
     att = await rig.deps.changes.get_attempt(rig.attempt_id)
-    assert (att.status, att.failure_code) == (S.FAILED, "workspace_file_count_exceeded")
+    assert (att.status, att.failure_code) == (S.BLOCKED, "workspace_file_count_exceeded")
     assert att.repair_count == 0 and rig.publisher.requests == []
     ((_, text),) = rig.reporter.reports
     assert "WORKSPACE_MAX_ENTRIES" in text

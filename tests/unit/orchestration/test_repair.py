@@ -151,3 +151,75 @@ def test_repair_evidence_is_validated() -> None:
         RepairEvidence("not-a-hash", "e" * 64, "note")
     with pytest.raises(ChangeValidationError, match="repair_note_invalid"):
         RepairEvidence("f" * 64, "e" * 64, "two\nlines")
+
+
+# ----- only FAILED evidence reaches the agent (BLOCKED and SKIPPED never do) --------------------
+
+
+def _mixed() -> ValidationReport:
+    """lint FAILED (actionable); test BLOCKED (nothing collected); a mandatory SKIPPED check."""
+    return report(
+        checks=[
+            CheckRecord(kind=CheckKind.COMMANDS, status=CheckStatus.FAILED, detail="lint failed"),
+            CheckRecord(
+                kind=CheckKind.REQUIRED_TESTS,
+                status=CheckStatus.BLOCKED,
+                detail="tests could not run: test (no_tests_found)",
+                reason_code="no_tests_found",
+            ),
+            CheckRecord(
+                kind=CheckKind.ACCEPTANCE_EVIDENCE,
+                status=CheckStatus.SKIPPED,
+                reason_code="static_checks_failed",
+            ),
+        ]
+    ).model_copy(
+        update={
+            "commands": [
+                CommandRecord(command_id="lint", kind="lint", status="FAILED", exit_code=1,
+                              duration_ms=5, output_tail="app/x.py:1:1: F401 unused import",
+                              outcome=CheckStatus.FAILED, reason_code="command_failed",
+                              repair_eligible=True),
+                CommandRecord(command_id="test", kind="test", status="FAILED", exit_code=5,
+                              duration_ms=9, output_tail="BLOCKED-ONLY OUTPUT no tests ran",
+                              outcome=CheckStatus.BLOCKED, reason_code="no_tests_found",
+                              repair_eligible=False),
+            ]
+        }
+    )  # fmt: skip
+
+
+def test_blocked_and_skipped_results_never_enter_the_feedback_note_or_fingerprint() -> None:
+    mixed = _mixed()
+    text = repair_feedback(mixed, CYCLE)
+    assert "- commands: lint failed" in text and "- lint (FAILED, exit 1)" in text
+    assert "F401" in text
+    assert "BLOCKED-ONLY OUTPUT" not in text and "required_tests" not in text
+    assert "- test (" not in text and "acceptance_evidence" not in text
+    note = repair_note(mixed, CYCLE)
+    assert note == "cycle 2/3; failed checks: commands; failed commands: lint"
+    only_failed = mixed.model_copy(update={"commands": [mixed.commands[0]]})
+    assert failure_fingerprint(mixed) == failure_fingerprint(only_failed)
+
+
+def test_a_report_with_only_blocked_results_is_not_actionable() -> None:
+    mixed = _mixed()
+    blocked = mixed.model_copy(
+        update={"checks": [mixed.checks[1], mixed.checks[2]], "commands": [mixed.commands[1]]}
+    )
+    assert not is_actionable(blocked)
+    assert is_actionable(mixed)
+
+
+def test_a_command_without_an_outcome_is_judged_as_before() -> None:
+    """A record stored before outcomes existed (or a fake): anything but PASSED is FAILED."""
+    legacy = report(checks=[]).model_copy(
+        update={
+            "commands": [
+                CommandRecord(command_id="test", kind="test", status="ERROR", exit_code=None,
+                              duration_ms=1, output_tail="boom"),
+            ]
+        }
+    )  # fmt: skip
+    assert is_actionable(legacy)
+    assert "- test (ERROR)" in repair_feedback(legacy, CYCLE)

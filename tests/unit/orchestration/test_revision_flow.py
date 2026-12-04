@@ -670,3 +670,84 @@ async def test_a_transient_error_in_the_push_recheck_retries_the_job(tmp_path: P
         await ctx.rig.runner.resume(second.id)
     assert (await ctx.rig.deps.changes.get_attempt(second.id)).status is S.DELIVERING
     assert ctx.publisher.updates == []
+
+
+# ----- a BLOCKED revision (validation could not prove anything) ------------------------------
+
+
+async def test_a_blocked_revision_leaves_the_pull_request_untouched_and_spends_no_repair(
+    tmp_path: Path,
+) -> None:
+    """Validation of the revision collected no test (pytest exit 5): the attempt ends BLOCKED
+    with the reason code, no repair cycle, nothing pushed, and the revision is reported failed
+    with the BLOCKED wording, never as a verdict on the change."""
+    from ai_code_change_agent.application.jira.comment_lines import BLOCKED_HEADLINE
+    from ai_code_change_agent.execution.docker.process import ProcessResult
+
+    ctx = await delivered(tmp_path, max_repairs=2)
+    runs = len(ctx.agent.feedback)
+    no_tests = ProcessResult(5, b"\nno tests ran in 0.01s\n", b"", False, False)
+    ctx.rig.deps.runtime._runner.on_run = (  # type: ignore[attr-defined]
+        lambda cli: (
+            no_tests
+            if cli[-3:] == ["-m", "pytest", "-q"]
+            else ProcessResult(0, b"", b"", False, False)
+        )
+    )
+    revision = await ctx.revise()
+    assert revision.status is R.REVISION_FAILED
+    first, second = await ctx.attempts()
+    assert second.status is S.BLOCKED and second.failure_code == "no_tests_found"
+    assert second.repair_count == 0 and second.repair_fingerprint is None
+    assert len(ctx.agent.feedback) == runs + 1  # one implementation run, no repair run
+    assert second.manifest_sha256 is None and second.pr_head_sha is None
+    # the existing pull request is untouched: no push, no new pull request
+    assert ctx.publisher.updates == [] and len(ctx.publisher.requests) == 1
+    assert first.pr_head_sha == HEAD
+    assert ctx.ids()[-1] == f"revision-{revision.id}-result"
+    text = ctx.reporter.reports[-1][1]
+    assert "could not apply review feedback (revision 1)" in text
+    assert "NOT applied" in text and "updated draft" not in text
+    assert BLOCKED_HEADLINE in text and "Outcome: BLOCKED at the validation stage" in text
+    assert "Reason: no_tests_found" in text and "Hint (no_tests_found): " in text
+    assert "validation_failed" not in text
+
+
+async def test_a_revision_never_pushes_a_report_that_did_not_pass(tmp_path: Path) -> None:
+    """Defence in depth: even a manifest that names a BLOCKED report, approved by a person, is
+    refused before any GitHub write (a revision builds no pull request body, so the publish
+    step checks the report itself)."""
+    from ai_code_change_agent.application.artifacts.hashing import load_verified, store_model
+    from ai_code_change_agent.application.artifacts.models import ArtifactKind
+    from ai_code_change_agent.application.delivery.manifest import DeliveryManifest
+    from ai_code_change_agent.validation.schemas import Decision, ValidationReport
+
+    ctx, revision, second = await paused_at_final(tmp_path)
+    scope = CodeChangeSteps._scope(second)
+    artifacts = ctx.rig.artifacts
+    manifest = await load_verified(
+        artifacts, scope, str(second.manifest_ref), str(second.manifest_sha256), DeliveryManifest
+    )
+    real = await load_verified(
+        artifacts, scope, manifest.validation_report_ref, manifest.validation_report_sha256,
+        ValidationReport,
+    )  # fmt: skip
+    blocked = await store_model(
+        artifacts, scope, ArtifactKind.VALIDATION_REPORT,
+        real.model_copy(update={"decision": Decision.BLOCKED}),
+    )  # fmt: skip
+    forged = await store_model(
+        artifacts, scope, ArtifactKind.DELIVERY_MANIFEST,
+        manifest.model_copy(
+            update={"validation_report_ref": blocked.ref, "validation_report_sha256": blocked.sha256}
+        ),
+    )  # fmt: skip
+    ctx.rig.changes.force(second.id, manifest_ref=forged.ref, manifest_sha256=forged.sha256)
+    await ctx.rig.deps.changes.decide(
+        second.id, ApprovalGate.FINAL, forged.sha256, ApprovalDecision.APPROVED, "operator:alice"
+    )
+    await ctx.rig.runner.resume(second.id)
+    after = await ctx.rig.deps.changes.get_attempt(second.id)
+    assert after.status is S.FAILED and after.failure_code == "validation_not_passed"
+    assert ctx.publisher.updates == []  # nothing written to GitHub
+    assert (await ctx.stored(revision)).status is R.REVISION_FAILED

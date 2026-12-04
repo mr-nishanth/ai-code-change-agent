@@ -28,7 +28,7 @@ async def test_the_comment_names_the_remedy_for_a_dependency_tls_or_network_fail
     )
     workflow.FakeAgent.plan_result = plan_with(dependencies=["flask"])
     try:
-        assert await run(rig) is AttemptStatus.FAILED
+        assert await run(rig) is AttemptStatus.BLOCKED  # dependency preparation, not the change
     finally:
         workflow.FakeAgent.plan_result = None
     ((_, text),) = rig.reporter.reports

@@ -86,6 +86,19 @@ def commands_check(commands: Sequence[CommandRecord], policy: str) -> CheckRecor
     )
 
 
+def blocking_reason(checks: Sequence[CheckRecord]) -> str:
+    """The reason code of a BLOCKED report (the attempt's failure code): the first mandatory
+    BLOCKED check's code, else the first mandatory SKIPPED one's; no checks at all:
+    no_checks_recorded."""
+    if not checks:
+        return ReasonCode.NO_CHECKS_RECORDED.value
+    for status in (CheckStatus.BLOCKED, CheckStatus.SKIPPED):
+        for c in checks:
+            if c.mandatory and c.status is status and c.reason_code:
+                return c.reason_code
+    return "validation_blocked"
+
+
 def decide(checks: Sequence[CheckRecord]) -> tuple[Decision, list[str]]:
     """Any mandatory FAILED: FAILED. Else any mandatory BLOCKED or SKIPPED: BLOCKED (a mandatory
     check is never silently skipped). Else PASSED; no checks at all: BLOCKED. The reasons list

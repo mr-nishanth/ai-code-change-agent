@@ -57,6 +57,9 @@ from ai_code_change_agent.application.git_providers.delivery import (
     DeliveryTarget,
 )
 from ai_code_change_agent.application.jira.comment_lines import (
+    NO_EXECUTION_IMAGE,
+    blocked_by_validation,
+    blocked_notice,
     clarification_detail,
     safe_line,
     validation_detail,
@@ -122,13 +125,19 @@ from ai_code_change_agent.orchestration.repair import (
     repair_feedback,
 )
 from ai_code_change_agent.orchestration.transient import GITHUB_TRANSIENT_CODES, transient_cause
+from ai_code_change_agent.validation.decision import blocking_reason, command_outcome
 from ai_code_change_agent.validation.engine import ValidationEngine, ValidationInput
 from ai_code_change_agent.validation.git_inspector import (
     changed_paths,
     changeset,
     expected_manifest,
 )
-from ai_code_change_agent.validation.schemas import ChangesetDocument, ValidationReport
+from ai_code_change_agent.validation.schemas import (
+    ChangesetDocument,
+    CheckStatus,
+    Decision,
+    ValidationReport,
+)
 
 S = AttemptStatus
 _log = get_logger("workflow")
@@ -269,16 +278,24 @@ class JiraReportDoc(BaseModel):
 INFRA_CODES = frozenset(
     {"provider_unavailable", "rate_limited", "provider_rate_limited", "provider_timeout"}
 )
-# Validation could not run the checks at all (Docker gone, a container that never started, the
-# sandbox or workspace runtime failing): retryable, and never spent on a repair run. A command
-# timeout is deliberately absent: it is the profile's per-command budget, most often exceeded by the
-# change itself (a hang, or a call blocking under --network none), so it stays a repairable failure.
+# Validation could not run the checks at all (Docker gone, a container that never started, an
+# execution image missing, the sandbox or workspace runtime failing): the attempt ends BLOCKED
+# validation_infrastructure_unavailable, never spent on a repair run. A command timeout is
+# deliberately absent: it is the profile's per-command budget, most often exceeded by the change
+# itself (a hang, or a call blocking under --network none), so it stays a repairable failure.
 VALIDATION_INFRA_CODES = INFRA_CODES | {
     "docker_unavailable",
     "container_start_failed",
+    "execution_image_missing",
     "workspace_runtime_failed",
     "sandbox_start_failed",
 }
+VALIDATION_INFRASTRUCTURE_UNAVAILABLE = "validation_infrastructure_unavailable"
+VALIDATION_COMMAND_NOT_FOUND = "validation_command_not_found"
+# A policy failure of dependency preparation (domain.dependencies.policy, `dependency_*`) at any
+# working phase ends the attempt BLOCKED: the repository cannot be prepared offline, nothing the
+# change did. A temporary cause is still a job retry first (transient.py), as before.
+DEPENDENCY_PREFIX = "dependency_"
 _TRANSIENT = (  # failure codes of a temporary cause (the comment names an operator's check)
     "timeout",
     "unavailable",
@@ -538,7 +555,7 @@ def dependency_preparation(profile: RepositoryProfile, toolchains: frozenset[str
     """None when the sandbox can run this repository offline; otherwise the BLOCKED reason.
     Network access is never enabled to work around it."""
     if any(t not in toolchains for t in profile.toolchains) or not profile.toolchains:
-        return "no_execution_image_for_toolchain"
+        return NO_EXECUTION_IMAGE
     if any(c.network != "none" or c.kind is CommandKind.INSTALL for c in profile.commands):
         return "dependency_preparation_requires_network"
     return None
@@ -655,11 +672,28 @@ class CodeChangeSteps:
         return await self._d.changes.get_attempt(attempt_id)
 
     async def _fail(self, attempt_id: uuid.UUID, code: str) -> StepResult:
+        """End the attempt FAILED with `code`; a dependency policy code ends it BLOCKED."""
+        if code.startswith(DEPENDENCY_PREFIX):
+            return await self._block(attempt_id, code)
+        return await self._end(attempt_id, S.FAILED, code)
+
+    async def _block(self, attempt_id: uuid.UUID, code: str) -> StepResult:
+        """End the attempt BLOCKED with `code`: it could not be prepared or validated, which is
+        never a verdict on the change. No repair cycle; repair count and evidence unchanged."""
+        return await self._end(attempt_id, S.BLOCKED, code)
+
+    async def _end(self, attempt_id: uuid.UUID, target: S, code: str) -> StepResult:
         try:
-            a = await self._d.changes.transition(attempt_id, S.FAILED, failure_code=code[:64])
+            a = await self._d.changes.transition(attempt_id, target, failure_code=code[:64])
         except InvalidTransitionError:
             a = await self._attempt(attempt_id)
-        _log.warning("attempt_failed", attempt_id=str(attempt_id), code=code)
+            if target is S.BLOCKED and not a.terminal:  # BLOCKED is not open from this state
+                return await self._end(attempt_id, S.FAILED, code)
+        _log.warning(
+            "attempt_blocked" if target is S.BLOCKED else "attempt_failed",
+            attempt_id=str(attempt_id),
+            code=code,
+        )
         return StepResult(a.status.value, failure_code=code)
 
     async def _fail_unless_transient(self, attempt_id: uuid.UUID, exc: Exception) -> StepResult:
@@ -1072,7 +1106,9 @@ class CodeChangeSteps:
         if manifest.plan_sha256 != a.plan_sha256:
             reasons.append("manifest_plan_mismatch")
         tests = [c for c in report.commands if c.kind == "test"]
-        if not tests or any(c.status != "PASSED" for c in tests):
+        # every test command executed and passed: its outcome, not only its exit status (a run
+        # that exited 0 but executed nothing is BLOCKED no_tests_executed)
+        if not tests or any(command_outcome(c) is not CheckStatus.PASSED for c in tests):
             reasons.append("tests_not_executed_and_passed")
         return reasons
 
@@ -1253,30 +1289,7 @@ class CodeChangeSteps:
                 self._d.artifacts, scope, ArtifactKind.VALIDATION_REPORT, report
             )
             if not report.passed:
-                # a BLOCKED check (validation/decision.py) carries the infrastructure code too
-                failed = [
-                    c
-                    for c in report.checks
-                    if c.mandatory and c.status.value in ("FAILED", "BLOCKED")
-                ]
-                reasons = {c.reason for c in report.commands if c.reason}
-                # Precedence: static findings never co-occur with these (the engine skips every
-                # command when a static check fails), and infrastructure wins over a command that
-                # failed in the same run, so the one repair is not spent on broken Docker.
-                if any((c.detail or "") in VALIDATION_INFRA_CODES for c in failed) or (
-                    reasons & VALIDATION_INFRA_CODES
-                ):
-                    # an infrastructure failure is not a code defect: no repair run
-                    return await self._fail(attempt_id, "validation_infrastructure_unavailable")
-                limit = next((c for c in WORKSPACE_LIMIT_HINTS if c in reasons), None)
-                if limit is not None:
-                    # a validation command breached a workspace limit: terminal with its own code,
-                    # no repair run (the run was killed, not judged)
-                    return await self._fail(attempt_id, limit)
-                if "command_not_found" in reasons:
-                    # the agent cannot install tools in the network-less sandbox: no repair run
-                    return await self._fail(attempt_id, "validation_command_not_found")
-                return await self._repair_or_fail(a, report, cs_sha)
+                return await self._not_passed(a, report, cs_sha)
             manifest = await self._manifest(a, cs_ref, cs_sha, stored.ref, stored.sha256, changes)
             m = await store_model(
                 self._d.artifacts, scope, ArtifactKind.DELIVERY_MANIFEST, manifest
@@ -1286,6 +1299,39 @@ class CodeChangeSteps:
             return StepResult(a.status.value)
         except Exception as exc:
             return await self._fail_unless_transient(attempt_id, exc)
+
+    async def _not_passed(
+        self, a: CodeChangeAttempt, report: ValidationReport, changeset_sha256: str
+    ) -> StepResult:
+        """Route a report that did not pass. Validation that could not prove anything ends the
+        attempt BLOCKED with a reason code: no repair run, the repair count and evidence untouched,
+        no manifest. Only a FAILED report reaches the bounded repair loop.
+
+        Precedence (as before, now ending BLOCKED): infrastructure (in a mandatory check's detail
+        or reason code, or a command's runtime reason) wins over a command that failed in the
+        same run, so no repair is spent on broken Docker; then a workspace limit (a command's
+        reason, or a BLOCKED check such as low host disk when the fresh workspace was created);
+        then a missing executable; then any other BLOCKED decision with its first blocking reason
+        code. Static findings never co-occur with these (the engine skips every command when a
+        static check fails)."""
+        checks = [
+            c
+            for c in report.checks
+            if c.mandatory and c.status in (CheckStatus.FAILED, CheckStatus.BLOCKED)
+        ]
+        blocked = {c.reason_code for c in checks if c.status is CheckStatus.BLOCKED}
+        reasons = {c.reason for c in report.commands if c.reason}
+        details = {c.detail or "" for c in checks} | {c.reason_code or "" for c in checks}
+        if details & VALIDATION_INFRA_CODES or reasons & VALIDATION_INFRA_CODES:
+            return await self._block(a.id, VALIDATION_INFRASTRUCTURE_UNAVAILABLE)
+        limit = next((c for c in WORKSPACE_LIMIT_HINTS if c in reasons | blocked), None)
+        if limit is not None:  # the run was stopped, not judged
+            return await self._block(a.id, limit)
+        if "command_not_found" in reasons:  # the agent cannot install tools in the sandbox
+            return await self._block(a.id, VALIDATION_COMMAND_NOT_FOUND)
+        if report.decision is Decision.BLOCKED:
+            return await self._block(a.id, blocking_reason(report.checks))
+        return await self._repair_or_fail(a, report, changeset_sha256)
 
     async def _repair_or_fail(
         self, a: CodeChangeAttempt, report: ValidationReport, changeset_sha256: str
@@ -1410,6 +1456,10 @@ class CodeChangeSteps:
             manifest.validation_report_sha256,
             ValidationReport,
         )
+        if not report.passed:
+            # Delivery only from a passed report, whatever approved the manifest (a revision
+            # builds no pull request body, so nothing else would check it): no GitHub write.
+            return await self._fail(a.id, "validation_not_passed")
         doc = await load_verified(
             self._d.artifacts,
             scope,
@@ -1524,7 +1574,16 @@ class CodeChangeSteps:
         plan = await load_verified(
             self._d.artifacts, scope, a.plan_ref, a.plan_sha256, ImplementationPlan
         )
-        commands = ", ".join(f"{c.command_id} {c.status}" for c in validation.commands) or "none"
+        # each command's outcome (PASSED, or why not), never the bare exit status: a command that
+        # exited 0 without executing anything must not read as PASSED
+        commands = (
+            ", ".join(
+                f"{c.command_id} {command_outcome(c).value}"
+                + (f" ({c.reason_code})" if command_outcome(c) is not CheckStatus.PASSED else "")
+                for c in validation.commands
+            )
+            or "none"
+        )
         if a.pr_number is None and result.pr_number and result.pr_url and result.pr_head_sha:
             # a dead-job recovery reached here without the pointer: restore it from the result
             branch = result.pr_branch or manifest.branch
@@ -1641,7 +1700,7 @@ class CodeChangeSteps:
             if m.kind is ArtifactKind.AUTOMATIC_DECISION
         ]
         stage = {
-            S.BLOCKED: "preparation",
+            S.BLOCKED: _blocked_stage(a.failure_code),
             S.REJECTED: "automatic policy gate",
         }.get(a.status) or next((s for p, s in _STAGES if reason.startswith(p)), "workflow")
         rejection = None
@@ -1693,6 +1752,7 @@ class CodeChangeSteps:
             f"Repository: {await self._repository_name(a)}\n"
             f"Outcome: {a.status.value} at the {stage} stage (attempt {a.number}, {a.id}).\n"
             f"Reason: {reason}\n"
+            f"{_blocked_lines(a)}"
             f"{await self._failure_detail(a)}"
             f"Retryable: {advice}.\n" + _pull_request_line(a, await self._pushed_branch(a))
         )
@@ -1741,7 +1801,11 @@ class CodeChangeSteps:
         checks with their fixed detail, commands that did not pass; never file content or command
         output), or the planner's questions for a Story that needs clarification. Empty for every
         other outcome."""
-        if (a.failure_code or "").startswith("validation") or a.failure_code == REPAIR_NO_PROGRESS:
+        if (
+            (a.failure_code or "").startswith("validation")
+            or a.failure_code == REPAIR_NO_PROGRESS
+            or blocked_by_validation(a.status.value, a.failure_code)
+        ):
             return await self._validation_detail(a)
         if a.failure_code == REQUIRED_PERMISSION_MISSING:
             return await self._permission_detail(a)
@@ -1893,6 +1957,23 @@ def _revision_failure_text(a: CodeChangeAttempt, issue_key: str, text: str) -> s
     )
 
 
+def _blocked_stage(code: str | None) -> str:
+    """Where a BLOCKED attempt stopped: dependency preparation (any phase), preparation (no
+    execution image for the toolchain) or validation (everything else)."""
+    if (code or "").startswith(DEPENDENCY_PREFIX):
+        return "dependency preparation"
+    return "preparation" if code == NO_EXECUTION_IMAGE else "validation"
+
+
+def _blocked_lines(a: CodeChangeAttempt) -> str:
+    """The fixed BLOCKED wording with the reason code's hint, for an attempt validation blocked."""
+    return (
+        blocked_notice(a.failure_code)
+        if blocked_by_validation(a.status.value, a.failure_code)
+        else ""
+    )
+
+
 def _operation(value: str | None) -> str | None:
     """Only a known operation word is ever stored (never free text from an adapter)."""
     return value if value in PERMISSION_OPERATIONS else None
@@ -1929,6 +2010,7 @@ def _minimal_failure_text(a: CodeChangeAttempt, issue_key: str, branch: str | No
         f"AI Code Change Agent could not complete {issue_key}.\n"
         f"Outcome: {a.status.value} (attempt {a.number}, {a.id}).\n"
         f"Reason: {a.failure_code or a.status.value.lower()}\n"
+        f"{_blocked_lines(a)}"
         "The detailed report could not be read; an operator must investigate.\n"
         f"Retryable: {advice}.\n" + _pull_request_line(a, branch)
     )

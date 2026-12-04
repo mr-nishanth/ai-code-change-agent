@@ -170,6 +170,39 @@ def test_failure_and_blocked_need_a_code_and_artifacts_need_their_stage() -> Non
         Approval(uuid.uuid4(), ApprovalGate.PLAN, "x", ApprovalDecision.APPROVED, OP)
 
 
+@pytest.mark.parametrize("source", [S.PREPARING, S.PLANNING, S.IMPLEMENTING, S.VALIDATING])
+def test_a_working_attempt_may_end_blocked_and_blocked_is_terminal(source: AttemptStatus) -> None:
+    """BLOCKED: the attempt could not be prepared or validated (environment, dependencies,
+    nothing provable); never a verdict on the change. It keeps the repair evidence untouched."""
+    evidence = RepairEvidence("f" * 64, "e" * 64, "cycle 2/3")
+    a = attempt(
+        status=source,
+        repair_count=1,
+        repair_fingerprint=evidence.fingerprint,
+        repair_changeset_sha256=evidence.changeset_sha256,
+        repair_note=evidence.note,
+    )
+    blocked = a.transition(S.BLOCKED, failure_code="no_tests_found")
+    assert blocked.status is S.BLOCKED and blocked.failure_code == "no_tests_found"
+    assert (blocked.repair_count, blocked.repair_fingerprint, blocked.repair_note) == (
+        1,
+        evidence.fingerprint,
+        evidence.note,
+    )
+    assert blocked.terminal and TRANSITIONS[S.BLOCKED] == frozenset()
+    for target in S:
+        with pytest.raises(InvalidTransitionError):
+            blocked.transition(target, failure_code="x")
+
+
+@pytest.mark.parametrize(
+    "source", [S.PENDING, S.AWAITING_PLAN_APPROVAL, S.AWAITING_FINAL_APPROVAL, S.DELIVERING]
+)
+def test_only_working_states_may_end_blocked(source: AttemptStatus) -> None:
+    with pytest.raises(InvalidTransitionError):
+        attempt(status=source).transition(S.BLOCKED, failure_code="no_tests_found")
+
+
 def test_a_rejection_may_carry_a_bounded_single_line_reason() -> None:
     a = attempt(status=S.AWAITING_PLAN_APPROVAL, plan_sha256=A, base_commit_sha="c" * 40)
     no = a.decide(ApprovalGate.PLAN, A, ApprovalDecision.REJECTED, OP, reason="wrong module")

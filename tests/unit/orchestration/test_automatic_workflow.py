@@ -279,7 +279,7 @@ async def test_a_dependency_failure_fails_the_attempt_without_a_pr(
     rig = await make_rig(tmp_path, approval_mode="automatic", dependencies=preparer)
     workflow.FakeAgent.plan_result = plan_with(dependencies=["flask"])
     try:
-        assert await run(rig) is S.FAILED
+        assert await run(rig) is S.BLOCKED  # a dependency policy failure is not the change's
     finally:
         workflow.FakeAgent.plan_result = None
     att = await rig.deps.changes.get_attempt(rig.attempt_id)
@@ -325,7 +325,7 @@ async def test_implement_with_dependency_lock_and_empty_bundle_fails_with_bundle
         DependencyLockDoc(key="k1", lock_sha256="b" * 64, packages=[]),
     )
     res = await steps.implement(rig.attempt_id, None)
-    assert res.status == S.FAILED.value
+    assert res.status == S.BLOCKED.value
     assert res.failure_code == "dependency_bundle_changed"
     failed = await rig.deps.changes.get_attempt(rig.attempt_id)
     assert failed.failure_code == "dependency_bundle_changed"
@@ -340,7 +340,7 @@ async def test_validation_refuses_a_bundle_that_changed_since_implementation(
     rig = await make_rig(tmp_path, approval_mode="automatic", dependencies=preparer)
     workflow.FakeAgent.plan_result = plan_with(dependencies=["flask"])
     try:
-        assert await run(rig) is S.FAILED
+        assert await run(rig) is S.BLOCKED
     finally:
         workflow.FakeAgent.plan_result = None
     att = await rig.deps.changes.get_attempt(rig.attempt_id)
@@ -352,7 +352,7 @@ async def test_dependencies_without_a_preparer_fail_closed(tmp_path: Path) -> No
     rig = await make_rig(tmp_path, approval_mode="automatic")
     workflow.FakeAgent.plan_result = plan_with(dependencies=["flask"])
     try:
-        assert await run(rig) is S.FAILED
+        assert await run(rig) is S.BLOCKED
     finally:
         workflow.FakeAgent.plan_result = None
     att = await rig.deps.changes.get_attempt(rig.attempt_id)
@@ -487,7 +487,7 @@ async def test_invalid_baseline_manifest_fails_fast_before_llm_plan(
         return workflow.PLAN
 
     rig.agent.plan = fail_if_called  # type: ignore[method-assign]
-    assert await run(rig) is S.FAILED
+    assert await run(rig) is S.BLOCKED
     att = await rig.deps.changes.get_attempt(rig.attempt_id)
     assert att.failure_code == expected_code
     assert called == 0
@@ -498,7 +498,7 @@ async def test_invalid_baseline_manifest_fails_fast_before_llm_plan(
 async def test_discovered_manifest_without_preparer_fails_closed(tmp_path: Path) -> None:
     rig = await make_rig(tmp_path, approval_mode="automatic")
     _patch_baseline_files(rig, {"requirements.txt": b"flask==3.1.0\n"})
-    assert await run(rig) is S.FAILED
+    assert await run(rig) is S.BLOCKED
     att = await rig.deps.changes.get_attempt(rig.attempt_id)
     assert att.failure_code == "dependency_preparation_unavailable"
     assert rig.publisher.requests == []
@@ -577,6 +577,8 @@ BOUNDARY: dict[str, Boundary] = {
 # executable never reach the agent as feedback: it cannot fix either inside the sandbox.
 _REPAIRED = {"validation_failed"}
 _RETRYABLE = {"validation_infrastructure_unavailable"}
+# Validation that could not prove anything ends BLOCKED (never a verdict on the change).
+_BLOCKED = {"validation_infrastructure_unavailable", "validation_command_not_found"}
 
 
 @pytest.mark.parametrize("case", list(BOUNDARY))
@@ -590,7 +592,7 @@ async def test_no_validation_failure_mode_reaches_the_publisher(tmp_path: Path, 
     if edits is not None:
         rig.agent.edits = [edits]
     status = await run(rig)
-    assert status is S.FAILED  # never COMPLETED
+    assert status is (S.BLOCKED if code in _BLOCKED else S.FAILED)  # never COMPLETED
     att = await rig.deps.changes.get_attempt(rig.attempt_id)
     assert att.failure_code == code
     assert rig.publisher.requests == []
@@ -624,8 +626,10 @@ async def test_a_blocked_validation_report_never_reaches_the_publisher(
         tmp_path, approval_mode="automatic", max_repairs=1, profile=_quality_profile()
     )
     rig.deps.runtime._runner.on_run = _container("test", result)  # type: ignore[attr-defined]
-    assert await run(rig) is S.FAILED  # never COMPLETED
+    assert await run(rig) is S.BLOCKED  # never COMPLETED
     att = await rig.deps.changes.get_attempt(rig.attempt_id)
+    assert att.failure_code in ("no_tests_found", "no_tests_executed")
+    assert att.repair_count == 0 and len(rig.agent.feedback) == 1  # no repair run
     assert rig.publisher.requests == [] and att.manifest_sha256 is None
     assert ArtifactKind.DELIVERY_MANIFEST not in await kinds(rig)
     assert [a.gate for a in await rig.deps.changes.approvals(rig.attempt_id)] == [ApprovalGate.PLAN]
@@ -650,7 +654,7 @@ async def test_an_infrastructure_failure_wins_over_a_co_occurring_command_failur
         return _OK
 
     rig.deps.runtime._runner.on_run = on_run  # type: ignore[attr-defined]
-    assert await run(rig) is S.FAILED
+    assert await run(rig) is S.BLOCKED
     att = await rig.deps.changes.get_attempt(rig.attempt_id)
     assert att.failure_code == "validation_infrastructure_unavailable"
     assert att.repair_count == 0 and len(rig.agent.feedback) == 1  # no repair run
