@@ -1272,6 +1272,8 @@ class CodeChangeSteps:
                         await asyncio.sleep(delay)
                 raise AssertionError("unreachable")  # pragma: no cover
 
+            # crash recovery: a validation run of this attempt that died left its workspace behind
+            await self._d.runtime.destroy_attempt_workspaces(a.id)
             report = await self._d.engine.validate(
                 ValidationInput(
                     request_id=a.request_id,

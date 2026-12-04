@@ -14,7 +14,11 @@ from ai_code_change_agent.execution.docker.sandbox import SandboxLimits, sandbox
 from tests.support import plugin_site
 from tests.unit.execution.fakes import FILES, ListBaseline, make_runtime, spec
 
-NO_PLUGINS = {"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "PYTEST_ADDOPTS": "-p no:cacheprovider"}
+BASE = (
+    "-p no:cacheprovider --color=no"  # colour codes would hide pytest's summary from classification
+)
+LOOP_SCOPE = "-o asyncio_default_fixture_loop_scope=function"
+NO_PLUGINS = {"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "PYTEST_ADDOPTS": BASE}
 ASYNCIO = "[pytest11]\nasyncio = pytest_asyncio.plugin\n"
 COV = "[pytest11]\npytest_cov = pytest_cov.plugin\n"
 ANYIO = "[pytest11]\nanyio = anyio.pytest_plugin\n"
@@ -67,7 +71,8 @@ def test_only_allowlisted_plugins_in_the_bundle_are_loaded_in_a_fixed_order(
     dist(site, "pytest_evil", "[pytest11]\nevil = pytest_evil.plugin\n")
     assert pytest_env(repo, str(site)) == {
         "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
-        "PYTEST_ADDOPTS": "-p no:cacheprovider -p anyio -p asyncio -p pytest_cov",
+        # pytest-asyncio before anyio: anyio's plugin imports the standard library asyncio first
+        "PYTEST_ADDOPTS": f"{BASE} -p asyncio -p anyio -p pytest_cov {LOOP_SCOPE}",
         "COVERAGE_FILE": "/tmp/.coverage",  # noqa: S108 - a path inside the container
     }
 
@@ -99,7 +104,7 @@ def test_another_distribution_cannot_stand_in_for_or_hijack_an_allowlisted_name(
     # pytest loads whichever distribution declaring the name comes first: ambiguity loads nothing
     dist(site, "pytest_asyncio", ASYNCIO)
     dist(site, "anyio", ANYIO)
-    assert addopts(repo, site) == "-p no:cacheprovider -p anyio"
+    assert addopts(repo, site) == f"{BASE} -p anyio"
 
 
 @pytest.mark.parametrize("bad", ["symlink", "oversized", "binary", "directory"])
@@ -145,7 +150,7 @@ def test_a_plugin_the_repository_loads_by_module_is_not_loaded_twice(
     dist(site, "pytest_asyncio", ASYNCIO)
     dist(site, "pytest_cov", COV)
     (repo / path).write_text('pytest_plugins = ["pytest_asyncio.plugin"]\n')
-    assert addopts(repo, site) == "-p no:cacheprovider -p pytest_cov"
+    assert addopts(repo, site) == f"{BASE} -p pytest_cov"
 
 
 def test_loading_by_entry_point_name_in_the_repository_is_not_a_conflict(
@@ -153,7 +158,7 @@ def test_loading_by_entry_point_name_in_the_repository_is_not_a_conflict(
 ) -> None:
     dist(site, "pytest_asyncio", ASYNCIO)
     (repo / "pytest.ini").write_text("[pytest]\naddopts = -p asyncio\n")
-    assert addopts(repo, site) == "-p no:cacheprovider -p asyncio"
+    assert addopts(repo, site) == f"{BASE} -p asyncio {LOOP_SCOPE}"
 
 
 def test_coverage_data_stays_out_of_the_workspace_even_if_the_repository_loads_cov(
@@ -162,7 +167,7 @@ def test_coverage_data_stays_out_of_the_workspace_even_if_the_repository_loads_c
     dist(site, "pytest_cov", COV)
     (repo / "conftest.py").write_text('pytest_plugins = ["pytest_cov.plugin"]\n')
     env = pytest_env(repo, str(site))
-    assert env["PYTEST_ADDOPTS"] == "-p no:cacheprovider"
+    assert env["PYTEST_ADDOPTS"] == BASE
     assert env["COVERAGE_FILE"] == "/tmp/.coverage"  # noqa: S108 - inside the container
 
 
@@ -185,7 +190,7 @@ def test_repository_config_is_read_bounded_and_without_following_links(
         (repo / "conftest.py").mkdir()
     else:
         (repo / "conftest.py").write_text("#" * 2_000_000 + "pytest_asyncio.plugin\n")
-    assert addopts(repo, site) == "-p no:cacheprovider -p asyncio"
+    assert addopts(repo, site) == f"{BASE} -p asyncio {LOOP_SCOPE}"
 
 
 # ----- the two containers -----------------------------------------------------------------------
@@ -234,7 +239,7 @@ async def test_the_agent_sandbox_and_validation_get_the_same_pytest_environment(
     )
     assert validation == sandbox_env(work, handle)
     assert validation["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] == "1"
-    expected = "-p no:cacheprovider -p asyncio" if bundle else "-p no:cacheprovider"
+    expected = f"{BASE} -p asyncio {LOOP_SCOPE}" if bundle else BASE
     assert validation["PYTEST_ADDOPTS"] == expected
     assert ("COVERAGE_FILE" in validation) is bundle
 
@@ -303,7 +308,7 @@ def test_a_real_conftest_that_loads_the_module_does_not_collide(repo: Path, site
     code, output = run_pytest(repo, pytest_env(repo, str(site)), site)
     assert code == 0, output
     # the skip is what avoids the crash: forcing the platform flag here collides
-    forced = {**NO_PLUGINS, "PYTEST_ADDOPTS": "-p no:cacheprovider -p asyncio"}
+    forced = {**NO_PLUGINS, "PYTEST_ADDOPTS": f"{BASE} -p asyncio"}
     code, output = run_pytest(repo, forced, site)
     assert code != 0
     assert "Plugin already registered under a different name" in output
@@ -328,10 +333,56 @@ def test_real_anyio_and_coverage_plugins_load_from_their_real_metadata(
         "@pytest.mark.anyio\nasync def test_anyio():\n    assert True\n"
     )
     env = pytest_env(repo, str(site))
-    assert env["PYTEST_ADDOPTS"] == "-p no:cacheprovider -p anyio -p pytest_cov"
+    assert env["PYTEST_ADDOPTS"] == f"{BASE} -p anyio -p pytest_cov"
     data = tmp_path / "coverage.data"  # the container path is /tmp/.coverage
     code, output = run_pytest(repo, {**env, "COVERAGE_FILE": str(data)}, site, "--cov=tests")
     assert code == 0, output
     assert "1 passed" in output
     assert data.is_file()
     assert not (repo / ".coverage").exists()
+
+
+# ----- load order and the asyncio loop scope (real pytest, filterwarnings = error) ----------------
+STRICT_WARNINGS = '[tool.pytest.ini_options]\nfilterwarnings = ["error"]\n'
+TESTS = (
+    "import pytest\n\n\ndef test_sync():\n    assert True\n\n\n"
+    "@pytest.mark.asyncio\nasync def test_async():\n    assert True\n"
+)
+
+
+def test_the_loop_scope_option_never_overrides_the_repository(repo: Path, site: Path) -> None:
+    dist(site, "pytest_asyncio", ASYNCIO)
+    (repo / "pyproject.toml").write_text(
+        '[tool.pytest.ini_options]\nasyncio_default_fixture_loop_scope = "session"\n'
+    )
+    assert addopts(repo, site) == f"{BASE} -p asyncio"
+
+
+def test_no_loop_scope_option_for_a_pytest_asyncio_that_does_not_know_it(
+    repo: Path, tmp_path: Path
+) -> None:
+    site = tmp_path / "old"
+    info = site / "pytest_asyncio-0.23.8.dist-info"
+    info.mkdir(parents=True)
+    (info / "entry_points.txt").write_text(ASYNCIO)
+    assert addopts(repo, site) == f"{BASE} -p asyncio"
+
+
+@pytest.mark.parametrize("scope", [None, "session"])
+def test_asyncio_and_anyio_keep_a_strict_warnings_repository_passing(
+    repo: Path, site: Path, scope: str | None
+) -> None:
+    plugin_site.install(site, "pytest-asyncio", "pytest_asyncio")
+    plugin_site.install(site, "anyio", "anyio")
+    config = STRICT_WARNINGS + (
+        f'asyncio_default_fixture_loop_scope = "{scope}"\n' if scope else ""
+    )
+    (repo / "pyproject.toml").write_text(config)
+    check = (
+        "\n\ndef test_scope(pytestconfig):\n"
+        f"    assert pytestconfig.getini('asyncio_default_fixture_loop_scope') == {scope or 'function'!r}\n"
+    )
+    (repo / "tests" / "test_a.py").write_text(TESTS + check)
+    code, output = run_pytest(repo, pytest_env(repo, str(site)), site)
+    assert code == 0, output
+    assert "3 passed" in output

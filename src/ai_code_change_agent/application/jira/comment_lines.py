@@ -47,8 +47,10 @@ BLOCKED_HINTS: dict[str, str] = {
         "of the repository"
     ),
     "pytest_plugin_unavailable": (
-        "a pytest plugin the tests need (for example pytest-asyncio or pytest-cov) is not "
-        "installed; declare it as a test dependency of the repository"
+        "a pytest plugin or marker the tests need (for example pytest-asyncio, pytest-cov or "
+        "pytest-mock) is not active in the validation environment (not installed, or not loaded "
+        "by the platform); declare it as a test dependency of the repository or see the "
+        "troubleshooting runbook"
     ),
     "pytest_plugin_conflict": (
         "a pytest plugin was registered twice (by the platform and by the repository's own "
@@ -60,7 +62,9 @@ BLOCKED_HINTS: dict[str, str] = {
     ),
     "tests_collection_error": "pytest could not collect the tests",
     "tests_internal_error": "pytest stopped with an internal error",
-    "pytest_internal_error": "pytest stopped with an internal error the change did not cause",
+    "pytest_internal_error": (
+        "pytest stopped with an internal error that could not be attributed to the change"
+    ),
     "invalid_test_path": "the test command names a test path that does not exist",
     "test_configuration_invalid": "the repository's pytest configuration is invalid",
     "changeset_tests_not_collected": "pytest collected none of the tests the change touched",

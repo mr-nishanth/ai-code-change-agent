@@ -6,6 +6,7 @@ import pytest
 
 from ai_code_change_agent.application.jira.comment_lines import (
     BLOCKED_HEADLINE,
+    BLOCKED_HINTS,
     blocked_by_validation,
     blocked_notice,
     validation_detail,
@@ -146,3 +147,10 @@ def test_every_blocking_code_has_a_short_hint(code: str) -> None:
 )
 def test_which_blocked_attempts_validation_blocked(status: str, code: str, expected: bool) -> None:
     assert blocked_by_validation(status, code) is expected
+
+
+def test_hints_never_claim_the_change_did_not_cause_what_could_not_be_attributed() -> None:
+    assert not [code for code, hint in BLOCKED_HINTS.items() if "did not cause" in hint]
+    assert "could not be attributed to the change" in BLOCKED_HINTS["pytest_internal_error"]
+    plugin = BLOCKED_HINTS["pytest_plugin_unavailable"]
+    assert "plugin or marker" in plugin and "not active" in plugin

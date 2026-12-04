@@ -3,6 +3,7 @@ reason code: no repair cycle, the repair budget and evidence untouched, no deliv
 a Jira comment that says validation could not be completed, never that the change is wrong. A
 FAILED validation keeps the bounded repair loop."""
 
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -159,8 +160,9 @@ async def test_a_missing_plugin_is_blocked_and_never_advised_as_temporary(tmp_pa
     dependency: fix the cause first, never "an operator must investigate the temporary cause"."""
     no_plugin = ProcessResult(
         1,
-        b"F\nFAILED tests/test_a.py::test_x - Failed: async def functions are not natively "
-        b"supported.\n1 failed in 0.01s\n",
+        b"F\n=== FAILURES ===\n___ test_x ___\nasync def functions are not natively supported.\n"
+        b"=== short test summary info ===\nFAILED tests/test_a.py::test_x - Failed: async def "
+        b"functions are not natively supported.\n1 failed in 0.01s\n",
         b"",
         False,
         False,
@@ -169,7 +171,7 @@ async def test_a_missing_plugin_is_blocked_and_never_advised_as_temporary(tmp_pa
     att = await run(rig)
     text = await assert_blocked_without_delivery(rig, att, "pytest_plugin_unavailable")
     assert att.repair_count == 0 and rig.agent.feedback == [None]
-    assert "Hint (pytest_plugin_unavailable): a pytest plugin the tests need" in text
+    assert "Hint (pytest_plugin_unavailable): a pytest plugin or marker the tests need" in text
     assert "Retryable: no, fix the cause first" in text and "temporary cause" not in text
 
 
@@ -240,6 +242,31 @@ async def test_low_host_disk_at_validation_is_a_workspace_limit_without_a_cycle(
     text = await assert_blocked_without_delivery(rig, att, "workspace_disk_space_low")
     assert att.repair_count == 0 and rig.agent.feedback == [None]
     assert "the worker host is low on disk space" in text
+
+
+async def test_a_validation_workspace_left_by_a_crashed_run_is_cleaned_before_validating(
+    tmp_path: Path,
+) -> None:
+    """A worker died while validation commands ran: the retried step finds the attempt's stale
+    validation workspace. It is destroyed first (as the implement phase does), so the attempt is
+    validated normally instead of ending BLOCKED workspace_exists. Only this attempt's directory
+    is touched."""
+    rig = await rig_with(tmp_path, OK)
+    real = rig.agent.implement
+    runtime: Any = rig.deps.runtime
+    stale = runtime._attempt_dir(rig.attempt_id) / ("ws_" + "0" * 32)
+    other = runtime._attempt_dir(uuid.uuid4()) / ("ws_" + "1" * 32)
+
+    async def implement(*args: Any, **kwargs: Any) -> Any:
+        report = await real(*args, **kwargs)
+        stale.mkdir(parents=True)  # what the crashed validation run left behind
+        other.mkdir(parents=True)  # another attempt's workspace
+        return report
+
+    rig.agent.implement = implement  # type: ignore[method-assign]
+    att = await run(rig)
+    assert att.status is S.COMPLETED, att.failure_code
+    assert att.repair_count == 0 and not stale.exists() and other.is_dir()
 
 
 # ----- delivery: only a passed report, whatever the approval -----------------------------------

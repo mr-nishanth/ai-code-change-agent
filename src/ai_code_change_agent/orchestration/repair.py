@@ -20,7 +20,12 @@ from dataclasses import dataclass
 from ai_code_change_agent.application.artifacts.redaction import redact_text
 from ai_code_change_agent.domain.changes.models import REASON_MAX, RepairEvidence
 from ai_code_change_agent.validation.decision import command_outcome
-from ai_code_change_agent.validation.schemas import CheckStatus, ValidationReport
+from ai_code_change_agent.validation.schemas import (
+    CheckKind,
+    CheckRecord,
+    CheckStatus,
+    ValidationReport,
+)
 
 REPAIR_NO_PROGRESS = "repair_no_progress"
 FEEDBACK_MAX_CHARS = 8000  # the implementation prompt caps the framed feedback at the same size
@@ -78,12 +83,31 @@ def _failed_commands(report: ValidationReport) -> list[tuple[str, str, list[str]
     ]
 
 
+# Checks that aggregate the commands: their detail also names commands that were BLOCKED, so the
+# evidence is the FAILED commands instead (listed with their own evidence below).
+_COMMAND_CHECKS = frozenset({CheckKind.REQUIRED_TESTS, CheckKind.COMMANDS})
+
+
+def _check_detail(check: CheckRecord, report: ValidationReport) -> str:
+    """A FAILED check's evidence: its fixed detail, or for an aggregate of commands the ids of
+    the commands whose outcome is FAILED (a BLOCKED command's label never reaches the agent)."""
+    if check.kind not in _COMMAND_CHECKS:
+        return check.detail or check.status.value
+    kinds = {"test"} if check.kind is CheckKind.REQUIRED_TESTS else None
+    failed = [
+        c.command_id
+        for c in report.commands
+        if command_outcome(c) is CheckStatus.FAILED and (kinds is None or c.kind in kinds)
+    ]
+    return f"did not pass: {', '.join(failed)}" if failed else check.status.value
+
+
 def failure_fingerprint(report: ValidationReport) -> str:
     """sha256 of what failed: the failed checks (kind and fixed detail) and, per failed command,
     its id, status and failing test ids (or its normalised error head when no test is named).
     Two cycles with the same fingerprint failed the same way."""
     checks = sorted(
-        (c.kind.value, _normalized(c.detail or ""))
+        (c.kind.value, _normalized(_check_detail(c, report)))
         for c in report.checks
         if c.status is CheckStatus.FAILED
     )
@@ -186,7 +210,7 @@ def repair_feedback(
     checks = [c for c in report.checks if c.status is CheckStatus.FAILED]
     if checks:
         lines.append("Failed checks:")
-        lines += [f"- {c.kind.value}: {c.detail or c.status.value}" for c in checks]
+        lines += [f"- {c.kind.value}: {_check_detail(c, report)}" for c in checks]
     commands = _failed_commands(report)
     if commands:
         lines.append("Commands that did not pass:")

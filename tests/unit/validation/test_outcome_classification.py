@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import uuid
 from collections.abc import Sequence
 from pathlib import Path
@@ -205,8 +206,9 @@ def test_exit_4_invalid_test_path_is_blocked(tmp_path: Path) -> None:
 def test_exit_4_missing_plugin_is_blocked(tmp_path: Path, files: dict[str, str]) -> None:
     run = run_pytest(tmp_path, files)
     assert run[1] == 4 and classify_run(run) == (B, "pytest_plugin_unavailable")
+    # a missing plugin never triggers a repair, whoever edited the configuration
     touched = (FileChange("pytest.ini", ChangeOp.MODIFY, b"x"),)
-    assert classify_run(run, touched) == (F, "test_configuration_invalid")
+    assert classify_run(run, touched) == (B, "pytest_plugin_unavailable")
 
 
 @pytest.mark.parametrize(
@@ -863,9 +865,10 @@ async def test_command_output_is_stored_redacted_and_always_round_trips(
 
 async def test_classification_sees_the_unredacted_output() -> None:
     out = (
+        b"=== ERRORS ===\n___ ERROR collecting tests/test_a.py ___\n"
         b"E   ModuleNotFoundError: No module named 'secret_lib'\n"
         + b"x" * 9000
-        + b"\n1 error in 0.1s\n"
+        + b"\n=== short test summary info ===\nERROR tests/test_a.py\n1 error in 0.1s\n"
     )
     records = await run_commands(_Runtime(_result(out, 2)), object(), PROFILE, CommandPolicy())  # type: ignore[arg-type]
     test = next(r for r in records if r.kind == "test")
@@ -900,3 +903,233 @@ def _artifacts(tmp_path: Path) -> ArtifactService:
         max_artifact_bytes=1_000_000,
         max_attempt_bytes=10_000_000,
     )
+
+
+# ----- review fixes: real pytest output -------------------------------------------------------------
+
+ASYNC_TEST = "async def test_a():\n    assert True\n"
+SKIPPED_TEST = {
+    "test_a.py": "import pytest\n@pytest.mark.skip(reason='x')\ndef test_a():\n    pass\n"
+}
+
+
+def test_coloured_output_is_read_like_plain_output(tmp_path: Path) -> None:
+    run = run_pytest(tmp_path / "skip", SKIPPED_TEST, "--color=yes")
+    assert run[1] == 0 and "\x1b[" in run[2]
+    assert classify_run(run) == (B, "no_tests_executed")
+    run = run_pytest(tmp_path / "async", {"test_a.py": ASYNC_TEST}, "--color=yes")
+    assert run[1] == 1 and "\x1b[" in run[2]
+    assert classify_run(run) == (B, "pytest_plugin_unavailable")
+
+
+@pytest.mark.parametrize("option", ["--setup-plan", "--setup-only"])
+def test_exit_0_where_no_tests_ran_is_blocked(tmp_path: Path, option: str) -> None:
+    run = run_pytest(tmp_path, OK_TEST, option)
+    assert run[1] == 0 and "no tests ran" in run[2]
+    assert classify_run(run) == (B, "no_tests_executed")
+
+
+def test_async_tests_without_a_plugin_are_blocked_whatever_the_length_of_their_ids(
+    tmp_path: Path,
+) -> None:
+    files = {
+        "tests/test_payments.py": "async def test_refund_is_idempotent_on_replay():\n    pass\n\n"
+        f"async def test_{'x' * 70}():\n    pass\n"
+    }
+    run = run_pytest(tmp_path, files)
+    assert run[1] == 1 and classify_run(run) == (B, "pytest_plugin_unavailable")
+
+
+def test_a_real_failure_with_a_space_in_its_id_is_not_hidden_by_async_tests(
+    tmp_path: Path,
+) -> None:
+    files = {
+        "test_a.py": "import pytest\n\n\nasync def test_a():\n    pass\n\n\n"
+        "@pytest.mark.parametrize('x', [1], ids=['a b'])\ndef test_bug(x):\n    assert x == 2\n"
+    }
+    run = run_pytest(tmp_path, files)
+    assert run[1] == 1 and "[a b]" in run[2]
+    assert classify_run(run) == (F, "tests_failed")
+
+
+MOCKER = "def test_a(mocker):\n    pass\n\n\ndef test_b():\n    pass\n"
+
+
+def test_a_well_known_plugin_fixture_that_is_not_loaded_is_blocked(tmp_path: Path) -> None:
+    run = run_pytest(tmp_path, {"test_a.py": MOCKER})
+    assert run[1] == 1 and classify_run(run) == (B, "pytest_plugin_unavailable")
+    # the change defines that fixture itself: its own defect
+    defines = (
+        FileChange(
+            "tests/conftest.py",
+            ChangeOp.MODIFY,
+            b"import pytest\n\n\n@pytest.fixture\ndef mocker():\n    return 1\n",
+        ),
+    )
+    assert classify_run(run, defines) == (F, "tests_failed")
+
+
+@pytest.mark.parametrize(
+    "test",
+    [
+        "def test_a(not_a_plugin_fixture):\n    pass\n",
+        MOCKER + "\n\ndef test_c():\n    assert 1 == 2\n",
+    ],
+    ids=["unknown_fixture", "plugin_fixture_and_a_real_failure"],
+)
+def test_any_other_missing_fixture_or_failure_is_failed(tmp_path: Path, test: str) -> None:
+    run = run_pytest(tmp_path, {"test_a.py": test})
+    assert run[1] == 1 and classify_run(run) == (F, "tests_failed")
+
+
+@pytest.mark.parametrize(
+    ("mark", "expected"),
+    [("django_db", (B, "pytest_plugin_unavailable")), ("custom_x", (F, "tests_collection_error"))],
+)
+def test_strict_markers_blocks_only_on_well_known_plugin_marks(
+    tmp_path: Path, mark: str, expected: tuple[CheckStatus, str]
+) -> None:
+    files = {
+        "test_a.py": f"import pytest\n\n\n@pytest.mark.{mark}\ndef test_a():\n    pass\n",
+        "pytest.ini": "[pytest]\naddopts = --strict-markers\n",
+    }
+    run = run_pytest(tmp_path, files)
+    assert run[1] == 2 and classify_run(run) == expected
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        {
+            "test_a.py": "import nope_pkg_xyz\n\ndef test_a():\n    pass\n",
+            "test_b.py": "def test_b(:\n    pass\n",
+        },
+        {
+            "app.py": "try:\n    import zz_fast_xyz\nexcept ImportError as e:\n    print('warning:', e)\n",
+            "test_a.py": "from app import missing_fn\n\ndef test_a():\n    pass\n",
+        },
+    ],
+    ids=["syntax_error_next_to_a_missing_module", "missing_module_only_in_captured_output"],
+)
+def test_exit_2_blocks_only_when_every_error_is_a_missing_third_party_module(
+    tmp_path: Path, files: dict[str, str]
+) -> None:
+    run = run_pytest(tmp_path, files)
+    assert run[1] == 2 and "No module named" in run[2]
+    assert classify_run(run) == (F, "tests_collection_error")
+
+
+def test_exit_1_where_every_failure_is_a_missing_third_party_module_is_blocked(
+    tmp_path: Path,
+) -> None:
+    lazy = "def test_a():\n    import nothere_lib_xyz\n"
+    run = run_pytest(tmp_path / "a", {"test_a.py": lazy})
+    assert run[1] == 1 and classify_run(run) == (B, "missing_python_module")
+    run = run_pytest(tmp_path / "b", {"test_a.py": lazy + "\n\ndef test_b():\n    assert 1 == 2\n"})
+    assert run[1] == 1 and classify_run(run) == (F, "tests_failed")
+    first = {"app/__init__.py": "", "test_a.py": "def test_a():\n    import app.nothere\n"}
+    run = run_pytest(tmp_path / "c", first)
+    assert run[1] == 1 and classify_run(run) == (F, "tests_failed")
+
+
+def test_first_party_means_a_top_level_module_or_package_not_any_directory(
+    tmp_path: Path,
+) -> None:
+    run = run_pytest(tmp_path, {"test_a.py": "import redis_zzz\n\ndef test_a():\n    pass\n"})
+    assert run[1] == 2
+    deep = ("svc/redis_zzz/readme.md", "deploy/k8s/redis_zzz/x.yml", "a/b/redis_zzz.py")
+    assert classify_run(run, baseline=deep) == (B, "missing_python_module")
+    for first in (
+        ("redis_zzz.py",),
+        ("redis_zzz/__init__.py",),
+        ("src/redis_zzz/__init__.py",),
+        ("lib/redis_zzz.py",),
+        ("tests/test_x.py", "tests/redis_zzz.py"),  # beside the test files
+    ):
+        assert classify_run(run, baseline=first) == (F, "tests_collection_error"), first
+    beside_a_change = (FileChange("svc/main.py", ChangeOp.MODIFY, b""),)
+    assert classify_run(run, beside_a_change, baseline=("svc/redis_zzz.py", "svc/main.py")) == (
+        F,
+        "tests_collection_error",
+    )
+
+
+SYSTEM_EXIT = {
+    "app.py": "import sys\nsys.exit(3)\n",
+    "test_a.py": "import app\n\ndef test_a():\n    pass\n",
+}
+
+
+def test_exit_3_is_failed_only_when_its_traceback_names_a_changed_file(tmp_path: Path) -> None:
+    run = run_pytest(tmp_path, SYSTEM_EXIT)
+    assert run[1] == 3
+    assert classify_run(run) == (B, "pytest_internal_error")
+    changed = (FileChange("app.py", ChangeOp.MODIFY, b"x"),)
+    assert classify_run(run, changed) == (F, "tests_internal_error")
+    harness_only = (FileChange("pyproject.toml", ChangeOp.MODIFY, b"x"),)
+    assert classify_run(run, harness_only) == (B, "pytest_internal_error")
+
+
+def test_exit_3_from_a_plugin_module_the_change_broke_is_failed(tmp_path: Path) -> None:
+    files = {
+        **OK_TEST,
+        "pytest.ini": "[pytest]\naddopts = -p helper_plugin\n",
+        "helper_plugin.py": "raise RuntimeError('broken')\n",
+    }
+    run = run_pytest(tmp_path, files)
+    assert run[1] == 3 and classify_run(run) == (B, "pytest_internal_error")
+    changed = (FileChange("helper_plugin.py", ChangeOp.MODIFY, b"x"),)
+    assert classify_run(run, changed) == (F, "tests_internal_error")
+
+
+def test_exit_4_crash_is_failed_when_its_traceback_names_a_changed_file(tmp_path: Path) -> None:
+    files = {
+        **OK_TEST,
+        "pytest.ini": "[pytest]\nfilterwarnings =\n    error::helper.W\n",
+        "helper.py": "raise RuntimeError('broken')\n",
+    }
+    run = run_pytest(tmp_path, files)
+    assert run[1] == 4 and "Traceback" in run[2]
+    assert classify_run(run) == (B, "test_configuration_invalid")
+    changed = (FileChange("helper.py", ChangeOp.MODIFY, b"x"),)
+    assert classify_run(run, changed) == (F, "tests_internal_error")
+    harness = (FileChange("pyproject.toml", ChangeOp.MODIFY, b"x"),)
+    assert classify_run(run, harness) == (F, "test_configuration_invalid")
+
+
+def test_plugin_conflict_text_does_not_override_a_completed_run_with_failures(
+    tmp_path: Path,
+) -> None:
+    test = (
+        "def test_a():\n    print('Plugin already registered under a different name')\n"
+        "    assert 1 == 2\n"
+    )
+    run = run_pytest(tmp_path, {"test_a.py": test})
+    assert run[1] == 1 and classify_run(run) == (F, "tests_failed")
+
+
+# ----- review fixes: hostile output is classified in linear time -------------------------------------
+
+_KIB = 1024
+HOSTILE = {
+    "newlines": "\n" * 512 * _KIB,
+    "blank_lines": " \t\n" * 170 * _KIB,
+    "underscores": "_" * 512 * _KIB,
+    "frame_separators": "_ " * 256 * _KIB,
+    "equals_lines": ("=" * 1023 + "\n") * 512,
+    "summary_items": "1 passed, " * 52 * _KIB,
+    "unrecognized_arguments": "unrecognized arguments: " * 21 * _KIB,
+    "ansi_openers": "\x1b[" * 256 * _KIB,
+    "error_lines": "E   ModuleNotFoundError: No module named 'x'\n" * 11 * _KIB,
+    "sections": "=== FAILURES ===\n" + "_ t _\nasync def\n" * 40 * _KIB,
+}
+
+
+@pytest.mark.parametrize("name", list(HOSTILE))
+def test_hostile_output_is_classified_quickly(name: str) -> None:
+    output = HOSTILE[name] + "\nx: No module named pytest\n"
+    changes = (*GOOD, FileChange("tests/test_x.py", ChangeOp.CREATE, b"def test(): pass\n"))
+    start = time.monotonic()
+    for status, code in (("PASSED", 0), *(("FAILED", n) for n in range(1, 6))):
+        classify(status, code, None, output, PYTEST, changes, BASELINE)
+    assert time.monotonic() - start < 5, name

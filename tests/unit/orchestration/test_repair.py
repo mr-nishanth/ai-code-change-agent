@@ -16,6 +16,7 @@ from ai_code_change_agent.orchestration.repair import (
     repair_feedback,
     repair_note,
 )
+from ai_code_change_agent.validation.decision import commands_check, required_tests
 from ai_code_change_agent.validation.schemas import (
     ChangedFile,
     CheckKind,
@@ -118,7 +119,7 @@ def test_the_feedback_carries_budget_evidence_and_trimmed_redacted_output() -> N
         previous_summary="Changed the greeting\nand nothing else",
     )
     assert text.startswith("Repair cycle 2 of 3 (1 more after this one")
-    assert "- commands: test failed" in text
+    assert "- commands: did not pass: test" in text  # the FAILED command ids, never a label
     assert "- test (FAILED, exit 1)" in text and "lint" not in text.split("Relevant output")[0]
     assert "failing tests: tests/test_a.py::test_two" in text
     assert "Files the failed cycle changed: app/greeting.py (modify)" in text
@@ -192,7 +193,7 @@ def _mixed() -> ValidationReport:
 def test_blocked_and_skipped_results_never_enter_the_feedback_note_or_fingerprint() -> None:
     mixed = _mixed()
     text = repair_feedback(mixed, CYCLE)
-    assert "- commands: lint failed" in text and "- lint (FAILED, exit 1)" in text
+    assert "- commands: did not pass: lint" in text and "- lint (FAILED, exit 1)" in text
     assert "F401" in text
     assert "BLOCKED-ONLY OUTPUT" not in text and "required_tests" not in text
     assert "- test (" not in text and "acceptance_evidence" not in text
@@ -223,3 +224,30 @@ def test_a_command_without_an_outcome_is_judged_as_before() -> None:
     )  # fmt: skip
     assert is_actionable(legacy)
     assert "- test (ERROR)" in repair_feedback(legacy, CYCLE)
+
+
+def _aggregated(blocked_code: str) -> ValidationReport:
+    """lint FAILED and test BLOCKED, aggregated by the real decision functions: the FAILED
+    commands check's own detail names the blocked test command too."""
+    commands = [
+        CommandRecord(command_id="lint", kind="lint", status="FAILED", exit_code=1,
+                      duration_ms=5, output_tail="app/x.py:1:1: F401 unused import",
+                      outcome=CheckStatus.FAILED, reason_code="command_failed",
+                      repair_eligible=True),
+        CommandRecord(command_id="test", kind="test", status="FAILED", exit_code=2,
+                      duration_ms=9, output_tail="BLOCKED-ONLY OUTPUT",
+                      outcome=CheckStatus.BLOCKED, reason_code=blocked_code,
+                      repair_eligible=False),
+    ]  # fmt: skip
+    checks = [required_tests(commands), commands_check(commands, "standard")]
+    assert checks[1].status is CheckStatus.FAILED and blocked_code in str(checks[1].detail)
+    return report(checks=checks).model_copy(update={"commands": commands})
+
+
+def test_blocked_command_labels_never_reach_the_feedback_or_the_fingerprint() -> None:
+    mixed = _aggregated("missing_python_module")
+    text = repair_feedback(mixed, CYCLE)
+    assert "- commands: " in text and "lint" in text and "F401" in text
+    assert "missing_python_module" not in text and "test=" not in text
+    assert "BLOCKED" not in text and "required_tests" not in text
+    assert failure_fingerprint(mixed) == failure_fingerprint(_aggregated("no_tests_found"))

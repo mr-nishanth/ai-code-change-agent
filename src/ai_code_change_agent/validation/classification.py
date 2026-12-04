@@ -15,7 +15,7 @@ from enum import StrEnum
 from pathlib import PurePosixPath
 from typing import NamedTuple
 
-from ai_code_change_agent.application.workspaces.models import FileChange
+from ai_code_change_agent.application.workspaces.models import ChangeOp, FileChange
 from ai_code_change_agent.application.workspaces.paths import is_test_harness_control
 from ai_code_change_agent.validation.schemas import CheckStatus
 
@@ -63,23 +63,27 @@ R = ReasonCode
 _P, _F, _B = CheckStatus.PASSED, CheckStatus.FAILED, CheckStatus.BLOCKED
 CODE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 
-# pytest's final summary line: "3 passed, 1 skipped in 0.12s", "== 1 test collected in 0.01s ==".
-_SUMMARY = re.compile(
-    r"^=*\s*((?:\d+ [a-z]+(?: collected)?(?:, )?)+) in \d+(?:\.\d+)?s\b.*$", re.MULTILINE
-)
-_SUMMARY_ITEM = re.compile(r"(\d+) ([a-z]+)( collected)?")
+# Every pattern below is linear in its input (no nested or overlapping quantifiers, no pattern that
+# can rescan a line from each of its positions). The summary and usage errors are read from a
+# bounded tail; the failure sections are walked line by line.
+_TAIL = 64 * 1024
+_ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")  # colour and cursor sequences (--color=yes)
+# pytest's final summary, "=" padding stripped: "3 passed, 1 skipped in 0.12s",
+# "1 test collected in 0.01s", "no tests ran in 0.01s".
+_SUMMARY = re.compile(r"((?:\d+ [a-z]+(?: [a-z]+)?, )*\d+ [a-z]+(?: [a-z]+)?|no tests ran) in \d")
+_SUMMARY_ITEM = re.compile(r"(\d+) ([a-z]+(?: [a-z]+)?)")
 _EXECUTED = frozenset({"passed", "failed", "xfailed", "xpassed", "error", "errors", "rerun"})
 _NOT_EXECUTED = frozenset({"skipped", "deselected"})
-_RUNNER_MISSING = re.compile(r"^.*: No module named pytest\s*$", re.MULTILINE)
-_MISSING_MODULE = re.compile(r"No module named '([A-Za-z_][\w.]*)'")
-_FAILED_LINE = re.compile(r"^FAILED \S+(?: - (.*))?$", re.MULTILINE)
-_ERROR_LINE = re.compile(r"^ERROR \S+", re.MULTILINE)
-_ASYNC_MESSAGE = "Failed: async def functions are not natively supported."
-_ASYNC_MIN_PREFIX = len("Failed: async def")
+_RUNNER_MISSING = ": No module named pytest"
+_ASYNC_MESSAGE = "async def functions are not natively supported."
+_MISSING_MODULE = re.compile(r"ModuleNotFoundError: No module named '([A-Za-z_][\w.]*)'")
+_MISSING_FIXTURE = re.compile(r"fixture '(\w+)' not found")
+_UNKNOWN_MARK = re.compile(r"'(\w+)' not found in `markers` configuration option")
+# Fixtures and markers that only a well-known plugin provides: a run that fails on nothing else
+# lacks the plugin (autoload is off; only the platform allow-list is loaded), not a code fix.
+_PLUGIN_FIXTURES = frozenset({"mocker", "httpx_mock", "requests_mock", "benchmark", "freezer"})
+_PLUGIN_MARKS = frozenset({"django_db", "asyncio", "anyio", "trio", "timeout", "flaky"})
 _CONFLICT = "Plugin already registered under a different name"
-_PLUGIN_MISSING = re.compile(
-    r"Missing required plugins|unrecognized arguments:.*?(?:--cov|--asyncio)"
-)
 _PATH_NOT_FOUND = "file or directory not found"
 _CONFTEST_IMPORT = "ImportError while loading conftest"
 
@@ -97,44 +101,121 @@ def is_test_file(path: str) -> bool:
     return name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py"))
 
 
-def _first_party(module: str, paths: frozenset[str]) -> bool:
-    """The repository (baseline or change) holds `<top>.py` or a `<top>/` directory anywhere."""
-    top = module.split(".")[0]
+def _first_party_names(paths: frozenset[str], changes: Sequence[FileChange]) -> frozenset[str]:
+    """Top-level import names the repository provides: `<name>.py` or `<name>/` at the root, in
+    `src/` or `lib/`, or in a directory that holds a changed file or a test file (pytest puts
+    test directories on sys.path). Never a directory at arbitrary depth (`deploy/yaml/`)."""
+    roots = {"", "src", "lib"}
+    roots |= {str(PurePosixPath(c.path).parent) for c in changes}
+    roots |= {str(PurePosixPath(p).parent) for p in paths if is_test_file(p)}
+    roots = {"" if r == "." else r for r in roots}
+    names: set[str] = set()
     for path in paths:
         parts = PurePosixPath(path).parts
-        if top in parts[:-1] or parts[-1] == f"{top}.py":
+        for depth, entry in enumerate(parts):
+            if "/".join(parts[:depth]) not in roots:
+                continue
+            if depth < len(parts) - 1:
+                names.add(entry)
+            elif entry.endswith(".py"):
+                names.add(entry.removesuffix(".py"))
+    return frozenset(names)
+
+
+def _summary(tail: str) -> dict[str, int] | None:
+    """The counts of pytest's last summary line ({} for "no tests ran"); None when none."""
+    for line in reversed(tail.splitlines()):
+        match = _SUMMARY.match(line.strip("= \t"))
+        if match:
+            counts: dict[str, int] = {}
+            for number, word in _SUMMARY_ITEM.findall(match.group(1)):
+                counts[word] = counts.get(word, 0) + int(number)
+            return counts
+    return None
+
+
+def _nothing_executed(counts: dict[str, int]) -> bool:
+    """pytest positively reported that no test ran: "no tests ran", only skipped/deselected, or
+    collect-only ("N tests collected")."""
+    words = set(counts)
+    collected = any(w.endswith("collected") for w in words)
+    return not (words & _EXECUTED) and (not words or collected or bool(words & _NOT_EXECUTED))
+
+
+def _sections(output: str) -> list[list[str]]:
+    """The body of each failure and error report (the "_____ test_a _____" blocks under FAILURES
+    and ERRORS), without its captured output: printed text is never evidence."""
+    sections: list[list[str]] = []
+    inside = False
+    current: list[str] | None = None
+    for line in output.splitlines():
+        if line.startswith("=") and line.endswith("="):
+            inside = line.strip("= ") in {"FAILURES", "ERRORS"}
+            current = None
+            continue
+        title = line.strip("_ ")
+        if inside and line.startswith("_") and line.endswith("_") and f" {title} " in line:
+            current = []
+            sections.append(current)
+        elif current is not None:
+            if line.startswith("-") and " Captured " in line:
+                current = None
+            else:
+                current.append(line)
+    return sections
+
+
+def _explain(lines: Sequence[str], first_party: frozenset[str], defined: str) -> str | None:
+    """The BLOCKED code that alone explains one failure or error report, else None: pytest's
+    async-not-supported or unknown-plugin-marker message, or every `E` line a missing plugin
+    fixture or a missing third-party module."""
+    errors = [x[1:].strip() for x in lines if x.startswith("E ") and x[1:].strip()]
+    if not errors:
+        for line in map(str.strip, lines):
+            mark = _UNKNOWN_MARK.fullmatch(line)
+            if line == _ASYNC_MESSAGE or (mark and mark.group(1) in _PLUGIN_MARKS):
+                return R.PYTEST_PLUGIN_UNAVAILABLE
+        return None
+    codes = set()
+    for error in errors:
+        fixture = _MISSING_FIXTURE.fullmatch(error)
+        module = _MISSING_MODULE.fullmatch(error)
+        name = fixture.group(1) if fixture else ""
+        if name in _PLUGIN_FIXTURES and f"def {name}(" not in defined:
+            codes.add(R.PYTEST_PLUGIN_UNAVAILABLE)
+        elif module and module.group(1).split(".")[0] not in first_party:
+            codes.add(R.MISSING_PYTHON_MODULE)
+        else:
+            return None
+    return codes.pop() if len(codes) == 1 else None
+
+
+def _explained(
+    output: str, counts: dict[str, int] | None, first_party: frozenset[str], defined: str
+) -> str | None:
+    """The one BLOCKED code that explains EVERY failure and error the summary counts (one report
+    section each), else None: any other failure is the change's to fix."""
+    if counts is None:
+        return None
+    expected = counts.get("failed", 0) + counts.get("error", 0) + counts.get("errors", 0)
+    sections = _sections(output)
+    if not expected or len(sections) != expected:
+        return None
+    codes = {_explain(s, first_party, defined) for s in sections}
+    return codes.pop() if len(codes) == 1 else None
+
+
+def _names_changed_file(output: str, changes: Sequence[FileChange]) -> bool:
+    """A traceback frame names a file the change created or modified (`File ".../app.py"` or
+    pytest's `app.py:3: in <module>`)."""
+    text = "\n" + output
+    for change in changes:
+        if change.op is ChangeOp.DELETE or not change.path.endswith(".py"):
+            continue
+        path = change.path
+        if f'/{path}", line ' in text or f'"{path}", line ' in text or f"\n{path}:" in text:
             return True
     return False
-
-
-def _all_third_party(output: str, paths: frozenset[str]) -> bool:
-    """True when the output names at least one missing module and none of them is first-party."""
-    modules = _MISSING_MODULE.findall(output)
-    return bool(modules) and not any(_first_party(m, paths) for m in modules)
-
-
-def _nothing_executed(output: str) -> bool:
-    """pytest positively reported that no test ran (only skipped/deselected, or collect-only)."""
-    lines = _SUMMARY.findall(output)
-    if not lines:
-        return False
-    items = _SUMMARY_ITEM.findall(lines[-1])
-    words = {w for _, w, _ in items}
-    collected = any(c for _, _, c in items)
-    return not (words & _EXECUTED) and (collected or bool(words & _NOT_EXECUTED))
-
-
-def _only_async_failures(output: str) -> bool:
-    """Every short-summary FAILED line is pytest's "async def ... not natively supported" (the
-    message may be cut to the terminal width), and no ERROR line."""
-    messages = _FAILED_LINE.findall(output)
-    if not messages or _ERROR_LINE.search(output):
-        return False
-    for message in messages:
-        text = message.strip().removesuffix("...")
-        if len(text) < _ASYNC_MIN_PREFIX or not _ASYNC_MESSAGE.startswith(text):
-            return False
-    return True
 
 
 def _pytest(
@@ -144,35 +225,41 @@ def _pytest(
     paths: frozenset[str],
     baseline: frozenset[str],
 ) -> Classification:
+    tail = output[-_TAIL:]
+    counts = _summary(tail)
+    first_party = _first_party_names(paths, changes)
+    defined = "\n".join(c.content.decode("utf-8", "replace") for c in changes if c.content)
     harness = any(is_test_harness_control(c.path) for c in changes)
+    crash = _names_changed_file(output, changes)  # a traceback frame in the change's own code
     if exit_code == 1:
-        if _RUNNER_MISSING.search(output) and not _SUMMARY.search(output):
+        if counts is None and any(x.rstrip().endswith(_RUNNER_MISSING) for x in tail.splitlines()):
             return Classification(_B, R.TEST_RUNNER_MISSING)
-        if _only_async_failures(output):
-            return Classification(_B, R.PYTEST_PLUGIN_UNAVAILABLE)
-        if _CONFLICT in output:
+        if counts is None and _CONFLICT in output:  # never over a completed run's failures
             return Classification(_B, R.PYTEST_PLUGIN_CONFLICT)
-        return Classification(_F, R.TESTS_FAILED)
+        explained = _explained(output, counts, first_party, defined)
+        return Classification(_B, explained) if explained else Classification(_F, R.TESTS_FAILED)
     if exit_code == 2:
-        if _all_third_party(output, paths):
-            return Classification(_B, R.MISSING_PYTHON_MODULE)
+        explained = _explained(output, counts, first_party, defined)
+        if explained:
+            return Classification(_B, explained)
         return Classification(_F, R.TESTS_COLLECTION_ERROR)
     if exit_code == 3:
         if _CONFLICT in output:
             return Classification(_B, R.PYTEST_PLUGIN_CONFLICT)
-        if harness:
+        if crash:
             return Classification(_F, R.TESTS_INTERNAL_ERROR)
         return Classification(_B, R.PYTEST_INTERNAL_ERROR)
     if exit_code == 4:
-        conftest = _CONFTEST_IMPORT in output
-        if conftest and _all_third_party(output, paths):
-            return Classification(_B, R.MISSING_PYTHON_MODULE)
-        if not harness and _PLUGIN_MISSING.search(output):
-            return Classification(_B, R.PYTEST_PLUGIN_UNAVAILABLE)
-        if not harness and _PATH_NOT_FOUND in output:
-            return Classification(_B, R.INVALID_TEST_PATH)
-        if conftest:
+        if _CONFTEST_IMPORT in output:
+            if _explain(output.splitlines(), first_party, defined) == R.MISSING_PYTHON_MODULE:
+                return Classification(_B, R.MISSING_PYTHON_MODULE)
             return Classification(_F, R.TESTS_COLLECTION_ERROR)
+        if _plugin_missing(tail):  # a missing plugin never triggers a repair
+            return Classification(_B, R.PYTEST_PLUGIN_UNAVAILABLE)
+        if crash:
+            return Classification(_F, R.TESTS_INTERNAL_ERROR)
+        if not harness and _PATH_NOT_FOUND in tail:
+            return Classification(_B, R.INVALID_TEST_PATH)
         if harness:
             return Classification(_F, R.TEST_CONFIGURATION_INVALID)
         return Classification(_B, R.TEST_CONFIGURATION_INVALID)
@@ -184,6 +271,18 @@ def _pytest(
             return Classification(_B, R.TESTS_PRESENT_NOT_COLLECTED)
         return Classification(_B, R.NO_TESTS_FOUND)
     return Classification(_F, R.COMMAND_FAILED)
+
+
+def _plugin_missing(tail: str) -> bool:
+    """`Missing required plugins`, or a usage error naming an unknown --cov/--asyncio option."""
+    if "Missing required plugins" in tail:
+        return True
+    marker = "unrecognized arguments:"
+    for line in tail.splitlines():
+        _, found, rest = line.partition(marker)
+        if found and ("--cov" in rest or "--asyncio" in rest):
+            return True
+    return False
 
 
 def error_code(exc: BaseException) -> str:
@@ -209,8 +308,10 @@ def classify(
     """The outcome and reason code of one command result. `status` is the execution status
     (CommandStatus value), `reason` the runtime's fixed code, `output` the decoded, unredacted
     output, `changes` the changeset and `baseline_paths` the baseline manifest's paths."""
+    output = _ANSI.sub("", output)
     if status == "PASSED":
-        if is_pytest(argv) and _nothing_executed(output):
+        counts = _summary(output[-_TAIL:]) if is_pytest(argv) else None
+        if counts is not None and _nothing_executed(counts):
             return Classification(_B, R.NO_TESTS_EXECUTED)
         return Classification(_P, None)
     if status == "TIMED_OUT":  # deliberate: the profile's budget, most often exceeded by the change
