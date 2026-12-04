@@ -7,6 +7,7 @@ stay confined inside ``repo_root`` with symlink, FIFO and size protections.
 
 from __future__ import annotations
 
+import heapq
 import os
 import re
 import shlex
@@ -21,6 +22,25 @@ from urllib.parse import urlsplit
 from packaging.markers import InvalidMarker, Marker
 from packaging.utils import canonicalize_name
 
+from ai_code_change_agent.domain.dependencies.inventory import (
+    DirEntry,
+    EntryKind,
+    InventoryReader,
+    RepositoryInventory,
+    failed_inventory,
+    scan_repository,
+)
+from ai_code_change_agent.domain.dependencies.paths import (
+    MAX_MANIFEST_BYTES as MAX_MANIFEST_BYTES,
+)
+from ai_code_change_agent.domain.dependencies.paths import (
+    REQUIREMENTS_DEV_FILES,
+    REQUIREMENTS_DIR_RUNTIME_FILES,
+    REQUIREMENTS_RUNTIME_FILES,
+)
+from ai_code_change_agent.domain.dependencies.paths import (
+    validate_manifest_relpath as validate_manifest_relpath,
+)
 from ai_code_change_agent.domain.dependencies.policy import (
     DependencyFailureCode,
     DependencyPolicyError,
@@ -35,19 +55,15 @@ from ai_code_change_agent.domain.dependencies.policy import (
     wheel_identity,
 )
 
-MAX_MANIFEST_BYTES = 1_048_576
 MAX_TOTAL_MANIFEST_BYTES = 5_242_880
 MAX_INCLUDE_DEPTH = 5
 MAX_INCLUDE_FILES = 20
-_MAX_RELPATH_LENGTH = 300
 
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _DIR_FLAGS = os.O_RDONLY | _NOFOLLOW | _DIRECTORY
 
-_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
-_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _SHA256_PREFIX_RE = re.compile(r"^sha256:([0-9a-f]{64})$")
 _WHEEL_TAGS_RE = re.compile(
     r"^[A-Za-z0-9](?:[A-Za-z0-9._]*[A-Za-z0-9])?-[A-Za-z0-9.!+_]+"
@@ -56,30 +72,6 @@ _WHEEL_TAGS_RE = re.compile(
 
 _TEST_DEV_GROUP_NAMES = frozenset(
     {"dev", "test", "tests", "testing", "lint", "typing", "typecheck", "check", "qa", "ci"}
-)
-_REQUIREMENTS_RUNTIME_FILES = ("requirements.txt",)
-# older layouts: a requirements/ directory (used only when there is no root requirements.txt)
-_REQUIREMENTS_DIR_RUNTIME_FILES = (
-    "requirements/base.txt",
-    "requirements/common.txt",
-    "requirements/prod.txt",
-    "requirements/production.txt",
-    "requirements/requirements.txt",
-)
-_REQUIREMENTS_DEV_FILES = (
-    "requirements-test.txt",
-    "requirements-tests.txt",
-    "requirements-testing.txt",
-    "requirements-dev.txt",
-    "requirements_dev.txt",
-    "requirements_test.txt",
-    "test-requirements.txt",
-    "dev-requirements.txt",
-    "requirements/test.txt",
-    "requirements/tests.txt",
-    "requirements/testing.txt",
-    "requirements/dev.txt",
-    "requirements/development.txt",
 )
 # `-e .` / `.` install the repository itself; tests already run from its source tree
 _SELF_INSTALL_LINES = frozenset({"-e .", "-e ./", "--editable .", "--editable=.", ".", "./"})
@@ -182,50 +174,42 @@ class ManifestDiscoveryResult:
     categories: CategorizedDependencies = field(default_factory=CategorizedDependencies)
     build_system: tuple[str, ...] = ()
     provisioned: tuple[DependencyRequest, ...] = ()
+    # what the repository contains (informational): never an input of selection or provisioning
+    inventory: RepositoryInventory = field(default_factory=RepositoryInventory)
 
 
-class _RepoReader(Protocol):
-    def exists_regular(self, relpath: str) -> bool: ...
+class _RepoReader(InventoryReader, Protocol):
     def read_text(self, relpath: str) -> str: ...
 
 
-def validate_manifest_relpath(raw: str, *, base_dir: str = "") -> str:
-    """Validate and normalise a repository-relative manifest path, preventing escapes."""
-    text = raw.strip()
-    if (
-        not text
-        or len(text) > _MAX_RELPATH_LENGTH
-        or "://" in text
-        or "\\" in text
-        or _CONTROL_RE.search(text)
-        or text.startswith(("/", "~"))
-        or _WINDOWS_DRIVE_RE.match(text)
-    ):
-        raise DependencyPolicyError(
-            DependencyFailureCode.MANIFEST_INVALID, detail="unsafe_manifest_path"
-        )
-    combined = f"{base_dir}/{text}" if base_dir else text
-    stack: list[str] = []
-    for part in combined.split("/"):
-        if part in {"", "."}:
-            continue
-        if part == "..":
-            if not stack:
-                raise DependencyPolicyError(
-                    DependencyFailureCode.MANIFEST_INVALID, detail="manifest_path_escape"
-                )
-            stack.pop()
-            continue
-        if part == ".git" or part.startswith(".env"):
-            raise DependencyPolicyError(
-                DependencyFailureCode.MANIFEST_INVALID, detail="unsafe_manifest_path"
-            )
-        stack.append(part)
-    if not stack:
-        raise DependencyPolicyError(
-            DependencyFailureCode.MANIFEST_INVALID, detail="empty_manifest_path"
-        )
-    return "/".join(stack)
+def _dir_entry(item: os.DirEntry[str]) -> DirEntry:
+    kind: EntryKind = "other"
+    size = 0
+    try:
+        if item.is_symlink():
+            kind = "symlink"
+        elif item.is_dir(follow_symlinks=False):
+            kind = "directory"
+        elif item.is_file(follow_symlinks=False):
+            kind, size = "file", item.stat(follow_symlinks=False).st_size
+    except OSError:
+        kind = "other"
+    return DirEntry(item.name, kind, size)
+
+
+def _directory_tree(files: Mapping[str, bytes]) -> dict[str, dict[str, DirEntry]]:
+    """directory -> its entries, for an in-memory file map (a directory wins over a file)."""
+    tree: dict[str, dict[str, DirEntry]] = {"": {}}
+    for path, content in files.items():
+        parts = path.split("/")
+        parent = ""
+        for part in parts[:-1]:
+            tree.setdefault(parent, {})[part] = DirEntry(part, "directory")
+            parent = f"{parent}/{part}" if parent else part
+        existing = tree.setdefault(parent, {}).get(parts[-1])
+        if existing is None:
+            tree[parent][parts[-1]] = DirEntry(parts[-1], "file", len(content))
+    return tree
 
 
 class _SafeRepoReader:
@@ -295,7 +279,26 @@ class _SafeRepoReader:
             )
         return True
 
-    def read_text(self, relpath: str) -> str:
+    def list_dir(self, relpath: str, limit: int) -> tuple[list[DirEntry], bool]:
+        """Up to ``limit`` entries of a directory (``""``: the root) in name order, and whether
+        there are more. No symlink is followed, neither on the way nor in the listing."""
+        if relpath:
+            parent_fd, leaf = self._open_parent(relpath)
+            try:
+                dir_fd = os.open(leaf, _DIR_FLAGS, dir_fd=parent_fd)
+            finally:
+                os.close(parent_fd)
+        else:
+            dir_fd = os.open(self._root, _DIR_FLAGS)
+        try:
+            with os.scandir(dir_fd) as found:
+                picked = heapq.nsmallest(limit + 1, found, key=lambda item: item.name)
+            return [_dir_entry(item) for item in picked[:limit]], len(picked) > limit
+        finally:
+            os.close(dir_fd)
+
+    def _read_raw(self, relpath: str) -> bytes:
+        """At most ``MAX_MANIFEST_BYTES + 1`` bytes of a regular file."""
         try:
             dir_fd, leaf = self._open_parent(relpath)
         except FileNotFoundError:
@@ -323,13 +326,21 @@ class _SafeRepoReader:
                 os.close(fd)
                 raise
             with os.fdopen(fd, "rb") as handle:
-                data = handle.read(MAX_MANIFEST_BYTES + 1)
+                return handle.read(MAX_MANIFEST_BYTES + 1)
         finally:
             os.close(dir_fd)
+
+    def read_bytes(self, relpath: str) -> bytes:
+        """One size-limited file, outside the selector's total byte budget."""
+        data = self._read_raw(relpath)
         if len(data) > MAX_MANIFEST_BYTES:
             raise DependencyPolicyError(
                 DependencyFailureCode.LIMIT_EXCEEDED, detail=f"manifest_too_large:{relpath}"
             )
+        return data
+
+    def read_text(self, relpath: str) -> str:
+        data = self.read_bytes(relpath)
         self._total_bytes += len(data)
         if self._total_bytes > MAX_TOTAL_MANIFEST_BYTES:
             raise DependencyPolicyError(
@@ -355,12 +366,20 @@ class _MappingRepoReader:
                 norm = norm[2:]
             self._files[norm] = content
         self._total_bytes = 0
+        self._tree: dict[str, dict[str, DirEntry]] | None = None
 
     def exists_regular(self, relpath: str) -> bool:
         clean = validate_manifest_relpath(relpath)
         return clean in self._files
 
-    def read_text(self, relpath: str) -> str:
+    def list_dir(self, relpath: str, limit: int) -> tuple[list[DirEntry], bool]:
+        if self._tree is None:
+            self._tree = _directory_tree(self._files)
+        entries = self._tree.get(relpath, {})
+        names = heapq.nsmallest(limit + 1, entries)
+        return [entries[name] for name in names[:limit]], len(names) > limit
+
+    def read_bytes(self, relpath: str) -> bytes:
         clean = validate_manifest_relpath(relpath)
         data = self._files.get(clean)
         if data is None:
@@ -371,6 +390,11 @@ class _MappingRepoReader:
             raise DependencyPolicyError(
                 DependencyFailureCode.LIMIT_EXCEEDED, detail=f"manifest_too_large:{clean}"
             )
+        return data
+
+    def read_text(self, relpath: str) -> str:
+        clean = validate_manifest_relpath(relpath)
+        data = self.read_bytes(clean)
         self._total_bytes += len(data)
         if self._total_bytes > MAX_TOTAL_MANIFEST_BYTES:
             raise DependencyPolicyError(
@@ -1381,8 +1405,21 @@ def _discover(
     target_env: TargetEnvironment | None,
     expected_index_url: str | None,
 ) -> ManifestDiscoveryResult:
+    """Select the dependency source, then attach what else the repository contains."""
     env = target_env or default_target_environment()
+    selected = _select(
+        reader, env=env, max_packages=max_packages, expected_index_url=expected_index_url
+    )
+    return replace(selected, inventory=scan_repository(reader, env))
 
+
+def _select(
+    reader: _RepoReader,
+    *,
+    env: TargetEnvironment,
+    max_packages: int,
+    expected_index_url: str | None,
+) -> ManifestDiscoveryResult:
     pyproject_result: ManifestDiscoveryResult | None = None
     pyproject_name: str | None = None
     if reader.exists_regular("pyproject.toml"):
@@ -1420,9 +1457,9 @@ def _discover(
     # requirements-file index option is refused rather than assumed
     index_url = expected_index_url
 
-    runtime_files: tuple[str, ...] = _REQUIREMENTS_RUNTIME_FILES
+    runtime_files: tuple[str, ...] = REQUIREMENTS_RUNTIME_FILES
     if not any(reader.exists_regular(f) for f in runtime_files):
-        runtime_files = _REQUIREMENTS_DIR_RUNTIME_FILES
+        runtime_files = REQUIREMENTS_DIR_RUNTIME_FILES
     for filename in runtime_files:
         if reader.exists_regular(filename):
             runtime_list.extend(
@@ -1439,7 +1476,7 @@ def _discover(
                     index_url=index_url,
                 )
             )
-    for filename in _REQUIREMENTS_DEV_FILES:
+    for filename in REQUIREMENTS_DEV_FILES:
         if reader.exists_regular(filename):
             test_dev_list.extend(
                 _parse_requirements_file(
@@ -1511,6 +1548,24 @@ def discover_dependencies_from_files(
         target_env=target_env,
         expected_index_url=expected_index_url,
     )
+
+
+def inventory_repository_tree(
+    repo_root: Path, *, target_env: TargetEnvironment | None = None
+) -> RepositoryInventory:
+    """The inventory of ``repo_root`` alone, also when selection refuses it. Never raises."""
+    try:
+        reader = _SafeRepoReader(repo_root)
+    except DependencyPolicyError:
+        return failed_inventory()
+    return scan_repository(reader, target_env or default_target_environment())
+
+
+def inventory_dependency_files(
+    files: Mapping[str, bytes], *, target_env: TargetEnvironment | None = None
+) -> RepositoryInventory:
+    """The inventory of an in-memory file map alone. Never raises."""
+    return scan_repository(_MappingRepoReader(files), target_env or default_target_environment())
 
 
 def merge_dependency_requests(
