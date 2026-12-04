@@ -94,12 +94,12 @@ B was approved as an amendment to C2 and implemented in the roadmap order of the
 - Published-hash verification trusts the index operator's own listing (same origin as the wheel, fetched independently by the worker over TLS). It does not detect a compromised index that rewrites both.
 - Wheels only: packages without a wheel for this platform are refused.
 - Supply-chain provenance (PEP 740): measured 2026-11-26, about half of common packages publish attestations on PyPI (e.g. requests, pydantic, urllib3, pytest, flask do; fastapi, django, boto3, anthropic, langgraph do not). The worker records per wheel whether an attestation is published (`attestation_published` in `lock.json`) but does NOT verify it cryptographically, so a compromised index that serves a matching wheel and hash is not detected. Recommended next control: verify published attestations with `pypi-attestations`/sigstore against the expected Trusted Publisher identity, and keep an allow-list of packages that must be attested.
-- `setup.py`, `setup.cfg`, `Pipfile` and `poetry.lock` are not read (reading `setup.py` would mean executing it); a repository with only those fails with `dependency_manifest_invalid`.
+- `setup.py`, a `setup.cfg` that describes a distribution, `Pipfile`, `Pipfile.lock` and `poetry.lock` are not provisioned from (reading `setup.py` would mean executing it); a repository with only those fails with `dependency_manifest_invalid` (see *Amendment: manifest discovery*).
 - A live Jira-triggered Story that needs a new dependency has not been run (needs approval for a Story, model calls and a draft PR).
 
 ## Production readiness (2026-11-26, second pass)
 
-**Repository manifest discovery** (`domain/dependencies/manifests.py`, run at planning, off the event loop, recorded as the `repository_dependencies` artifact). Files are read as data only (never executed), confined to the repository (no symlinks, FIFOs, `..` or absolute paths) and size-limited. Precedence: `uv.lock` (exact pins and hashes) > `pyproject.toml` (`[project]` dependencies, optional groups, `[dependency-groups]`) > requirements files.
+**Repository manifest discovery** (`domain/dependencies/manifests.py`, run at planning, off the event loop, recorded as the `repository_dependencies` artifact). Files are read as data only (never executed), confined to the repository (no symlinks, FIFOs, `..` or absolute paths) and size-limited. Precedence: `uv.lock` (exact pins and hashes) > `pyproject.toml` (`[project]` dependencies, optional groups, `[dependency-groups]`) > requirements files; the exact rules are in *Amendment: manifest discovery* at the end.
 
 Requirements files (older projects): `requirements.txt`, `requirements-dev/test*.txt`, `requirements_dev.txt`, `test-/dev-requirements.txt`, and the `requirements/{base,common,prod,production}.txt` + `requirements/{dev,development,test,tests,testing}.txt` layout. Supported inside them: `-r` includes (depth and count limited), `-c` constraint files (narrow versions, never add packages; an incompatible constraint is `dependency_conflict`), `--hash=sha256:` pins (enforced against the downloaded wheel), environment markers (evaluated for the execution image), `-e .` / `.` (self install, skipped: tests run from the source tree) and `-i/--index-url` equal to the configured index. Refused: any other index, `--extra-index-url`, `--find-links`, `--trusted-host`, other `-e` targets, URLs, VCS and paths. Runtime and test/dev dependencies are recorded separately; both are provisioned because validation runs the tests.
 
@@ -120,3 +120,42 @@ Measured with real Docker: direct connections to the internet, `host.docker.inte
 **Multi-repository.** Bundles are keyed by image tag, image id (Python version and architecture), index and the exact requests including hashes. Incompatible environments therefore never share a bundle, while identical sets share one read-only, verified bundle. A dependency failure fails only that child: siblings stay completed, the parent reports PARTIALLY_COMPLETED with the code, and a retry re-queues only the failed child (`tests/unit/multirepo/test_multirepo.py`).
 
 New failure code: `dependency_metadata_unavailable`.
+
+## Amendment: manifest discovery (2026-12-04)
+
+Discovery now does two separate things. The **selector** (`domain/dependencies/manifests.py`) decides what is provisioned; it reads root files only and is the only part that can block an attempt. The **inventory** (`domain/dependencies/inventory.py`) records what else the repository contains; it never selects, provisions or blocks anything, and being listed is not execution support.
+
+### Selection (repository root only)
+
+| Repository root holds | Provisioned from | Warning or refusal |
+|---|---|---|
+| `uv.lock` | `uv.lock`, checked against `pyproject.toml` | an unread `poetry.lock`, Pipfile, requirements file, `setup.py` or distribution `setup.cfg` is a warning |
+| `uv.lock` + `poetry.lock` + `[tool.poetry]` | nothing | `BLOCKED` `dependency_manifest_conflict` |
+| `pyproject.toml` with a `[project].dependencies` key (even `[]`) | `pyproject.toml` | requirements files, `requirements-dev.txt` included, are not merged: `requirements_files_not_selected` |
+| `pyproject.toml` without that key, with optional or dependency groups, + requirements files | requirements files for runtime and dev; the pyproject test/dev groups are merged in (a disagreement is `dependency_conflict`) | `pyproject_groups_merged_with_requirements` |
+| `pyproject.toml` declaring no dependencies (build system, tool tables, metadata, dynamic dependencies, `[tool.poetry]` without dependency tables) + requirements files | requirements files; `requires-python` and the build requirements are kept | `pyproject_declares_no_dependencies` |
+| such a `pyproject.toml` and no requirements file | the pyproject result (no dependencies); `[tool.poetry]` without `[project]` stays refused | |
+| Poetry-native dependency tables (`dependencies`, `dev-dependencies`, `group`, `source`) | nothing: no fallback to another manager's files | `dependency_manifest_invalid` |
+| requirements files only | requirements files | |
+| only `setup.py`, a `setup.cfg` with `install_requires`, `extras_require` or `[metadata]` (or one that cannot be parsed), Pipfile or `poetry.lock` | nothing | `dependency_manifest_invalid` (`unsupported_legacy_manifest:<file>`) |
+| a tool-only `setup.cfg`, a plain file named `requirements`, or no manifest | nothing (`source_kind` `none`); no install, no readiness claim | |
+
+Malformed or too deeply nested TOML, and include-group or marker nesting beyond what can be parsed, are `dependency_manifest_invalid`. `requires-python` that excludes the execution image's Python is still `dependency_python_unsupported`. A root `.python-version` that does not match only warns (`python_version_file_unsupported`); no other version is ever substituted. Repositories not covered by a row that changed provision exactly what they did before, so their bundle key is unchanged.
+
+### Inventory
+
+- **Manifests:** `pyproject.toml`, `requirements*.txt`, `{test,dev}-requirements.txt`, `requirements/*.txt`, `setup.py`, `setup.cfg`, `Pipfile`, `Pipfile.lock`, `uv.lock`, `poetry.lock`, `pdm.lock`, `environment.yml`, `.python-version`, and `package.json` as a non-Python marker. Each record says what the file declares (dependencies, optional or dev groups, build system, tool configuration), its project root and package manager, and its execution support: `supported`, `unsupported`, `not_a_dependency_source` or `not_provisioned_nested`. Support describes format and location, not what the selector consumed (`sources` does).
+- **Lockfiles:** format, manager, whether the platform can install from it (only the root `uv.lock`), whether it carries hashes, and whether a sibling manifest relation was verified.
+- **Nested projects** are listed and never provisioned. There is no per-project scheduling.
+- **Python versions:** `requires-python`, `setup.cfg` `python_requires`, Pipfile `requires` and `.python-version`, per project root, with the declared text (withheld unless it looks like a version) and `compatible`, `unsupported`, `malformed` or `unknown` against the image's Python.
+- **Test configuration:** `pytest.ini`, `.pytest.ini`, `pytest.toml`, `.pytest.toml`, `pyproject.toml`, `tox.ini`, `setup.cfg` and every `conftest.py`: test paths, file patterns and declared plugins (`pytest_plugins` read from the syntax tree, never imported). Configuration does not imply pytest is installed (`config_without_pytest_dependency`). It changes neither plugin loading (`execution/docker/pytest_env.py`), nor the test command, nor validation classification.
+- **Conflicts:** `no_dependency_manifest`, `nested_manifests_present`, `multiple_package_managers`, `uv_lock_and_poetry_lock`, `conflicting_python_declarations`.
+- **Limits:** depth 6, 5,000 entries, 200 manifests, test configurations and declarations each, 50 exclusions, 200 warnings or conflicts, 20 values per record, 1 MiB per file, 5 MiB parsed in total. `.git`, `.hg`, virtual environments, `node_modules`, `build`, `dist`, caches, `site-packages`, `*.egg-info`, `.env*`, symlinks and special files are excluded with a reason; a limit that is hit is recorded.
+
+### Record and diagnostics
+
+The `repository_dependencies` artifact holds the selection, its warning codes and the inventory (older artifacts load with both empty). The stored inventory is cut to about 64,000 characters (`inventory_truncated_for_storage`, shallowest paths kept) and holds only repository paths, fixed codes and narrowly shaped values; if the secret scanner still objects, it is withheld whole (`inventory_withheld`) and the attempt continues. The worker logs `repository_dependencies_discovered` (counts, warning and conflict codes), or `repository_dependencies_refused` (failure code and the fixed detail code with, where it names one, the file path). A refused discovery stores no artifact.
+
+### Limitations
+
+Poetry, PDM, Pipenv, conda and setuptools formats are not installed from. Only root manifests are provisioned. `setup.py` is never evaluated, so its dependencies are unknown. An unparseable file is reported, not interpreted. The inventory is not shown to the agent beyond the provisioned requirement list, and a changed or truncated inventory affects no approval, hash or bundle.

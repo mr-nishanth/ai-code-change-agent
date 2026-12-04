@@ -40,6 +40,8 @@ Validation classifies every command deterministically as `PASSED`, `FAILED` (rep
 
 The sandbox never gets network. The agent may only *request* Python packages in its plan: a PEP 508 name with optional version specifiers. URLs, file paths, VCS references, extras and environment markers are refused, as are duplicates after name normalisation. Trusted worker code then resolves and downloads **wheels only** from `DEPENDENCY_INDEX_URL` (default `https://pypi.org/simple`), hash-locks them and mounts the bundle read-only into the sandbox and validation. Limits: `DEPENDENCY_MAX_PACKAGES=60`, `DEPENDENCY_MAX_BYTES=314572800`, `DEPENDENCY_TIMEOUT_SECONDS=600`. Anything else fails closed. Details: [DYNAMIC-DEPENDENCY-PROVISIONING.md](DYNAMIC-DEPENDENCY-PROVISIONING.md), [ADR-010](decisions/ADR-010-dynamic-dependency-provisioning.md).
 
+Repository manifests: only the root `uv.lock`, `pyproject.toml` and requirements files are provisioned. Everything else (nested projects, other lockfiles and formats, Python version declarations, test configuration) is inventoried for the record, which is not execution support. The Python version is always the image's: an incompatible `requires-python` blocks, an incompatible `.python-version` only warns. Test configuration found by the inventory changes neither plugin loading nor the test command. Rules, limits and limitations: [ADR-010, amendment on manifest discovery](decisions/ADR-010-dynamic-dependency-provisioning.md#amendment-manifest-discovery-2026-12-04).
+
 ## Documentation research (harness side)
 
 
