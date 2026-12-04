@@ -2,11 +2,47 @@
 
 The worker reaches GitHub with **fine-grained personal access tokens** (PATs), **one per repository owner** ([ADR-021](decisions/ADR-021-owner-scoped-credentials-and-jira-field-repository-selection.md)). GitHub limits a fine-grained PAT to a single resource owner (one user or one organisation; multi-organisation access is not supported), so a Story whose repositories belong to several owners needs a token for each owner. Tokens replaced the GitHub App on 2026-12-01; there is no App code, no App setting and no fallback. Classic tokens (`ghp_...`) are refused at startup.
 
-| Setting | Meaning |
-|---|---|
-| `GITHUB_PAT_TOKENS` (secret) | JSON object `{"owner": "github_pat_...", ...}`: one token per owner; owner keys are case-insensitive GitHub logins; one token never under two owners |
-| `GITHUB_PAT_TOKEN` (secret, legacy) | still supported, bound to exactly one owner and never used for another |
-| `GITHUB_PAT_TOKEN_OWNER` | **required with `GITHUB_PAT_TOKEN`** (startup error without it): the owner the token was created for. Never guessed: `GET /user` names the token's user, which for an organisation-owned token is not the resource owner. Must not repeat a `GITHUB_PAT_TOKENS` key |
+| Setting | What it is | Why it exists / when to use it | Format (placeholders only) | Required |
+|---|---|---|---|---|
+| `JIRA_REPOSITORY_FIELD` | Id of the Jira "Target Repositories" multi-select (checkboxes) field | The **only** way a Story names its repositories (the description is never read); one value is a single-repository run, several are a multi-repository fan-out. Always set it, for one owner or many | `customfield_<number>`, for example `customfield_10067` (plain env, not a secret) | **Yes** for the worker and `make run-story`; startup error without it |
+| `GITHUB_PAT_TOKENS` | JSON map owner -> fine-grained PAT | **Preferred.** GitHub limits a fine-grained PAT to one resource owner, so every owner needs its own token. Use it for two or more owners, and also for one owner when you want to add owners later without changing the shape | One-line JSON object: `{"acme":"github_pat_<token-for-acme>","acme-labs":"github_pat_<token-for-acme-labs>"}` (owners case-insensitive, at most 50, one token per owner) | The worker needs this **or** `GITHUB_PAT_TOKEN` (+ owner) |
+| `GITHUB_PAT_TOKEN` | Legacy single fine-grained PAT | Kept for existing single-owner setups. Bound to exactly one owner and never used for another | `github_pat_<token-for-acme>` (classic `ghp_` tokens are refused) | No (alternative to `GITHUB_PAT_TOKENS`) |
+| `GITHUB_PAT_TOKEN_OWNER` | The owner `GITHUB_PAT_TOKEN` belongs to | The owner is never guessed (`GET /user` names the token's user, not an organisation owner), so it must be stated | A user or organisation login, for example `acme` (no `_`; must not also be a `GITHUB_PAT_TOKENS` key) | **Yes** whenever `GITHUB_PAT_TOKEN` is set; startup error `GITHUB_PAT_TOKEN needs GITHUB_PAT_TOKEN_OWNER (the owner it was created for)` otherwise |
+
+Which to use: **one owner** -> legacy `GITHUB_PAT_TOKEN` + `GITHUB_PAT_TOKEN_OWNER` (example A) or a one-entry `GITHUB_PAT_TOKENS`; **two or more owners** -> `GITHUB_PAT_TOKENS` (example B); **staging/production** -> the same JSON held in AWS Secrets Manager and injected into the worker environment (example C). A repository whose owner has no token is refused with `github_owner_not_configured` before any request; another owner's token is never tried. Tokens and `JIRA_REPOSITORY_FIELD` are read by the worker and the CLI only, never by the webhook Lambda or a sandbox. Never put a real token in a document, a ticket or a commit; `.env` is git-ignored.
+
+**Example A: one owner, legacy token** (`.env`)
+
+```bash
+JIRA_REPOSITORY_FIELD=customfield_<number>
+GITHUB_PAT_TOKEN=github_pat_<token-for-acme>
+GITHUB_PAT_TOKEN_OWNER=acme
+```
+
+The Story field options are `acme/<repo>` values only; a value of any other owner fails with `github_owner_not_configured`.
+
+**Example B: two owners** (`.env`; one line, valid JSON, no trailing comma)
+
+```bash
+JIRA_REPOSITORY_FIELD=customfield_<number>
+GITHUB_PAT_TOKENS={"acme":"github_pat_<token-for-acme>","acme-labs":"github_pat_<token-for-acme-labs>"}
+```
+
+Leave `GITHUB_PAT_TOKEN` and `GITHUB_PAT_TOKEN_OWNER` empty (or, if you keep them, `GITHUB_PAT_TOKEN_OWNER` must be an owner that is **not** a key of `GITHUB_PAT_TOKENS`). A Story may now select `acme/<repo-a>` and `acme-labs/<repo-b>` together; each is authorised with its owner's token, all or nothing.
+
+**Example C: production through AWS Secrets Manager** (documentation only: no Secrets Manager integration or infrastructure exists in this repository yet; LIVE_ENVIRONMENT_UNVERIFIED)
+
+```bash
+# 1. the secret value is the same JSON object as example B (kept in a file outside the repository)
+aws secretsmanager create-secret --name acca/<env>/github-pat-tokens --secret-string file://<owners.json>
+# 2. the deployment injects the secret into the WORKER process environment at start, for example an
+#    ECS task-definition secret: name GITHUB_PAT_TOKENS, valueFrom <secret-arn>
+# 3. JIRA_REPOSITORY_FIELD=customfield_<number> is a plain (non-secret) worker environment variable
+```
+
+The worker role gets `secretsmanager:GetSecretValue` on that one secret ARN (plus `kms:Decrypt` for a customer-managed key); the webhook Lambda never receives it. Adding an owner means updating the secret and restarting the worker; rotating a token means replacing that owner's entry, restarting, then revoking the old token.
+
+**Upgrade note:** an `.env` written before ADR-021 that holds only `GITHUB_PAT_TOKEN` now fails every Settings load (worker, `make run-story`, `github verify`) with `GITHUB_PAT_TOKEN needs GITHUB_PAT_TOKEN_OWNER (the owner it was created for)` until `GITHUB_PAT_TOKEN_OWNER` is set (and `JIRA_REPOSITORY_FIELD` is added). It is fail-closed on purpose; nothing is guessed.
 
 Owner logins with an underscore (GitHub Enterprise Managed Users, `name_shortcode`) are not accepted as keys (refused at startup, fail closed). The same owner configured twice is refused at startup (Settings), so no owner is served until it is fixed. A repository whose owner has no token is refused with `github_owner_not_configured` **before any request**; ACCA never tries another owner's token and has no global owner or default token.
 

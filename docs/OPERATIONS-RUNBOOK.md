@@ -40,12 +40,16 @@ make run-story ISSUE=KAN-123 DRY_RUN=1       # the worker's own preflight: field
 
 | Refusal | Operator action |
 |---|---|
-| `github_owner_not_configured` | add `{"<owner>": "github_pat_..."}` to `GITHUB_PAT_TOKENS` (a token created with that resource owner), restart the worker, file a new Story |
+| `github_owner_not_configured` | the repository's owner has no token (the owner of an option in the field is missing from `GITHUB_PAT_TOKENS`, or does not match `GITHUB_PAT_TOKEN_OWNER`): add `{"<owner>": "github_pat_..."}` to `GITHUB_PAT_TOKENS` (a token created with that resource owner), restart the worker, file a new Story |
 | `github_credential_invalid` | that owner's token expired or was revoked: issue a new one, update the secret, restart |
 | `repository_not_accessible` | the repository is missing or not in that owner's token selection; an organisation may still have the token pending approval |
 | `github_push_permission_missing` | the token user has no write access to the repository |
 | `github_grant_unverifiable` | a public repository: the owner's token's repository list could not be read (403 pending approval/SSO, or more than 10,000 repositories) |
-| `repository_field_missing` / `repository_field_empty` | check `JIRA_REPOSITORY_FIELD` and that the Story selects at least one repository | A Story that is not accepted can be edited and a **new** Story filed: an attempt that has ended, and its Story, are never restarted.
+| `repository_field_missing` | Jira did not return the field: wrong `JIRA_REPOSITORY_FIELD` id, or the field is not on the Story's screen or context; find the id read-only ([SETUP-JIRA-WEBHOOK.md](SETUP-JIRA-WEBHOOK.md#target-repositories-field)) |
+| `repository_field_empty` | the Story selects no repository in "Target Repositories"; select at least one (and make the field required in Jira) |
+| startup error `GITHUB_PAT_TOKEN needs GITHUB_PAT_TOKEN_OWNER (the owner it was created for)` | an old `.env` with only `GITHUB_PAT_TOKEN`: set `GITHUB_PAT_TOKEN_OWNER=<owner>` or move the token into `GITHUB_PAT_TOKENS`; also add `JIRA_REPOSITORY_FIELD` ([CONFIGURATION.md](CONFIGURATION.md#repository-field-and-github-tokens-how-to-configure)) |
+
+A Story that is not accepted can be edited and a **new** Story filed: an attempt that has ended, and its Story, are never restarted.
 
 ## 2. Failure: `validation_failed` with `plan_scope: outside the approved plan: <test file>`
 

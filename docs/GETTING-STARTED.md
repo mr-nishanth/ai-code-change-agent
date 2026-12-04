@@ -106,7 +106,7 @@ cp .env.example .env && chmod 600 .env      # fill in values; never commit .env;
 Minimum `.env` values:
 - **AWS (local Floci):** `ACCA_AWS_ENDPOINT_URL=http://127.0.0.1:4566` (required in development and test) and the `ACCA_*` table, queue and bucket names (the `.env.example` defaults match the bootstrap).
 - **Jira:** `JIRA_BASE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN`, `JIRA_WEBHOOK_SECRET`, `JIRA_PROJECT_KEYS`.
-- **GitHub:** `GITHUB_PAT_TOKENS` (one fine-grained PAT per repository owner, JSON `{"owner":"github_pat_..."}`; each: Metadata read, Contents read/write, Pull requests read/write), or the legacy `GITHUB_PAT_TOKEN` with `GITHUB_PAT_TOKEN_OWNER`.
+- **GitHub:** `GITHUB_PAT_TOKENS` (one fine-grained PAT per repository owner, JSON `{"owner":"github_pat_..."}`; each: Metadata read, Contents read/write, Pull requests read/write), or the legacy `GITHUB_PAT_TOKEN` with `GITHUB_PAT_TOKEN_OWNER` (required with it; an old `.env` with only `GITHUB_PAT_TOKEN` fails at startup until the owner is set). Which to use, formats and three worked examples: [CONFIGURATION.md](CONFIGURATION.md#repository-field-and-github-tokens-how-to-configure).
 - **Repository field:** `JIRA_REPOSITORY_FIELD` (the "Target Repositories" multi-select id, `customfield_<number>`; required by the worker).
 - **Model:** `LLM_PROVIDER=anthropic`, `LLM_MODEL=claude-haiku-5-5`, `ANTHROPIC_API_KEY`. For production use `LLM_PROVIDER=bedrock` with `BEDROCK_REGION` and AWS credentials.
 - **Workspaces:** `WORKSPACE_ROOT`, `ARTIFACT_ROOT` (absolute, `~/...` or `./...` in the checkout; the example ships `./var/workspaces` and `./var/artifacts`) and `WORKSPACE_IMAGE`.

@@ -17,7 +17,7 @@ target.
    ("Only select repositories", `GITHUB_PAT_TOKENS`); no registration is needed. Keep the change small and
    about code that already exists, and write explicit acceptance criteria. You may attach screenshots
    or PDFs; the dry run lists which ones would be sent and which would be skipped, with the reason.
-   A Story may select several repositories in the field (see MULTI-REPOSITORY.md), also of different owners (one token per owner); the preflight then resolves every one live with its owner's token (all or nothing) and prints `Repositories: a (main), b (master)`.
+   Configure `JIRA_REPOSITORY_FIELD`, `GITHUB_PAT_TOKENS` (or the legacy `GITHUB_PAT_TOKEN` with `GITHUB_PAT_TOKEN_OWNER`) as in [CONFIGURATION.md](CONFIGURATION.md#repository-field-and-github-tokens-how-to-configure); the field's setup is in [SETUP-JIRA-WEBHOOK.md](SETUP-JIRA-WEBHOOK.md#target-repositories-field). A Story may select several repositories in the field (see MULTI-REPOSITORY.md), also of different owners (one token per owner); the preflight then resolves every one live with its owner's token (all or nothing) and prints `Repositories: a (main), b (master)`.
 4. **Check it read-only:** `make run-story ISSUE=KAN-123 DRY_RUN=1`. This runs the environment checks and
    the preflight. It needs the execution image (`make image-build`; `make image-status` shows it).
 5. **Run it:** `make run-story ISSUE=KAN-123`. It needs no terminal and no retyped key: `ISSUE=` is the
