@@ -965,12 +965,14 @@ async def fail_with_artifact(
     code: str,
     kind: ArtifactKind,
     doc: dict[str, Any],
+    status: AttemptStatus = AttemptStatus.FAILED,
 ) -> Child:
-    """A child whose attempt failed with `code` and left `doc` as its latest `kind` artifact."""
+    """A child whose attempt ended `status` with `code` and left `doc` as its latest `kind`
+    artifact."""
     attempt = await begin(store, changes, key)
     scope = ArtifactScope(attempt.request_id, attempt.id)
     await artifacts.put(scope, kind, json.dumps(doc).encode())
-    attempt = replace(attempt, status=AttemptStatus.FAILED, failure_code=code)
+    attempt = replace(attempt, status=status, failure_code=code)
     changes.attempts[attempt.id] = attempt
     await coordinator.child_finished(by_key(store, key).id, attempt)
     return by_key(store, key)
@@ -1044,6 +1046,89 @@ async def test_a_child_that_failed_validation_reports_the_bounded_validation_det
     assert "- plan_scope: outside the approved plan: app/extra.py" in text
     assert "- command test: FAILED" in text
     assert "COMMAND OUTPUT" not in report and "secrets:" not in text
+
+
+BLOCKED_REPORT = {
+    "decision": "BLOCKED", "base_commit_sha": "a" * 40, "validation_policy": "standard",
+    "changeset_sha256": "b" * 64, "changed_files": [],
+    "checks": [
+        {"kind": "required_tests", "status": "BLOCKED", "reason_code": "no_tests_found",
+         "detail": "tests could not run: test (no_tests_found)"},
+        {"kind": "secrets", "status": "PASSED"},
+    ],
+    "commands": [
+        {"command_id": "test", "kind": "test", "status": "FAILED", "exit_code": 5,
+         "duration_ms": 5, "output_tail": "COMMAND OUTPUT NEVER POSTED", "outcome": "BLOCKED",
+         "reason_code": "no_tests_found", "repair_eligible": False},
+    ],
+}  # fmt: skip
+
+
+async def test_a_child_that_validation_blocked_reports_the_blocked_notice_and_detail(
+    tmp_path: Path,
+) -> None:
+    """An attempt BLOCKED by validation maps to a FAILED child (ChildStatus.BLOCKED keeps its
+    meaning: an upstream failed); the parent comment says validation could not be completed,
+    with the reason code's hint and the same bounded detail as a single-repository comment."""
+    from ai_code_change_agent.application.jira.comment_lines import BLOCKED_HEADLINE
+
+    artifacts = artifact_service(tmp_path / "artifacts")
+    coordinator, store, _, reporter, changes = make_real(artifacts)
+    await coordinator.start(uuid.uuid4(), "SHOP-100", "SHOP", declare(FAN))
+    child = await fail_with_artifact(
+        coordinator, store, changes, artifacts, "backend-api", "no_tests_found",
+        ArtifactKind.VALIDATION_REPORT, BLOCKED_REPORT, AttemptStatus.BLOCKED,
+    )  # fmt: skip
+    assert child.status is ChildStatus.FAILED and child.failure_code == "no_tests_found"
+    assert by_key(store, "web-app").status is ChildStatus.BLOCKED  # its dependent: upstream
+    await finish(store, coordinator, "worker", ChildStatus.FAILED)
+    report = reporter.texts[-1][1]
+    text = entry(report, "backend-api")
+    assert "Reason: no_tests_found" in text
+    assert BLOCKED_HEADLINE in text and "Hint (no_tests_found): " in text
+    assert "Validation detail:" in text
+    assert "- blocked check required_tests (no_tests_found): tests could not run" in text
+    assert "- blocked command test (exit 5): no_tests_found" in text
+    assert "COMMAND OUTPUT" not in report and "Validation: PASSED" not in text
+
+
+async def test_a_child_that_made_no_repair_progress_reports_its_validation_detail(
+    tmp_path: Path,
+) -> None:
+    artifacts = artifact_service(tmp_path / "artifacts")
+    coordinator, store, _, reporter, changes = make_real(artifacts)
+    await coordinator.start(uuid.uuid4(), "SHOP-100", "SHOP", declare(FAN))
+    report_doc = {
+        "decision": "FAILED", "base_commit_sha": "a" * 40, "validation_policy": "v1",
+        "changeset_sha256": "b" * 64, "changed_files": [],
+        "checks": [{"kind": "plan_scope", "status": "FAILED", "detail": "outside the plan: x.py"}],
+        "commands": [],
+    }  # fmt: skip
+    await fail_with_artifact(
+        coordinator, store, changes, artifacts, "backend-api",
+        "repair_no_progress", ArtifactKind.VALIDATION_REPORT, report_doc,
+    )  # fmt: skip
+    await finish(store, coordinator, "worker", ChildStatus.FAILED)
+    text = entry(reporter.texts[-1][1], "backend-api")
+    assert "Reason: repair_no_progress" in text
+    assert "- plan_scope: outside the plan: x.py" in text
+    assert "could not be completed (BLOCKED)" not in text  # a FAILED child is not BLOCKED
+
+
+async def test_a_dependency_blocked_child_carries_no_validation_detail(tmp_path: Path) -> None:
+    """A dependency policy block (any phase) is not validation's: an older cycle's report is
+    never shown as its cause."""
+    artifacts = artifact_service(tmp_path / "artifacts")
+    coordinator, store, _, reporter, changes = make_real(artifacts)
+    await coordinator.start(uuid.uuid4(), "SHOP-100", "SHOP", declare(FAN))
+    await fail_with_artifact(
+        coordinator, store, changes, artifacts, "backend-api", "dependency_conflict",
+        ArtifactKind.VALIDATION_REPORT, BLOCKED_REPORT, AttemptStatus.BLOCKED,
+    )  # fmt: skip
+    await finish(store, coordinator, "worker", ChildStatus.FAILED)
+    text = entry(reporter.texts[-1][1], "backend-api")
+    assert "Reason: dependency_conflict" in text
+    assert "Validation detail:" not in text and "could not be completed" not in text
 
 
 async def test_the_aggregated_comment_caps_the_detail_of_many_failed_children(

@@ -26,6 +26,8 @@ from ai_code_change_agent.application.changes.service import CodeChangeService
 from ai_code_change_agent.application.delivery.manifest import DeliveryManifest
 from ai_code_change_agent.application.errors import ArtifactIntegrityError
 from ai_code_change_agent.application.jira.comment_lines import (
+    blocked_by_validation,
+    blocked_notice,
     clarification_detail,
     safe_line,
     validation_detail,
@@ -99,6 +101,7 @@ _INTEGRITY_FAILURES = frozenset(
         "artifact_integrity_failed",
     }
 )
+_NO_PROGRESS = "repair_no_progress"  # orchestration.repair.REPAIR_NO_PROGRESS (layering)
 _CHILD_DETAIL_CHARS = 2000  # one aggregated comment holds every child's detail
 # All children's detail together: Jira comments are cut at 8000 characters (MAX_COMMENT), and
 # the status, reason and retry lines of every child (at most ~350 characters each, up to 20
@@ -490,17 +493,19 @@ class Coordinator:
         if code == "rejected" and c.attempt_id is not None:
             return await self._operator_reason(c)
         clarify = code == "story_needs_clarification"
-        if (
-            c.attempt_id is None
-            or self._artifacts is None
-            or not (clarify or code.startswith("validation"))
-        ):
+        if c.attempt_id is None or self._artifacts is None:
             return []
         kind = ArtifactKind.IMPLEMENTATION_PLAN if clarify else ArtifactKind.VALIDATION_REPORT
+        notice = ""
         try:
-            scope = ArtifactScope(
-                (await self._changes.get_attempt(c.attempt_id)).request_id, c.attempt_id
-            )
+            attempt = await self._changes.get_attempt(c.attempt_id)
+            # the same detail as a single-repository comment: validation failures, a repair that
+            # made no progress, and an attempt validation BLOCKED (with the fixed BLOCKED notice)
+            if blocked_by_validation(attempt.status.value, attempt.failure_code):
+                notice = blocked_notice(attempt.failure_code)
+            elif not (clarify or code.startswith("validation") or code == _NO_PROGRESS):
+                return []
+            scope = ArtifactScope(attempt.request_id, c.attempt_id)
             metas = [m for m in await self._artifacts.list(scope) if m.kind is kind]
             if not metas:
                 return []
@@ -514,7 +519,7 @@ class Coordinator:
                 report = await load_verified(
                     self._artifacts, scope, latest.id, latest.sha256, ValidationReport
                 )
-                text = validation_detail(report)
+                text = notice + validation_detail(report)
         except Exception as exc:  # the report is still posted, without this child's detail
             _log.warning("child_detail_unavailable", child_id=str(c.id), code=type(exc).__name__)
             return []

@@ -5,9 +5,80 @@ quote ends an assigned value early); a comment holds the decoded text, so it is 
 
 from ai_code_change_agent.agents.coding.schemas import ImplementationPlan
 from ai_code_change_agent.application.artifacts.redaction import find_secrets
-from ai_code_change_agent.validation.schemas import ValidationReport
+from ai_code_change_agent.application.workspaces.errors import WORKSPACE_LIMIT_HINTS
+from ai_code_change_agent.validation.decision import command_outcome
+from ai_code_change_agent.validation.schemas import CheckStatus, ValidationReport
 
 WITHHELD = "[withheld: possible secret]"
+DETAIL_LINES = 8  # result lines in one comment; the rest is counted, never silently dropped
+BLOCKED_HEADLINE = (
+    "Validation could not be completed (BLOCKED). This is not a verdict on the generated code."
+)
+# A BLOCKED attempt that preparation ended, not validation: preparation found no execution image
+# for the profile's toolchain (orchestration.steps.dependency_preparation), or a dependency policy
+# failure (`dependency_*`) ended it at any working phase.
+NO_EXECUTION_IMAGE = "no_execution_image_for_toolchain"
+_DEPENDENCY = "dependency_"
+_INFRA_HINT = (
+    "Docker or the validation runtime was unavailable (daemon, container start, execution image "
+    "or the repository read); an operator must check the worker host"
+)
+# One short fixed hint per blocking code (validation/classification.py ReasonCode, the
+# workflow's own codes, workspace limits). Never derived from command output.
+BLOCKED_HINTS: dict[str, str] = {
+    "validation_infrastructure_unavailable": _INFRA_HINT,
+    "validation_command_not_found": (
+        "a validation command is not installed in the execution image; an operator must fix "
+        "the repository profile or the image"
+    ),
+    "no_tests_executed": (
+        "the test command ran but executed no test (every test was skipped or deselected)"
+    ),
+    "command_timeout": "a validation command ran out of its time budget",
+    "command_error": "a validation command could not run to a verdict",
+    "command_blocked": "the platform's command policy refused a command of the repository profile",
+    "command_rejected_by_policy": (
+        "the platform's command policy refused a command of the repository profile"
+    ),
+    "command_killed": "a validation command was killed (a signal, or out of memory)",
+    "command_failed": "a validation command failed",
+    "test_runner_missing": (
+        "pytest is not installed in the validation environment; declare it as a test dependency "
+        "of the repository"
+    ),
+    "pytest_plugin_unavailable": (
+        "a pytest plugin the tests need (for example pytest-asyncio or pytest-cov) is not "
+        "installed; declare it as a test dependency of the repository"
+    ),
+    "pytest_plugin_conflict": (
+        "a pytest plugin was registered twice (by the platform and by the repository's own "
+        "configuration); see the troubleshooting runbook"
+    ),
+    "missing_python_module": (
+        "a third-party module the tests import is not installed; declare it as a dependency of "
+        "the repository"
+    ),
+    "tests_collection_error": "pytest could not collect the tests",
+    "tests_internal_error": "pytest stopped with an internal error",
+    "pytest_internal_error": "pytest stopped with an internal error the change did not cause",
+    "invalid_test_path": "the test command names a test path that does not exist",
+    "test_configuration_invalid": "the repository's pytest configuration is invalid",
+    "changeset_tests_not_collected": "pytest collected none of the tests the change touched",
+    "tests_present_not_collected": (
+        "the repository has test files but pytest collected none (check testpaths and test "
+        "file naming)"
+    ),
+    "no_tests_found": "the repository has no tests pytest can collect",
+    "profile_defines_no_test_command": "the repository profile defines no test command",
+    "static_checks_failed": "the commands did not run because a static check failed",
+    "rebuilt_tree_differs": "the rebuilt workspace does not match the validated change",
+    "no_checks_recorded": "validation recorded no checks",
+    **WORKSPACE_LIMIT_HINTS,
+}
+_DEFAULT_HINT = (
+    "validation could not run to a verdict; an operator must check the validation environment "
+    "and the repository's test setup"
+)
 
 
 def safe_line(text: str, limit: int) -> str:
@@ -26,19 +97,62 @@ def clarification_detail(plan: ImplementationPlan) -> str:
     )
 
 
+def blocked_by_validation(status: str, failure_code: str | None) -> bool:
+    """A BLOCKED attempt that validation ended (so its comment carries the BLOCKED notice and the
+    validation detail); preparation and dependency blocks are not validation's."""
+    code = failure_code or ""
+    return status == "BLOCKED" and not code.startswith(_DEPENDENCY) and code != NO_EXECUTION_IMAGE
+
+
+def blocked_notice(code: str | None) -> str:
+    """The fixed BLOCKED wording, then the reason code with its short fixed hint."""
+    code = code or "validation_blocked"
+    hint = BLOCKED_HINTS.get(code, _DEFAULT_HINT)
+    return f"{BLOCKED_HEADLINE}\nHint ({safe_line(code, 64)}): {hint}.\n"
+
+
 def validation_detail(report: ValidationReport) -> str:
-    """Why independent validation failed: failed checks with their fixed detail and the commands
-    that did not pass (never file content or command output). Empty when nothing failed."""
+    """Why independent validation did not pass: FAILED checks (kind and fixed detail), then
+    BLOCKED and SKIPPED checks, then commands whose outcome is FAILED, BLOCKED or SKIPPED, each
+    under its own label (never command output, never PASS wording for a skip). At most
+    DETAIL_LINES lines and a count of the rest. Empty when nothing failed, blocked or skipped."""
     lines = [
-        f"{c.kind.value}: {safe_line(c.detail or c.status.value, 300)}"
+        f"{c.kind.value}: {c.detail or c.status.value}"
         for c in report.checks
-        if c.status.value == "FAILED"
+        if c.status is CheckStatus.FAILED
     ]
     lines += [
+        f"blocked check {c.kind.value} ({c.reason_code or 'blocked'})"
+        + (f": {c.detail}" if c.detail and c.detail != c.reason_code else "")
+        for c in report.checks
+        if c.status is CheckStatus.BLOCKED
+    ]
+    lines += [
+        f"skipped check {c.kind.value} (not run, not a pass): {c.reason_code or c.detail}"
+        for c in report.checks
+        if c.status is CheckStatus.SKIPPED
+    ]
+    outcomes = [(c, command_outcome(c)) for c in report.commands]
+    lines += [
         f"command {c.command_id}: {c.status}" + (f" ({c.reason})" if c.reason else "")
-        for c in report.commands
-        if c.status != "PASSED"
+        for c, outcome in outcomes
+        if outcome is CheckStatus.FAILED
+    ]
+    lines += [
+        f"blocked command {c.command_id}"
+        + (f" (exit {c.exit_code})" if c.exit_code is not None else "")
+        + f": {c.reason_code or c.reason or 'blocked'}"
+        for c, outcome in outcomes
+        if outcome is CheckStatus.BLOCKED
+    ]
+    lines += [
+        f"skipped command {c.command_id} (not run, not a pass)"
+        for c, outcome in outcomes
+        if outcome is CheckStatus.SKIPPED
     ]
     if not lines:
         return ""
-    return "Validation detail:\n" + "".join(f"- {safe_line(ln, 320)}\n" for ln in lines[:8])
+    shown = "".join(f"- {safe_line(ln, 320)}\n" for ln in lines[:DETAIL_LINES])
+    rest = len(lines) - DETAIL_LINES
+    more = f"- [... {rest} more results omitted]\n" if rest > 0 else ""
+    return "Validation detail:\n" + shown + more
