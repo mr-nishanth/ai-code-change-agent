@@ -154,6 +154,25 @@ async def test_the_budget_and_the_no_progress_guard_still_bound_failures(tmp_pat
     assert att.repair_count == 2 and len(rig.agent.feedback) == 3
 
 
+async def test_a_missing_plugin_is_blocked_and_never_advised_as_temporary(tmp_path: Path) -> None:
+    """`pytest_plugin_unavailable` contains "unavailable", but it is the repository's missing test
+    dependency: fix the cause first, never "an operator must investigate the temporary cause"."""
+    no_plugin = ProcessResult(
+        1,
+        b"F\nFAILED tests/test_a.py::test_x - Failed: async def functions are not natively "
+        b"supported.\n1 failed in 0.01s\n",
+        b"",
+        False,
+        False,
+    )
+    rig = await rig_with(tmp_path, no_plugin)
+    att = await run(rig)
+    text = await assert_blocked_without_delivery(rig, att, "pytest_plugin_unavailable")
+    assert att.repair_count == 0 and rig.agent.feedback == [None]
+    assert "Hint (pytest_plugin_unavailable): a pytest plugin the tests need" in text
+    assert "Retryable: no, fix the cause first" in text and "temporary cause" not in text
+
+
 # ----- environment blockers keep their own codes, never a cycle ---------------------------------
 
 

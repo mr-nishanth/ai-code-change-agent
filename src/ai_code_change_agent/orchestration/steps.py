@@ -125,6 +125,7 @@ from ai_code_change_agent.orchestration.repair import (
     repair_feedback,
 )
 from ai_code_change_agent.orchestration.transient import GITHUB_TRANSIENT_CODES, transient_cause
+from ai_code_change_agent.validation.classification import ReasonCode
 from ai_code_change_agent.validation.decision import blocking_reason, command_outcome
 from ai_code_change_agent.validation.engine import ValidationEngine, ValidationInput
 from ai_code_change_agent.validation.git_inspector import (
@@ -291,6 +292,7 @@ VALIDATION_INFRA_CODES = INFRA_CODES | {
     "sandbox_start_failed",
 }
 VALIDATION_INFRASTRUCTURE_UNAVAILABLE = "validation_infrastructure_unavailable"
+_CLASSIFICATION_CODES = frozenset(c.value for c in ReasonCode)
 VALIDATION_COMMAND_NOT_FOUND = "validation_command_not_found"
 # A policy failure of dependency preparation (domain.dependencies.policy, `dependency_*`) at any
 # working phase ends the attempt BLOCKED: the repository cannot be prepared offline, nothing the
@@ -1733,7 +1735,13 @@ class CodeChangeSteps:
         # and nothing starts another one for this Story (its webhook guard is permanent, so
         # editing or moving it creates nothing). Only a new Story starts again.
         # An operator's own words never make the cause look temporary.
-        transient = not operator and any(word in reason for word in _TRANSIENT)
+        # a classification code ("pytest_plugin_unavailable", "command_timeout") names the
+        # repository's or the change's own cause, never a temporary one, whatever its words
+        transient = (
+            not operator
+            and a.failure_code not in _CLASSIFICATION_CODES
+            and any(word in reason for word in _TRANSIENT)
+        )
         advice = (
             "no, an operator rejected this attempt"
             if operator
