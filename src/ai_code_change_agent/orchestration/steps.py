@@ -1253,7 +1253,12 @@ class CodeChangeSteps:
                 self._d.artifacts, scope, ArtifactKind.VALIDATION_REPORT, report
             )
             if not report.passed:
-                failed = [c for c in report.checks if c.mandatory and c.status.value == "FAILED"]
+                # a BLOCKED check (validation/decision.py) carries the infrastructure code too
+                failed = [
+                    c
+                    for c in report.checks
+                    if c.mandatory and c.status.value in ("FAILED", "BLOCKED")
+                ]
                 reasons = {c.reason for c in report.commands if c.reason}
                 # Precedence: static findings never co-occur with these (the engine skips every
                 # command when a static check fails), and infrastructure wins over a command that

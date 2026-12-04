@@ -2,9 +2,11 @@
 
 import base64
 from enum import StrEnum
+from typing import Any, Self
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from ai_code_change_agent.application.artifacts.redaction import storable_text
 from ai_code_change_agent.application.workspaces.models import ChangeOp, FileChange
 
 
@@ -23,8 +25,14 @@ class CheckKind(StrEnum):
 
 
 class CheckStatus(StrEnum):
+    """PASSED: proven. FAILED: the change is wrong (actionable, repair eligible). BLOCKED: the check
+    could not be completed (environment, runtime, policy, dependency, configuration): no verdict on
+    the change, never repaired, never delivered. SKIPPED: not run, with a reason. INFO: evidence
+    only (never mandatory)."""
+
     PASSED = "PASSED"
     FAILED = "FAILED"
+    BLOCKED = "BLOCKED"
     SKIPPED = "SKIPPED"
     INFO = "INFO"
 
@@ -32,6 +40,17 @@ class CheckStatus(StrEnum):
 class Decision(StrEnum):
     PASSED = "PASSED"
     FAILED = "FAILED"
+    BLOCKED = "BLOCKED"
+
+
+DETAIL_MAX = 500
+OUTPUT_TAIL_MAX = 8000
+REASON_CODE_PATTERN = r"^[a-z][a-z0-9_]*$"
+
+
+def _reason_code() -> Any:
+    """A fixed, lower-case code (validation, runtime, policy or workspace): never free text."""
+    return Field(default=None, min_length=1, max_length=64, pattern=REASON_CODE_PATTERN)
 
 
 class CheckRecord(BaseModel):
@@ -39,8 +58,24 @@ class CheckRecord(BaseModel):
 
     kind: CheckKind
     status: CheckStatus
-    detail: str | None = Field(default=None, max_length=500)
+    detail: str | None = Field(default=None, max_length=DETAIL_MAX)
     mandatory: bool = True
+    # Why the check is BLOCKED (required), SKIPPED or FAILED. Absent from reports stored before it.
+    reason_code: str | None = _reason_code()
+
+    @field_validator("detail", mode="before")
+    @classmethod
+    def _storable_detail(cls, value: Any) -> Any:
+        """Bounded and redacted, so a stored report always loads again (never rejected)."""
+        return storable_text(value, DETAIL_MAX, keep="head") if isinstance(value, str) else value
+
+    @model_validator(mode="after")
+    def _reason_required(self) -> Self:
+        if self.status is CheckStatus.BLOCKED and self.reason_code is None:
+            raise ValueError("a BLOCKED check needs a reason_code")
+        if self.status is CheckStatus.SKIPPED and not (self.reason_code or self.detail):
+            raise ValueError("a SKIPPED check needs a reason_code or a detail")
+        return self
 
 
 class CommandRecord(BaseModel):
@@ -48,13 +83,32 @@ class CommandRecord(BaseModel):
 
     command_id: str
     kind: str
-    status: str  # PASSED / FAILED / TIMED_OUT / BLOCKED / ERROR
+    status: str  # execution status: PASSED / FAILED / TIMED_OUT / BLOCKED / ERROR
     exit_code: int | None
     duration_ms: int
-    output_tail: str = Field(default="", max_length=8000)
+    output_tail: str = Field(default="", max_length=OUTPUT_TAIL_MAX)
     # Fixed runtime code when the command did not run to completion (container_start_failed,
     # command_not_found, command_timeout...). Absent from reports stored before it existed.
     reason: str | None = Field(default=None, max_length=64)
+    # The validation outcome of this result (validation/classification.py) and its reason code.
+    # Absent from reports stored before them: such a record is judged by `status` alone.
+    outcome: CheckStatus | None = None
+    reason_code: str | None = _reason_code()
+    # The single "actionable and repair eligible" flag: True exactly when the outcome is FAILED.
+    repair_eligible: bool | None = None
+    required: bool = True
+
+    @model_validator(mode="after")
+    def _consistent_outcome(self) -> Self:
+        if self.outcome is CheckStatus.INFO:
+            raise ValueError("INFO is not a command outcome")
+        if self.outcome is CheckStatus.BLOCKED and self.reason_code is None:
+            raise ValueError("a BLOCKED command needs a reason_code")
+        if self.repair_eligible is not None and self.repair_eligible != (
+            self.outcome is CheckStatus.FAILED
+        ):
+            raise ValueError("only a FAILED outcome is repair eligible")
+        return self
 
 
 class ChangedFile(BaseModel):

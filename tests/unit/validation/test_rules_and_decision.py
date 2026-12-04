@@ -257,13 +257,15 @@ async def test_each_validation_command_failing_or_not_running_fails_closed(
     runtime, runner = make_runtime(tmp_path)
     runner.on_run = outcome_for(target, result)
     report = await ValidationEngine(runtime).validate(_input(GOOD, quality_profile()))
-    assert report.decision is Decision.FAILED and not report.passed
+    # a missing executable cannot be fixed by a code change: BLOCKED (never delivered either)
+    outcome = CheckStatus.BLOCKED if status == "ERROR" else CheckStatus.FAILED
+    assert report.decision.value == outcome.value and not report.passed
     by_id = {c.command_id: c.status for c in report.commands}
     assert by_id == {cid: (status if cid == target else "PASSED") for cid in QUALITY_ARGV}
     commands = next(c for c in report.checks if c.kind is CheckKind.COMMANDS)
-    assert commands.status is CheckStatus.FAILED and f"{target}={status}" in str(commands.detail)
+    assert commands.status is outcome and f"{target}={status}" in str(commands.detail)
     tests = next(c for c in report.checks if c.kind is CheckKind.REQUIRED_TESTS)
-    assert tests.status is (CheckStatus.FAILED if target == "test" else CheckStatus.PASSED)
+    assert tests.status is (outcome if target == "test" else CheckStatus.PASSED)
     assert f"command {target} ({status})" in report.feedback()
     reasons = {c.command_id: c.reason for c in report.commands}
     expected = {"TIMED_OUT": "command_timeout", "ERROR": "command_not_found"}.get(status)
@@ -289,7 +291,7 @@ async def test_a_stored_report_without_command_reasons_still_loads(tmp_path: Pat
     meta = await artifacts.put(scope, ArtifactKind.VALIDATION_REPORT, content)
     loaded = await load_verified(artifacts, scope, meta.id, meta.sha256, ValidationReport)
     assert [c.reason for c in loaded.commands] == [None] * len(doc["commands"])
-    assert loaded.decision is Decision.FAILED
+    assert loaded.decision is Decision.BLOCKED  # a command that could not run (exit 127)
 
 
 async def test_a_docker_crash_while_running_tests_fails_rebuild_integrity(tmp_path: Path) -> None:
@@ -298,7 +300,8 @@ async def test_a_docker_crash_while_running_tests_fails_rebuild_integrity(tmp_pa
     report = await ValidationEngine(runtime).validate(_input(GOOD, quality_profile()))
     assert not report.passed and report.commands == []
     rebuild = next(c for c in report.checks if c.kind is CheckKind.REBUILD_INTEGRITY)
-    assert rebuild.status is CheckStatus.FAILED and rebuild.detail == "docker_unavailable"
+    assert rebuild.status is CheckStatus.BLOCKED and rebuild.detail == "docker_unavailable"
+    assert rebuild.reason_code == "docker_unavailable" and report.decision is Decision.BLOCKED
     assert list((tmp_path / "ws").glob("*/ws_*")) == []
 
 
@@ -323,4 +326,5 @@ async def test_the_engine_refuses_a_profile_without_a_test_command(tmp_path: Pat
     )
     assert not report.passed and [c.command_id for c in report.commands] == ["lint"]
     tests = next(c for c in report.checks if c.kind is CheckKind.REQUIRED_TESTS)
-    assert tests.status is CheckStatus.FAILED and tests.detail == "profile_defines_no_test_command"
+    assert tests.status is CheckStatus.BLOCKED and tests.detail == "profile_defines_no_test_command"
+    assert tests.reason_code == "profile_defines_no_test_command"

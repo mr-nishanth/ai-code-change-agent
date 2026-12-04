@@ -606,6 +606,31 @@ async def test_no_validation_failure_mode_reaches_the_publisher(tmp_path: Path, 
     assert "Retryable: yes" not in text
 
 
+@pytest.mark.parametrize(
+    "result",
+    [
+        ProcessResult(5, b"\nno tests ran in 0.01s\n", b"", False, False),
+        ProcessResult(0, b"s\n1 skipped in 0.01s\n", b"", False, False),
+    ],
+    ids=["no_tests_collected", "every_test_skipped"],
+)
+async def test_a_blocked_validation_report_never_reaches_the_publisher(
+    tmp_path: Path, result: ProcessResult
+) -> None:
+    """A run that proves nothing (no test collected, or every test skipped) is BLOCKED, not
+    PASSED: no delivery manifest, no final approval, nothing published. (How a BLOCKED attempt
+    ends and what Jira says about it is the workflow's routing.)"""
+    rig = await make_rig(
+        tmp_path, approval_mode="automatic", max_repairs=1, profile=_quality_profile()
+    )
+    rig.deps.runtime._runner.on_run = _container("test", result)  # type: ignore[attr-defined]
+    assert await run(rig) is S.FAILED  # never COMPLETED
+    att = await rig.deps.changes.get_attempt(rig.attempt_id)
+    assert rig.publisher.requests == [] and att.manifest_sha256 is None
+    assert ArtifactKind.DELIVERY_MANIFEST not in await kinds(rig)
+    assert [a.gate for a in await rig.deps.changes.approvals(rig.attempt_id)] == [ApprovalGate.PLAN]
+
+
 async def test_an_infrastructure_failure_wins_over_a_co_occurring_command_failure(
     tmp_path: Path,
 ) -> None:

@@ -24,6 +24,7 @@ from ai_code_change_agent.application.workspaces.ports import BaselineSource, Wo
 from ai_code_change_agent.domain.repositories.command_policy import CommandPolicy
 from ai_code_change_agent.domain.repositories.profile import RepositoryProfile
 from ai_code_change_agent.validation import rules
+from ai_code_change_agent.validation.classification import ReasonCode, error_code
 from ai_code_change_agent.validation.decision import commands_check, decide, required_tests
 from ai_code_change_agent.validation.git_inspector import changeset_sha256, expected_manifest
 from ai_code_change_agent.validation.schemas import (
@@ -37,6 +38,21 @@ from ai_code_change_agent.validation.schemas import (
 from ai_code_change_agent.validation.security_scanner import secrets
 
 BaselineFactory = Callable[[], Awaitable[BaselineSource]]
+
+# Workspace error codes that only the changeset can cause, when raised while applying it
+# (DockerWorkspaceRuntime.apply_changes and execution/fs.py): an unsafe, protected, duplicate,
+# missing or existing path, a wrong operation, binary content, a file over the size limits, a
+# path through a non-regular entry. They stay FAILED (the agent can fix them); every other
+# workspace error during the fresh run (Docker, disk, baseline, workspace state) is BLOCKED.
+CHANGESET_ERROR_CODES = frozenset(
+    {
+        "unsafe_path",
+        "protected_path",
+        "invalid_change",
+        "workspace_limit_exceeded",
+        "unsupported_file_entry",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -98,7 +114,10 @@ class ValidationEngine:
             for kind in (CheckKind.REBUILD_INTEGRITY, CheckKind.REQUIRED_TESTS, CheckKind.COMMANDS):
                 checks.append(
                     CheckRecord(
-                        kind=kind, status=CheckStatus.SKIPPED, detail="static_checks_failed"
+                        kind=kind,
+                        status=CheckStatus.SKIPPED,
+                        detail=ReasonCode.STATIC_CHECKS_FAILED.value,
+                        reason_code=ReasonCode.STATIC_CHECKS_FAILED.value,
                     )
                 )
         checks.append(self._acceptance(changes, data.plan, commands))
@@ -116,6 +135,7 @@ class ValidationEngine:
 
     async def _fresh_run(self, data: ValidationInput) -> tuple[CheckRecord, list[CommandRecord]]:
         handle: WorkspaceHandle | None = None
+        applying = False
         try:
             spec = WorkspaceSpec(
                 data.request_id,
@@ -127,6 +147,7 @@ class ValidationEngine:
             )
             handle = await self._runtime.create(spec, await data.baseline())
             baseline: TreeManifest = await self._runtime.manifest(handle, "baseline")
+            applying = True
             await self._runtime.apply_changes(
                 handle,
                 data.changes,
@@ -136,22 +157,37 @@ class ValidationEngine:
                     max_file_bytes=data.profile.limits.max_diff_bytes,
                 ),
             )
+            applying = False
             rebuilt = await self._runtime.manifest(handle, "work")
             if rebuilt.tree_hash != expected_manifest(baseline, data.changes).tree_hash:
                 return CheckRecord(
                     kind=CheckKind.REBUILD_INTEGRITY,
                     status=CheckStatus.FAILED,
-                    detail="rebuilt_tree_differs",
+                    detail=ReasonCode.REBUILT_TREE_DIFFERS.value,
+                    reason_code=ReasonCode.REBUILT_TREE_DIFFERS.value,
                 ), []
             from ai_code_change_agent.validation.test_runner import run_commands
 
-            commands = await run_commands(self._runtime, handle, data.profile, self._policy)
+            commands = await run_commands(
+                self._runtime,
+                handle,
+                data.profile,
+                self._policy,
+                changes=data.changes,
+                baseline_paths=baseline.paths,
+            )
             return CheckRecord(
                 kind=CheckKind.REBUILD_INTEGRITY, status=CheckStatus.PASSED
             ), commands
         except WorkspaceError as exc:
+            # only a change that cannot be applied is the agent's to fix; anything else (Docker,
+            # disk, baseline, workspace state) means the checks could not run: BLOCKED
+            caused_by_change = applying and exc.code in CHANGESET_ERROR_CODES
             return CheckRecord(
-                kind=CheckKind.REBUILD_INTEGRITY, status=CheckStatus.FAILED, detail=str(exc)[:200]
+                kind=CheckKind.REBUILD_INTEGRITY,
+                status=CheckStatus.FAILED if caused_by_change else CheckStatus.BLOCKED,
+                detail=str(exc)[:200],
+                reason_code=error_code(exc),
             ), []
         finally:
             if handle is not None:

@@ -53,7 +53,15 @@ def validate_relative_path(value: str) -> str:
 # Test-harness files a changeset may touch only when the approved plan names that exact path.
 # Not part of is_protected: a plan that lists one is allowed to change it.
 _HARNESS_CONTROL_NAMES = frozenset(
-    {"conftest.py", "pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml", "noxfile.py"}
+    {
+        "conftest.py",
+        "pytest.ini",
+        "pytest.toml",
+        "tox.ini",
+        "setup.cfg",
+        "pyproject.toml",
+        "noxfile.py",
+    }
 )
 
 
