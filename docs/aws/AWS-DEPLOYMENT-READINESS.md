@@ -64,7 +64,9 @@ code, not AWS behaviour.
    `infra/terraform/webhook-ingress` only the webhook ingress; the remaining real-AWS modules are deferred to
    the deployment milestone).
 2. **IAM roles** per process as in [SECURITY.md](../SECURITY.md#aws-access-iam): the webhook Lambda only on
-   intake items of the application table (defined in `infra/terraform/webhook-ingress`); the worker on both tables, the queue and the bucket, including
+   intake items of the application table (defined in `infra/terraform/webhook-ingress`; ADR-022 adds the `JIRACOMMENT#*`
+   leading key for review-revision comment guards and three revision variables, `jira_revision_event`,
+   `jira_revision_allowed_account_ids`, `jira_revision_max_feedback_chars`: Terraform changed, not applied); the worker on both tables, the queue and the bucket, including
    `s3:PutObjectTagging` on `checkpoints/*` and `s3:GetLifecycleConfiguration`/`s3:PutLifecycleConfiguration` for the checkpoint saver and no
    `s3:DeleteObject` on `artifacts/`.
 3. **Real Bedrock:** model access, the model or inference-profile id and its prices (`LLM_PRICING_FILE`).
@@ -75,7 +77,11 @@ code, not AWS behaviour.
 7. **Production table settings:** deletion protection on both tables, PITR on the application table (optional on the checkpoint table), encryption at rest, the
    billing mode review once real Story volume is known (DYNAMODB-DATA-MODEL.md section 13).
 8. **Confirming the wording of the Docker-socket exception** in ADR-014.
-9. **Enabling `FLOCI_SERVICES_IAM_ENFORCEMENT_ENABLED`, `FLOCI_TLS_ENABLED` or
+9. **Review revisions (ADR-022):** the Jira admin webhook must add **Comment: created**; the worker's
+   fine-grained PATs need no new permission (Contents write covers the fast-forward `PATCH git/refs`), but real
+   GitHub PATCH-ref behaviour with a fine-grained PAT and the real `comment_created` payload are
+   LIVE_ENVIRONMENT_UNVERIFIED. `JIRA_REVISION_ALLOWED_ACCOUNT_IDS` must be set on both the Lambda and the worker.
+10. **Enabling `FLOCI_SERVICES_IAM_ENFORCEMENT_ENABLED`, `FLOCI_TLS_ENABLED` or
    `FLOCI_SERVICES_ECS_TASK_ROLE_CREDENTIALS_ENABLED`** (not needed for the tests; they change Floci behaviour).
 
 Beyond those decisions, a real deployment also needs networking (VPC, subnets, VPC endpoints for DynamoDB,

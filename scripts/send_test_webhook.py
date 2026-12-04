@@ -1,7 +1,9 @@
-"""Send one signed synthetic Jira `jira:issue_created` delivery to the webhook (no Jira, no GitHub).
+"""Send one signed synthetic Jira `jira:issue_created` delivery to the webhook (no Jira, no GitHub),
+or with --revise a `comment_created` delivery carrying an `/acca revise` command (ADR-022).
 
     uv run python scripts/send_test_webhook.py [--url URL] [--project KEY] [--issue-key KEY]
         [--issue-id ID] [--issue-type Story] [--delivery-id ID]
+        [--revise FEEDBACK --author ACCOUNT_ID [--comment-id ID]]
 
 The body is signed like Jira Cloud does (`X-Hub-Signature: sha256=<HMAC-SHA256 of the raw body>`)
 with JIRA_WEBHOOK_SECRET from Settings (.env, read in-process; never printed) and carries a fresh
@@ -68,6 +70,27 @@ def payload(project: str, issue_key: str, issue_id: str, issue_type: str) -> byt
     ).encode()
 
 
+def comment_payload(
+    project: str, issue_key: str, issue_id: str, comment_id: str, author: str, text: str
+) -> bytes:
+    """A `comment_created` delivery whose ADF body starts with the given text."""
+    return json.dumps(
+        {
+            "webhookEvent": "comment_created",
+            "issue": {"id": issue_id, "key": issue_key, "fields": {"project": {"key": project}}},
+            "comment": {
+                "id": comment_id,
+                "author": {"accountId": author},
+                "body": {
+                    "type": "doc",
+                    "version": 1,
+                    "content": [{"type": "paragraph", "content": [{"type": "text", "text": text}]}],
+                },
+            },
+        }
+    ).encode()
+
+
 def signature(body: bytes, secret: str) -> str:
     return "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
 
@@ -82,7 +105,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--issue-id", help="numeric issue id (default: random)")
     parser.add_argument("--issue-type", default="Story")
     parser.add_argument("--delivery-id", help="X-Atlassian-Webhook-Identifier (default: new)")
+    parser.add_argument(
+        "--revise",
+        metavar="FEEDBACK",
+        help="send '/acca revise FEEDBACK' as comment_created on --issue-key/--issue-id",
+    )
+    parser.add_argument("--author", help="the comment author's Jira accountId (with --revise)")
+    parser.add_argument("--comment-id", help="numeric comment id (default: random)")
     args = parser.parse_args(argv)
+    if args.revise is not None and not (args.author and args.issue_key and args.issue_id):
+        print("send failed: --revise needs --author, --issue-key and --issue-id", file=sys.stderr)
+        return 1
     try:
         settings = load_settings()
         secret = settings.jira_webhook_secret
@@ -102,14 +135,21 @@ def main(argv: list[str] | None = None) -> int:
     issue_key = args.issue_key or f"{project}-{number}"
     issue_id = args.issue_id or str(number)
     delivery_id = args.delivery_id or str(uuid.uuid4())
-    body = payload(project, issue_key, issue_id, args.issue_type)
+    if args.revise is not None:
+        comment_id = args.comment_id or str(800_000 + secrets.randbelow(100_000))
+        event = f"comment_created (comment {comment_id} by {args.author})"
+        text = f"/acca revise {args.revise}"
+        body = comment_payload(project, issue_key, issue_id, comment_id, args.author, text)
+    else:
+        event = EVENT
+        body = payload(project, issue_key, issue_id, args.issue_type)
     headers = {
         "Content-Type": "application/json",
         "X-Hub-Signature": signature(body, secret.get_secret_value()),
         "X-Atlassian-Webhook-Identifier": delivery_id,
     }
     print(f"POST {url}")
-    print(f"delivery {delivery_id}: {EVENT} {issue_key} (id {issue_id}, {args.issue_type})")
+    print(f"delivery {delivery_id}: {event} {issue_key} (id {issue_id}, {args.issue_type})")
     try:
         response = httpx.post(url, content=body, headers=headers, timeout=60.0)
     except httpx.HTTPError as exc:

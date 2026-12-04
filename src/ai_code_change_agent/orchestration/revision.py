@@ -1,0 +1,430 @@
+"""Same-PR review revision job (`code_change.revise`, ADR-022, rulings R4-R11).
+
+The webhook recorded an authorised `/acca` comment as a revision record and this job. The handler
+trusts nothing from the webhook beyond the ids:
+
+1. it re-reads the comment from Jira (deleted or no longer visible: refused; a role/group
+   restricted comment: refused), re-checks its author against JIRA_REVISION_ALLOWED_ACCOUNT_IDS
+   and drops the platform account's own comments (`/myself`, report marker), then parses the
+   command from that authoritative text;
+2. it resolves the Story's request (single repository only; a multi-repository Story is refused
+   with `revision_multirepo_unsupported`) and the latest COMPLETED attempt that recorded a pull
+   request pointer (none: `revision_pr_missing`); any active attempt refuses it
+   (`revision_already_running`);
+3. it reads the pull request live with the owner's own credential: closed or merged is
+   `revision_pr_closed`; a head that moved away from the recorded head is `pr_head_changed`
+   (AWAITING_HUMAN_INTERVENTION, nothing is touched);
+4. it claims the next revision slot (AGENT_MAX_REVIEW_REVISIONS; reached: REVISION_LIMIT_REACHED),
+   stores the feedback on the record (REVISION_QUEUED), starts a NEW attempt linked to the
+   delivered one with the pull request's head as its baseline (`start_attempt(revision=...)`,
+   REVISION_RUNNING) and runs the normal workflow (plan, gates, implement, validation, final gate,
+   fast-forward delivery to the same branch, report).
+
+Refusals of an authorised command are reported once (`revision-<id>-rejected`); an unauthorised
+author and the bot's own comment are recorded silently. Transient Jira/GitHub failures retry the
+job; when its attempts run out, `on_dead` refuses the revision (or ends its attempt) and reports.
+Every write is idempotent: a redelivered job resumes the revision's attempt, never starts a second
+one, and a terminal revision is never re-run."""
+
+import contextlib
+import uuid
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+from ai_code_change_agent.application.changes.service import CodeChangeService
+from ai_code_change_agent.application.delivery.errors import DeliveryError
+from ai_code_change_agent.application.jira.errors import (
+    JiraIntegrationError,
+    JiraIssueNotFoundError,
+    JiraPermissionError,
+)
+from ai_code_change_agent.application.jobs.queue import Job, JobFailedError, JobRetryableError
+from ai_code_change_agent.application.revisions.ports import (
+    CommentReader,
+    PullRequestReader,
+    RevisionConflictError,
+    RevisionStore,
+)
+from ai_code_change_agent.core.logging import get_logger
+from ai_code_change_agent.domain.changes.errors import (
+    ActiveAttemptError,
+    ChangeNotFoundError,
+    ChangeValidationError,
+)
+from ai_code_change_agent.domain.changes.models import CodeChangeAttempt
+from ai_code_change_agent.domain.changes.revisions import (
+    SILENT_REJECTIONS,
+    Revision,
+    RevisionLink,
+    RevisionRejection,
+    RevisionStatus,
+    newest_delivered,
+)
+from ai_code_change_agent.domain.webhooks.revision_command import (
+    CommandError,
+    is_platform_report,
+    parse_revise,
+)
+from ai_code_change_agent.orchestration.steps import revision_outcome
+from ai_code_change_agent.orchestration.transient import GITHUB_TRANSIENT_CODES
+
+REVISE = "code_change.revise"
+Launch = Callable[[uuid.UUID], Awaitable[Any]]
+_log = get_logger("revision")
+Rj = RevisionRejection
+_EXPLAIN: dict[str, str] = {
+    Rj.COMMAND_INVALID: "the comment is not a valid '/acca revise <feedback>' command",
+    Rj.COMMENT_UNAVAILABLE: "the comment was deleted or is not visible to ACCA's Jira account",
+    Rj.COMMENT_EDITED: (
+        "the comment was edited after it was posted; post a new '/acca revise <feedback>' "
+        "comment instead of editing one"
+    ),
+    Rj.PARENT_STALE: (
+        "another revision of this pull request was delivered while this one was being checked; "
+        "post the request again if it is still needed"
+    ),
+    Rj.COMMENT_RESTRICTED: (
+        "the comment is restricted to a role or group; a revision request must be visible to "
+        "everyone who can see the Story"
+    ),
+    Rj.MULTIREPO_UNSUPPORTED: (
+        "review revisions are supported for single-repository Stories only (this Story changed "
+        "several repositories); file a new Story for the follow-up"
+    ),
+    Rj.PR_MISSING: "no draft pull request delivered by ACCA is recorded for this Story",
+    Rj.PR_CLOSED: "the pull request is closed or merged; file a new Story for further changes",
+    Rj.PR_HEAD_CHANGED: (
+        "the pull request's branch no longer points at the commit ACCA delivered (someone pushed "
+        "to it); a person must review it first. Nothing was changed"
+    ),
+    Rj.ALREADY_RUNNING: "another attempt or revision for this Story is still running; try again "
+    "after it finishes",
+    Rj.REPOSITORY_NOT_ASSIGNED: "the Story never got a repository, so there is no pull request",
+    Rj.GITHUB_ACCESS: "GitHub refused access to the pull request with the owner's token",
+    Rj.JOB_DEAD: "the revision job failed on every automatic retry (Jira or GitHub unavailable)",
+}
+_COMMAND_DETAIL = {
+    CommandError.UNKNOWN_COMMAND: "unknown /acca command; use '/acca revise <feedback>'",
+    CommandError.FEEDBACK_MISSING: "feedback is required after '/acca revise'",
+    CommandError.FEEDBACK_TOO_LONG: "the feedback is longer than JIRA_REVISION_MAX_FEEDBACK_CHARS",
+    CommandError.NOT_A_COMMAND: "the comment does not start with /acca",
+}
+
+
+def rejection_report_id(revision_id: uuid.UUID) -> str:
+    return f"revision-{revision_id}-rejected"
+
+
+def _uuid(job: Job, field: str) -> uuid.UUID | None:
+    try:
+        return uuid.UUID(str(job.payload[field]))
+    except (KeyError, ValueError):
+        return None
+
+
+class _Refuse(Exception):  # noqa: N818 - internal control flow
+    def __init__(
+        self,
+        reason: RevisionRejection,
+        status: RevisionStatus = RevisionStatus.REVISION_REJECTED,
+        detail: str | None = None,
+    ) -> None:
+        super().__init__(reason.value)
+        self.reason = reason
+        self.status = status
+        self.detail = detail
+
+
+class ReviseHandler:
+    def __init__(
+        self,
+        *,
+        changes: CodeChangeService,
+        revisions: RevisionStore,
+        comments: CommentReader,
+        pull_requests: PullRequestReader | None,
+        start: Launch,
+        reporter: Any,
+        allowed_account_ids: frozenset[str],
+        max_revisions: int,
+        max_feedback_chars: int,
+        recovery: Any = None,  # dead_jobs.AttemptRecovery
+    ) -> None:
+        if not 1 <= max_revisions <= 10:
+            raise ValueError("max_revisions must be 1..10")
+        self._changes = changes
+        self._revisions = revisions
+        self._comments = comments
+        self._prs = pull_requests
+        self._start = start
+        self._reporter = reporter
+        self._allowed = allowed_account_ids
+        self._max = max_revisions
+        self._max_chars = max_feedback_chars
+        self._recovery = recovery
+
+    async def __call__(self, job: Job) -> None:
+        request_id = _uuid(job, "code_change_request_id")
+        revision_id = _uuid(job, "revision_id")
+        if request_id is None or revision_id is None:
+            raise JobFailedError("payload_invalid")
+        revision = await self._revisions.get(request_id, revision_id)
+        if revision is None:
+            raise JobFailedError("revision_not_found")
+        if revision.terminal:
+            return  # processed already: a processed comment is never re-run
+        if revision.attempt_id is not None:
+            await self._resume(revision, revision.attempt_id)
+            return
+        try:
+            await self._run(revision)
+        except _Refuse as refused:
+            await self._refuse(revision, refused.reason, refused.status, refused.detail)
+
+    async def _run(self, revision: Revision) -> None:
+        request = await self._changes.get_request(revision.request_id)
+        attempts = await self._changes.list_attempts(revision.request_id)
+        if request.repository_id is None:
+            # a multi-repository parent's children run as attempts of this request
+            raise _Refuse(Rj.MULTIREPO_UNSUPPORTED if attempts else Rj.REPOSITORY_NOT_ASSIGNED)
+        feedback = await self._authoritative_feedback(revision)
+        await self._sync_stale(attempts)
+        if any(not a.terminal for a in attempts):
+            raise _Refuse(Rj.ALREADY_RUNNING)
+        delivered = newest_delivered(attempts)
+        if delivered is None or request.target is None:
+            raise _Refuse(Rj.PR_MISSING)
+        assert delivered.pr_number and delivered.pr_branch and delivered.pr_head_sha  # noqa: S101
+        await self._check_pull_request(
+            request.target, delivered.pr_number, delivered.pr_branch, delivered.pr_head_sha
+        )
+        number = await self._claim_slot(revision)
+        assert delivered.pr_number and delivered.pr_url and delivered.pr_branch  # noqa: S101
+        assert delivered.pr_head_sha  # noqa: S101 - _delivered checked the pointer
+        revision = await self._move(
+            revision,
+            RevisionStatus.REVISION_QUEUED,
+            number=number,
+            feedback=feedback,
+            parent_attempt_id=delivered.id,
+        )
+        link = RevisionLink(
+            revision_id=revision.id,
+            revision_number=number,
+            parent_attempt_id=delivered.id,
+            pr_number=delivered.pr_number,
+            pr_url=delivered.pr_url,
+            pr_branch=delivered.pr_branch,
+            head_sha=delivered.pr_head_sha,
+        )
+        try:
+            attempt = await self._changes.start_attempt(revision.request_id, revision=link)
+        except ActiveAttemptError:
+            raise _Refuse(Rj.ALREADY_RUNNING) from None
+        except ChangeValidationError as exc:
+            if str(exc) == Rj.PARENT_STALE.value:
+                raise _Refuse(Rj.PARENT_STALE) from None
+            raise
+        revision = await self._move(
+            revision, RevisionStatus.REVISION_RUNNING, attempt_id=attempt.id
+        )
+        _log.info("revision_started", revision_id=str(revision.id), attempt_id=str(attempt.id),
+                  number=number, pr_number=link.pr_number)  # fmt: skip
+        await self._resume(revision, attempt.id)
+
+    async def _resume(self, revision: Revision, attempt_id: uuid.UUID) -> None:
+        attempt = await self._changes.get_attempt(attempt_id)
+        if not attempt.terminal:
+            await self._start(attempt_id)  # resumes from its checkpoint after a crash
+            attempt = await self._changes.get_attempt(attempt_id)
+        await self._finish(attempt)
+
+    async def _finish(self, attempt: CodeChangeAttempt) -> None:
+        """Mirror a terminal revision attempt on its record (the steps do it too; idempotent)."""
+        if not attempt.terminal or attempt.revision_id is None:
+            return  # paused at a gate: the resume job's steps finish the record
+        with contextlib.suppress(RevisionConflictError):  # already final
+            await self._revisions.transition(
+                attempt.request_id, attempt.revision_id, revision_outcome(attempt)
+            )
+
+    async def _sync_stale(self, attempts: list[CodeChangeAttempt]) -> None:
+        for attempt in attempts:
+            if attempt.revision_id is not None and attempt.terminal:
+                stored = await self._revisions.get(attempt.request_id, attempt.revision_id)
+                if stored is not None and not stored.terminal:
+                    await self._finish(attempt)
+
+    async def _authoritative_feedback(self, revision: Revision) -> str:
+        try:
+            comment = await self._comments.get_comment(revision.jira_issue_key, revision.comment_id)
+        except (JiraIssueNotFoundError, JiraPermissionError):
+            raise _Refuse(Rj.COMMENT_UNAVAILABLE) from None
+        except JiraIntegrationError as exc:
+            if exc.retryable:
+                raise JobRetryableError(exc.code) from None
+            raise JobFailedError(exc.code) from None
+        try:
+            bot = await self._comments.get_current_account_id()
+        except JiraIntegrationError as exc:
+            if exc.retryable:
+                raise JobRetryableError(exc.code) from None
+            raise JobFailedError(exc.code) from None
+        author = comment.author.account_id if comment.author else None
+        text = comment.body.text if comment.body else ""
+        if author is None or author == bot or is_platform_report(text):
+            raise _Refuse(Rj.COMMENT_FROM_BOT)
+        if author not in self._allowed or author != revision.author_account_id:
+            raise _Refuse(Rj.AUTHOR_NOT_ALLOWED)
+        if comment.restricted:
+            raise _Refuse(Rj.COMMENT_RESTRICTED)
+        if (
+            comment.updated_at is not None
+            and comment.created_at is not None
+            and comment.updated_at != comment.created_at
+        ):
+            raise _Refuse(Rj.COMMENT_EDITED)  # never run text the signed event did not carry
+        parsed = parse_revise(text, max_chars=self._max_chars)
+        if isinstance(parsed, CommandError):
+            raise _Refuse(Rj.COMMAND_INVALID, detail=_COMMAND_DETAIL[parsed])
+        return parsed.feedback
+
+    async def _check_pull_request(self, target: Any, number: int, branch: str, head: str) -> None:
+        """The pull request is open and still exactly where ACCA left it: `branch` of the target
+        repository against its default branch, at `head`."""
+        if self._prs is None:
+            raise _Refuse(Rj.GITHUB_ACCESS, detail="pull request creation is disabled")
+        try:
+            pr = await self._prs.pull_request(target, number)
+        except DeliveryError as exc:
+            if exc.code in GITHUB_TRANSIENT_CODES:
+                raise JobRetryableError(
+                    exc.code, retry_after_seconds=exc.retry_after_seconds
+                ) from None
+            raise _Refuse(Rj.GITHUB_ACCESS, detail=exc.code) from None
+        if not pr.open:
+            raise _Refuse(Rj.PR_CLOSED)
+        if (
+            pr.head_ref != branch
+            or pr.head_sha != head
+            or pr.head_repository_id != target.provider_repository_id
+            or pr.base_ref != target.default_branch
+        ):
+            raise _Refuse(Rj.PR_HEAD_CHANGED, RevisionStatus.AWAITING_HUMAN_INTERVENTION)
+
+    async def _claim_slot(self, revision: Revision) -> int:
+        """The lowest free revision number of the request, claimed durably. A slot held by a
+        revision that has not finished means one is running; all slots used: the limit."""
+        for number in range(1, self._max + 1):
+            owner = await self._revisions.claim_slot(revision.request_id, number, revision.id)
+            if owner == revision.id:
+                return number
+            other = await self._revisions.get(revision.request_id, owner)
+            if other is not None and not other.terminal:
+                raise _Refuse(Rj.ALREADY_RUNNING)
+        raise _Refuse(Rj.LIMIT_REACHED, RevisionStatus.REVISION_LIMIT_REACHED)
+
+    async def _move(self, revision: Revision, status: RevisionStatus, **fields: Any) -> Revision:
+        try:
+            return await self._revisions.transition(
+                revision.request_id, revision.id, status, **fields
+            )
+        except RevisionConflictError as exc:
+            raise JobFailedError(f"revision_conflict:{exc.current}"[:64]) from None
+
+    async def _refuse(
+        self,
+        revision: Revision,
+        reason: RevisionRejection,
+        status: RevisionStatus = RevisionStatus.REVISION_REJECTED,
+        detail: str | None = None,
+    ) -> None:
+        try:
+            await self._revisions.transition(
+                revision.request_id, revision.id, status, reason=reason.value
+            )
+        except RevisionConflictError:
+            return  # finished meanwhile (another run): it reported its own outcome
+        _log.warning("revision_refused", revision_id=str(revision.id), reason=reason.value,
+                     status=status.value)  # fmt: skip
+        if reason in SILENT_REJECTIONS or self._reporter is None:
+            return
+        text = self._refusal_text(revision, reason, status, detail)
+        await self._reporter.report(
+            revision.jira_issue_key, text, report_id=rejection_report_id(revision.id)
+        )
+
+    def _refusal_text(
+        self,
+        revision: Revision,
+        reason: RevisionRejection,
+        status: RevisionStatus,
+        detail: str | None,
+    ) -> str:
+        if status is RevisionStatus.REVISION_LIMIT_REACHED:
+            why = (
+                f"the revision limit for this pull request is reached ({self._max} revisions, "
+                "AGENT_MAX_REVIEW_REVISIONS); a person must take it from here"
+            )
+            code = "revision_limit_reached"
+        else:
+            why = _EXPLAIN.get(reason, reason.value)
+            code = reason.value
+        extra = f" ({detail})" if detail else ""
+        return (
+            f"AI Code Change Agent did not run the review revision requested in comment "
+            f"{revision.comment_id} on {revision.jira_issue_key}.\n"
+            f"Reason: {code}: {why}{extra}.\n"
+            "The pull request was not changed."
+        )
+
+    async def precheck(self, attempt: CodeChangeAttempt) -> str | None:
+        """Re-checked immediately before a revision attempt's push (steps `_publish`): the
+        comment (still there, same allowed author, not edited or restricted, still a valid
+        command) and the pull request (open, same branch, still at this attempt's baseline). A
+        gate may have held the attempt for days. Returns the refusal code, or None to push.
+        Temporary Jira/GitHub failures raise JobRetryableError (the job is retried)."""
+        if attempt.revision_id is None:
+            return None
+        revision = await self._revisions.get(attempt.request_id, attempt.revision_id)
+        if revision is None:
+            return "revision_not_found"
+        request = await self._changes.get_request(attempt.request_id)
+        try:
+            await self._authoritative_feedback(revision)
+            if request.target is None or not (
+                attempt.pr_number and attempt.pr_branch and attempt.base_commit_sha
+            ):
+                raise _Refuse(Rj.PR_MISSING)
+            await self._check_pull_request(
+                request.target, attempt.pr_number, attempt.pr_branch, attempt.base_commit_sha
+            )
+        except _Refuse as refused:
+            _log.warning("revision_precheck_refused", attempt_id=str(attempt.id),
+                         reason=refused.reason.value)  # fmt: skip
+            return refused.reason.value
+        return None
+
+    async def on_dead(self, job: Job) -> None:
+        """The revise job ended DEAD: a started attempt ends (and reports through the workflow's
+        once-per-attempt report); a revision that never started is refused and reported."""
+        request_id = _uuid(job, "code_change_request_id")
+        revision_id = _uuid(job, "revision_id")
+        if request_id is None or revision_id is None:
+            return
+        revision = await self._revisions.get(request_id, revision_id)
+        if revision is None or revision.terminal:
+            return
+        if revision.attempt_id is not None:
+            if self._recovery is not None:
+                await self._recovery.end_attempt(revision.attempt_id, job.last_error)
+            try:
+                attempt = await self._changes.get_attempt(revision.attempt_id)
+            except ChangeNotFoundError:
+                return
+            await self._finish(attempt)
+            return
+        await self._refuse(revision, Rj.JOB_DEAD, detail=(job.last_error or "job_dead")[:64])
+
+
+__all__ = ["REVISE", "ReviseHandler", "rejection_report_id"]

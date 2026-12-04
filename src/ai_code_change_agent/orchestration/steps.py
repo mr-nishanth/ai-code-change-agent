@@ -65,6 +65,7 @@ from ai_code_change_agent.application.jira.ports import JiraIssueReader
 from ai_code_change_agent.application.jira.story import story_of
 from ai_code_change_agent.application.jobs.queue import JobRetryableError
 from ai_code_change_agent.application.repositories.profile_reader import ProfileReader
+from ai_code_change_agent.application.revisions.ports import RevisionConflictError
 from ai_code_change_agent.application.workspaces.errors import (
     WORKSPACE_LIMIT_HINTS,
     WorkspaceLimitError,
@@ -90,6 +91,7 @@ from ai_code_change_agent.domain.changes.models import (
     ApprovalGate,
     CodeChangeAttempt,
 )
+from ai_code_change_agent.domain.changes.revisions import RevisionStatus
 from ai_code_change_agent.domain.changes.states import TERMINAL, AttemptStatus
 from ai_code_change_agent.domain.dependencies.manifests import (
     CategorizedDependencies,
@@ -429,6 +431,7 @@ _EXHAUSTED_ADVICE = (
     "not automatically; its automatic retries were exhausted on a temporary cause. An operator "
     "should check the services it depends on (GitHub, Jira, the model provider, AWS). " + _NEW_STORY
 )
+PR_HEAD_CHANGED = "pr_head_changed"  # a revision found the pull request moved (ADR-022)
 IMPLEMENTATION_BLOCKED = "implementation_blocked"  # the agent reported blocked and changed nothing
 DELIVERY_UNKNOWN = "delivery_outcome_unknown"  # a dead job left the attempt in DELIVERING
 FAILURE_REPORT_UNSAVED = "failure_report_unsaved"
@@ -482,6 +485,10 @@ class TransientStepError(JobRetryableError):
 
 class DeliveryResultDoc(BaseModel):
     outcome: str
+    # The pull request's branch and head commit after a successful delivery (ADR-022; additive):
+    # the durable pointer is on the attempt, these let a dead-job recovery restore it.
+    pr_branch: str | None = None
+    pr_head_sha: str | None = None
     pr_url: str | None = None
     pr_number: int | None = None
     created: bool | None = None  # the PR: created by this run (True) or an existing one reused
@@ -518,6 +525,12 @@ class StepDependencies:
     multirepo: Any = None  # Coordinator: child context and parent-level Jira reporting
     infra_retry_delays: tuple[float, ...] = (2.0, 8.0)  # transient Git host failures
     attachments: Any = None  # AttachmentCollector: validated Story attachments for the agent
+    # RevisionStore (ADR-022): the review feedback of a revision attempt and its record's status.
+    revisions: Any = None
+    max_review_revisions: int = 3  # AGENT_MAX_REVIEW_REVISIONS, named in the revision report
+    # ReviseHandler.precheck: re-checks a revision's comment author and pull request state right
+    # before its push (a gate may have held it for days); returns a refusal code or None.
+    revision_check: Any = None
     browser: Any = None  # BrowserProvider (S2138): None = browser disabled, never started
 
 
@@ -729,6 +742,7 @@ class CodeChangeSteps:
             )
         loaded = await self._d.profiles.get(a.profile_version_id)
         assert a.base_commit_sha is not None  # noqa: S101 - pinned before planning
+        feedback = await self._review_feedback(a)
         brief = None
         if self._d.multirepo is not None:
             ctx = await self._d.multirepo.context_for(a.id)
@@ -759,9 +773,42 @@ class CodeChangeSteps:
                 on_attachments_rejected=self._attachment_rejection_recorder(a)
                 if attachments
                 else None,
+                review_feedback=feedback,
+                revision_number=a.revision_number,
             ),
             self._d.browser,
         )
+
+    async def _review_feedback(self, a: CodeChangeAttempt) -> str | None:
+        """A revision attempt's review feedback: the authoritative comment text the revision
+        handler stored on the revision record (untrusted data). None for any other attempt."""
+        if a.revision_id is None:
+            return None
+        store = self._d.revisions
+        revision = await store.get(a.request_id, a.revision_id) if store is not None else None
+        if revision is None or not revision.feedback:
+            raise WorkflowPreconditionError("revision_feedback_missing")
+        return str(revision.feedback)
+
+    async def _revision_status(self, a: CodeChangeAttempt, status: RevisionStatus) -> None:
+        """Mirror a revision attempt's progress on its revision record (idempotent, conditional).
+        Best effort: the revision handler re-syncs the final status from the attempt."""
+        if a.revision_id is None or self._d.revisions is None:
+            return
+        try:
+            await self._d.revisions.transition(a.request_id, a.revision_id, status)
+        except RevisionConflictError as exc:
+            current = exc.current.value if exc.current else None
+            _log.info("revision_status_unchanged", attempt_id=str(a.id), status=status.value,
+                      current=current)  # fmt: skip
+        except Exception as exc:
+            _log.warning("revision_status_not_recorded", attempt_id=str(a.id),
+                         status=status.value, code=_code(exc))  # fmt: skip
+
+    async def _revision_final(self, a: CodeChangeAttempt) -> None:
+        if a.revision_id is None or not a.terminal:
+            return
+        await self._revision_status(a, revision_outcome(a))
 
     def _attachment_rejection_recorder(
         self, a: CodeChangeAttempt
@@ -1047,6 +1094,7 @@ class CodeChangeSteps:
             a = await self._d.changes.transition(attempt_id, S.IMPLEMENTING)  # re-checks approval
         if a.status is not S.IMPLEMENTING:
             return StepResult(a.status.value)
+        await self._revision_status(a, RevisionStatus.REVISION_RUNNING)
         try:
             assert a.plan_ref and a.plan_sha256 and a.base_commit_sha  # noqa: S101
             plan = await load_verified(
@@ -1142,6 +1190,7 @@ class CodeChangeSteps:
         a = await self._attempt(attempt_id)
         if a.status is not S.VALIDATING:
             return StepResult(a.status.value)
+        await self._revision_status(a, RevisionStatus.REVISION_VALIDATING)
         try:
             assert a.plan_ref and a.plan_sha256 and a.base_commit_sha  # noqa: S101
             scope = self._scope(a)
@@ -1308,7 +1357,10 @@ class CodeChangeSteps:
             validation_report_ref=report_ref,
             validation_report_sha256=report_sha,
             result_tree_hash=result_hash,
-            branch=branch_name(request.jira_issue_key, a.number, cs_sha),
+            # a revision adds its commit to the pull request's own branch (ADR-022)
+            branch=a.pr_branch
+            if a.is_revision and a.pr_branch
+            else branch_name(request.jira_issue_key, a.number, cs_sha),
             commit_message=commit_message(
                 issue_key=request.jira_issue_key,
                 attempt_number=a.number,
@@ -1316,6 +1368,7 @@ class CodeChangeSteps:
                 plan_sha256=a.plan_sha256,
                 changeset_sha256=cs_sha,
                 validation_report_sha256=report_sha,
+                revision_number=a.revision_number,
             ),
             commit_time=datetime.now(UTC).replace(microsecond=0),
         )
@@ -1372,25 +1425,41 @@ class CodeChangeSteps:
         if publisher is None:
             return await self._fail(a.id, "publisher_unavailable")  # never another provider's
         await self._d.changes.authorize_delivery(a.id, a.manifest_sha256)
-        # The publisher re-checks the repository live before its first write and again right
-        # before the pull request is created (integrations/github/publisher.py).
-        receipt = await publisher.publish(
-            DeliveryRequest(
-                target=target,
-                base_commit_sha=manifest.base_commit_sha,
-                baseline_tree_hash=baseline.tree_hash,
-                result_tree_hash=manifest.result_tree_hash,
-                branch=manifest.branch,
-                changes=doc.changes(),
-                commit_message=manifest.commit_message,
-                commit_time=manifest.commit_time,
-                manifest_sha256=a.manifest_sha256,
-                baseline=tuple(
-                    BaselineEntry(f.path, f.executable, hashlib.sha256(f.content).hexdigest())
-                    for f in baseline.files
-                ),
-                pull_request=build_pull_request(manifest, report),
-            )
+        delivery = DeliveryRequest(
+            target=target,
+            base_commit_sha=manifest.base_commit_sha,
+            baseline_tree_hash=baseline.tree_hash,
+            result_tree_hash=manifest.result_tree_hash,
+            branch=manifest.branch,
+            changes=doc.changes(),
+            commit_message=manifest.commit_message,
+            commit_time=manifest.commit_time,
+            manifest_sha256=a.manifest_sha256,
+            baseline=tuple(
+                BaselineEntry(f.path, f.executable, hashlib.sha256(f.content).hexdigest())
+                for f in baseline.files
+            ),
+            pull_request=None if a.is_revision else build_pull_request(manifest, report),
+        )
+        if a.is_revision:
+            # ADR-022: a fast-forward of the recorded pull request's branch from the head this
+            # revision started at; never a new branch or pull request, never a force.
+            update = getattr(publisher, "update_existing_branch", None)
+            if update is None or a.pr_number is None or a.pr_branch != manifest.branch:
+                return await self._fail(a.id, "publisher_unavailable")
+            if self._d.revision_check is not None:
+                refused = await self._d.revision_check(a)
+                if refused:
+                    _log.warning("revision_push_refused", attempt_id=str(a.id), code=refused)
+                    return await self._fail(a.id, refused)  # nothing written to GitHub
+            receipt = await update(delivery, pr_number=a.pr_number)
+        else:
+            # The publisher re-checks the repository live before its first write and again right
+            # before the pull request is created (integrations/github/publisher.py).
+            receipt = await publisher.publish(delivery)
+        delivered = receipt.outcome in (
+            DeliveryOutcome.PULL_REQUEST_CREATED,
+            DeliveryOutcome.PULL_REQUEST_UPDATED,
         )
         await store_model(
             self._d.artifacts,
@@ -1405,9 +1474,13 @@ class CodeChangeSteps:
                 failure_code=receipt.failure_code,
                 failure_operation=_operation(receipt.failure_operation),
                 branch=receipt.branch if receipt.failure_code else None,
+                pr_branch=receipt.branch if delivered else None,
+                pr_head_sha=(receipt.pr_head_sha or receipt.commit_sha) if delivered else None,
             ),
         )
-        if receipt.outcome is DeliveryOutcome.PULL_REQUEST_CREATED:
+        if delivered:
+            await self._record_pointer(a, receipt.pr_number, receipt.pr_url, receipt.branch,
+                                       receipt.pr_head_sha or receipt.commit_sha)  # fmt: skip
             a = await self._d.changes.transition(a.id, S.REPORTING)
             return StepResult(a.status.value)
         if receipt.outcome is DeliveryOutcome.DELIVERY_OUTCOME_UNKNOWN:
@@ -1447,6 +1520,31 @@ class CodeChangeSteps:
             self._d.artifacts, scope, a.plan_ref, a.plan_sha256, ImplementationPlan
         )
         commands = ", ".join(f"{c.command_id} {c.status}" for c in validation.commands) or "none"
+        if a.pr_number is None and result.pr_number and result.pr_url and result.pr_head_sha:
+            # a dead-job recovery reached here without the pointer: restore it from the result
+            branch = result.pr_branch or manifest.branch
+            await self._record_pointer(
+                a, result.pr_number, result.pr_url, branch, result.pr_head_sha
+            )
+            a = await self._attempt(attempt_id)
+        if a.is_revision:
+            text = (
+                f"AI Code Change Agent updated draft pull request {result.pr_url} for "
+                f"{request.jira_issue_key} with review feedback (revision {a.revision_number} of "
+                f"at most {self._d.max_review_revisions}).\n"
+                f"Repository: {await self._repository_name(a)}\n"
+                f"Branch: {manifest.branch} (fast-forwarded; no force push, no new pull request)\n"
+                f"New commit: {result.commit_sha}\n"
+                f"Summary: {safe_line(plan.summary, 600)}\n"
+                f"Tests and checks run by independent validation: {commands}\n"
+                f"Validation outcome: PASSED. Attempt {a.number} ({a.id}).\n"
+                "Review and merge are human decisions."
+            )
+            if await self._report_pending(a):
+                await self._report_once(a, request.jira_issue_key, text)
+            a = await self._d.changes.transition(attempt_id, S.COMPLETED)
+            await self._revision_final(a)
+            return StepResult(a.status.value)
         text = (
             f"AI Code Change Agent created a draft pull request for {request.jira_issue_key}.\n"
             f"Repository: {await self._repository_name(a)}\n"
@@ -1478,6 +1576,8 @@ class CodeChangeSteps:
                     request = await self._d.changes.get_request(a.request_id)
                     try:
                         text = await self._failure_text(a)
+                        if a.is_revision:
+                            text = _revision_failure_text(a, request.jira_issue_key, text)
                     except Exception as exc:
                         if not _permanent_read_error(exc):
                             raise  # a store outage: retried below
@@ -1492,7 +1592,25 @@ class CodeChangeSteps:
             except Exception as exc:
                 _log.warning("jira_report_failed", attempt_id=str(a.id), code=_code(exc))
                 raise FailureReportError from exc
+        await self._revision_final(a)
         _log.info("workflow_finished", attempt_id=str(attempt_id))
+
+    async def _record_pointer(
+        self,
+        a: CodeChangeAttempt,
+        number: int | None,
+        url: str | None,
+        branch: str | None,
+        head_sha: str | None,
+    ) -> None:
+        """Persist the delivered pull request on the attempt (ADR-022): the pointer a later
+        `/acca revise` comment updates. A receipt without one cannot be the base of a revision."""
+        if not (number and url and branch and head_sha):
+            _log.warning("pull_request_pointer_incomplete", attempt_id=str(a.id))
+            return
+        await self._d.changes.record_delivery(
+            a.id, pr_number=number, pr_url=url, branch=branch, head_sha=head_sha
+        )
 
     async def _delivery_target(self, a: CodeChangeAttempt) -> DeliveryTarget | None:
         """Where the approved change may be published: the authorised target stored on the attempt
@@ -1608,7 +1726,10 @@ class CodeChangeSteps:
         doc = await load_verified(
             self._d.artifacts, self._scope(a), latest[0], latest[1], DeliveryResultDoc
         )
-        return doc.outcome == DeliveryOutcome.PULL_REQUEST_CREATED.value
+        return doc.outcome in (
+            DeliveryOutcome.PULL_REQUEST_CREATED.value,
+            DeliveryOutcome.PULL_REQUEST_UPDATED.value,
+        )
 
     async def _failure_detail(self, a: CodeChangeAttempt) -> str:
         """Bounded detail lines for the Jira comment: why independent validation failed (failed
@@ -1703,7 +1824,7 @@ class CodeChangeSteps:
         section = await self._attachment_section(a)
         if section:
             text = text.rstrip() + "\n" + section
-        outcome = await self._d.reporter.report(issue_key, text, report_id=f"attempt-{a.id}")
+        outcome = await self._d.reporter.report(issue_key, text, report_id=report_id_of(a))
         _log.info("jira_report", attempt_id=str(a.id), outcome=str(outcome))
         if str(outcome) == "PERMANENT_FAILURE":
             _log.warning("jira_report_permanent_failure", attempt_id=str(a.id))
@@ -1714,6 +1835,57 @@ class CodeChangeSteps:
                 ArtifactKind.JIRA_REPORT,
                 JiraReportDoc(status=a.status.value, outcome=str(outcome)),
             )
+
+
+def report_id_of(a: CodeChangeAttempt) -> str:
+    """The attempt's one Jira report: `revision-<id>-result` for a same-PR revision (ADR-022,
+    ruling R10), else `attempt-<id>`."""
+    if a.revision_id is not None:
+        return f"revision-{a.revision_id}-result"
+    return f"attempt-{a.id}"
+
+
+def revision_outcome(a: CodeChangeAttempt) -> RevisionStatus:
+    """The revision record's final status for a terminal revision attempt."""
+    if a.status is S.COMPLETED:
+        return RevisionStatus.REVISION_DELIVERED
+    if a.failure_code == PR_HEAD_CHANGED:
+        return RevisionStatus.AWAITING_HUMAN_INTERVENTION
+    return RevisionStatus.REVISION_FAILED
+
+
+def _revision_failure_text(a: CodeChangeAttempt, issue_key: str, text: str) -> str:
+    """A failed revision's report: the attempt's failure lines under a revision header, and never
+    a claim that the review feedback was applied (nothing was pushed unless stated)."""
+    lines = text.splitlines()[1:]  # drop the generic "could not complete" header
+    kept = [ln for ln in lines if not ln.startswith(("Retryable:", "No pull request", "A branch"))]
+    if a.failure_code == PR_HEAD_CHANGED:
+        status = (
+            "The pull request's branch changed while the revision ran (or no longer matches the "
+            "recorded head): ACCA overwrote nothing and stopped. If this revision's delivery had "
+            "been retried after an interrupted push, its commit may already be on the branch "
+            "below the new commits: check the pull request. A person must review the new "
+            "commits; post a new '/acca revise <feedback>' comment afterwards if needed."
+        )
+    elif a.failure_code == DELIVERY_UNKNOWN:
+        status = (
+            "The pull request may have received this revision's commit (the delivery outcome is "
+            "unknown); check the pull request before requesting another revision."
+        )
+    else:
+        status = (
+            "The review feedback was NOT applied: the pull request was not changed by this "
+            "revision. Fix the cause, then post a new '/acca revise <feedback>' comment (the "
+            "revision limit applies)."
+        )
+    return "\n".join(
+        [
+            f"AI Code Change Agent could not apply review feedback (revision {a.revision_number}) "
+            f"to pull request {a.pr_url} for {issue_key}.",
+            *kept,
+            status,
+        ]
+    )
 
 
 def _operation(value: str | None) -> str | None:

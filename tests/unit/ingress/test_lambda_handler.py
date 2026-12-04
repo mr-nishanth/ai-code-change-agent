@@ -688,3 +688,53 @@ def test_malformed_events_are_logged_as_rejections_without_content(
     assert len(rejected) == 1
     assert rejected[0]["log_level"] == "warning" and rejected[0]["reason"] == reason
     assert "secret-payload" not in repr(logs)
+
+
+def test_comment_events_map_to_http_200_with_their_outcome(repo: InMemoryWebhookRepository) -> None:
+    """ADR-022 through the native handler: an ordinary comment and an unauthorised author are
+    `ignored`, an authorised `/acca revise` is `accepted` (a revise job), a redelivery
+    `duplicate`; every one is HTTP 200, so Jira never retries them."""
+    from tests.support.jira import ALLOWED_ACCOUNT, comment_payload
+
+    svc = ReceiveJiraWebhook(
+        JiraCloudSignatureVerifier(SECRET),
+        repo,
+        ScopePolicy(
+            EVENT,
+            frozenset({PROJECT}),
+            frozenset({ISSUE_TYPE}),
+            revision_allowed_account_ids=frozenset({ALLOWED_ACCOUNT}),
+        ),
+    )
+    h = WebhookHandler(svc, settings(jira_webhook_max_body_bytes=8192))
+    story = body_bytes()
+    assert h(event(story, headers(story, delivery_id="s")), CONTEXT)["statusCode"] == 200
+
+    def send(data: dict[str, Any], delivery_id: str) -> dict[str, Any]:
+        body = json.dumps(data).encode()
+        response = h(event(body, headers(body, delivery_id=delivery_id)), CONTEXT)
+        assert response["statusCode"] == 200
+        return dict(json.loads(response["body"]))
+
+    assert send(comment_payload("nice work"), "c0")["status"] == "ignored"
+    assert send(comment_payload(author="557058:x"), "c1")["status"] == "ignored"
+    assert send(comment_payload(), "c2")["status"] == "accepted"
+    assert send(comment_payload(), "c3")["status"] == "duplicate"
+    assert repo.revision_jobs == ["20001"]
+
+
+def test_the_webhook_service_takes_its_revision_policy_from_settings() -> None:
+    """ADR-022 wiring: Settings -> ScopePolicy (event, allowed accounts, feedback bound)."""
+    built = intake.build_webhook_service(
+        settings(
+            jira_revision_allowed_account_ids="557058:aaaa,557058:bbbb",
+            jira_revision_max_feedback_chars=1500,
+        ),
+        SimpleNamespace(dynamodb=object()),  # type: ignore[arg-type]
+    )
+    policy = built._policy
+    assert policy.revision_event == "comment_created"
+    assert policy.revision_allowed_account_ids == {"557058:aaaa", "557058:bbbb"}
+    assert policy.revision_max_feedback_chars == 1500
+    empty = intake.build_webhook_service(settings(), SimpleNamespace(dynamodb=object()))  # type: ignore[arg-type]
+    assert empty._policy.revision_allowed_account_ids == frozenset()  # fail closed by default

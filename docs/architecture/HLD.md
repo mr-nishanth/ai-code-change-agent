@@ -18,6 +18,7 @@ In scope (implemented on `main`):
 - Independent validation in fresh, network-less containers.
 - Delivery as a draft pull request through the GitHub REST API with a fine-grained personal access token (create-only branch, never merge).
 - Durable Jira outcome comments (optional, off by default).
+- Same-PR review revisions (ADR-022): an authorised `/acca revise <feedback>` Jira comment on a delivered single-repository Story runs a new attempt from the draft PR's head and fast-forwards the same branch (no second PR, never a force push), bounded by `AGENT_MAX_REVIEW_REVISIONS`.
 - Multi-repository Stories (up to `MULTI_REPO_MAX_REPOSITORIES`, default 5) as a parent with one child attempt per repository.
 - Python repositories only: one execution image and a `python`-only command policy.
 
@@ -27,7 +28,7 @@ Out of scope: non-Python toolchains, automatic merging, Jira transitions or fiel
 
 | Aspect | Description |
 |---|---|
-| Trigger | Jira webhook `POST /webhooks/jira`, event `jira:issue_created` (configurable), signed with HMAC-SHA256 |
+| Trigger | Jira webhook `POST /webhooks/jira`, event `jira:issue_created` (configurable), signed with HMAC-SHA256; optionally `comment_created` carrying `/acca revise` from an allowed account (ADR-022) |
 | Inputs | The Story (re-read from Jira REST by the worker; the webhook payload is not trusted), the repository named in the Story (checked live against the PAT) with the built-in default Python profile, the repository's default-branch commit read through the GitHub API |
 | Processing | Intake job, then the LangGraph workflow: prepare, plan, plan gate, implement, validate (with repair), final gate, deliver, report, cleanup |
 | Outputs | A draft pull request on a new `aica/...` branch; write-once artifacts in S3 (plan, changeset, reports, manifest); one Jira comment per outcome; an LLM cost ledger in DynamoDB |
@@ -86,6 +87,8 @@ Source: [diagrams/end-to-end-workflow.html](diagrams/end-to-end-workflow.html)
 13. **Report.** One Jira comment per attempt outcome, through a durable, deduplicated report (only when `JIRA_REPORTING_ENABLED=true`).
 14. **Cleanup.** Sandboxes and workspaces are removed; a failed or rejected attempt is reported once.
 
+**Review revision (ADR-022).** After step 13, an authorised reviewer may comment `/acca revise <feedback>` on the Story. The Lambda checks the signed author against `JIRA_REVISION_ALLOWED_ACCOUNT_IDS` (empty = nobody) and records a `JIRACOMMENT#` guard, a revision record and a `code_change.revise` job in one transaction (ordinary comments, edits and deletions are recorded, never executed). The worker re-reads the comment from Jira and re-checks its author, finds the newest delivered attempt's PR pointer, verifies the PR live (open, same branch, head unchanged), claims a revision slot and starts a NEW attempt linked to the delivered one whose baseline is the PR head. Steps 6-14 run unchanged (the feedback is framed untrusted input; gates as configured); delivery adds one commit to the PR branch by a fast-forward ref update (`force: false`), or stops with `pr_head_changed` when the branch moved. One result comment per revision.
+
 ### 6.1 Approval gates
 
 | Mode | Setting | Behaviour |
@@ -115,6 +118,7 @@ Operator approvals also store `caller_identity` from STS `GetCallerIdentity` on 
 | Failure report could not be stored | `FailureReportError` retries the job or the dead-job hook. The report id is `attempt-<id>`; the first stored text wins, so a repeat does not post twice. The attempt outcome does not change |
 | Worker crash | Lease expires; another claim calls `WorkflowRunner.start` on thread `attempt:<id>`. If a checkpoint exists, that call resumes with `Command(resume=True)`. A gate interrupt re-reads the approval from DynamoDB. A step that raised before it finished is entered again from the last checkpoint. When that attempt next opens a workspace, `destroy_attempt_workspaces` kills the previous workspaces' containers, confirms they are gone and removes those workspaces. Workspaces of attempts that never resume are decided by the workspace reaper (start-up and every maintenance round) from the job lease and attempt status. Agent phase threads are separate and are not resumed (section 11) |
 | Job attempts exhausted | Job `DEAD`. The kind's dead hook ends a non-terminal attempt as `FAILED` with `job_attempts_exhausted`, or `delivery_outcome_unknown` when it died in `DELIVERING` without a stored pull-request-created result. An attempt already in `REPORTING` completes through the report step. The failure comment says automatic retries were exhausted on a temporary cause. The same Jira issue does not start another attempt; its webhook guard is permanent |
+| Review revision refused (comment invalid, deleted or restricted; PR closed, missing or moved; another attempt running; limit reached; multi-repository Story) | Revision record `REVISION_REJECTED` / `REVISION_LIMIT_REACHED` / `AWAITING_HUMAN_INTERVENTION` with a fixed reason, one short Jira reply for an authorised author, no attempt and no GitHub write (ADR-022) |
 | Dependencies need network | Attempt `BLOCKED` |
 | Story unclear | Attempt `FAILED` (`story_needs_clarification`) |
 | Agent cost, call, step or time budget exceeded | Phase fails with `agent_cost_budget_exceeded`, `agent_model_call_limit`, `agent_tool_call_limit` (`AGENT_MAX_TOOL_CALLS_PER_RUN`), `agent_recursion_limit` or `agent_run_timeout`; terminal, never a repair cycle or job retry |
@@ -190,6 +194,7 @@ Source: [diagrams/docker-execution-security.html](diagrams/docker-execution-secu
 - Workspace size is monitored (Layer 1), not a filesystem quota: the worker measures each workspace's work tree while its sandbox lives and during validation commands and kills its containers on a breach (`workspace_limit_exceeded`, `workspace_file_count_exceeded`, `workspace_disk_space_low`). Overshoot: overshoot up to interval + scan time + container kill time; not a bound under host overload; one file is kernel-bounded (`--ulimit fsize`). Low free space stops only the workspace that grew most. See SECURITY.md residual risk 2.
 - `destroy_attempt_workspaces` removes workspaces and containers of the attempt that is starting a workspace (containers confirmed gone first). Workspaces of other attempts are decided by the workspace reaper (start-up and every maintenance round) from the job item's lease (strongly consistent base-table read, `lease_expires_at` compared by the reaper, never TTL) and the attempt's status: keep, remove, quarantine under `<WORKSPACE_ROOT>/.quarantine`, or skip when the state is unreadable. Dependency resolver and installer containers have a separate orphan reap (`reap_orphans`).
 - Python repositories only.
+- Review revisions (ADR-022) cover single-repository Stories only; the real Jira `comment_created` payload and GitHub's PATCH-ref behaviour with a fine-grained PAT are LIVE_ENVIRONMENT_UNVERIFIED.
 - Production topology and IaC for the worker, tables, queue and bucket are absent (UNVERIFIED). The webhook-ingress Terraform is validate-only.
 
 The full list with code references is in [LLD.md section 15](LLD.md#15-known-code-findings).

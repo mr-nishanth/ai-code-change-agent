@@ -4,9 +4,13 @@ and Pulls REST APIs, behind the existing DeliveryPublisher port.
 Only verified inputs arrive here (the stored target identity, approved base commit, the patch's file
 changes, the pinned snapshot, the deterministic branch and commit message, platform-generated PR
 text). Every object GitHub creates is compared with a locally computed expectation. The only write
-calls are POST to git/blobs, git/trees, git/commits, git/refs (create only) and pulls. There is no
-ref update, no force, no merge, no delete and no write to the default branch. Remote state is
-re-read before every write so a retry after an unknown outcome reconciles instead of duplicating.
+calls are POST to git/blobs, git/trees, git/commits, git/refs (create only) and pulls, plus ONE
+exception for a same-PR review revision (ADR-022, `update_existing_branch`): PATCH of the recorded
+pull request's own `aica/` branch ref with `force: false`, to a commit whose parent is the
+branch's current head (a fast-forward; GitHub refuses anything else). There is no force, no
+history rewrite, no merge, no delete, no second pull request and no write to the default branch.
+Remote state is re-read before every write so a retry after an unknown outcome reconciles instead
+of duplicating.
 The repository is re-checked live (id, default branch, archived, access) before the first write
 and again immediately before the pull request is created: a grant revoked in between stops the
 delivery (`repository_operation_not_authorized`). A write refused with 403 is
@@ -39,6 +43,7 @@ from ai_code_change_agent.application.git_providers.delivery import (
     DeliveryRequest,
     DeliveryStep,
 )
+from ai_code_change_agent.application.revisions.ports import PullRequestState
 from ai_code_change_agent.application.workspaces.errors import UnsafePathError
 from ai_code_change_agent.application.workspaces.models import ChangeOp
 from ai_code_change_agent.application.workspaces.paths import (
@@ -75,6 +80,11 @@ _SHA1 = re.compile(r"[0-9a-f]{40}")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _REGULAR = {"100644": False, "100755": True}
 _WRITE_PATHS = re.compile(r"/repos/[^/]+/[^/]+/(git/(blobs|trees|commits|refs)|pulls)")
+# The one ref update: a fast-forward of a platform branch (never the default branch, never force).
+_FAST_FORWARD_PATH = re.compile(r"/repos/[^/]+/[^/]+/git/refs/heads/aica/[a-z0-9][a-z0-9_-]{0,60}"
+                                r"-a[0-9]{1,4}-[0-9a-f]{12}")  # fmt: skip
+PR_HEAD_CHANGED = "pr_head_changed"
+PR_CLOSED = "revision_pr_closed"
 
 
 class _Api:
@@ -101,7 +111,14 @@ class _Api:
         params: dict[str, str] | None = None,
     ) -> httpx.Response:
         write = method != "GET"
-        if write and (method != "POST" or not _WRITE_PATHS.fullmatch(path)):
+        fast_forward = (
+            method == "PATCH"
+            and _FAST_FORWARD_PATH.fullmatch(path) is not None
+            and isinstance(json, dict)
+            and set(json) == {"sha", "force"}
+            and json["force"] is False
+        )
+        if write and not fast_forward and (method != "POST" or not _WRITE_PATHS.fullmatch(path)):
             raise DeliveryError("delivery_request_invalid")  # no other write exists
         try:
             response = await self._policy.send(
@@ -202,7 +219,7 @@ class GitHubPublisher:
                 retry_after_seconds=exc.retry_after_seconds,
             )
 
-    def _preflight(self, request: DeliveryRequest) -> None:
+    def _preflight(self, request: DeliveryRequest, *, update: bool = False) -> None:
         t = request.target
         if t.git_provider != PROVIDER_KEY:
             raise DeliveryError("target_identity_invalid")  # no silent provider fallback
@@ -212,8 +229,12 @@ class GitHubPublisher:
             raise DeliveryError("target_identity_invalid")
         if not BRANCH.fullmatch(request.branch) or not _SHA1.fullmatch(request.base_commit_sha):
             raise DeliveryError("delivery_request_invalid")
-        if request.pull_request is None or not request.baseline or not request.changes:
+        if (request.pull_request is None and not update) or not request.baseline:
             raise DeliveryError("delivery_request_invalid")
+        if not request.changes:
+            raise DeliveryError("delivery_request_invalid")
+        if update and request.branch == t.default_branch:
+            raise DeliveryError("delivery_request_invalid")  # never the default branch
         if not _HEX64.fullmatch(request.result_tree_hash):
             raise DeliveryError("delivery_request_invalid")
         for change in request.changes:
@@ -575,3 +596,196 @@ class GitHubPublisher:
         if url.lower() != f"https://github.com/{t.owner}/{t.name}/pull/{number}".lower():
             raise DeliveryError("delivery_receipt_invalid")
         return number, url, commit, created
+
+    # ----- same-PR review revision (ADR-022) ---------------------------------------------
+    async def pull_request(self, target: Any, number: int) -> PullRequestState:
+        """The live state of pull request `number` (read-only), with the owner's credential."""
+        if isinstance(number, bool) or not isinstance(number, int) or number < 1:
+            raise DeliveryError("delivery_request_invalid")
+        if not (_OWNER_NAME.fullmatch(target.owner) and _OWNER_NAME.fullmatch(target.name)):
+            raise DeliveryError("target_identity_invalid")
+        try:
+            auth = await self._credentials.for_owner(target.owner)
+        except GitHubAuthError as exc:
+            raise DeliveryError(exc.code) from None
+        async with httpx.AsyncClient(
+            base_url=API_BASE, transport=self._transport, timeout=self._timeout,
+            follow_redirects=False,
+        ) as client:  # fmt: skip
+            api = _Api(client, auth, self._policy)
+            return await self._read_pull_request(
+                api, f"/repos/{target.owner}/{target.name}", number
+            )
+
+    async def _read_pull_request(self, api: _Api, repo: str, number: int) -> PullRequestState:
+        response = await api.call("GET", f"{repo}/pulls/{number}")
+        if response.status_code == 403:
+            raise DeliveryError(_forbidden_code(response))
+        if response.status_code in (404, 410, 451):
+            raise DeliveryError(OPERATION_NOT_AUTHORIZED)
+        if response.status_code != 200:
+            raise DeliveryError(UNEXPECTED_RESPONSE)
+        pr = _json(response)
+        if not isinstance(pr, dict) or pr.get("number") != number:
+            raise DeliveryError(UNEXPECTED_RESPONSE)
+        head, base = pr.get("head") or {}, pr.get("base") or {}
+        sha = str(head.get("sha", ""))
+        if not _SHA1.fullmatch(sha):
+            raise DeliveryError(UNEXPECTED_RESPONSE)
+        return PullRequestState(
+            number=number,
+            state=str(pr.get("state", "")),
+            merged=pr.get("merged") is True or pr.get("merged_at") is not None,
+            head_ref=str(head.get("ref", "")),
+            head_sha=sha,
+            head_repository_id=str((head.get("repo") or {}).get("id")),
+            base_ref=str(base.get("ref", "")),
+            url=str(pr.get("html_url", "")),
+        )
+
+    async def update_existing_branch(
+        self, request: DeliveryRequest, *, pr_number: int
+    ) -> DeliveryReceipt:
+        """Add one commit to the recorded pull request's branch (ADR-022): `request.base_commit_sha`
+        is the head the revision started from (its baseline) and `request.branch` the pull
+        request's branch. Requires the pull request open (not merged), on that branch of the same
+        repository against the default branch, and the branch still at that head; then writes the
+        commit (parent = that head) and fast-forwards the ref with `force: false`. Anything else
+        stops before or instead of the ref update: a moved head is `pr_head_changed` (never
+        overwritten), a closed or merged pull request `revision_pr_closed`. A retry finds its own
+        commit already on the branch and reconciles. Never a second pull request."""
+        self._preflight(request, update=True)
+        steps: list[DeliveryStep] = []
+        try:
+            try:
+                auth = await self._credentials.for_owner(request.target.owner)
+            except GitHubAuthError as exc:
+                raise DeliveryError(exc.code) from None
+            async with httpx.AsyncClient(
+                base_url=API_BASE, transport=self._transport, timeout=self._timeout,
+                follow_redirects=False,
+            ) as client:  # fmt: skip
+                api = _Api(client, auth, self._policy)
+                return await self._update(api, request, pr_number, steps)
+        except DeliveryError as exc:
+            return DeliveryReceipt(
+                DeliveryOutcome.DELIVERY_OUTCOME_UNKNOWN
+                if exc.code == UNKNOWN_OUTCOME_CODE
+                else DeliveryOutcome.DELIVERY_FAILED,
+                failure_code=exc.code,
+                progress=tuple(steps),
+                failure_operation=exc.operation,
+                retry_after_seconds=exc.retry_after_seconds,
+            )
+
+    def _pr_usable(self, pr: PullRequestState, request: DeliveryRequest) -> None:
+        t = request.target
+        if not pr.open:
+            raise DeliveryError(PR_CLOSED)
+        if (
+            pr.head_ref != request.branch
+            or pr.head_repository_id != t.provider_repository_id
+            or pr.base_ref != t.default_branch
+        ):
+            raise DeliveryError(PR_HEAD_CHANGED)
+
+    async def _update(
+        self, api: _Api, request: DeliveryRequest, pr_number: int, steps: list[DeliveryStep]
+    ) -> DeliveryReceipt:
+        t = request.target
+        repo = f"/repos/{t.owner}/{t.name}"
+        await self._verify_repository(api, repo, request)  # the owner's PAT, re-checked live
+        steps.append(DeliveryStep("repository", "VERIFIED", t.provider_repository_id))
+        pr = await self._read_pull_request(api, repo, pr_number)
+        self._pr_usable(pr, request)
+        expected_head = request.base_commit_sha
+        base_tree, entries = await self._verify_base(api, repo, request)
+        steps.append(DeliveryStep("base", "VERIFIED", expected_head))
+        result = dict(entries)
+        platform = {b.path: (b.executable, b.sha256) for b in request.baseline}
+        for c in request.changes:
+            if c.op is ChangeOp.DELETE:
+                result.pop(c.path)
+                platform.pop(c.path)
+                continue
+            data = c.content or b""
+            mode = entries[c.path][0] if c.op is ChangeOp.MODIFY else "100644"
+            result[c.path] = (mode, blob_sha(data))
+            platform[c.path] = (mode == "100755", hashlib.sha256(data).hexdigest())
+        if tree_hash((p, e, s) for p, (e, s) in platform.items()) != request.result_tree_hash:
+            raise DeliveryError("delivery_tree_mismatch")
+        expected_tree = tree_sha(result)
+        expected_commit = commit_sha(
+            tree=expected_tree,
+            parent=expected_head,
+            name=AUTHOR[0],
+            email=AUTHOR[1],
+            timestamp=int(request.commit_time.timestamp()),
+            message=request.commit_message,
+        )
+        current = await self._get_ref(api, repo, request.branch)
+        if current == expected_commit:
+            steps.append(DeliveryStep("ref", "REUSED", expected_commit))  # a retry: already done
+        elif current != expected_head or pr.head_sha != expected_head:
+            raise DeliveryError(PR_HEAD_CHANGED)  # someone pushed: never overwritten
+        else:
+            await self._write_objects(
+                api, repo, request, entries, base_tree, expected_tree, expected_commit, steps
+            )
+            await self._fast_forward(
+                api, repo, request.branch, expected_head, expected_commit, steps
+            )
+        # Only a re-read proves what the pull request now points at.
+        after = await self._read_pull_request(api, repo, pr_number)
+        if not after.open:
+            raise DeliveryError(PR_CLOSED)
+        if after.head_sha != expected_commit or after.head_ref != request.branch:
+            raise DeliveryError(PR_HEAD_CHANGED)
+        url = after.url
+        if url.lower() != f"https://github.com/{t.owner}/{t.name}/pull/{pr_number}".lower():
+            raise DeliveryError("delivery_receipt_invalid")
+        steps.append(DeliveryStep("pull_request", "UPDATED", str(pr_number)))
+        return DeliveryReceipt(
+            DeliveryOutcome.PULL_REQUEST_UPDATED,
+            branch=request.branch,
+            commit_sha=expected_commit,
+            tree_hash=request.result_tree_hash,
+            created=False,
+            pr_id=str(pr_number),
+            pr_url=url,
+            pr_number=pr_number,
+            pr_head_sha=expected_commit,
+            base_branch=t.default_branch,
+            progress=tuple(steps),
+        )
+
+    async def _fast_forward(
+        self,
+        api: _Api,
+        repo: str,
+        branch: str,
+        expected_head: str,
+        commit: str,
+        steps: list[DeliveryStep],
+    ) -> None:
+        path = f"{repo}/git/refs/heads/{branch}"
+        try:
+            response = await api.call("PATCH", path, json={"sha": commit, "force": False})
+        except DeliveryError as exc:
+            if exc.code == UNKNOWN_OUTCOME_CODE:
+                steps.append(DeliveryStep("ref", "UNKNOWN"))
+            raise
+        if response.status_code == 403:
+            raise DeliveryError(REQUIRED_PERMISSION_MISSING, operation="contents")
+        if response.status_code in (404, 410, 451):
+            raise DeliveryError(OPERATION_NOT_AUTHORIZED)
+        if response.status_code == 422:  # not a fast-forward: the branch moved meanwhile
+            if await self._get_ref(api, repo, branch) == commit:
+                steps.append(DeliveryStep("ref", "REUSED", commit))
+                return
+            raise DeliveryError(PR_HEAD_CHANGED)
+        if response.status_code != 200:
+            raise DeliveryError(UNEXPECTED_RESPONSE)
+        if (_json(response, written=True).get("object") or {}).get("sha") != commit:
+            raise DeliveryError(UNKNOWN_OUTCOME_CODE)
+        steps.append(DeliveryStep("ref", "UPDATED", commit))

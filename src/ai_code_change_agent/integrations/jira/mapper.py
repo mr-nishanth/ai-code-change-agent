@@ -250,6 +250,7 @@ def map_comment(raw: object) -> JiraComment:
         body=to_rich_text(raw.get("body")),
         created_at=parse_timestamp(raw.get("created")),
         updated_at=parse_timestamp(raw.get("updated")),
+        restricted=bool(raw.get("visibility")),
     )
 
 

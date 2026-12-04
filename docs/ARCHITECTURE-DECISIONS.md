@@ -64,6 +64,12 @@ These are OS-level guarantees and stronger than tool-level rules. Real-Docker te
 | [ADR-020](decisions/ADR-020-repository-registry-removed.md): **the repository registry is removed.** No registration, mapping, registry profile or `repositories` CLI; the attempt's stored target is the only repository input and its absence fails closed (`repository_target_missing`). No migration. | `application/workspaces/target_baseline.py`, `application/repositories/profile_reader.py`, `persistence/dynamodb/keys.py` |
 | [ADR-021](decisions/ADR-021-owner-scoped-credentials-and-jira-field-repository-selection.md): **the Jira multi-select field is the only repository selection; one fine-grained PAT per owner.** `JIRA_REPOSITORY_FIELD` required (option values are `owner/repo`; one value single, several fan-out in selection order; no description fallback); `GITHUB_PAT_TOKENS` owner -> token, legacy `GITHUB_PAT_TOKEN` bound to one owner; a missing owner credential fails closed before any request; all-or-nothing preflight (credential, visibility, pull/push) before any parent, child, branch or PR; per-credential rate-limit gate. GitHub App: future, out of scope. Amends ADR-019. | `integrations/github/{authentication,repositories,baseline,publisher,http}.py`, `application/multirepo/preflight.py`, `application/repositories/live_resolver.py`, `domain/repositories/selection.py`, `domain/changes/multirepo.py`, `core/config.py` |
 
+## Review feedback (2026-12-04)
+
+| Decision | As implemented |
+|---|---|
+| [ADR-022](decisions/ADR-022-same-pr-review-revision.md): **an authorised `/acca revise <feedback>` Jira comment revises the Story's existing draft PR.** `comment_created` webhook, fail-closed accountId list checked in the Lambda and again in the worker after a REST re-read; `JIRACOMMENT#` guard + revision record + `code_change.revise` job in one transaction; a NEW attempt linked to the delivered one, baseline = the PR head verified live; the publisher's only ref update is a fast-forward `PATCH` with `force: false` (`pr_head_changed` otherwise); `AGENT_MAX_REVIEW_REVISIONS` durable slots; single-repository only. | `application/webhooks/{receive,payload}.py`, `domain/webhooks/{policy,revision_command}.py`, `domain/changes/revisions.py`, `orchestration/{revision,steps}.py`, `persistence/dynamodb/{webhook_repository,revision_store,change_store}.py`, `integrations/github/publisher.py`, `integrations/jira/issues.py` |
+
 ## Persistence on DynamoDB, SQS and S3 (2026-11-27)
 
 | Decision | As implemented |

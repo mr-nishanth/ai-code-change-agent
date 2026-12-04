@@ -75,6 +75,9 @@ def test_function_environment_targets_floci_from_the_docker_network() -> None:
         "JIRA_PROJECT_KEYS": "ABC,KAN",
         "JIRA_STORY_ISSUE_TYPES": "Bug,Story",
         "JIRA_WEBHOOK_MAX_BODY_BYTES": "1048576",
+        "JIRA_REVISION_EVENT": "comment_created",
+        "JIRA_REVISION_ALLOWED_ACCOUNT_IDS": "",
+        "JIRA_REVISION_MAX_FEEDBACK_CHARS": "4000",
         "ACCA_JIRA_DELIVERY_RETENTION_DAYS": "30",
         "JOB_MAX_ATTEMPTS": "3",
     }
@@ -234,3 +237,24 @@ def test_only_untargeted_integrations_of_this_api_are_removed() -> None:
     api = _FakeApi()
     deploy_script._remove_stale_integrations(api, "api-1", keep="new")
     assert api.deleted == [("api-1", "stale")]
+
+
+def test_the_revise_option_sends_a_signed_comment_created_delivery() -> None:
+    """ADR-022: the synthetic comment parses like Jira's (ADF body, author accountId)."""
+    from ai_code_change_agent.application.webhooks.payload import comment_event
+
+    body = send_test_webhook.comment_payload(
+        "KAN", "KAN-7", "10007", "20001", "557058:aaaa", "/acca revise fix it"
+    )
+    parsed = comment_event(json.loads(body))
+    assert (parsed.issue_key, parsed.project_key, parsed.comment.comment_id) == (
+        "KAN-7",
+        "KAN",
+        "20001",
+    )
+    assert parsed.comment.text.startswith("/acca revise fix it")
+    assert send_test_webhook.signature(body, jira.SECRET) == jira.sign(body)
+
+
+def test_the_revise_option_needs_the_story_and_the_author() -> None:
+    assert send_test_webhook.main(["--revise", "fix it"]) == 1

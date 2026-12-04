@@ -38,6 +38,7 @@ from ai_code_change_agent.orchestration.intake import (
     IntakeHandler,
     ResumeHandler,
 )
+from ai_code_change_agent.orchestration.revision import REVISE, ReviseHandler
 from ai_code_change_agent.orchestration.steps import CodeChangeSteps
 from ai_code_change_agent.persistence.dynamodb.job_queue import DynamoSqsJobQueue
 from ai_code_change_agent.persistence.dynamodb.usage_store import DynamoUsageStore
@@ -170,6 +171,9 @@ async def test_the_resume_handler_reports_through_the_cleanup_step_and_knows_the
         llm_provider="anthropic",
         llm_model="claude-test",
         anthropic_api_key="sk-test",
+        jira_revision_allowed_account_ids="557058:aaaa",
+        agent_max_review_revisions=2,
+        jira_revision_max_feedback_chars=1234,
     )
     aws = AwsClients(s)
     # the real checkpointer touches S3 on construction (lifecycle policy): no network here
@@ -185,7 +189,7 @@ async def test_the_resume_handler_reports_through_the_cleanup_step_and_knows_the
     intake = handlers[INTAKE]
     assert isinstance(intake, IntakeHandler)
     # every DEAD job ends what it left behind: a blocked request, a failed attempt or child
-    assert set(on_dead) == {INTAKE, RESUME, CHILD, PARENT_REPORT}
+    assert set(on_dead) == {INTAKE, RESUME, CHILD, PARENT_REPORT, REVISE}
     assert on_dead[INTAKE] == intake.on_dead
     assert intake._coordinator is not None and intake._coordinator._reporter is intake._reporter
     recovery = intake._recovery
@@ -201,6 +205,20 @@ async def test_the_resume_handler_reports_through_the_cleanup_step_and_knows_the
     assert isinstance(report.__self__, CodeChangeSteps)  # type: ignore[attr-defined]
     assert resume._coordinator is not None and resume._coordinator is child._coordinator
     assert resume._changes is app.changes
+    # ADR-022: the revise job reaches a ReviseHandler built from Settings, sharing the reporter,
+    # recovery and change service; its precheck runs right before every revision push
+    revise = handlers[REVISE]
+    assert isinstance(revise, ReviseHandler) and on_dead[REVISE] == revise.on_dead
+    assert (revise._allowed, revise._max, revise._max_chars) == (
+        frozenset({"557058:aaaa"}),
+        2,
+        1234,
+    )
+    assert revise._reporter is intake._reporter and revise._recovery is recovery
+    assert revise._changes is app.changes
+    deps = report.__self__._d  # type: ignore[attr-defined]
+    assert deps.revision_check == revise.precheck and deps.revisions is revise._revisions
+    assert deps.max_review_revisions == 2
 
 
 def test_composition_ingress_and_cli_have_no_sql_left() -> None:

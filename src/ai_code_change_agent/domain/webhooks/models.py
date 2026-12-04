@@ -13,12 +13,20 @@ class IgnoreReason(StrEnum):
     EVENT_NOT_SUPPORTED = "event_not_supported"
     PROJECT_OUT_OF_SCOPE = "project_out_of_scope"
     ISSUE_TYPE_OUT_OF_SCOPE = "issue_type_out_of_scope"
+    # Comment events (ADR-022). Recorded, never executed.
+    COMMENT_NOT_A_COMMAND = "comment_not_a_command"  # an ordinary comment
+    COMMENT_AUTHOR_NOT_ALLOWED = "comment_author_not_allowed"  # not an allowed revision author
+    COMMENT_FROM_BOT = "comment_from_bot"  # the platform's own report
+    COMMENT_EVENT_NOT_EXECUTED = "comment_event_not_executed"  # comment_updated / _deleted
+    REVISION_REQUEST_UNKNOWN = "revision_request_unknown"  # no change request for the Story
 
 
 class Outcome(StrEnum):
     ACCEPTED = "accepted"
     IGNORED = "ignored"
     DUPLICATE = "duplicate"
+    # A known Jira comment id arrived again with a different body: recorded, never re-run.
+    CONFLICT = "conflict"
 
 
 class RejectionCode(StrEnum):
@@ -72,6 +80,18 @@ class IssueRef:
 
 
 @dataclass(frozen=True)
+class CommentRef:
+    """A verified `/acca revise` comment event (ADR-022). `text` is the comment's plain text
+    (untrusted, already bounded); `content_sha256` hashes comment id, author and text, so the
+    same comment redelivered compares equal and an edited body under the same id does not."""
+
+    comment_id: str
+    author_account_id: str
+    text: str
+    content_sha256: str
+
+
+@dataclass(frozen=True)
 class ReceivedDelivery:
     """A verified delivery, ready to be recorded. Never holds the payload itself."""
 
@@ -83,6 +103,7 @@ class ReceivedDelivery:
     status: ProcessingStatus
     ignore_reason: IgnoreReason | None
     issue: IssueRef | None
+    comment: CommentRef | None = None  # a revision command (ADR-022); None for Story events
 
 
 @dataclass(frozen=True)

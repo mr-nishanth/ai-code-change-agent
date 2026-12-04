@@ -1,14 +1,32 @@
-"""ReceiveJiraWebhook: verify -> validate -> scope -> record. Never starts agents."""
+"""ReceiveJiraWebhook: verify -> validate -> scope -> record. Never starts agents.
+
+Two event kinds execute anything (both only through a recorded job, never here):
+
+- the Story event (JIRA_WEBHOOK_EVENT, `jira:issue_created`): one change request per Story;
+- the revision comment event (JIRA_REVISION_EVENT, `comment_created`, ADR-022): a comment whose text
+  begins with `/acca` written by an account in JIRA_REVISION_ALLOWED_ACCOUNT_IDS (fail closed:
+  empty allows nobody; the author comes from the signed payload, never from the comment text)
+  becomes a revision job for the Story's existing request. Ordinary comments, the platform's own
+  reports, other authors, `comment_updated` and `comment_deleted` are recorded IGNORED and never
+  executed. Whether the feedback itself is valid is decided by the worker after it re-reads the
+  comment from Jira, so an authorised author always hears why a command was refused."""
 
 import hashlib
 import re
 from collections.abc import Mapping
 from typing import overload
 
-from ai_code_change_agent.application.webhooks.payload import envelope_event, issue_ref, load_json
+from ai_code_change_agent.application.webhooks.payload import (
+    comment_event,
+    envelope_event,
+    issue_ref,
+    load_json,
+)
 from ai_code_change_agent.core.logging import get_logger
 from ai_code_change_agent.domain.webhooks.models import (
+    CommentRef,
     DeliveryIdReused,
+    IgnoreReason,
     IssueRef,
     Outcome,
     ProcessingStatus,
@@ -17,8 +35,9 @@ from ai_code_change_agent.domain.webhooks.models import (
     WebhookRejected,
     WebhookResult,
 )
-from ai_code_change_agent.domain.webhooks.policy import ScopePolicy
+from ai_code_change_agent.domain.webhooks.policy import EventKind, ScopePolicy
 from ai_code_change_agent.domain.webhooks.ports import WebhookRepository, WebhookVerifier
+from ai_code_change_agent.domain.webhooks.revision_command import is_command, is_platform_report
 
 DELIVERY_ID_HEADER = "x-atlassian-webhook-identifier"
 RETRY_HEADER = "x-atlassian-webhook-retry"
@@ -87,16 +106,24 @@ class ReceiveJiraWebhook:
         }
 
         issue: IssueRef | None = None
-        ignore = self._policy.check_event(event)
-        if ignore is None:
+        comment: CommentRef | None = None
+        kind = self._policy.classify(event)
+        if kind is EventKind.STORY:
             issue = issue_ref(data)
             ignore = self._policy.check_issue(issue)
+        elif kind is EventKind.REVISION:
+            issue, comment, ignore = self._revision(data)
+        elif kind is EventKind.COMMENT_IGNORED:
+            ignore = IgnoreReason.COMMENT_EVENT_NOT_EXECUTED  # recorded, never executed
+        else:
+            ignore = IgnoreReason.EVENT_NOT_SUPPORTED
 
         delivery = ReceivedDelivery(
             **common,  # type: ignore[arg-type]
             status=ProcessingStatus.IGNORED if ignore else ProcessingStatus.ACCEPTED,
             ignore_reason=ignore,
             issue=issue,
+            comment=comment if ignore is None else None,
         )
         try:
             outcome = await self._repository.record(delivery)
@@ -110,6 +137,15 @@ class ReceiveJiraWebhook:
             )
             raise WebhookRejected(RejectionCode.DELIVERY_ID_CONFLICT) from None
         reason = ignore.value if (outcome is Outcome.IGNORED and ignore) else None
+        if outcome is Outcome.IGNORED and reason is None and comment is not None:
+            reason = IgnoreReason.REVISION_REQUEST_UNKNOWN.value  # no request for this Story
+        if outcome is Outcome.CONFLICT:
+            _log.warning(
+                "webhook_comment_conflict",
+                delivery_id=delivery_id,
+                issue_key=issue.issue_key if issue else None,
+                comment_id=comment.comment_id if comment else None,
+            )
         _log.info(
             "webhook_processed",
             outcome=outcome.value,
@@ -118,5 +154,27 @@ class ReceiveJiraWebhook:
             event_type=_printable(event),
             issue_key=issue.issue_key if issue else None,
             project_key=_printable(issue.project_key, 64) if issue else None,
+            comment_id=comment.comment_id if comment else None,
         )
         return WebhookResult(outcome=outcome, delivery_id=delivery_id, reason=reason)
+
+    def _revision(self, data: object) -> tuple[IssueRef, CommentRef, IgnoreReason | None]:
+        """A `comment_created` delivery: the scope of its issue, then the command prefix, the
+        platform's own report marker and the list of allowed authors (fail closed). Never
+        authorises by the comment's text."""
+        parsed = comment_event(data)
+        issue = IssueRef(
+            issue_id=parsed.issue_id,
+            issue_key=parsed.issue_key,
+            project_key=parsed.project_key,
+            issue_type=parsed.issue_type or "",
+        )
+        comment = parsed.comment
+        ignore = self._policy.check_comment_issue(parsed.project_key, parsed.issue_type)
+        if ignore is None and is_platform_report(comment.text):
+            ignore = IgnoreReason.COMMENT_FROM_BOT
+        if ignore is None and not is_command(comment.text):
+            ignore = IgnoreReason.COMMENT_NOT_A_COMMAND
+        if ignore is None and not self._policy.author_allowed(comment.author_account_id):
+            ignore = IgnoreReason.COMMENT_AUTHOR_NOT_ALLOWED
+        return issue, comment, ignore

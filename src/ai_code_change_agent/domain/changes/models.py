@@ -149,6 +149,22 @@ class CodeChangeAttempt:
     repair_fingerprint: str | None = None
     repair_changeset_sha256: str | None = None
     repair_note: str | None = None
+    # Same-PR review revision (ADR-022; additive, absent on older items = None). A revision attempt
+    # is a new attempt linked to the attempt that delivered the pull request; its baseline
+    # (base_commit_sha) is that pull request's head at the time the revision started.
+    parent_attempt_id: uuid.UUID | None = None
+    revision_id: uuid.UUID | None = None
+    revision_number: int | None = None
+    # The draft pull request: recorded at delivery (`record_delivery`), and copied onto a
+    # revision attempt when it starts (the pull request it may update; head = its baseline).
+    pr_number: int | None = None
+    pr_url: str | None = None
+    pr_branch: str | None = None
+    pr_head_sha: str | None = None
+
+    @property
+    def is_revision(self) -> bool:
+        return self.revision_id is not None
 
     @property
     def terminal(self) -> bool:
@@ -237,6 +253,31 @@ class CodeChangeAttempt:
             self,
             model_call_count=self.model_call_count + model_calls,
             tool_call_count=self.tool_call_count + tool_calls,
+            row_version=self.row_version + 1,
+        )
+
+    def record_delivery(
+        self, *, pr_number: int, pr_url: str, branch: str, head_sha: str
+    ) -> "CodeChangeAttempt":
+        """The durable pointer to the pull request this attempt delivered (its number, URL, branch
+        and head commit). Only while delivering or reporting; a revision attempt may only record
+        the pull request it was started for."""
+        if self.status not in (S.DELIVERING, S.REPORTING):
+            raise InvalidTransitionError("delivery_recorded_only_while_delivering")
+        if isinstance(pr_number, bool) or not isinstance(pr_number, int) or pr_number < 1:
+            raise ChangeValidationError("pull_request_number_invalid")
+        if not COMMIT_SHA.fullmatch(head_sha) or not pr_url.startswith("https://") or not branch:
+            raise ChangeValidationError("pull_request_pointer_invalid")
+        if self.pr_number is not None and self.pr_number != pr_number:
+            raise ChangeValidationError("pull_request_changed")
+        if self.pr_branch is not None and self.pr_branch != branch:
+            raise ChangeValidationError("pull_request_changed")
+        return replace(
+            self,
+            pr_number=pr_number,
+            pr_url=pr_url,
+            pr_branch=branch,
+            pr_head_sha=head_sha,
             row_version=self.row_version + 1,
         )
 

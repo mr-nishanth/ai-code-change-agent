@@ -16,6 +16,18 @@ An accepted delivery is ONE `TransactWriteItems` (W1), every item created with
    intake job, QUEUED, with its GSI3 outbox keys. The API never calls SQS; the dispatcher in the
    worker relays the job.
 
+A revision comment (ADR-022, `comment_created` with an authorised `/acca` command) is the same kind
+of single transaction, after one consistent `GetItem` of the Story's `JIRAISSUE#` guard (no guard:
+the Story has no request, the delivery is recorded IGNORED `revision_request_unknown`):
+
+0. the delivery item (`ACCEPTED_REVISION`), as above;
+1. `JIRACOMMENT#<comment_id>/GUARD` -> revision id and the comment's content hash; it already
+   exists -> `Outcome.DUPLICATE` when the stored hash equals this comment's, else
+   `Outcome.CONFLICT` (the same comment id with another body: recorded `COMMENT_CONFLICT`, never
+   re-run). The per-Story guard is never touched, so a comment never turns into DUPLICATE_ISSUE;
+2. `REQ#<rid>/REV#<revision_id>`: the revision record, REVIEW_FEEDBACK_RECEIVED;
+3. `JOBKEY#code_change.revise:<revision_id>/GUARD` and 4. `JOB#<jid>/JOB`: the revise job.
+
 An ignored delivery is one conditional `PutItem` of the delivery item. Deliveries are never read
 back (W7), so `request_id` stays a plain attribute. A delivery item only has to outlive Jira's
 redelivery window (hours): it carries `expires_at` (TTL, `ACCA_JIRA_DELIVERY_RETENTION_DAYS`,
@@ -28,8 +40,11 @@ from datetime import timedelta
 from typing import Any
 
 from ai_code_change_agent.domain.changes.models import CodeChangeRequest
+from ai_code_change_agent.domain.changes.revisions import RevisionStatus, revision_id_for
 from ai_code_change_agent.domain.webhooks.models import (
+    CommentRef,
     DeliveryIdReused,
+    IssueRef,
     Outcome,
     PersistenceError,
     ProcessingStatus,
@@ -44,6 +59,7 @@ from ai_code_change_agent.persistence.dynamodb.job_items import new_job
 from ai_code_change_agent.persistence.dynamodb.table import Table
 
 INTAKE_JOB_KIND = "code_change.intake"
+REVISE_JOB_KIND = "code_change.revise"
 DELIVERY_RETENTION_DAYS = 30  # Settings.jira_delivery_retention_days
 _NEW = "attribute_not_exists(PK)"
 
@@ -83,6 +99,19 @@ def _issue_taken(old: Item | None) -> BaseException:
     return _IssueTaken(request_id if isinstance(request_id, str) else None)
 
 
+class _CommentTaken(Exception):  # noqa: N818 - internal signal, not an error
+    """This Jira comment was already recorded (with its stored content hash, from the old image)."""
+
+    def __init__(self, stored_sha256: str | None) -> None:
+        super().__init__("comment_taken")
+        self.stored_sha256 = stored_sha256
+
+
+def _comment_taken(old: Item | None) -> BaseException:
+    stored = old.get("content_sha256") if old is not None else None
+    return _CommentTaken(stored if isinstance(stored, str) else None)
+
+
 class DynamoWebhookRepository:
     def __init__(
         self,
@@ -113,6 +142,8 @@ class DynamoWebhookRepository:
         if delivery.status is ProcessingStatus.IGNORED or issue is None:
             item = self._delivery_item(delivery, "IGNORED", None)
             return await self._put_delivery(delivery, item, Outcome.IGNORED)
+        if delivery.comment is not None:
+            return await self._record_revision(delivery, issue, delivery.comment)
 
         now = self._clock.now()
         request = CodeChangeRequest(
@@ -159,6 +190,81 @@ class DynamoWebhookRepository:
             return await self._put_delivery(delivery, item, Outcome.DUPLICATE)
         return Outcome.ACCEPTED
 
+    async def _record_revision(
+        self, delivery: ReceivedDelivery, issue: IssueRef, comment: CommentRef
+    ) -> Outcome:
+        guard = await self._table.get(keys.issue_guard(issue.issue_id), consistent=True)
+        request_id = guard.get("request_id") if guard is not None else None
+        if not isinstance(request_id, str):
+            item = self._delivery_item(delivery, "IGNORED", None)
+            item["ignore_reason"] = "revision_request_unknown"
+            return await self._put_delivery(delivery, item, Outcome.IGNORED)
+        now = self._clock.now()
+        revision_id = revision_id_for(issue.issue_id, comment.comment_id)
+        job = new_job(
+            REVISE_JOB_KIND,
+            {
+                "code_change_request_id": request_id,
+                "revision_id": str(revision_id),
+                "jira_issue_key": issue.issue_key,
+                "jira_comment_id": comment.comment_id,
+            },
+            dedupe_key=f"{REVISE_JOB_KIND}:{revision_id}",
+            max_attempts=self._max_attempts,
+            now=now,
+        )
+        created = encode_timestamp(now)
+        delivered = self._delivery_item(delivery, "ACCEPTED_REVISION", request_id)
+        delivered["jira_comment_id"] = comment.comment_id
+        tx = self._table.transaction()
+        tx.put(delivered, condition=_NEW, on_failed=_delivery_exists)
+        tx.put(
+            {
+                **keys.comment_guard(comment.comment_id).as_dict(),
+                "entity": "jira_comment_guard",
+                "request_id": request_id,
+                "revision_id": str(revision_id),
+                "jira_issue_key": issue.issue_key,
+                "author_account_id": comment.author_account_id,
+                "content_sha256": comment.content_sha256,
+                "created_at": created,
+            },
+            condition=_NEW,
+            on_failed=_comment_taken,
+        )
+        tx.put(
+            {
+                **keys.revision(request_id, revision_id).as_dict(),
+                "entity": "revision",
+                "id": str(revision_id),
+                "request_id": request_id,
+                "jira_issue_key": issue.issue_key,
+                "jira_comment_id": comment.comment_id,
+                "author_account_id": comment.author_account_id,
+                "payload_sha256": comment.content_sha256,
+                "status": RevisionStatus.REVIEW_FEEDBACK_RECEIVED.value,
+                "job_id": str(job.job_id),
+                "created_at": created,
+                "updated_at": created,
+            },
+            condition=_NEW,
+        )
+        tx.put(job.guard, condition=_NEW)
+        tx.put(job.job, condition=_NEW)
+        try:
+            await tx.commit()
+        except _DeliveryExists as exists:
+            return _same_or_reused(delivery, exists)
+        except _CommentTaken as taken:
+            same = taken.stored_sha256 is None or taken.stored_sha256 == comment.content_sha256
+            result = "DUPLICATE_COMMENT" if same else "COMMENT_CONFLICT"
+            item = self._delivery_item(delivery, result, request_id)
+            item["jira_comment_id"] = comment.comment_id
+            return await self._put_delivery(
+                delivery, item, Outcome.DUPLICATE if same else Outcome.CONFLICT
+            )
+        return Outcome.ACCEPTED
+
     async def _existing_request(self, jira_issue_id: str) -> str:
         guard = await self._table.get(keys.issue_guard(jira_issue_id), consistent=True)
         request_id = guard.get("request_id") if guard is not None else None
@@ -201,8 +307,8 @@ class DynamoWebhookRepository:
             "jira_issue_type": issue.issue_type if issue else None,
             "request_id": request_id,
         }
-        item.update({name: value for name, value in optional.items() if value is not None})
+        item.update({name: value for name, value in optional.items() if value not in (None, "")})
         return item
 
 
-__all__ = ["INTAKE_JOB_KIND", "DynamoWebhookRepository"]
+__all__ = ["INTAKE_JOB_KIND", "REVISE_JOB_KIND", "DynamoWebhookRepository"]

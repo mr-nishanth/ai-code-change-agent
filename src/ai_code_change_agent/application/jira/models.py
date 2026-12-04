@@ -95,6 +95,9 @@ class JiraComment(_Model):
     body: JiraRichText | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
+    # True when Jira restricts the comment to a role or group (its `visibility`): such a comment
+    # never triggers a revision (its text must not reach a public pull request or report).
+    restricted: bool = False
 
 
 class JiraCommentList(_Model):

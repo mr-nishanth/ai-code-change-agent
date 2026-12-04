@@ -7,8 +7,8 @@ Configure one Jira webhook that sends Story creation events to the webhook ingre
 | Jira site | `JIRA_BASE_URL` |
 | Project keys | `JIRA_PROJECT_KEYS` (comma-separated; there is no repository mapping: the Story names its repositories in the field below) |
 | Story issue type | `Story` (`JIRA_STORY_ISSUE_TYPES`) |
-| Event | `jira:issue_created` (`JIRA_WEBHOOK_EVENT`) |
-| Webhook name and JQL | Not visible to this project; check in Jira (Settings, System, WebHooks). Recommended JQL: `project in (<your keys>) AND issuetype = Story` |
+| Events | `jira:issue_created` (`JIRA_WEBHOOK_EVENT`); optionally **Comment: created** (`comment_created`, `JIRA_REVISION_EVENT`) for review revisions ([below](#review-revisions-acca-revise)). Leave **Comment: updated / deleted** unticked (they are recorded and ignored anyway) |
+| Webhook name and JQL | Not visible to this project; check in Jira (Settings, System, WebHooks). Recommended JQL: `project in (<your keys>) AND issuetype = Story` (the same filter scopes comment events to comments on those Stories) |
 | Callback URL | AWS: the `webhook_url` output of `infra/terraform/webhook-ingress` (validate-only, not deployed). Locally: `https://<ngrok-host>/webhooks/jira` through `ngrok http 4566 --host-header=<apiId>.execute-api.localhost.floci.io:4566` (`<apiId>` is printed by `scripts/deploy_webhook_lambda_floci.py`; `make tunnel-start` starts this tunnel and `make tunnel-status` prints the resulting URL). Never a plain `ngrok http 4566`, which exposes all of Floci |
 | HMAC secret | `JIRA_WEBHOOK_SECRET` (the same secret value as before; configure the same value in the Jira webhook "Secret" field) |
 
@@ -34,7 +34,7 @@ Refusals (one Jira comment, nothing started): `repository_field_missing` (Jira d
 - **Method and body:** `POST`, `Content-Type: application/json`, body at most `JIRA_WEBHOOK_MAX_BODY_BYTES`.
 - **Signature:** header `X-Hub-Signature: sha256=<hex HMAC of the raw body>`, verified in constant time over the exact bytes received.
 - **Delivery id:** header `X-Atlassian-Webhook-Identifier` is required and used for dedupe. `X-Atlassian-Webhook-Retry` and `X-Atlassian-Webhook-Flow` are recorded.
-- **Payload:** the envelope `webhookEvent` plus `issue.id`, `issue.key`, `issue.fields.project.key` and `issue.fields.issuetype.name`. The payload itself is never stored, only its SHA-256.
+- **Payload:** the envelope `webhookEvent` plus `issue.id`, `issue.key`, `issue.fields.project.key` and `issue.fields.issuetype.name`. A `comment_created` delivery also needs `comment.id`, `comment.author.accountId` and `comment.body` (ADF or a string); its project comes from `issue.fields.project.key`, else from the issue key, and its type is checked only when present. The payload itself is never stored, only its SHA-256 (and, for a comment, a hash of id, author and text).
 
 ## Responses and duplicate behaviour
 
@@ -45,6 +45,10 @@ Refusals (one Jira comment, nothing started): `repository_field_missing` (Jira d
 | Same delivery id again, **different body** (checked after the signature, by SHA-256) | 422 `delivery_id_conflict` (not 409: Jira retries 409 up to five times). No job, outbox entry or guard is created or changed; a warning `webhook_delivery_id_reused` logs the delivery id, issue key and the first 12 characters of both hashes (never the body). Atlassian documents the identifier as the same across retries but not that retried bodies are identical; 422 is not in its retry list, so a conflicting delivery is not re-sent. |
 | New delivery id for the same Story | 200 `duplicate`. Recorded as `DUPLICATE_ISSUE`; no second request or job. |
 | Out of scope (project, type or event) | 200 `ignored`, with the reason recorded |
+| Comment: ordinary text, platform report, author not allowed, `comment_updated`/`comment_deleted`, Story without a request | 200 `ignored` (`comment_not_a_command`, `comment_from_bot`, `comment_author_not_allowed`, `comment_event_not_executed`, `revision_request_unknown`); never executed |
+| Comment: authorised `/acca` command | 200 `accepted`: comment guard, revision record and `code_change.revise` job in one transaction |
+| Same comment again (new delivery id) | 200 `duplicate` (`DUPLICATE_COMMENT`), no second job |
+| Same comment id with **another body** | 200 `conflict` (`COMMENT_CONFLICT`, warning `webhook_comment_conflict`), never re-run |
 | Bad or missing signature | 401 with a generic body |
 | Method other than `POST`, or another path | 404 from API Gateway (only `POST /webhooks/jira` is routed); the handler itself answers 405 for a non-POST event |
 | Malformed request | 400 (`body_missing`, `delivery_id_invalid`, `payload_invalid`, or `event_invalid` / `body_encoding_invalid` for a malformed API Gateway event) |
@@ -60,6 +64,22 @@ Refusals (one Jira comment, nothing started): `repository_field_missing` (Jira d
 3. Expect, in the DynamoDB application table, one delivery record, one request item, and a `code_change.intake` job. There are no SQL tables named `jira_deliveries`, `code_change_requests` or `jobs`.
 
 **Webhook delivery from real Jira** has not been recorded by this procedure. Webhook intake has been verified with unit tests of the Lambda handler (HTTP API payload 2.0 events) and DynamoDB integration tests on Floci. Outcome comments, which use the REST token and not the webhook, are a separate check in the next section.
+
+## Review revisions (`/acca revise`)
+
+[ADR-022](decisions/ADR-022-same-pr-review-revision.md). After ACCA opened a draft pull request for a Story, an authorised reviewer can ask for a change **on the same pull request** with a Jira comment on that Story:
+
+```
+/acca revise Rename greet() to farewell() and update its test
+```
+
+- **Syntax:** the comment must **begin** with `/acca revise` (case-insensitive), followed by the feedback (required, at most `JIRA_REVISION_MAX_FEEDBACK_CHARS`, default 4000; it may span lines). Any other `/acca` word, or no feedback, is refused with a short reply. Text that merely contains `/acca revise` later in the comment is an ordinary comment.
+- **Who:** only Jira accounts listed in `JIRA_REVISION_ALLOWED_ACCOUNT_IDS` (comma-separated accountIds, for example `557058:f58131cb-...`; find one with `GET /rest/api/3/user/search?query=<name>` or from the person's profile URL). Empty (the default) = nobody. Set it for the Lambda and the worker. The author comes from the signed payload and is re-checked from Jira's REST copy; naming an account in the comment does nothing. ACCA's own account is always ignored.
+- **Jira setup:** tick **Comment: created** on the same admin webhook (same URL, same secret, same JQL). Leave updated/deleted unticked. The REST account needs **Browse Projects** to re-read the comment and **Add Comments** for the reply (reporting enabled).
+- **Same Story vs new Story:** a revision is for follow-up review findings on the open draft PR of a single-repository Story: same Story, same branch, one new commit, no second PR. File a **new Story** for new scope, for a closed or merged PR, for a multi-repository Story (refused with `revision_multirepo_unsupported`), when the revision limit is reached, or when someone pushed to the PR branch (`pr_head_changed`: a person decides first).
+- **What happens:** the worker re-reads the comment, checks the PR is open and still at the head ACCA delivered, claims a revision slot (`AGENT_MAX_REVIEW_REVISIONS`, default 3 per PR), runs a new attempt from the PR head with the feedback as untrusted input (plan, gates, validation, FINAL gate as configured), fast-forwards the branch (never a force push) and posts one result comment (`revision-<id>-result`). A refused authorised command gets one short reply (`revision-<id>-rejected`).
+- **Edits and deletions:** do not edit a revision comment: a comment edited before ACCA reads it (or before the push) is refused (`revision_comment_edited`); post a new one instead. Editing or deleting a comment after its revision ran changes nothing; an edit is never re-run. A comment deleted before the worker reads it is refused (`revision_comment_unavailable`). A role/group-restricted comment is refused (`revision_comment_restricted`).
+- **Local check without Jira:** `uv run python scripts/send_test_webhook.py --revise "fix it" --author <accountId> --issue-key KAN-n --issue-id <id>` posts a signed `comment_created` delivery for an existing Story.
 
 ## Reporting (optional)
 

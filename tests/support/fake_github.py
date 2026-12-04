@@ -98,6 +98,7 @@ class FakeGitHub:
         self.calls: list[tuple[str, str]] = []
         self.requests: list[httpx.Request] = []  # every api.github.com request, headers included
         self.pulls: dict[int, dict[str, Any]] = {}
+        self.patches: list[dict[str, Any]] = []  # every PATCH git/refs body (ADR-022)
         # Gate D.2 (reads)
         self.full_name: str | None = None  # override to simulate a rename or transfer
         self.truncate_recursive = False  # simulate a truncated recursive tree listing
@@ -194,7 +195,7 @@ class FakeGitHub:
         if not self._allowed("metadata", "read"):
             return forbidden
         rest = path[len(repo) :]
-        if m == "POST":
+        if m in ("POST", "PATCH"):
             needed = "pull_requests" if rest == "/pulls" else "contents"
             if not self._allowed(needed, "write"):
                 return forbidden
@@ -213,6 +214,7 @@ class FakeGitHub:
             ("POST", r"/git/commits", self._post_commit),
             ("POST", r"/git/refs", self._post_ref),
             ("GET", r"/git/ref/heads/(.+)", self._get_ref),
+            ("PATCH", r"/git/refs/heads/(.+)", self._patch_ref),
             ("GET", r"/pulls", self._list_pulls),
             ("POST", r"/pulls", self._post_pull),
             ("GET", r"/pulls/(\d+)", self._get_pull),
@@ -404,6 +406,52 @@ class FakeGitHub:
         return httpx.Response(
             200, json={"ref": f"refs/heads/{branch}", "object": {"sha": sha, "type": "commit"}}
         )
+
+    def _patch_ref(self, _r: Any, data: dict[str, Any], branch: str) -> httpx.Response:
+        """GitHub's ref update: with `force: false` only a fast-forward (the new commit descends
+        from the current one); the fake records every PATCH body in `patches`."""
+        self.patches.append(dict(data))
+        current = self.ref(branch)
+        if current is None:
+            return httpx.Response(422, json={"message": "Reference does not exist"})
+        new = str(data.get("sha", ""))
+        if not self._exists(new, "commit"):
+            return httpx.Response(422, json={"message": "Object does not exist"})
+        if data.get("force") is not True:
+            try:
+                self.git("merge-base", "--is-ancestor", current, new)
+            except subprocess.CalledProcessError:
+                return httpx.Response(422, json={"message": "Update is not a fast forward"})
+        self.git("update-ref", f"refs/heads/{branch}", new, current)
+        for pr in self.pulls.values():  # an open pull request follows its head branch
+            if pr["head"]["ref"] == branch and pr["state"] == "open":
+                pr["head"]["sha"] = new
+        return httpx.Response(
+            200, json={"ref": f"refs/heads/{branch}", "object": {"sha": new, "type": "commit"}}
+        )
+
+    def push(self, branch: str, files: dict[str, bytes], message: str = "human") -> str:
+        """Someone else pushes a commit on top of `branch` (outside the platform)."""
+        current = self.ref(branch)
+        assert current is not None
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"GIT_INDEX_FILE": str(Path(tmp) / "index")}
+            self.git("read-tree", current, env=env)
+            lines = []
+            for path, content in files.items():
+                blob = self.git("hash-object", "-w", "--no-filters", "--stdin", data=content)
+                lines.append(f"100644 {blob}\t{path}")
+            self.git("update-index", "--index-info", data=("\n".join(lines) + "\n").encode(),
+                     env=env)  # fmt: skip
+            tree = self.git("write-tree", env=env)
+        who = {"GIT_AUTHOR_NAME": "h", "GIT_AUTHOR_EMAIL": "h@x", "GIT_COMMITTER_NAME": "h",
+               "GIT_COMMITTER_EMAIL": "h@x"}  # fmt: skip
+        sha = self.git("commit-tree", tree, "-p", current, data=message.encode(), env=who)
+        self.git("update-ref", f"refs/heads/{branch}", sha, current)
+        for pr in self.pulls.values():
+            if pr["head"]["ref"] == branch and pr["state"] == "open":
+                pr["head"]["sha"] = sha
+        return sha
 
     # ----- pull requests -----------------------------------------------------------------
     def add_pull(self, branch: str, *, state: str = "open", head_sha: str | None = None) -> int:

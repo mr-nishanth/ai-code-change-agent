@@ -38,6 +38,7 @@ from ai_code_change_agent.domain.browser.destinations import (
 Environment = Literal["development", "test", "staging", "production"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
 _PROJECT_KEY = re.compile(r"[A-Z][A-Z0-9_]{1,31}")
+ACCOUNT_ID = re.compile(r"[A-Za-z0-9:_-]{1,128}")  # a Jira Cloud accountId
 _AWS_REGION = re.compile(r"[a-z]{2}(-[a-z]+)+-[0-9]{1,2}")
 _DYNAMODB_TABLE = re.compile(r"[A-Za-z0-9_.-]{3,255}")
 _SQS_QUEUE = re.compile(r"[A-Za-z0-9_-]{1,80}")
@@ -278,6 +279,13 @@ class Settings(BaseSettings):
     jira_project_keys: Annotated[frozenset[str], NoDecode] = frozenset()
     jira_story_issue_types: Annotated[frozenset[str], NoDecode] = frozenset({"Story"})
     jira_webhook_event: str = "jira:issue_created"
+    # Same-PR review revisions (ADR-022): the comment event that may carry `/acca revise`, who may
+    # run one (Jira accountIds; empty = nobody, fail closed: comment text is never authorisation)
+    # and the longest feedback accepted.
+    # Only comment_created: comment_updated/comment_deleted (or an issue event) must never run.
+    jira_revision_event: Literal["comment_created"] = "comment_created"
+    jira_revision_allowed_account_ids: Annotated[frozenset[str], NoDecode] = frozenset()
+    jira_revision_max_feedback_chars: int = Field(default=4000, ge=100, le=8000)
     jira_webhook_max_body_bytes: int = Field(default=1_048_576, ge=1024, le=10_485_760)
     # The Jira multi-select field (e.g. "Target Repositories", customfield_10067) whose option
     # values are the Story's owner/repo targets: the only repository selection (worker: required).
@@ -507,6 +515,9 @@ class Settings(BaseSettings):
     # Tool calls per agent phase run (LangChain ToolCallLimitMiddleware, exit_behavior="error"):
     # a run past it ends with agent_tool_call_limit. Never disabled.
     agent_max_tool_calls_per_run: int = Field(default=200, ge=10, le=5000)
+    # Same-PR review revisions per pull request (ruling R8), counted durably from the revision
+    # slots; reaching it refuses further `/acca revise` comments (REVISION_LIMIT_REACHED).
+    agent_max_review_revisions: int = Field(default=3, ge=1, le=10)
 
     @property
     def max_repair_attempts(self) -> int:
@@ -534,6 +545,7 @@ class Settings(BaseSettings):
     @field_validator(
         "jira_project_keys",
         "jira_story_issue_types",
+        "jira_revision_allowed_account_ids",
         "approval_authorized_actors",
         "jira_attachment_allowed_types",
         "browser_deny_hosts",
@@ -544,6 +556,14 @@ class Settings(BaseSettings):
     @classmethod
     def _comma_separated(cls, value: object) -> object:
         return _split_set(value)
+
+    @field_validator("jira_revision_allowed_account_ids")
+    @classmethod
+    def _revision_account_ids(cls, value: frozenset[str]) -> frozenset[str]:
+        if any(not ACCOUNT_ID.fullmatch(v) for v in value):
+            msg = "JIRA_REVISION_ALLOWED_ACCOUNT_IDS must be comma-separated Jira accountIds"
+            raise ValueError(msg)
+        return value
 
     @field_validator("jira_attachment_allowed_types")
     @classmethod

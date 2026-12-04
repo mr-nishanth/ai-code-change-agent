@@ -149,3 +149,44 @@ The agent runs a ReAct loop (model call, tool calls, model call ...) inside one 
 | FAILED `validation_infrastructure_unavailable` / `validation_command_not_found`, `repair_count` 0 | Docker or the image, not the change; no cycle is spent | fix Docker or the profile/image; file a new Story |
 | job retried, attempt still `IMPLEMENTING` with the same `repair_count` | a transient provider or infrastructure failure during a run: a job attempt (`JOB_MAX_ATTEMPTS`), not a repair cycle | nothing; after the job's attempts the dead hook ends it `job_attempts_exhausted` |
 | startup error `MAX_REPAIR_ATTEMPTS is deprecated and disagrees with AGENT_MAX_REPAIR_CYCLES` | an old `.env` sets `MAX_REPAIR_ATTEMPTS` (repairs only) and a different `AGENT_MAX_REPAIR_CYCLES` | remove `MAX_REPAIR_ATTEMPTS`; `AGENT_MAX_REPAIR_CYCLES` = old value + 1 |
+
+## 8. Review revisions (`/acca revise`, ADR-022)
+
+A revision is a new attempt on the same Story (`make story-status` shows attempt 2, 3, ...; the attempt item carries `revision_id`, `revision_number`, `parent_attempt_id`, `pr_number`, `pr_branch`, `pr_head_sha`). The revision record is `REQ#<rid>/REV#<revision_id>` (status and `reason`); slots are `REQ#<rid>/REVSLOT#<n>`. Worker log events: `revision_started`, `revision_refused` (reason, status), `revision_status_not_recorded`; webhook: `webhook_comment_conflict`.
+
+| Symptom | Cause | What to do |
+|---|---|---|
+| comment ignored, no reply | ordinary comment, author not in `JIRA_REVISION_ALLOWED_ACCOUNT_IDS` (empty = nobody), ACCA's own comment, an edit/deletion, or **Comment: created** not ticked on the Jira webhook | check the delivery item's `ignore_reason`; add the accountId to the list (Lambda and worker) or tick the event |
+| reply `revision_command_invalid` | not `/acca revise <feedback>`, empty or too long feedback | post a corrected comment |
+| reply `revision_pr_closed` / `revision_pr_missing` | the PR is closed or merged, or the Story has no recorded PR (delivered before ADR-022, or never delivered) | file a new Story |
+| `AWAITING_HUMAN_INTERVENTION`, `pr_head_changed` | someone pushed to the PR branch (before or during the revision); nothing was written | review the branch; continue by hand or file a new Story; ACCA never overwrites it |
+| reply `revision_already_running` | an attempt or another revision of the Story is still running (or paused at a gate) | wait for it (or approve/reject it), then comment again |
+| `REVISION_LIMIT_REACHED` (reason `revision_limit_reached`) | `AGENT_MAX_REVIEW_REVISIONS` slots used (failed revisions count) | a person takes over; raising the limit only for new revisions |
+| reply `revision_comment_edited` | the comment was edited after it was posted (before the run, or before the push) | post a new `/acca revise` comment; never edit one |
+| reply `revision_parent_stale` | another revision of the PR was delivered while this one was checked; no model run happened | comment again if still needed |
+| revision attempt FAILED with `revision_author_not_allowed` / `revision_comment_*` / `revision_pr_closed`, or `pr_head_changed`, and no push | the push-time re-check (`revision_push_refused` log): the author left the list, the comment changed or went away, or the PR moved while the attempt waited at a gate | fix the cause; comment again |
+| reply `revision_multirepo_unsupported` | a multi-repository Story | file a new Story per follow-up |
+| `REVISION_FAILED`, result comment says "NOT applied" | validation or the agent failed; nothing was pushed | read the attempt's validation report like any failed attempt |
+| `revision_job_failed` | Jira or GitHub unavailable through every job retry | check the services; comment again |
+
+### Stuck revision slot (every new `/acca revise` is refused `revision_already_running`)
+
+A slot `REQ#<rid>/REVSLOT#<n>` whose owner revision never finished (its job died and the dead hook failed too, so the record stays `REVIEW_FEEDBACK_RECEIVED` or `REVISION_QUEUED` with no `attempt_id`) blocks later revisions. Nothing releases it automatically (fails closed). Check first that the owner's job is `DEAD` (the revision item carries `job_id`; read it with `aws dynamodb get-item --table-name "$ACCA_DYNAMODB_TABLE_NAME" --key '{"PK":{"S":"JOB#<job_id>"},"SK":{"S":"JOB"}}' --projection-expression '#s' --expression-attribute-names '{"#s":"status"}'`), then end the record; the slot then counts as used, as for any refused revision:
+
+```bash
+# list the Story's revision records (status, attempt_id, job_id); <rid> = request id from make story-status
+aws dynamodb query --table-name "$ACCA_DYNAMODB_TABLE_NAME" \
+  --key-condition-expression 'PK = :pk AND begins_with(SK, :sk)' \
+  --expression-attribute-values '{":pk":{"S":"REQ#<rid>"},":sk":{"S":"REV#"}}' \
+  --projection-expression 'SK, #s, attempt_id, job_id, #n' \
+  --expression-attribute-names '{"#s":"status","#n":"number"}'
+# end the stuck one (only if it has no attempt_id and its job is DEAD)
+aws dynamodb update-item --table-name "$ACCA_DYNAMODB_TABLE_NAME" \
+  --key '{"PK":{"S":"REQ#<rid>"},"SK":{"S":"REV#<revision_id>"}}' \
+  --update-expression 'SET #s = :rej, reason = :why' \
+  --condition-expression 'attribute_not_exists(attempt_id) AND #s IN (:r, :q)' \
+  --expression-attribute-names '{"#s":"status"}' \
+  --expression-attribute-values '{":rej":{"S":"REVISION_REJECTED"},":why":{"S":"revision_job_failed"},":r":{"S":"REVIEW_FEEDBACK_RECEIVED"},":q":{"S":"REVISION_QUEUED"}}'
+```
+
+Locally add `--endpoint-url http://127.0.0.1:4566` (Floci, dummy credentials `test`/`test`). A revision that has an `attempt_id` is never ended this way: end its attempt (`changes reject`, or let the dead hook run) and the next revision re-syncs the record.

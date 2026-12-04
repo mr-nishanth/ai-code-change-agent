@@ -1,4 +1,5 @@
-"""In-memory WebhookRepository double with the same duplicate semantics as the DB adapter."""
+"""In-memory WebhookRepository double with the same duplicate semantics as the DB adapter
+(Story guard per issue; for revision comments, a guard per comment id with its content hash)."""
 
 from ai_code_change_agent.domain.webhooks.models import (
     DeliveryIdReused,
@@ -14,6 +15,8 @@ class InMemoryWebhookRepository:
         self.deliveries: dict[str, ReceivedDelivery] = {}
         self.code_change_requests: dict[str, str] = {}
         self.jobs: list[str] = []
+        self.comments: dict[str, str] = {}  # comment id -> content hash (JIRACOMMENT# guard)
+        self.revision_jobs: list[str] = []  # comment ids that became revise jobs
         self.fail = fail
         self.calls = 0
 
@@ -30,6 +33,16 @@ class InMemoryWebhookRepository:
         if delivery.status is ProcessingStatus.IGNORED:
             return Outcome.IGNORED
         assert delivery.issue is not None
+        if delivery.comment is not None:
+            if delivery.issue.issue_id not in self.code_change_requests:
+                return Outcome.IGNORED  # revision_request_unknown
+            known = self.comments.get(delivery.comment.comment_id)
+            if known is not None:
+                same = known == delivery.comment.content_sha256
+                return Outcome.DUPLICATE if same else Outcome.CONFLICT
+            self.comments[delivery.comment.comment_id] = delivery.comment.content_sha256
+            self.revision_jobs.append(delivery.comment.comment_id)
+            return Outcome.ACCEPTED
         if delivery.issue.issue_id in self.code_change_requests:
             return Outcome.DUPLICATE
         self.code_change_requests[delivery.issue.issue_id] = delivery.delivery_id

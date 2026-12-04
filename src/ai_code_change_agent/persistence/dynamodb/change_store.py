@@ -71,7 +71,15 @@ _OPTIONAL_ATTEMPT_FIELDS = (
     "repair_fingerprint",
     "repair_changeset_sha256",
     "repair_note",
+    # same-PR revision link and the delivered pull request pointer (ADR-022), additive
+    "parent_attempt_id",
+    "revision_id",
+    "pr_url",
+    "pr_branch",
+    "pr_head_sha",
 )
+# Additive optional integers (absent = None).
+_OPTIONAL_INT_ATTEMPT_FIELDS = ("revision_number", "pr_number")
 # Additive counters: absent on items written before them, read as 0.
 _COUNTER_ATTEMPT_FIELDS = ("model_call_count", "tool_call_count")
 
@@ -85,6 +93,10 @@ def _str(item: Item, name: str) -> str:
 
 def _opt_str(item: Item, name: str) -> str | None:
     return _str(item, name) if name in item else None
+
+
+def _opt_int(item: Item, name: str) -> int | None:
+    return decode_int(item[name], name) if name in item else None
 
 
 def _opt_uuid(item: Item, name: str) -> uuid.UUID | None:
@@ -172,6 +184,13 @@ def _attempt(item: Item) -> CodeChangeAttempt:
         repair_fingerprint=_opt_str(item, "repair_fingerprint"),
         repair_changeset_sha256=_opt_str(item, "repair_changeset_sha256"),
         repair_note=_opt_str(item, "repair_note"),
+        parent_attempt_id=_opt_uuid(item, "parent_attempt_id"),
+        revision_id=_opt_uuid(item, "revision_id"),
+        revision_number=_opt_int(item, "revision_number"),
+        pr_number=_opt_int(item, "pr_number"),
+        pr_url=_opt_str(item, "pr_url"),
+        pr_branch=_opt_str(item, "pr_branch"),
+        pr_head_sha=_opt_str(item, "pr_head_sha"),
         row_version=decode_int(item.get(VERSION), VERSION),
         target=_target(item),
     )
@@ -239,6 +258,12 @@ def _write_attempt_fields(item: Item, attempt: CodeChangeAttempt) -> None:
         item[name] = getattr(attempt, name)
     for name in _OPTIONAL_ATTEMPT_FIELDS:
         _set_optional(item, name, getattr(attempt, name))
+    for name in _OPTIONAL_INT_ATTEMPT_FIELDS:
+        value = getattr(attempt, name)
+        if value is None:
+            item.pop(name, None)
+        else:
+            item[name] = value
 
 
 def _attempt_refused(seen: int) -> Failure:

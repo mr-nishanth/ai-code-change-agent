@@ -148,7 +148,7 @@ Order (`WebhookHandler.__call__` and `_handle` in `ingress/lambda_handler.py`, t
 4. HMAC-SHA256 of the raw bytes, header `X-Hub-Signature: sha256=<hex>`, only `sha256`, constant-time compare, secret of at least 16 characters (`integrations/jira/webhook.py:1-49`). Any signature failure is 401.
 5. Non-empty body; delivery id header `x-atlassian-webhook-identifier` matching `[!-~]{1,255}` (400).
 6. JSON parse and strict model: `issue.id` `^[0-9]{1,20}$`, `issue.key` `^[A-Z][A-Z0-9_]{0,63}-[0-9]{1,10}$`, project key, issue type name (`application/webhooks/payload.py:11-72`).
-7. Scope policy: event equals `JIRA_WEBHOOK_EVENT`, project in `JIRA_PROJECT_KEYS`, issue type in `JIRA_STORY_ISSUE_TYPES`; otherwise `IGNORED` with `event_not_supported`, `project_out_of_scope` or `issue_type_out_of_scope` (`domain/webhooks/policy.py:8-22`).
+7. Scope policy (`ScopePolicy.classify`): the Story event (`JIRA_WEBHOOK_EVENT`) needs project in `JIRA_PROJECT_KEYS` and issue type in `JIRA_STORY_ISSUE_TYPES`; otherwise `IGNORED` with `event_not_supported`, `project_out_of_scope` or `issue_type_out_of_scope` (`domain/webhooks/policy.py`). The revision event (`JIRA_REVISION_EVENT`, `comment_created`, ADR-022) is parsed by `payload.comment_event` (`issue.id`/`key`, optional `fields.project`/`issuetype`, `comment.id` digits, `comment.author.accountId` `[A-Za-z0-9:_-]{1,128}`, body ADF or string, plain text cut at 32,000 characters, content hash of id/author/text) and then, in order: project (from the payload, else the key) and type (when present) in scope; the platform report marker `Report ID: aica-report-` (`comment_from_bot`); text begins with `/acca` (`domain/webhooks/revision_command.py`; else `comment_not_a_command`); author in `JIRA_REVISION_ALLOWED_ACCOUNT_IDS` (else `comment_author_not_allowed`; empty = nobody). `comment_updated` and `comment_deleted` are `comment_event_not_executed`. Feedback validity is judged by the worker after its REST re-read.
 8. Record (section 3.2).
 
 Also recorded: `x-atlassian-webhook-retry`, `x-atlassian-webhook-flow`, and `payload_sha256`; the payload itself is never stored (`domain/webhooks/models.py:55-57`).
@@ -167,6 +167,7 @@ Responses: 200 `{"status": "accepted" | "ignored" | "duplicate", "deliveryId", "
   4. `JOBKEY#code_change.intake:<rid>` / `GUARD` (permanent),
   5. `JOB#<jid>` / `JOB` (`QUEUED`, GSI3 `DISPATCH`), payload `{code_change_request_id, jira_issue_id, jira_issue_key}`.
 - Delivery already exists: `DUPLICATE` when its stored `payload_sha256` equals this body's, else `DeliveryIdReused` (the failed condition returns the old image, no extra read; nothing is written; `receive.py` logs `webhook_delivery_id_reused` and answers 422 `delivery_id_conflict`). Issue guard exists: the delivery is written alone as `DUPLICATE_ISSUE` linked to the existing request: `DUPLICATE`.
+- **Revision comment (ADR-022, `_record_revision`):** one consistent `GetItem` of `JIRAISSUE#<issue_id>/GUARD` (none: delivery recorded `IGNORED` `revision_request_unknown`), then one `TransactWriteItems`: the delivery (`ACCEPTED_REVISION`, `jira_comment_id`), `JIRACOMMENT#<comment_id>/GUARD` (request id, revision id, author, `content_sha256`), `REQ#<rid>/REV#<revision_id>` (status `REVIEW_FEEDBACK_RECEIVED`, `job_id`; revision id = uuid5 of issue id and comment id), `JOBKEY#code_change.revise:<revision_id>/GUARD` and `JOB#<jid>` (payload `{code_change_request_id, revision_id, jira_issue_key, jira_comment_id}`). Comment guard exists: the delivery is written alone, `DUPLICATE_COMMENT` (`duplicate`) when the stored hash matches, else `COMMENT_CONFLICT` (`conflict`, never re-run). The Story guard is never written for a comment.
 - The webhook Lambda never sends to SQS; the worker relay does (section 5.2).
 
 ### 3.3 Intake job (`code_change.intake`)
@@ -245,6 +246,11 @@ Paths in this table are under `persistence/dynamodb/`.
 | job_dedupe_guard | `JOBKEY#<dedupe_key>` | `GUARD` | permanent | `keys.py:290-291` |
 | jira report state | `JIRAREPORT#<report_id>` | `REPORT` | GSI3 `REPORTDUE`; GSI2 `LIST#JIRAREPORT` | `keys.py:301-314` |
 | jira report text (write-once) | `JIRAREPORT#<report_id>` | `TEXT` | | `keys.py:305-306` |
+| jira_comment_guard (ADR-022) | `JIRACOMMENT#<comment_id>` | `GUARD` | permanent; `content_sha256` | `keys.comment_guard` |
+| revision (ADR-022) | `REQ#<rid>` | `REV#<revision_id>` | status, number, feedback (worker, bounded 8000), attempt_id, parent_attempt_id, reason | `keys.revision`, `revision_store.py` |
+| revision_slot (ADR-022) | `REQ#<rid>` | `REVSLOT#<nnnn>` | one per revision number, owner revision id | `keys.revision_slot` |
+
+Attempt items carry additive ADR-022 fields (absent on older items = None): `parent_attempt_id`, `revision_id`, `revision_number` (revision link, set at creation) and `pr_number`, `pr_url`, `pr_branch`, `pr_head_sha` (the delivered pull request pointer, written by `record_delivery` in DELIVERING/REPORTING; a revision attempt starts with the parent's number, URL and branch and records its own new head).
 
 ### 4.4 Conditional writes, `row_version` and transactions
 
@@ -261,6 +267,8 @@ Paths in this table are under `persistence/dynamodb/`.
 | `JIRAISSUE#<id>/GUARD` | two requests for one Story (permanent) |
 | `JOBKEY#<dedupe_key>/GUARD` | two jobs for one logical step: `code_change.intake:<rid>`, `code_change.resume:<aid>:<approval_id>`, `code_change.child:<cid>:<runs>`, `code_change.parent_report:<pid>:<round>` |
 | `REQ#<rid>/ACTIVE#<repo_id>` | two live attempts for one request and repository |
+| `JIRACOMMENT#<comment_id>/GUARD` | one revision per Jira comment, ever; a redelivered body that differs is a recorded conflict (an edited comment is refused by the worker: `revision_comment_edited`) |
+| `REQ#<rid>/REVSLOT#<n>` | two revisions with one number; the slots are the durable revision count (`AGENT_MAX_REVIEW_REVISIONS`) |
 | `LLMCALL#`, `LLMMSG#` | double-counting a model call in the cost ledger |
 | `JIRAREPORT#<id>` (create with `attribute_not_exists`) | two reports with one id |
 
@@ -333,6 +341,7 @@ Messages reach the DLQ only through `maxReceiveCount` (malformed body, unknown j
 | `code_change.intake` | webhook Lambda transaction | `code_change.intake:<rid>` | `IntakeHandler` (`orchestration/intake.py:58-135`) | `IntakeHandler.on_dead` (`intake.py:137-181`) |
 | `code_change.resume` | CLI `changes approve` / `reject` | `code_change.resume:<aid>:<approval_id>` (`cli/operations.py:216-220`) | `ResumeHandler` (`intake.py:305-382`) | `AttemptRecovery.resume_dead` (`orchestration/dead_jobs.py:111`) |
 | `code_change.child` | `Coordinator.advance` | `code_change.child:<cid>:<runs>` (`application/multirepo/coordinator.py:313-316`) | `ChildHandler` (`intake.py:243-284`) | `AttemptRecovery.child_dead` (`composition.py:655`) |
+| `code_change.revise` (ADR-022) | webhook Lambda transaction | `code_change.revise:<revision_id>` | `ReviseHandler` (`orchestration/revision.py`) | `ReviseHandler.on_dead`: ends a started attempt through `AttemptRecovery`, else `REVISION_REJECTED` `revision_job_failed` with a reply |
 | `code_change.parent_report` | `Coordinator.report` | `code_change.parent_report:<pid>:<round>` (`coordinator.py:384-387`) | `ParentReportHandler` (`intake.py:287-302`) | `parent_report_dead` -> `settle_report` (`composition.py:667-677`) |
 
 ### 5.7 Dead hooks and maintenance
@@ -401,6 +410,10 @@ Automatic gate policy reasons (`steps.py:606-655`):
 - FINAL: `independent_validation_not_passed`, `manifest_plan_mismatch`, `tests_not_executed_and_passed`.
 
 An automatic decision stores an `automatic_decision` artifact and an approval with actor `policy:automatic` (`steps.py:572-604`).
+
+### 6.2.1 Review revision job (`code_change.revise`, ADR-022)
+
+`ReviseHandler` (`orchestration/revision.py`): load the revision record (terminal: return; `attempt_id` set: resume that attempt and mirror its outcome) -> request (no repository: `revision_multirepo_unsupported`) -> `get_comment` REST re-read (404/403: `revision_comment_unavailable`; retryable Jira errors retry the job; others fail it) -> author is the platform account (`get_current_account_id`) or the text carries the report marker: `revision_comment_from_bot` (silent) -> author not allowed or not the webhook's author: `revision_author_not_allowed` (silent) -> `restricted` visibility: `revision_comment_restricted` -> REST `updated` != `created`: `revision_comment_edited` -> `parse_revise` (`revision_command_invalid`) -> any active attempt: `revision_already_running` -> newest COMPLETED attempt with a full PR pointer (none: `revision_pr_missing`) -> live PR state (transient codes retry; others `revision_github_access_failed`; closed/merged `revision_pr_closed`; branch, repository, base or head differs from the pointer: `pr_head_changed`, AWAITING_HUMAN_INTERVENTION) -> lowest free slot 1..`AGENT_MAX_REVIEW_REVISIONS` (held by an unfinished revision: `revision_already_running`; all used: REVISION_LIMIT_REACHED) -> REVISION_QUEUED (number, feedback, parent) -> `start_attempt(revision=RevisionLink)` (base_commit_sha = PR head, so `prepare` does not pin; an active attempt raises; under the request lock the parent must still be the newest delivered attempt with that head, else `revision_parent_stale` before any model run) -> REVISION_RUNNING (attempt id) -> `WorkflowRunner.start`. Steps for a revision attempt: `_story` adds `review_feedback`/`revision_number` (`prompts._review_block`, untrusted frame), implement/validate mirror REVISION_RUNNING/VALIDATING, `_manifest` uses `pr_branch` and a commit message naming the revision, `_publish` first calls `revision_check` (`ReviseHandler.precheck`: comment author/allowed/edited/restricted/command and PR open/branch/head = the attempt's baseline; a refusal fails the attempt with that code and writes nothing; transient errors retry the job), then `update_existing_branch` (never `publish`), `report`/`cleanup` post `revision-<id>-result` (a failure text that says the feedback was NOT applied) and set REVISION_DELIVERED, REVISION_FAILED or AWAITING_HUMAN_INTERVENTION (`pr_head_changed`). Refusals of an authorised author post `revision-<id>-rejected`.
 
 ### 6.3 Approvals
 
@@ -540,7 +553,8 @@ The worker is a host process that controls the Docker daemon; it is not a contai
 ## 8. GitHub integration
 
 - **Authentication** (`integrations/github/authentication.py`): owner-scoped fine-grained PATs (ADR-021). `GITHUB_PAT_TOKENS` (`SecretStr` JSON object owner -> token; owners case-insensitive and valid logins, at most 50; each token must match `github_pat_[A-Za-z0-9_]{20,250}`, `core/config.py` `GITHUB_PAT_RE`; one token never under two owners) and the legacy `GITHUB_PAT_TOKEN` bound to `GITHUB_PAT_TOKEN_OWNER` (required with it; no discovery). JSON keys repeated exactly or case-insensitively are refused. `GitHubCredentials` (`CredentialProvider` protocol: `async for_owner(owner) -> GitHubTokenAuth`) raises `github_owner_not_configured` for an owner without a token and `github_owner_configured_twice` for a duplicate owner; one per process (`composition.build_github_credentials`), None without any token; the worker refuses to start without it. `GitHubTokenAuth.headers()` gives `Authorization: Bearer <token>`, `Accept: application/vnd.github+json`, `X-GitHub-Api-Version: 2022-11-28`. Both hide tokens from `repr` and refuse pickling. The live check, `GitHubBaselineReader` and `GitHubPublisher` take `credentials=` and pick the token by the (stored) target owner before any request. Required token permissions: Metadata read, Contents read/write, Pull requests read/write. A 401 is `github_token_invalid` (not retried, not transient); 403/404 on a repository re-check after authorisation is `repository_operation_not_authorized` (the publisher re-checks before its first write and again immediately before the draft PR POST); a 403 on a write is `github_required_permission_missing` with the operation (`contents` or `pull_requests`) recorded on the delivery result; every request goes through the shared `GitHubRequestPolicy` (`integrations/github/http.py`): rate limits (primary, secondary, Retry-After seconds or HTTP date, reset measured against GitHub's `Date`, jitter, a gate per credential keyed by a SHA-256 digest of the Authorization header, so one owner's limit never holds another owner) wait inline up to `ACCA_GITHUB_RATE_LIMIT_INLINE_WAIT_SECONDS`, else reschedule the job with the delay; idempotent reads retry 5xx and transport errors with jittered backoff; writes are never re-sent (the publisher reconciles); each job has a request budget (`ACCA_GITHUB_MAX_REQUESTS_PER_JOB`). Status mapping: docs/SETUP-GITHUB-PAT.md "Rate limits and edge cases". No git CLI: every Git operation is REST.
-- **Publishing** (`integrations/github/publisher.py:1-10`, `:266-496`): Git Database REST API only: `git/blobs`, `git/trees`, `git/commits`, `git/refs` (create only), `pulls`. No ref update, force, merge, delete or default-branch write. Remote state is re-read before writes for reconciliation.
+- **Publishing** (`integrations/github/publisher.py`): Git Database REST API only: `git/blobs`, `git/trees`, `git/commits`, `git/refs` (create only), `pulls`. No force, merge, delete or default-branch write. Remote state is re-read before writes for reconciliation.
+- **Same-PR revision** (ADR-022, `update_existing_branch(request, pr_number=)`): `request.base_commit_sha` is the head the revision started from and `request.branch` the PR's branch (`pull_request` None). Order: local preflight (branch never the default branch); owner PAT; `GET /repos` re-check; `GET /pulls/{n}` (open and not merged else `revision_pr_closed`; head ref, head repository id and base must match else `pr_head_changed`); `_verify_base` at the expected head; expected commit computed (parent = expected head); `GET git/ref/heads/<branch>`: already the expected commit = reconciled retry, not the expected head (or the PR head moved) = `pr_head_changed` with no write; else blobs/tree/commit and `PATCH git/refs/heads/<branch>` `{"sha", "force": false}` (422 = not a fast-forward: `pr_head_changed` unless the ref already holds the commit); a final `GET /pulls/{n}` must show the new head. Outcome `PULL_REQUEST_UPDATED`. `_Api.call` refuses any PATCH other than that path and exact body. `pull_request(target, number)` is the read-only live PR state used by the revision handler.
 - **Naming** (`application/delivery/naming.py:5-32`): branch `aica/<issue-key lower>-a<n>-<changeset sha[:12]>`; commit message contains identifiers and hashes only.
 - **Pull request**: `PullRequestSpec(draft=True)`; the body states it is never merged automatically (`application/delivery/pull_request.py:28-59`).
 - **Flags**: the publisher is registered only with `GITHUB_PR_CREATE_ENABLED` (`composition.py:268-275`); the deliver step needs `CODE_CHANGE_DELIVERY_ENABLED` and `GITHUB_PR_CREATE_ENABLED` (`orchestration/steps.py:880-881`). Both default to false.
@@ -758,7 +772,10 @@ Env names are case-insensitive. No values of secrets are shown; secrets are `Sec
 | `JIRA_WEBHOOK_SECRET` | none | to enable the webhook; the Lambda refuses to start without it in staging/production | yes | L | HMAC secret, at least 16 characters (:109) |
 | `JIRA_PROJECT_KEYS` | empty | to enable the webhook; the Lambda refuses to start without it in staging/production | no | L | comma-separated project allow-list (:110, :244-256) |
 | `JIRA_STORY_ISSUE_TYPES` | `Story` | no | no | L | accepted issue types (:111) |
-| `JIRA_WEBHOOK_EVENT` | `jira:issue_created` | no | no | L | accepted event (:112) |
+| `JIRA_WEBHOOK_EVENT` | `jira:issue_created` | no | no | L | accepted Story event (:112) |
+| `JIRA_REVISION_EVENT` | `comment_created` | no | no | L | comment event that may carry `/acca revise` (ADR-022) |
+| `JIRA_REVISION_ALLOWED_ACCOUNT_IDS` | empty | no | no | L, W | Jira accountIds allowed to run `/acca revise`; empty = nobody |
+| `JIRA_REVISION_MAX_FEEDBACK_CHARS` | `4000` | no | no | L, W | longest feedback, 100 to 8000 |
 | `JIRA_WEBHOOK_MAX_BODY_BYTES` | `1048576` | no | no | L | body cap, 1 KiB to 10 MiB (:113) |
 | `JIRA_REPOSITORY_FIELD` | none | **yes** for the worker | no | W, CLI | id of the Jira multi-select (`customfield_<number>`, validated at startup) whose option values are the Story's `owner/repo` targets; the only repository selection (ADR-021) (:114) |
 | `JIRA_CONNECT_TIMEOUT_SECONDS` | `5.0` | no | no | W | REST connect timeout (:115) |
@@ -877,6 +894,7 @@ Env names are case-insensitive. No values of secrets are shown; secrets are `Sec
 | `AGENT_MAX_REPAIR_CYCLES` | `3` | no | no | W | validated implementation cycles per attempt incl. the first, 1 to 5; `max_repair_attempts` = cycles - 1 is derived |
 | `MAX_REPAIR_ATTEMPTS` | (unset) | no | no | W | deprecated alias (repairs only, 0 to 4): read as cycles = value + 1; a disagreeing `AGENT_MAX_REPAIR_CYCLES` is refused |
 | `AGENT_MAX_TOOL_CALLS_PER_RUN` | `200` | no | no | W | tool calls per agent phase run, 10 to 5000 (`ToolCallLimitMiddleware`, `agent_tool_call_limit`) |
+| `AGENT_MAX_REVIEW_REVISIONS` | `3` | no | no | W | same-PR review revisions per pull request, 1 to 10, durable slots (ADR-022) |
 
 ### 12.2 Cross-field rules (`core/config.py:343-453`)
 

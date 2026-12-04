@@ -26,6 +26,8 @@ SK_CHILD = "CHILD#"
 SK_THREAD = "THREAD#"
 SK_GUARD = "GUARD"
 SK_POINTER = "PTR"
+SK_REVISION = "REV#"  # same-PR review revision record (ADR-022)
+SK_REVISION_SLOT = "REVSLOT#"  # one per revision number of a request (the revision budget)
 
 GSI_LIST_ATTEMPT = "LIST#ATTEMPT"
 GSI_LIST_REPORT = "LIST#JIRAREPORT"
@@ -86,6 +88,11 @@ def delivery(delivery_id: str) -> Key:
 
 def issue_guard(jira_issue_id: str) -> Key:
     return Key(_join("JIRAISSUE", _last(jira_issue_id)), SK_GUARD)
+
+
+def comment_guard(jira_comment_id: str) -> Key:
+    """One per Jira comment, ever (ADR-022): a redelivered or re-sent comment never runs twice."""
+    return Key(_join("JIRACOMMENT", _last(jira_comment_id)), SK_GUARD)
 
 
 # Change aggregate
@@ -160,6 +167,16 @@ def approval_use_pk(attempt_id: Id) -> str:
 
 def approval_use(attempt_id: Id, approval_id: Id) -> Key:
     return Key(approval_use_pk(attempt_id), _id(approval_id))
+
+
+def revision(request_id: Id, revision_id: Id) -> Key:
+    return Key(request_pk(request_id), SK_REVISION + _id(revision_id))
+
+
+def revision_slot(request_id: Id, number: int) -> Key:
+    if isinstance(number, bool) or not 1 <= number <= 9999:
+        raise ValueError("revision number must be 1..9999")
+    return Key(request_pk(request_id), SK_REVISION_SLOT + f"{number:04d}")
 
 
 def parent(request_id: Id) -> Key:

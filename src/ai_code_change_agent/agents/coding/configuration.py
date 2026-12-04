@@ -106,3 +106,7 @@ class StoryContext:
     on_attachments_rejected: Callable[[tuple[StoryAttachment, ...]], Awaitable[None]] | None = (
         field(default=None, repr=False, compare=False)
     )
+    # A same-PR review revision (ADR-022): the reviewer's `/acca revise` feedback (untrusted
+    # data, re-read from Jira and bounded) and the revision's number. None for a first attempt.
+    review_feedback: str | None = None
+    revision_number: int | None = None

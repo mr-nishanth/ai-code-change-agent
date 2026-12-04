@@ -114,6 +114,7 @@ from ai_code_change_agent.orchestration.intake import (
 from ai_code_change_agent.orchestration.langgraph.checkpointer import dynamodb_checkpointer
 from ai_code_change_agent.orchestration.langgraph.graph import build_graph
 from ai_code_change_agent.orchestration.langgraph.runner import WorkflowRunner
+from ai_code_change_agent.orchestration.revision import REVISE, ReviseHandler
 from ai_code_change_agent.orchestration.steps import CodeChangeSteps, StepDependencies
 from ai_code_change_agent.persistence.dynamodb import PersistenceError, RetryPolicy, Table
 from ai_code_change_agent.persistence.dynamodb.campaign_store import DynamoCampaignLedger
@@ -121,6 +122,7 @@ from ai_code_change_agent.persistence.dynamodb.change_store import DynamoChangeU
 from ai_code_change_agent.persistence.dynamodb.jira_report_store import DynamoJiraReportStore
 from ai_code_change_agent.persistence.dynamodb.job_queue import DynamoSqsJobQueue
 from ai_code_change_agent.persistence.dynamodb.multirepo_store import DynamoMultiRepoStore
+from ai_code_change_agent.persistence.dynamodb.revision_store import DynamoRevisionStore
 from ai_code_change_agent.persistence.dynamodb.usage_store import DynamoUsageStore
 from ai_code_change_agent.providers.llm.factory import build_chat_model
 
@@ -710,6 +712,7 @@ async def worker_app(settings: Settings, aws: AwsClients | None = None) -> Async
             resolver=resolver,
             reporter=reporter,
         )
+        revisions = DynamoRevisionStore(app_table(settings, clients))
         preparer = build_dependency_preparer(settings)
         await _reap_dependency_orphans(preparer)
         reap_workspaces = build_workspace_reaper(settings, runtime, queue, changes)
@@ -759,6 +762,8 @@ async def worker_app(settings: Settings, aws: AwsClients | None = None) -> Async
             toolchains=frozenset(execution_images(settings)),
             attachments=build_attachment_collector(settings, jira, artifacts),
             browser=browser,
+            revisions=revisions,
+            max_review_revisions=settings.agent_max_review_revisions,
         )
         steps = CodeChangeSteps(deps)
         runner = WorkflowRunner(build_graph(steps, saver))
@@ -779,6 +784,20 @@ async def worker_app(settings: Settings, aws: AwsClients | None = None) -> Async
             coordinator=coordinator,
             recovery=recovery,
         )
+        # same-PR review revisions (ADR-022): the PR state is read with the publisher's owner PAT
+        revise = ReviseHandler(
+            changes=changes,
+            revisions=revisions,
+            comments=jira,
+            pull_requests=deps.publishers.get(GITHUB_KEY),  # type: ignore[arg-type]
+            start=costs.around(runner.start),
+            reporter=deps.reporter,
+            allowed_account_ids=settings.jira_revision_allowed_account_ids,
+            max_revisions=settings.agent_max_review_revisions,
+            max_feedback_chars=settings.jira_revision_max_feedback_chars,
+            recovery=recovery,
+        )
+        deps.revision_check = revise.precheck  # author and PR re-checked right before the push
         handlers: dict[str, Any] = {
             INTAKE: intake,
             RESUME: ResumeHandler(
@@ -792,6 +811,7 @@ async def worker_app(settings: Settings, aws: AwsClients | None = None) -> Async
                 coordinator=coordinator, changes=changes, start=costs.around(runner.start)
             ),
             PARENT_REPORT: ParentReportHandler(coordinator=coordinator),
+            REVISE: revise,
         }
         worker = Worker(
             queue,
@@ -806,6 +826,7 @@ async def worker_app(settings: Settings, aws: AwsClients | None = None) -> Async
                 RESUME: recovery.resume_dead,
                 CHILD: recovery.child_dead,
                 PARENT_REPORT: parent_report_dead(coordinator),
+                REVISE: revise.on_dead,
             },
             periodic=[
                 ("jira_report_retry", reporter.retry_due),

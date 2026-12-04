@@ -146,6 +146,10 @@ worker, as configured, within the budget); **Confirm** says whether it asks firs
 
 Command table, clean-slate steps and the reasons behind known failures: [OPERATIONS-RUNBOOK.md](OPERATIONS-RUNBOOK.md).
 
+## Review revisions locally
+
+With a delivered Story (draft PR recorded) and the worker running, an authorised `/acca revise <feedback>` comment on that Story revises the same PR ([SETUP-JIRA-WEBHOOK.md](SETUP-JIRA-WEBHOOK.md#review-revisions-acca-revise)). It needs the tunnel and **Comment: created** on the Jira webhook, `JIRA_REVISION_ALLOWED_ACCOUNT_IDS` set (Lambda: redeploy with `make lambda-deploy`; worker: restart). Without Jira: `uv run python scripts/send_test_webhook.py --revise "<feedback>" --author <accountId> --issue-key KAN-n --issue-id <id>`; the worker still re-reads the comment from Jira, so a synthetic comment id that does not exist is refused (`revision_comment_unavailable`). Floci-backed tests: `uv run pytest -m floci tests/integration/floci/test_revision_dynamo.py -rs`.
+
 ## Known limitations
 
 - **The idle check reads the outbox from an eventually consistent index.** A job committed in the last

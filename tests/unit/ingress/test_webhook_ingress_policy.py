@@ -23,7 +23,7 @@ STACK = REPO / "infra" / "terraform" / "webhook-ingress"
 POLICY = STACK / "policy.json.tftpl"
 TABLE_ARN = "arn:aws:dynamodb:us-east-1:123456789012:table/acca-app"
 LOG_GROUP_ARN = "arn:aws:logs:us-east-1:123456789012:log-group:/aws/lambda/acca-webhook"
-INTAKE_PREFIXES = ["DELIVERY#*", "JIRAISSUE#*", "REQ#*", "JOBKEY#*", "JOB#*"]
+INTAKE_PREFIXES = ["DELIVERY#*", "JIRAISSUE#*", "JIRACOMMENT#*", "REQ#*", "JOBKEY#*", "JOB#*"]
 FORBIDDEN_SERVICES = {"sqs", "s3", "secretsmanager", "kms", "bedrock", "sts", "iam"}
 
 
@@ -82,6 +82,10 @@ def test_every_partition_intake_touches_matches_a_leading_key_prefix() -> None:
         request_item(request, created_at=datetime.now(UTC))["PK"],
         keys.job_dedupe_guard(f"code_change.intake:{request.id}").pk,
         keys.job(uuid.uuid4()).pk,
+        # ADR-022: the revision comment transaction
+        keys.comment_guard("20001").pk,
+        keys.revision(request.id, uuid.uuid4()).pk,
+        keys.job_dedupe_guard(f"code_change.revise:{uuid.uuid4()}").pk,
     ]
     for pk in partitions:
         assert any(pk.startswith(prefix.removesuffix("*")) for prefix in INTAKE_PREFIXES), pk
@@ -121,6 +125,11 @@ def test_the_function_environment_passes_every_lambda_setting_it_needs() -> None
     assert env
     names = set(re.findall(r"^\s+([A-Z][A-Z0-9_]+)\s+=", env.group(1), re.M))
     assert {"JIRA_WEBHOOK_MAX_BODY_BYTES", "ACCA_JIRA_DELIVERY_RETENTION_DAYS"} <= names
+    assert {
+        "JIRA_REVISION_EVENT",
+        "JIRA_REVISION_ALLOWED_ACCOUNT_IDS",
+        "JIRA_REVISION_MAX_FEEDBACK_CHARS",
+    } <= names
     assert "LLM_PROVIDER" not in names  # a worker-side requirement; the Lambda calls no model
     assert "JIRA_WEBHOOK_MAX_BODY_BYTES       = tostring(var.jira_webhook_max_body_bytes)" in (
         env.group(1)

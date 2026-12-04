@@ -387,3 +387,32 @@ def test_cost_settings_out_of_bounds_fail_fast(kw: dict[str, object]) -> None:
 def test_sweep_may_equal_the_relay_interval() -> None:
     same = s(job_relay_seconds=60, job_sweep_seconds=60)
     assert same.job_relay_seconds == same.job_sweep_seconds == 60
+
+
+def test_review_revision_settings_are_bounded_and_fail_closed() -> None:
+    """ADR-022: nobody may run /acca revise unless listed; the limits are bounded."""
+    from pydantic import ValidationError
+
+    default = Settings(_env_file=None)
+    assert default.jira_revision_allowed_account_ids == frozenset()
+    assert default.jira_revision_event == "comment_created"
+    assert (default.agent_max_review_revisions, default.jira_revision_max_feedback_chars) == (
+        3,
+        4000,
+    )
+    listed = Settings(
+        _env_file=None, jira_revision_allowed_account_ids="557058:aa-bb, 5b10ac8d82e05b22cc7d4ef5"
+    )
+    assert listed.jira_revision_allowed_account_ids == {"557058:aa-bb", "5b10ac8d82e05b22cc7d4ef5"}
+    for bad in (
+        {"jira_revision_allowed_account_ids": "not an id"},
+        {"agent_max_review_revisions": 0},
+        {"agent_max_review_revisions": 11},
+        {"jira_revision_max_feedback_chars": 99},
+        {"jira_revision_max_feedback_chars": 8001},
+        {"jira_revision_event": "comment_updated"},
+        {"jira_revision_event": "comment_deleted"},
+        {"jira_revision_event": "jira:issue_updated"},
+    ):
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None, **bad)

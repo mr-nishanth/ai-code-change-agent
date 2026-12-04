@@ -23,6 +23,9 @@ class DeliveryOutcome(StrEnum):
     FAILED = "FAILED"
     GITHUB_BRANCH_PUBLISHED = "GITHUB_BRANCH_PUBLISHED"  # progress only: branch exists, no PR yet
     PULL_REQUEST_CREATED = "PULL_REQUEST_CREATED"  # confirmed by a re-read of the pull request
+    # A same-PR review revision fast-forwarded the existing pull request's branch (ADR-022),
+    # confirmed by a re-read of the pull request.
+    PULL_REQUEST_UPDATED = "PULL_REQUEST_UPDATED"
     DELIVERY_FAILED = "DELIVERY_FAILED"
     DELIVERY_OUTCOME_UNKNOWN = "DELIVERY_OUTCOME_UNKNOWN"  # a write may or may not have happened
 

@@ -137,7 +137,7 @@ async def test_an_intake_retry_reuses_the_stored_target_and_only_re_checks_it_li
             raise RuntimeError("worker died")
         return await real_start(request_id)
 
-    service.start_attempt = crash_once  # type: ignore[method-assign]
+    service.start_attempt = crash_once  # type: ignore[method-assign,assignment]
     jira = RepositoryJira()
     handler = IntakeHandler(changes=service, jira=jira, resolver=access, start=start)
     payload = {"code_change_request_id": str(request.id)}

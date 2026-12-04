@@ -167,9 +167,13 @@ def test_github_adapters_use_rest_only_and_keep_the_token_out_of_urls_and_proces
 
 
 def test_github_writes_never_merge_force_or_touch_other_verbs() -> None:
+    """No merge, no PUT/DELETE, never a force. The single ref update (ADR-022, a same-PR review
+    revision) is one PATCH, guarded to a platform branch ref with `force: false`."""
     text = (SRC / "integrations" / "github" / "publisher.py").read_text()
-    for banned in ('"PATCH"', '"PUT"', '"DELETE"', "/merge", '"force"'):
+    for banned in ('"PUT"', '"DELETE"', "/merge", '"force": True', "force=True", "force: true"):
         assert banned not in text, banned
+    assert text.count('"PATCH"') == 2  # the _Api guard and the one fast-forward call
+    assert '"force": False' in text and 'json["force"] is False' in text
 
 
 def test_only_two_processes_have_entry_points() -> None:

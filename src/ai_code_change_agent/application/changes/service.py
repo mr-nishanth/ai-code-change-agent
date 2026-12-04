@@ -29,6 +29,7 @@ from ai_code_change_agent.domain.changes.models import (
     CodeChangeRequest,
     RepairEvidence,
 )
+from ai_code_change_agent.domain.changes.revisions import RevisionLink, newest_delivered
 from ai_code_change_agent.domain.changes.states import AttemptStatus
 from ai_code_change_agent.domain.repositories.target import RepositoryTarget
 
@@ -63,6 +64,11 @@ class CodeChangeService:
         if att is None:
             raise ChangeNotFoundError("attempt_not_found")
         return att
+
+    async def list_attempts(self, request_id: uuid.UUID) -> list[CodeChangeAttempt]:
+        """Every attempt of the request, by number (a consistent read)."""
+        async with self._uow() as uow:
+            return await uow.store.list_attempts(request_id)
 
     async def approvals(self, attempt_id: uuid.UUID) -> list[Approval]:
         async with self._uow() as uow:
@@ -145,8 +151,16 @@ class CodeChangeService:
             return True
 
     @retry_concurrent
-    async def start_attempt(self, request_id: uuid.UUID) -> CodeChangeAttempt:
-        """A new attempt, or the active one (idempotent: a re-delivered intake never adds one)."""
+    async def start_attempt(
+        self, request_id: uuid.UUID, *, revision: RevisionLink | None = None
+    ) -> CodeChangeAttempt:
+        """A new attempt, or the active one (idempotent: a re-delivered intake never adds one).
+
+        With `revision` (ADR-022) the new attempt is a same-PR revision linked to the attempt that
+        delivered the pull request: it starts from the pull request's head (`head_sha`, pinned as
+        its baseline) and carries the pull request it may update. Re-running the same revision
+        returns its attempt; an active attempt of anything else refuses it
+        (`revision_already_running`), never returns that other attempt."""
         async with self._uow() as uow:
             req = await uow.store.lock_request(request_id)
             if req is None:
@@ -156,8 +170,14 @@ class CodeChangeService:
             if req.target is None:
                 raise ChangeValidationError("repository_target_missing")
             attempts = await uow.store.list_attempts(request_id)
+            if revision is not None:
+                mine = [a for a in attempts if a.revision_id == revision.revision_id]
+                if mine:
+                    return mine[0]  # the same revision re-run (a crash, a lost lease)
             active = [a for a in attempts if not a.terminal]
             if active:
+                if revision is not None:
+                    raise ActiveAttemptError("revision_already_running")
                 return active[0]
             attempt = CodeChangeAttempt(
                 id=uuid.uuid4(),
@@ -167,6 +187,29 @@ class CodeChangeService:
                 profile_version_id=req.profile_version_id,
                 target=req.target,
             )
+            if revision is not None:
+                parent = next((a for a in attempts if a.id == revision.parent_attempt_id), None)
+                if parent is None or parent.pr_number != revision.pr_number:
+                    raise ChangeValidationError("revision_parent_invalid")
+                newest = newest_delivered(attempts)
+                if (
+                    newest is None
+                    or newest.id != parent.id
+                    or newest.pr_head_sha != revision.head_sha
+                ):
+                    # another revision was delivered since this one was checked: never start a
+                    # model run from a head that is no longer the pull request's (ADR-022)
+                    raise ChangeValidationError("revision_parent_stale")
+                attempt = replace(
+                    attempt,
+                    base_commit_sha=revision.head_sha,
+                    parent_attempt_id=revision.parent_attempt_id,
+                    revision_id=revision.revision_id,
+                    revision_number=revision.revision_number,
+                    pr_number=revision.pr_number,
+                    pr_url=revision.pr_url,
+                    pr_branch=revision.pr_branch,
+                )
             await uow.store.add_attempt(attempt)
             await self._project(uow, req, attempt)
             await uow.commit()
@@ -257,6 +300,17 @@ class CodeChangeService:
     ) -> CodeChangeAttempt:
         """Add one agent phase run's calls to the attempt's durable counters."""
         return await self._mutate(attempt_id, lambda a, _: a.record_usage(model_calls, tool_calls))
+
+    async def record_delivery(
+        self, attempt_id: uuid.UUID, *, pr_number: int, pr_url: str, branch: str, head_sha: str
+    ) -> CodeChangeAttempt:
+        """Persist the delivered pull request pointer (ADR-022) on the attempt."""
+        return await self._mutate(
+            attempt_id,
+            lambda a, _: a.record_delivery(
+                pr_number=pr_number, pr_url=pr_url, branch=branch, head_sha=head_sha
+            ),
+        )
 
     async def pin_baseline(self, attempt_id: uuid.UUID, commit_sha: str) -> CodeChangeAttempt:
         return await self._mutate(attempt_id, lambda a, _: a.pin_baseline(commit_sha))
