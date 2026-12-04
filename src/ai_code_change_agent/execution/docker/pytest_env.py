@@ -27,8 +27,9 @@ PLATFORM_PLUGINS: Mapping[str, tuple[str, str]] = MappingProxyType(
         "pytest-cov": ("pytest_cov", "pytest_cov.plugin"),
     }
 )
-# --color=no: colour codes would hide pytest's summary from the outcome classification.
-BASE_ADDOPTS = "-p no:cacheprovider --color=no"
+# --color=no and --tb=short: colour codes would hide pytest's summary, and a repository's
+# --tb=no/line the failure reports, from the outcome classification.
+BASE_ADDOPTS = "-p no:cacheprovider --color=no --tb=short"
 # pytest-asyncio >= 0.24 warns (PytestDeprecationWarning) when this option is unset, which
 # `filterwarnings = error` turns into a crash. The platform sets pytest-asyncio's recommended
 # value only when it loads the plugin and the repository's configuration never names the option.

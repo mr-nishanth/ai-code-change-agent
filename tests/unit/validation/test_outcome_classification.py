@@ -1133,3 +1133,15 @@ def test_hostile_output_is_classified_quickly(name: str) -> None:
     for status, code in (("PASSED", 0), *(("FAILED", n) for n in range(1, 6))):
         classify(status, code, None, output, PYTEST, changes, BASELINE)
     assert time.monotonic() - start < 5, name
+
+
+def test_a_huge_number_in_a_summary_shaped_line_does_not_crash_classification() -> None:
+    run = ("PASSED", 0, "9" * 5000 + " passed in 1s")
+    assert classify_run(run)[0] is P
+
+
+@pytest.mark.parametrize("name", ["main.py", "config/__init__.py"])
+def test_pytests_own_frames_are_not_attributed_to_a_changed_file(tmp_path: Path, name: str) -> None:
+    run = run_pytest(tmp_path, INTERNAL)
+    changes = (FileChange(name, ChangeOp.MODIFY, b"x = 1\n"),)
+    assert run[1] == 3 and classify_run(run, changes) == (B, "pytest_internal_error")

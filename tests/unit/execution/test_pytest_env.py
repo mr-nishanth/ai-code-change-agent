@@ -11,12 +11,12 @@ import pytest
 from ai_code_change_agent.application.workspaces.models import WorkspaceHandle
 from ai_code_change_agent.execution.docker.pytest_env import PLATFORM_PLUGINS, pytest_env
 from ai_code_change_agent.execution.docker.sandbox import SandboxLimits, sandbox_run_argv
+from ai_code_change_agent.validation.classification import classify
+from ai_code_change_agent.validation.schemas import CheckStatus
 from tests.support import plugin_site
 from tests.unit.execution.fakes import FILES, ListBaseline, make_runtime, spec
 
-BASE = (
-    "-p no:cacheprovider --color=no"  # colour codes would hide pytest's summary from classification
-)
+BASE = "-p no:cacheprovider --color=no --tb=short"  # classification reads the summary and reports
 LOOP_SCOPE = "-o asyncio_default_fixture_loop_scope=function"
 NO_PLUGINS = {"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "PYTEST_ADDOPTS": BASE}
 ASYNCIO = "[pytest11]\nasyncio = pytest_asyncio.plugin\n"
@@ -386,3 +386,29 @@ def test_asyncio_and_anyio_keep_a_strict_warnings_repository_passing(
     code, output = run_pytest(repo, pytest_env(repo, str(site)), site)
     assert code == 0, output
     assert "3 passed" in output
+
+
+@pytest.mark.parametrize("style", ["no", "line"])
+def test_a_repository_traceback_style_cannot_hide_why_a_run_failed(
+    tmp_path: Path, style: str
+) -> None:
+    (tmp_path / "pytest.ini").write_text(f"[pytest]\naddopts = --tb={style}\n")
+    (tmp_path / "test_a.py").write_text("async def test_a():\n    assert True\n")
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("PYTEST_", "COV_", "COVERAGE"))}
+    env.update(pytest_env(tmp_path, None))
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q"],
+        cwd=tmp_path,
+        capture_output=True,
+        timeout=120,
+        env=env,
+        check=False,
+    )
+    output = (proc.stdout + b"\n" + proc.stderr).decode()
+    result = classify(
+        "FAILED", proc.returncode, None, output, ("python", "-m", "pytest", "-q"), (), ()
+    )
+    assert (result.outcome, result.reason_code) == (
+        CheckStatus.BLOCKED,
+        "pytest_plugin_unavailable",
+    )

@@ -70,8 +70,9 @@ _TAIL = 64 * 1024
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")  # colour and cursor sequences (--color=yes)
 # pytest's final summary, "=" padding stripped: "3 passed, 1 skipped in 0.12s",
 # "1 test collected in 0.01s", "no tests ran in 0.01s".
-_SUMMARY = re.compile(r"((?:\d+ [a-z]+(?: [a-z]+)?, )*\d+ [a-z]+(?: [a-z]+)?|no tests ran) in \d")
-_SUMMARY_ITEM = re.compile(r"(\d+) ([a-z]+(?: [a-z]+)?)")
+_COUNT = r"\d{1,12} [a-z]+(?: [a-z]+)?"
+_SUMMARY = re.compile(rf"((?:{_COUNT}, )*{_COUNT}|no tests ran) in \d")
+_SUMMARY_ITEM = re.compile(r"(\d{1,12}) ([a-z]+(?: [a-z]+)?)")
 _EXECUTED = frozenset({"passed", "failed", "xfailed", "xpassed", "error", "errors", "rerun"})
 _NOT_EXECUTED = frozenset({"skipped", "deselected"})
 _RUNNER_MISSING = ": No module named pytest"
@@ -83,6 +84,7 @@ _UNKNOWN_MARK = re.compile(r"'(\w+)' not found in `markers` configuration option
 # lacks the plugin (autoload is off; only the platform allow-list is loaded), not a code fix.
 _PLUGIN_FIXTURES = frozenset({"mocker", "httpx_mock", "requests_mock", "benchmark", "freezer"})
 _PLUGIN_MARKS = frozenset({"django_db", "asyncio", "anyio", "trio", "timeout", "flaky"})
+_INSTALLED = ("/site-packages/", "/dist-packages/", "/lib/python")
 _CONFLICT = "Plugin already registered under a different name"
 _PATH_NOT_FOUND = "file or directory not found"
 _CONFTEST_IMPORT = "ImportError while loading conftest"
@@ -208,7 +210,9 @@ def _explained(
 def _names_changed_file(output: str, changes: Sequence[FileChange]) -> bool:
     """A traceback frame names a file the change created or modified (`File ".../app.py"` or
     pytest's `app.py:3: in <module>`)."""
-    text = "\n" + output
+    # pytest's and the interpreter's own frames never count: names such as main.py occur in both
+    own = (x for x in output.splitlines() if not any(d in x for d in _INSTALLED))
+    text = "\n" + "\n".join(own)
     for change in changes:
         if change.op is ChangeOp.DELETE or not change.path.endswith(".py"):
             continue
