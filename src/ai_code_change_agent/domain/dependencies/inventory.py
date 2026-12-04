@@ -15,7 +15,6 @@ import json
 import re
 import shlex
 import tomllib
-import warnings
 from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, replace
 from typing import Any, ClassVar, Literal, Protocol
@@ -30,6 +29,7 @@ from ai_code_change_agent.domain.dependencies.paths import (
     REQUIREMENTS_DEV_FILES,
     REQUIREMENTS_DIR_RUNTIME_FILES,
     REQUIREMENTS_RUNTIME_FILES,
+    toml_keys_too_deep,
     validate_manifest_relpath,
 )
 from ai_code_change_agent.domain.dependencies.policy import (
@@ -140,10 +140,18 @@ _TEST_INI_NAMES: Mapping[str, TestConfigKind] = {
     "pytest.toml": "pytest.toml",
     ".pytest.toml": ".pytest.toml",
 }
+_CONFIG_NAMES = frozenset({*_TEST_INI_NAMES, "tox.ini", "conftest.py"})
 # where the platform itself looks for plugins a repository loads (execution/docker/pytest_env.py)
 _SCANNED_CONFTESTS = frozenset({"conftest.py", "tests/conftest.py"})
 _ROOT_REQUIREMENTS = frozenset(
     (*REQUIREMENTS_RUNTIME_FILES, *REQUIREMENTS_DIR_RUNTIME_FILES, *REQUIREMENTS_DEV_FILES)
+)
+# looked up by name when the root listing is cut short
+_ROOT_PROBES = tuple(
+    sorted({*_MANIFEST_NAMES, *_ROOT_REQUIREMENTS, *_TEST_INI_NAMES, "tox.ini", "conftest.py"})
+)
+_TRUNCATIONS = frozenset(
+    {"scan_truncated_entries", "scan_truncated_depth", "manifest_limit_reached"}
 )
 _DEV_WORDS = frozenset(
     {
@@ -184,7 +192,7 @@ _VERSION_TEXT_RE = re.compile(
     r"|(?:pypy|cpython-)\d{1,2}(?:\.\d{1,4})*(?:-\d{1,3}(?:\.\d{1,3})*)?"
 )
 _PIN_RE = re.compile(
-    r"(\d{1,4})(?:\.(\d{1,4}))?(?:\.\d{1,4})?(?:(?:a|b|rc)\d{1,4}|t|-dev|\.x|\.\*)?"
+    r"(\d{1,4})(?:\.(\d{1,4}))?(?:\.(\d{1,4}))?((?:a|b|rc)\d{1,4}|t|-dev|\.x|\.\*)?"
 )
 _LONG_BLANKS_RE = re.compile(r"(?<=\S)[^\S\r\n]{64,}")
 _MAX_VERSION_TEXT = 100
@@ -379,6 +387,8 @@ def _table(value: object) -> dict[str, Any]:
 
 
 def _load_toml(text: str) -> dict[str, Any] | None:
+    if toml_keys_too_deep(text):
+        return None
     try:
         return tomllib.loads(text)
     except (ValueError, RecursionError):
@@ -450,6 +460,9 @@ class _Scanner:
         self._visited = 0
         self._bytes = 0
         self._cache: dict[str, tuple[str | None, str | None]] = {}
+        # each file is parsed once, also when it is both a manifest and test configuration
+        self._tomls: dict[str, dict[str, Any] | None] = {}
+        self._inis: dict[str, configparser.ConfigParser | None] = {}
         self._manifests: list[ManifestRecord] = []
         self._locks: dict[str, tuple[bool, frozenset[str]]] = {}  # path -> (hashes, packages)
         self._declarations: list[PythonDeclaration] = []
@@ -538,6 +551,8 @@ class _Scanner:
                     self._exclude(path, "excluded_directory")
                 elif entry.kind == "symlink":
                     self._exclude(path, "symlink")  # never followed
+                    if path == "requirements" or path in _ROOT_REQUIREMENTS:
+                        self._warn("requirements_file_not_regular")
                 elif entry.kind == "other":
                     self._exclude(path, "special_file")
                 elif entry.kind == "directory":
@@ -548,11 +563,23 @@ class _Scanner:
                         queue.append(path)
                 elif storable_path(path):
                     self._files[path] = entry.size
-                elif _manifest_type(path) is not None or entry.name == "conftest.py":
+                elif _manifest_type(path) is not None or entry.name in _CONFIG_NAMES:
                     self._warn("unstorable_path_omitted")
             if more:
                 self._warn("scan_truncated_entries")
+                if not directory:
+                    self._probe_root()
                 return
+
+    def _probe_root(self) -> None:
+        """The root listing was cut short: the root files selection reads are looked up by name."""
+        for name in _ROOT_PROBES:
+            try:
+                found = name not in self._files and self._reader.exists_regular(name)
+            except (OSError, DependencyPolicyError):
+                continue
+            if found:
+                self._files[name] = 0  # size unknown: the read itself is size limited
 
     def _read(self, path: str) -> tuple[str | None, str | None]:
         """(text, None), or (None, why it was not read)."""
@@ -588,16 +615,19 @@ class _Scanner:
             self._warn("manifest_limit_reached")
             return
         root = _manifest_root(path, kind)
-        text, problem = self._read(path)
-        if text is None:
-            facts = _Facts(
-                source=kind not in _NOT_A_PROJECT,
-                parseable=False,
-                confidence="low",
-                warnings=(problem or "unreadable",),
+        facts = _Facts()  # package.json only marks a JavaScript project: it is never read
+        if kind != "package_json":
+            text, problem = self._read(path)
+            facts = (
+                self._facts(path, kind, root, text)
+                if text is not None
+                else _Facts(
+                    source=kind not in _NOT_A_PROJECT,
+                    parseable=False,
+                    confidence="low",
+                    warnings=(problem or "unreadable",),
+                )
             )
-        else:
-            facts = self._facts(path, kind, root, text)
         manager = facts.manager or _FIXED_MANAGERS.get(kind, "unknown")
         support: ExecutionSupport
         if not facts.source:
@@ -631,7 +661,7 @@ class _Scanner:
         if kind == "requirements":
             return self._requirements(path, root, text)
         if kind in {"pyproject", "pipfile", "uv_lock", "poetry_lock", "pdm_lock"}:
-            data = _load_toml(text)
+            data = self._toml(path, text)
             if data is None:
                 return malformed
             if kind == "pyproject":
@@ -650,7 +680,7 @@ class _Scanner:
             self._locks[path] = (any(_table(e).get("hashes") for e in entries), names)
             return _Facts(bool(runtime), bool(develop), source=True)
         if kind == "setup_cfg":
-            parser = load_ini(text)
+            parser = self._ini(path, text)
             return malformed if parser is None else self._setup_cfg(path, root, parser)
         if kind == "setup_py":
             return _Facts(  # a program: only its text is looked at, it is never imported or run
@@ -672,6 +702,16 @@ class _Scanner:
             self._python_version_file(path, root, text)
         return _Facts()
 
+    def _toml(self, path: str, text: str) -> dict[str, Any] | None:
+        if path not in self._tomls:
+            self._tomls[path] = _load_toml(text)
+        return self._tomls[path]
+
+    def _ini(self, path: str, text: str) -> configparser.ConfigParser | None:
+        if path not in self._inis:
+            self._inis[path] = load_ini(text)
+        return self._inis[path]
+
     def _pyproject(self, path: str, root: str, data: dict[str, Any]) -> _Facts:
         project = _table(data.get("project"))
         tool = _table(data.get("tool"))
@@ -688,12 +728,19 @@ class _Scanner:
         ]
         optional = _table(project.get("optional-dependencies"))
         dependency_groups = _table(data.get("dependency-groups"))
+        # the pre-PEP 735 dev tables of uv and PDM: recorded, never provisioned
+        tool_dev = [
+            _table(tool.get("uv")).get("dev-dependencies"),
+            *_table(_table(tool.get("pdm")).get("dev-dependencies")).values(),
+        ]
         declares = "dependencies" in project or bool(main)
-        declares_optional = bool(optional) or bool(dependency_groups) or any(extra_poetry)
+        declares_optional = (
+            bool(optional) or bool(dependency_groups) or any(extra_poetry) or any(tool_dev)
+        )
 
         declared = self._declared.setdefault(root, set())
         declared.update(_requirement_names(project.get("dependencies")))
-        for values in (*optional.values(), *dependency_groups.values()):
+        for values in (*optional.values(), *dependency_groups.values(), *tool_dev):
             declared.update(_requirement_names(values))
         for table in (_table(poetry.get("dependencies")), *extra_poetry):
             declared.update(str(canonicalize_name(n)) for n in table)
@@ -734,17 +781,23 @@ class _Scanner:
 
         found: list[str] = []
         dynamic = project.get("dynamic")
-        if isinstance(dynamic, list) and "dependencies" in dynamic:
+        # dependencies computed by the build backend: a source, though nothing here lists them
+        dynamic_dependencies = isinstance(dynamic, list) and "dependencies" in dynamic
+        if dynamic_dependencies:
             found.append("dynamic_dependencies")
+        if any(tool_dev):
+            found.append("tool_dev_dependencies_unread")
         if "requires-python" in project:
             self._requires_python(path, root, project["requires-python"])
-        source = declares or declares_optional
+        if "python" in _table(poetry.get("dependencies")):
+            self._poetry_python(path, root, poetry["dependencies"]["python"])
         return _Facts(
             declares_dependencies=declares,
             declares_optional_or_dev=declares_optional,
             declares_build_system="build-system" in data,
             declares_tool_config=bool(tool),
-            source=source,
+            source=declares or declares_optional or dynamic_dependencies,
+            confidence="low" if dynamic_dependencies else "high",
             # Poetry-native tables without PEP 621 metadata are not read by the platform
             supported="project" in data or bool(dependency_groups),
             manager=manager or "unknown",
@@ -907,18 +960,21 @@ class _Scanner:
 
     # --- python versions ----------------------------------------------------------------------
 
-    def _declare(self, source: str, root: str, text: str, status: PythonStatus) -> None:
+    def _declare(
+        self, source: str, root: str, text: str, status: PythonStatus, notes: tuple[str, ...] = ()
+    ) -> None:
         if len(self._declarations) >= MAX_INVENTORY_MANIFESTS:
             self._warn("python_declaration_limit_reached")
             return
         shaped = len(text) <= _MAX_VERSION_TEXT and _VERSION_TEXT_RE.fullmatch(text) is not None
+        withheld = ("python_text_withheld",) if text and not shaped else ()
         self._declarations.append(
             PythonDeclaration(
                 root=root,
                 source=source,
                 text=text if shaped else None,
                 status=status,
-                warnings=("python_text_withheld",) if text and not shaped else (),
+                warnings=(*withheld, *notes),
             )
         )
 
@@ -939,31 +995,62 @@ class _Scanner:
             return
         self._declare(source, root, text, "compatible" if allowed else "unsupported")
 
-    def _pin(self, source: str, root: str, value: object, *, exact: bool = False) -> None:
-        """A version name (`.python-version`, Pipfile): compared by major.minor unless exact."""
+    def _poetry_python(self, source: str, root: str, value: object) -> None:
+        """Poetry's `python` constraint; its `^`/`~` forms and bare versions are not PEP 440."""
         text = value.strip() if isinstance(value, str) else ""
+        pep440 = 0 < len(text) <= MAX_MANIFEST_REQUEST_LENGTH
+        if pep440:
+            try:
+                SpecifierSet(text)
+            except InvalidSpecifier:
+                pep440 = False
+        if pep440:
+            self._requires_python(source, root, text)
+        else:
+            self._declare(source, root, text, "unknown")
+
+    def _pin(self, source: str, root: str, value: object, *, exact: bool = False) -> None:
+        text = value.strip() if isinstance(value, str) else ""
+        self._declare(source, root, text, self._pin_status(text, exact=exact))
+
+    def _pin_status(self, text: str, *, exact: bool = False) -> PythonStatus:
+        """A version name (`.python-version`, Pipfile) against the image: equal up to the parts it
+        names (all of them when exact); a build suffix such as `t` or `rc1` is another build."""
         match = _PIN_RE.fullmatch(text)
-        status: PythonStatus
         if match is not None:
             full = self._env.python_full_version
-            wanted = [g for g in match.groups() if g is not None]
-            matches = text == full if exact else wanted == full.split(".")[: len(wanted)]
-            status = "compatible" if matches else "unsupported"
-        elif (
+            *numbers, suffix = match.groups()
+            wanted = [n for n in numbers if n is not None]
+            same_build = suffix in (None, ".x", ".*")
+            matches = (
+                text == full if exact else same_build and wanted == full.split(".")[: len(wanted)]
+            )
+            return "compatible" if matches else "unsupported"
+        if (
             len(text) <= _MAX_VERSION_TEXT
             and text.startswith(("pypy", "cpython-"))
             and _VERSION_TEXT_RE.fullmatch(text)
         ):
-            status = "unsupported"
-        elif not text or text[0].isdigit():
-            status = "malformed"
-        else:
-            status = "unknown"
-        self._declare(source, root, text, status)
+            return "unsupported"
+        if not text or text[0].isdigit():
+            return "malformed"
+        return "unknown"
 
     def _python_version_file(self, path: str, root: str, text: str) -> None:
-        lines = [s for s in (line.strip() for line in text.splitlines()) if s and s[0] != "#"]
-        self._pin(path, root, lines[0] if lines else "")
+        """pyenv reads one version per line (comments start with `#`) and accepts any of them:
+        one declaration, the first compatible version or else the first."""
+        versions = [
+            words[0]
+            for words in (line.partition("#")[0].split() for line in text.splitlines())
+            if words
+        ][:MAX_INVENTORY_VALUES]
+        if not versions:
+            self._declare(path, root, "", "malformed")
+            return
+        statuses = [(version, self._pin_status(version)) for version in versions]
+        chosen = next((s for s in statuses if s[1] == "compatible"), statuses[0])
+        notes = ("additional_python_versions",) if len(versions) > 1 else ()
+        self._declare(path, root, *chosen, notes)
 
     def _python_conflicts(self) -> None:
         """Declarations of one root that cannot all describe the same interpreter."""
@@ -975,7 +1062,7 @@ class _Scanner:
             match = _PIN_RE.fullmatch(item.text)
             if match is not None:
                 pins.setdefault(item.root, set()).add(
-                    tuple(g for g in match.groups() if g is not None)
+                    tuple(g for g in match.groups()[:3] if g is not None)
                 )
                 continue
             try:
@@ -991,10 +1078,15 @@ class _Scanner:
                 for i, shorter in enumerate(versions)
                 for longer in versions[i + 1 :]
             )
+            # a pin names one patch release, or any (probed at both ends and the image's)
             clash = clash or any(
                 not any(
-                    spec.contains(f"{'.'.join(v)}.{p}", prereleases=True)
-                    for p in ("0", patch, "999")
+                    spec.contains(version, prereleases=True)
+                    for version in (
+                        [".".join(v)]
+                        if len(v) == 3
+                        else [f"{'.'.join(v)}.{p}" for p in ("0", patch, "999")]
+                    )
                 )
                 for v in versions
                 if len(v) > 1
@@ -1053,7 +1145,7 @@ class _Scanner:
             self._ini_config(record, text)
 
     def _toml_config(self, record: TestConfigRecord, text: str) -> None:
-        data = _load_toml(text)
+        data = self._toml(record.path, text)
         if data is None:
             if record.kind != "pyproject":
                 self._configs.append(replace(record, parseable=False, warnings=("malformed",)))
@@ -1070,7 +1162,7 @@ class _Scanner:
 
     def _ini_config(self, record: TestConfigRecord, text: str) -> None:
         section = "tool:pytest" if record.kind == "setup.cfg" else "pytest"
-        parser = load_ini(text)
+        parser = self._ini(record.path, text)
         if parser is None:
             self._configs.append(replace(record, parseable=False, warnings=("malformed",)))
         elif parser.has_section(section):
@@ -1142,9 +1234,8 @@ class _Scanner:
     def _conftest(self, record: TestConfigRecord, text: str) -> None:
         """`pytest_plugins` literals, read from the syntax tree: the file is never imported."""
         try:
-            with warnings.catch_warnings():  # warnings would quote repository source
-                warnings.simplefilter("ignore")
-                tree = ast.parse(text)
+            # no warnings filter is changed here: the filters are process wide, not per thread
+            tree = ast.parse(text)
         except (SyntaxError, ValueError, RecursionError, MemoryError):
             self._configs.append(replace(record, parseable=False, warnings=("malformed",)))
             return
@@ -1215,7 +1306,8 @@ class _Scanner:
             root = manifest.project_root
             if manifest.type == "uv_lock" and _join(root, "poetry.lock") in paths:
                 self._conflicts.add(InventoryNotice("uv_lock_and_poetry_lock", root))
-        if not sources:
+        truncated = any(notice.code in _TRUNCATIONS for notice in self._warnings)
+        if not sources and not truncated:  # a cut-short scan cannot show that nothing exists
             self._conflicts.add(InventoryNotice("no_dependency_manifest"))
         if any(m.project_root != "." for m in sources):
             self._conflicts.add(InventoryNotice("nested_manifests_present"))

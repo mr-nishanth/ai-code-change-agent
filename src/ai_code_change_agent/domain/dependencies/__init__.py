@@ -13,7 +13,6 @@ from ai_code_change_agent.domain.dependencies.manifests import (
     ManifestDiscoveryResult,
     discover_dependencies_from_files,
     discover_repository_dependencies,
-    inventory_dependency_files,
     inventory_repository_tree,
     merge_dependency_requests,
 )
@@ -55,7 +54,6 @@ __all__ = [
     "default_target_environment",
     "discover_dependencies_from_files",
     "discover_repository_dependencies",
-    "inventory_dependency_files",
     "inventory_repository_tree",
     "merge_dependency_requests",
     "merge_two_requests",

@@ -362,3 +362,203 @@ def test_an_incompatible_python_version_file_only_warns(discover: Discover) -> N
 )
 def test_only_fixed_codes_and_paths_are_logged(detail: str | None, safe: str | None) -> None:
     assert safe_policy_detail(DependencyPolicyError("dependency_conflict", detail)) == safe
+
+
+# --- review fixes: a dev-only requirements file never displaces the pyproject (G1) -------------
+
+META_DEV = (
+    '[project]\nname = "demo-app"\nversion = "0.1.0"\n'
+    '[project.optional-dependencies]\ndev = ["pytest"]\n'
+)
+DYNAMIC_TEST = (
+    '[project]\nname = "demo-app"\ndynamic = ["dependencies"]\n'
+    '[project.optional-dependencies]\ntest = ["pytest"]\n'
+)
+DEV_GROUP = '[dependency-groups]\ndev = ["pytest"]\n'
+
+
+# Without a runtime requirements file each shape must select exactly what 0beb3f7 selected
+# (recorded by running that commit's selector on the same files).
+@pytest.mark.parametrize(
+    ("files", "provisioned"),
+    [
+        ({"pyproject.toml": META_DEV, "requirements-dev.txt": "-e .[dev]\n"}, ["pytest"]),
+        ({"pyproject.toml": META_DEV, "requirements-dev.txt": "black\n"}, ["pytest"]),
+        ({"pyproject.toml": BUILD_ONLY, "requirements-dev.txt": "-e .[dev]\n"}, []),
+        (
+            {
+                "pyproject.toml": DEV_GROUP,
+                "requirements-dev.txt": "git+https://example.invalid/x\n",
+            },
+            ["pytest"],
+        ),
+        (
+            {"pyproject.toml": DYNAMIC_TEST + DEV_GROUP, "requirements/dev.txt": "-r base.in\n"},
+            ["pytest"],
+        ),
+        ({"pyproject.toml": DYNAMIC_TEST, "requirements-test.txt": "pytest==8.0\n"}, ["pytest"]),
+        ({"pyproject.toml": "[tool.uv]\npackage = false\n", "requirements-test.txt": "x\n"}, []),
+        ({"pyproject.toml": '[project]\nname = "x"\n', "requirements/test.txt": "x\n"}, []),
+    ],
+    ids=[
+        "editable-extras",
+        "dev-tools",
+        "build-only-editable",
+        "git-url",
+        "missing-include",
+        "dynamic-pinned-test",
+        "tool-only",
+        "requirements-dir-test",
+    ],
+)
+def test_a_dev_only_requirements_file_keeps_the_pyproject_selection(
+    discover: Discover, files: Files, provisioned: list[str]
+) -> None:
+    result = discover(files)
+    assert (result.source_kind, result.sources) == ("pyproject.toml", ("pyproject.toml",))
+    assert _names(result) == provisioned
+    assert "requirements_files_not_selected" in result.warnings
+
+
+def test_poetry_without_pep621_and_only_dev_requirements_still_blocks(discover: Discover) -> None:
+    error = _refused(discover, {"pyproject.toml": POETRY_NO_DEPS, "requirements-dev.txt": "x\n"})
+    assert error.detail == "poetry_without_pep621"  # as at 0beb3f7
+
+
+def test_a_runtime_requirements_directory_still_supplies_the_runtime(discover: Discover) -> None:
+    result = discover({"pyproject.toml": DYNAMIC_TEST, "requirements/base.txt": "click\n"})
+    assert (result.source_kind, _names(result)) == ("requirements.txt", ["click", "pytest"])
+
+
+# --- symlinked requirements files (G3) ---------------------------------------------------------
+
+
+def test_a_symlinked_runtime_requirements_file_blocks(tmp_path: Path) -> None:
+    (tmp_path / "real").mkdir()
+    (tmp_path / "real" / "requirements.txt").write_text("click\n")
+    (tmp_path / "pyproject.toml").write_text(BUILD_ONLY)
+    (tmp_path / "requirements.txt").symlink_to("real/requirements.txt")
+    with pytest.raises(DependencyPolicyError) as err:
+        discover_repository_dependencies(tmp_path, target_env=LINUX_X86)
+    assert err.value.detail == "non_regular_manifest_file"
+
+
+@pytest.mark.parametrize(
+    ("link", "target"), [("requirements-dev.txt", "real/dev.txt"), ("requirements", "real")]
+)
+def test_a_symlinked_dev_requirements_file_or_directory_only_warns(
+    tmp_path: Path, link: str, target: str
+) -> None:
+    (tmp_path / "real").mkdir()
+    (tmp_path / "real" / "dev.txt").write_text("black\n")
+    (tmp_path / "real" / "base.txt").write_text("click\n")
+    (tmp_path / "pyproject.toml").write_text(META_DEV)
+    (tmp_path / link).symlink_to(target)
+    result = discover_repository_dependencies(tmp_path, target_env=LINUX_X86)
+    assert (result.source_kind, _names(result)) == ("pyproject.toml", ["pytest"])
+    assert "requirements_file_not_regular" in result.warnings
+
+
+# --- dynamic dependencies and unread dependency tables (G4, G5) --------------------------------
+
+
+def test_dynamic_dependencies_without_requirements_are_reported_unread(discover: Discover) -> None:
+    pyproject = (
+        '[project]\nname = "demo-app"\ndynamic = ["dependencies"]\n'
+        '[tool.setuptools.dynamic]\ndependencies = {file = ["deps/runtime.txt"]}\n'
+    )
+    result = discover({"pyproject.toml": pyproject, "deps/runtime.txt": "flask\n"})
+    assert (result.source_kind, result.provisioned) == ("pyproject.toml", ())
+    assert result.warnings == ("pyproject_dynamic_dependencies_unread",)
+    assert "no_dependency_manifest" not in {c.code for c in result.inventory.conflicts}
+
+
+def test_a_selected_build_only_pyproject_is_not_reported_absent(discover: Discover) -> None:
+    result = discover({"pyproject.toml": BUILD_ONLY})
+    assert result.source_kind == "pyproject.toml"
+    assert "no_dependency_manifest" not in {c.code for c in result.inventory.conflicts}
+
+
+@pytest.mark.parametrize(
+    ("files", "source", "warning"),
+    [
+        ({"pdm.lock": ""}, "none", "unread_pdm_lock"),
+        ({"environment.yml": "dependencies:\n  - numpy\n"}, "none", "unread_environment_yml"),
+        ({"pdm.lock": "", **REQS}, "requirements.txt", "unread_pdm_lock"),
+        ({"environment.yml": "name: a\n", **REQS}, "requirements.txt", "unread_environment_yml"),
+        (
+            {"pyproject.toml": PEP621 + "[tool.pdm]\n", "pdm.lock": ""},
+            "pyproject.toml",
+            "unread_pdm_lock",
+        ),
+        ({"setup.cfg": "[options]\ntests_require = pytest\n"}, "none", "unread_setup_cfg"),
+    ],
+)
+def test_unread_pdm_conda_and_tests_require_files_warn(
+    discover: Discover, files: Files, source: str, warning: str
+) -> None:
+    result = discover(files)
+    assert result.source_kind == source
+    assert result.warnings == (warning,)
+
+
+@pytest.mark.parametrize(
+    "table",
+    [
+        '[tool.uv]\ndev-dependencies = ["pytest"]\n',
+        '[tool.pdm.dev-dependencies]\ntest = ["pytest"]\n',
+    ],
+)
+def test_tool_dev_dependencies_are_reported_not_provisioned(discover: Discover, table: str) -> None:
+    result = discover({"pyproject.toml": PEP621 + table})
+    assert _names(result) == ["flask>=3.0"]
+    assert result.warnings == ("tool_dev_dependencies_unread",)
+    (record,) = result.inventory.manifests
+    assert record.declares_optional_or_dev
+    assert record.warnings == ("tool_dev_dependencies_unread",)
+
+
+def test_tool_dev_dependencies_also_warn_beside_requirements(discover: Discover) -> None:
+    pyproject = '[project]\nname = "x"\n[tool.uv]\ndev-dependencies = ["pytest"]\n'
+    result = discover({"pyproject.toml": pyproject, **REQS})
+    assert (result.source_kind, _names(result)) == ("requirements.txt", ["click==8.1.7"])
+    assert "tool_dev_dependencies_unread" in result.warnings
+
+
+# --- an included requirements file is selected (G6) --------------------------------------------
+
+
+def test_an_included_requirements_file_is_recorded_as_selected(discover: Discover) -> None:
+    result = discover(
+        {"requirements.txt": "-r requirements-prod.txt\n", "requirements-prod.txt": "flask\n"}
+    )
+    assert result.sources == ("requirements.txt", "requirements-prod.txt")
+    included = next(m for m in result.inventory.manifests if m.path == "requirements-prod.txt")
+    assert (included.execution_support, included.warnings) == ("supported", ())
+    assert result.warnings == ()
+
+
+# --- hostile TOML keys (G2) --------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("name", "detail"),
+    [("pyproject.toml", "invalid_pyproject_toml"), ("uv.lock", "invalid_uv_lock_toml")],
+)
+@pytest.mark.parametrize(
+    "body",
+    [
+        "a" + ".a" * 500_000 + " = 1\n",
+        '"a"' + '."a"' * 200_000 + " = 1\n",
+        "[a" + ".a" * 500_000 + "]\n",
+        "x = {a" + ".a" * 500_000 + " = 1}\n",
+    ],
+    ids=["dotted-key", "quoted-key", "table-header", "inline-table"],
+)
+def test_a_huge_dotted_key_is_refused_quickly(
+    discover: Discover, name: str, detail: str, body: str
+) -> None:
+    started = time.monotonic()
+    error = _refused(discover, {name: body})
+    assert time.monotonic() - started < 2
+    assert (error.code, error.detail) == ("dependency_manifest_invalid", detail)

@@ -113,6 +113,10 @@ async def test_competing_lockfiles_block_planning_and_log_a_safe_detail(tmp_path
         "dependency_manifest_conflict",
         "uv_lock_and_poetry_lock",
     )
+    # the safe inventory summary: counts and fixed codes only
+    assert (line["manifests"], line["lockfiles"]) == (3, 2)
+    assert "uv_lock_and_poetry_lock" in line["conflicts"]
+    assert "source_kind" not in line
     ((_, text),) = rig.reporter.reports
     assert "dependency_manifest_conflict" in text and "dependency preparation" in text
     assert "keep the lockfile of the package manager the repository uses" in text

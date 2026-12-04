@@ -3,6 +3,8 @@
 import dataclasses
 import json
 import os
+import time
+import tomllib
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
@@ -21,11 +23,12 @@ from ai_code_change_agent.domain.dependencies.inventory import (
 )
 from ai_code_change_agent.domain.dependencies.manifests import (
     MAX_MANIFEST_BYTES,
+    _MappingRepoReader,
     discover_dependencies_from_files,
     discover_repository_dependencies,
-    inventory_dependency_files,
     inventory_repository_tree,
 )
+from ai_code_change_agent.domain.dependencies.paths import toml_keys_too_deep
 from ai_code_change_agent.domain.dependencies.policy import TargetEnvironment
 
 LINUX_X86 = TargetEnvironment(platform_machine="x86_64")
@@ -35,6 +38,11 @@ Scan = Callable[[Files], RepositoryInventory]
 
 def _bytes(files: Files) -> dict[str, bytes]:
     return {k: v.encode() if isinstance(v, str) else v for k, v in files.items()}
+
+
+def inventory_dependency_files(files: Mapping[str, bytes]) -> RepositoryInventory:
+    """The inventory of an in-memory file map (the reader planning uses on stored baselines)."""
+    return inv.scan_repository(_MappingRepoReader(files), LINUX_X86)
 
 
 def _write(root: Path, files: Files) -> None:
@@ -48,7 +56,7 @@ def _write(root: Path, files: Files) -> None:
 def scan(request: pytest.FixtureRequest, tmp_path: Path) -> Scan:
     def run(files: Files) -> RepositoryInventory:
         if request.param == "mapping":
-            return inventory_dependency_files(_bytes(files), target_env=LINUX_X86)
+            return inventory_dependency_files(_bytes(files))
         root = tmp_path / "repo"
         root.mkdir()
         _write(root, files)
@@ -541,7 +549,7 @@ def test_inventory_is_deterministic_and_equal_for_both_readers(tmp_path: Path) -
     _write(tmp_path, files)
     first = inventory_repository_tree(tmp_path, target_env=LINUX_X86)
     reversed_files = dict(reversed(list(_bytes(files).items())))
-    assert first == inventory_dependency_files(reversed_files, target_env=LINUX_X86)
+    assert first == inventory_dependency_files(reversed_files)
     assert first == inventory_repository_tree(tmp_path, target_env=LINUX_X86)
 
 
@@ -561,7 +569,8 @@ def test_inventory_is_deterministic_and_equal_for_both_readers(tmp_path: Path) -
         ("Pipfile", '[requires]\npython_version = "3.12"\n', "3.12", "compatible"),
         ("Pipfile", '[requires]\npython_full_version = "3.12.1"\n', "3.12.1", "unsupported"),
         ("Pipfile", '[requires]\npython_version = "*"\n', "*", "unknown"),
-        (".python-version", "# c\n3.12.3\n", "3.12.3", "compatible"),
+        (".python-version", "# c\n3.12.16\n", "3.12.16", "compatible"),
+        (".python-version", "# c\n3.12.3\n", "3.12.3", "unsupported"),
         (".python-version", "3\n", "3", "compatible"),
         (".python-version", "3.9.1\n", "3.9.1", "unsupported"),
         (".python-version", "pypy3.10-7.3\n", "pypy3.10-7.3", "unsupported"),
@@ -773,7 +782,7 @@ def test_discovery_carries_the_inventory_and_selection_is_unchanged(tmp_path: Pa
         discover_dependencies_from_files(_bytes(files), target_env=LINUX_X86),
     ):
         assert (result.source_kind, result.sources) == ("requirements.txt", ("requirements.txt",))
-        assert result.inventory == inventory_dependency_files(_bytes(files), target_env=LINUX_X86)
+        assert result.inventory == inventory_dependency_files(_bytes(files))
 
 
 def test_hostile_requirement_lines_and_references_are_bounded(scan: Scan) -> None:
@@ -801,3 +810,211 @@ def test_notices_are_bounded(scan: Scan, monkeypatch: pytest.MonkeyPatch) -> Non
     result = scan(files)
     assert len(result.warnings) == 3
     assert ("notice_list_truncated", ".") in _codes(result.warnings)
+
+
+# --- review fixes ---------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "a" + ".a" * 500_000 + " = 1\n",
+        "[a" + ".a" * 500_000 + "]\n",
+        "x = {a" + ".a" * 500_000 + " = 1}\n",
+    ],
+    ids=["dotted-key", "table-header", "inline-table"],
+)
+@pytest.mark.parametrize("name", ["pyproject.toml", "uv.lock", "Pipfile", "pdm.lock"])
+def test_huge_dotted_keys_are_unparseable_not_slow(scan: Scan, name: str, body: str) -> None:
+    started = time.monotonic()
+    result = scan({f"svc/{name}": body, "svc/pytest.toml": body, "requirements.txt": "x\n"})
+    assert time.monotonic() - started < 2
+    record = _manifest(result, f"svc/{name}")
+    assert (record.parseable, record.warnings) == (False, ("malformed",))
+    config = _config(result, "svc/pytest.toml")
+    assert (config.parseable, "malformed" in config.warnings) == (False, True)
+
+
+def test_the_toml_guard_accepts_normal_toml() -> None:
+    project = Path(__file__).resolve().parents[2]
+    for name in ("pyproject.toml", "uv.lock"):
+        assert not toml_keys_too_deep((project / name).read_text())
+    normal = (
+        'description = "a.b.c.d.e.f.g.h.i.j.k.l.m.n.o.p.q.r.s.t.u.v.w.x.y.z"\n'
+        "urls = ['https://a.b.c.d.e.f.g.h.i.j.k.l.m.n.o.p.q.example/x.y.z']\n"
+        'notes = """\na.b.c.d.e.f.g.h.i.j.k.l.m.n.o.p.q.r "quoted" \\""" # not a comment\n"""\n'
+        "raw = '''a.b.c.d.e.f.g.h.i.j.k.l.m.n.o.p.q.r'''\n"
+        "version = 1.5 # a.b.c.d.e.f.g.h.i.j.k.l.m.n.o.p.q.r\n"
+        "[a.b.c.d.e.f.g.h.i.j.k.l.m.n.o.p]\n"
+        'x = {"a.b.c.d.e.f.g.h.i.j.k.l.m.n.o.p.q" = 1, a.b = 2}\n'
+        '"a.b.c.d.e.f.g.h.i.j.k.l.m.n.o.p.q".x = 3\n'
+    )
+    assert tomllib.loads(normal)["notes"].count("quoted") == 1
+    assert not toml_keys_too_deep(normal)
+    assert toml_keys_too_deep("[a.b.c.d.e.f.g.h.i.j.k.l.m.n.o.p.q]\n")
+    assert toml_keys_too_deep('x = 1\n"a" . b.c.d.e.f.g.h.i.j.k.l.m.n.o.p.q = 1\n')
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'x = "' + "a." * 300_000 + '"\n',
+        "x = [" + '"a.b", ' * 150_000 + "]\n",
+        "," * 1_000_000,
+        "#" + "." * 1_000_000,
+        ("[a.b.c.d.e.f.g.h.i.j.k.l.m.n.o]\n" * 30_000),
+    ],
+    ids=["one-string", "many-strings", "separators", "comment", "deep-headers"],
+)
+def test_the_toml_guard_is_linear(text: str) -> None:
+    started = time.monotonic()
+    toml_keys_too_deep(text)
+    assert time.monotonic() - started < 1
+
+
+def test_each_toml_file_is_parsed_once(scan: Scan, monkeypatch: pytest.MonkeyPatch) -> None:
+    parsed: list[str] = []
+    real = tomllib.loads
+
+    def counting(text: str) -> dict[str, object]:
+        parsed.append(text)
+        return real(text)
+
+    monkeypatch.setattr(tomllib, "loads", counting)
+    scan({"pyproject.toml": '[project]\nname = "a"\n[tool.pytest.ini_options]\n'})
+    assert len(parsed) == 1
+
+
+def test_dynamic_dependencies_make_the_pyproject_a_low_confidence_source(scan: Scan) -> None:
+    result = scan({"pyproject.toml": '[project]\nname = "a"\ndynamic = ["dependencies"]\n'})
+    record = _manifest(result, "pyproject.toml")
+    assert (record.execution_support, record.confidence) == ("supported", "low")
+    assert "no_dependency_manifest" not in {c.code for c in result.conflicts}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        '[tool.uv]\ndev-dependencies = ["pytest"]\n',
+        '[tool.pdm.dev-dependencies]\ntest = ["pytest"]\n',
+    ],
+)
+def test_tool_dev_dependencies_are_recorded(scan: Scan, body: str) -> None:
+    record = _manifest(scan({"pyproject.toml": body}), "pyproject.toml")
+    assert (record.declares_optional_or_dev, record.execution_support) == (True, "unsupported")
+    assert record.warnings == ("tool_dev_dependencies_unread",)
+
+
+@pytest.mark.parametrize(
+    ("value", "text", "status"),
+    [
+        ('"~3.9"', "~3.9", "unknown"),
+        ('"^3.12"', "^3.12", "unknown"),
+        ('">=3.9,<3.13"', ">=3.9,<3.13", "compatible"),
+        ('"<3.12"', "<3.12", "unsupported"),
+        ('{ version = "^3.9" }', None, "unknown"),
+    ],
+)
+def test_the_poetry_python_constraint_is_recorded(
+    scan: Scan, value: str, text: str | None, status: str
+) -> None:
+    body = f'[tool.poetry.dependencies]\npython = {value}\nflask = "*"\n'
+    (declaration,) = scan({"pyproject.toml": body}).python_declarations
+    assert (declaration.source, declaration.text, declaration.status) == (
+        "pyproject.toml",
+        text,
+        status,
+    )
+
+
+@pytest.mark.parametrize(
+    ("body", "text", "status", "warnings"),
+    [
+        ("3.12.16  # prod\n", "3.12.16", "compatible", ()),
+        ("3.11.9\n3.12.16\n", "3.12.16", "compatible", ("additional_python_versions",)),
+        ("3.11.9\n# 3.12\n3.10\n", "3.11.9", "unsupported", ("additional_python_versions",)),
+        ("3.12.1\n", "3.12.1", "unsupported", ()),
+        ("3.12t\n", "3.12t", "unsupported", ()),
+        ("3.12.x\n", "3.12.x", "compatible", ()),
+    ],
+)
+def test_python_version_files(
+    scan: Scan, body: str, text: str, status: str, warnings: tuple[str, ...]
+) -> None:
+    (declaration,) = scan({".python-version": body}).python_declarations
+    assert (declaration.text, declaration.status, declaration.warnings) == (text, status, warnings)
+
+
+@pytest.mark.parametrize(
+    ("files", "conflicting"),
+    [
+        (
+            {
+                ".python-version": "3.12.1\n",
+                "pyproject.toml": '[project]\nrequires-python = "==3.12.1"\n',
+            },
+            False,
+        ),
+        (
+            {
+                ".python-version": "3.12.1\n",
+                "Pipfile": '[requires]\npython_full_version = "3.12.2"\n',
+            },
+            True,
+        ),
+        (
+            {".python-version": "3.12.1\n", "Pipfile": '[requires]\npython_version = "3.12"\n'},
+            False,
+        ),
+        ({".python-version": "3.11.9\n3.12.16\n"}, False),
+    ],
+)
+def test_python_conflicts_compare_patch_versions(
+    scan: Scan, files: Files, conflicting: bool
+) -> None:
+    result = scan(files)
+    assert (("conflicting_python_declarations", ".") in _codes(result.conflicts)) is conflicting
+
+
+def test_root_files_are_inventoried_when_the_walk_truncates(
+    scan: Scan, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(inv, "MAX_INVENTORY_ENTRIES", 3)
+    files = {
+        "a.txt": "",
+        "b.txt": "",
+        "c.txt": "",
+        "requirements.txt": "x\n",
+        "pytest.ini": "[pytest]\n",
+    }
+    result = scan(files)
+    assert ("scan_truncated_entries", ".") in _codes(result.warnings)
+    assert [m.path for m in result.manifests] == ["requirements.txt"]
+    assert [c.path for c in result.test_configs] == ["pytest.ini"]
+    assert "no_dependency_manifest" not in {c.code for c in result.conflicts}
+
+
+@pytest.mark.parametrize("limit", ["MAX_INVENTORY_ENTRIES", "MAX_INVENTORY_MANIFESTS"])
+def test_a_truncated_scan_never_claims_absence(
+    scan: Scan, monkeypatch: pytest.MonkeyPatch, limit: str
+) -> None:
+    monkeypatch.setattr(inv, limit, 2)
+    files = {f"apps/p{i}/package.json": "{}" for i in range(3)} | {"a": "", "b": "", "c": ""}
+    result = scan(files | {"svc/a/b/requirements.txt": "x\n"})  # walked after package.json
+    assert "no_dependency_manifest" not in {c.code for c in result.conflicts}
+
+
+def test_package_json_content_is_never_read(scan: Scan, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(inv, "MAX_INVENTORY_BYTES", 20)
+    result = scan({"package.json": '{"a": 1, "b": 22}', "requirements.txt": "flask\n"})
+    assert _manifest(result, "requirements.txt").parseable
+    assert ("byte_budget_exhausted", ".") not in _codes(result.warnings)
+
+
+@pytest.mark.parametrize("name", ["pytest.ini", ".pytest.toml", "tox.ini"])
+def test_test_configuration_under_an_unstorable_directory_is_reported(
+    scan: Scan, name: str
+) -> None:
+    result = scan({f"password=x/{name}": "[pytest]\n"})
+    assert result.test_configs == ()
+    assert ("unstorable_path_omitted", ".") in _codes(result.warnings)

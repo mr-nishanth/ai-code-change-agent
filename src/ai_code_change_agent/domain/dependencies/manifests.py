@@ -41,6 +41,7 @@ from ai_code_change_agent.domain.dependencies.paths import (
     REQUIREMENTS_DEV_FILES,
     REQUIREMENTS_DIR_RUNTIME_FILES,
     REQUIREMENTS_RUNTIME_FILES,
+    toml_keys_too_deep,
 )
 from ai_code_change_agent.domain.dependencies.paths import (
     validate_manifest_relpath as validate_manifest_relpath,
@@ -106,6 +107,8 @@ _NOT_SELECTED_WARNINGS: Mapping[ManifestType, str] = {
     "pipfile": "unread_pipfile",
     "pipfile_lock": "unread_pipfile_lock",
     "poetry_lock": "unread_poetry_lock",
+    "pdm_lock": "unread_pdm_lock",
+    "environment_yml": "unread_environment_yml",
 }
 # `DependencyPolicyError.detail` is partly repository text: only fixed codes (two or more words
 # joined by "_", which no normalised package name is) and, for these codes, the path are logged
@@ -465,19 +468,46 @@ def _is_manifest_pyproject(data: dict[str, Any]) -> bool:
 
 
 def _read_toml(reader: _RepoReader, relpath: str, detail: str) -> dict[str, Any]:
+    text = reader.read_text(relpath)
     try:
-        return tomllib.loads(reader.read_text(relpath))
+        if not toml_keys_too_deep(text):
+            return tomllib.loads(text)
     except (ValueError, RecursionError):  # TOMLDecodeError is a ValueError
-        raise DependencyPolicyError(DependencyFailureCode.MANIFEST_INVALID, detail=detail) from None
+        pass
+    raise DependencyPolicyError(DependencyFailureCode.MANIFEST_INVALID, detail=detail)
 
 
-def _has_requirements_files(reader: _RepoReader) -> bool:
-    candidates = (
-        *REQUIREMENTS_RUNTIME_FILES,
-        *REQUIREMENTS_DIR_RUNTIME_FILES,
-        *REQUIREMENTS_DEV_FILES,
-    )
-    return any(reader.exists_regular(name) for name in candidates)
+def _has_runtime_requirements(reader: _RepoReader) -> bool:
+    """Whether requirements files can supply a pyproject's runtime dependencies. A symlinked
+    runtime file is refused (they would be missing); dev-only files never supply the runtime, and
+    a symlinked requirements/ directory is not entered (the inventory warns about both)."""
+    if any(reader.exists_regular(name) for name in REQUIREMENTS_RUNTIME_FILES):
+        return True
+    try:
+        return any(reader.exists_regular(name) for name in REQUIREMENTS_DIR_RUNTIME_FILES)
+    except DependencyPolicyError as exc:
+        if exc.detail == "unsafe_manifest_path":  # requirements/ itself is not a real directory
+            return False
+        raise
+
+
+def _unprovisioned_tables(pyproject: dict[str, Any]) -> tuple[str, ...]:
+    """Warnings for what a pyproject.toml declares that the platform does not provision."""
+    project = _table(pyproject.get("project"))
+    tool = _table(pyproject.get("tool"))
+    dynamic = project.get("dynamic")
+    found: list[str] = []
+    if isinstance(dynamic, list) and "dependencies" in dynamic:
+        found.append("pyproject_dynamic_dependencies_unread")
+    if "dev-dependencies" in _table(tool.get("uv")) or "dev-dependencies" in _table(
+        tool.get("pdm")
+    ):
+        found.append("tool_dev_dependencies_unread")
+    return tuple(found)
+
+
+def _table(value: object) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
 
 
 def _setup_cfg_blocks(reader: _RepoReader) -> bool:
@@ -1468,23 +1498,46 @@ def _discover(
         raise DependencyPolicyError(
             DependencyFailureCode.MANIFEST_INVALID, detail="manifest_nesting_too_deep"
         ) from None
-    inventory = scan_repository(reader, env)
+    inventory = _agreeing(scan_repository(reader, env), selected)
     return replace(selected, inventory=inventory, warnings=_warnings(selected, inventory))
+
+
+def _agreeing(
+    inventory: RepositoryInventory, selected: ManifestDiscoveryResult
+) -> RepositoryInventory:
+    """The inventory as the selection read the repository: a file it provisioned from (an included
+    requirements file, too) is supported, and a repository with a selected source has a manifest."""
+    if selected.source_kind == "none":
+        return inventory
+    manifests = tuple(
+        replace(
+            m,
+            execution_support="supported",
+            warnings=tuple(w for w in m.warnings if w != "requirements_file_not_selected"),
+        )
+        if m.path in selected.sources and m.execution_support != "not_a_dependency_source"
+        else m
+        for m in inventory.manifests
+    )
+    conflicts = tuple(c for c in inventory.conflicts if c.code != "no_dependency_manifest")
+    return replace(inventory, manifests=manifests, conflicts=conflicts)
 
 
 def _warnings(selected: ManifestDiscoveryResult, inventory: RepositoryInventory) -> tuple[str, ...]:
     """The selector's own warnings, plus what the inventory shows it did not read."""
     found = set(selected.warnings)
-    if selected.source_kind != "none":
-        for manifest in inventory.manifests:
-            code = _NOT_SELECTED_WARNINGS.get(manifest.type)
-            tool_config = (
-                manifest.type == "setup_cfg"
-                and manifest.execution_support == "not_a_dependency_source"
-            )
-            unread = manifest.project_root == "." and manifest.path not in selected.sources
-            if code and unread and not tool_config:
-                found.add(code)
+    for manifest in inventory.manifests:
+        code = _NOT_SELECTED_WARNINGS.get(manifest.type)
+        tool_config = (  # a setup.cfg's tests_require is a declaration nothing reads
+            manifest.type == "setup_cfg"
+            and manifest.execution_support == "not_a_dependency_source"
+            and not manifest.declares_optional_or_dev
+        )
+        unread = manifest.project_root == "." and manifest.path not in selected.sources
+        if code and unread and not tool_config:
+            found.add(code)
+    if any(n.code == "requirements_file_not_regular" for n in inventory.warnings):
+        found.add("requirements_file_not_regular")  # a symlink: never followed, never read
     if any(
         d.source == ".python-version" and d.status == "unsupported"
         for d in inventory.python_declarations
@@ -1523,7 +1576,7 @@ def _select(
         defer_to_requirements = (
             not has_uv_lock
             and "dependencies" not in pyproject.get("project", {})
-            and _has_requirements_files(reader)
+            and _has_runtime_requirements(reader)
         )
         if uses_poetry and "project" not in pyproject and not defer_to_requirements:
             raise DependencyPolicyError(
@@ -1540,8 +1593,9 @@ def _select(
             pyproject_name=pyproject_name,
         )
 
+    unprovisioned = _unprovisioned_tables(pyproject)
     if pyproject_result is not None and not defer_to_requirements:
-        return pyproject_result
+        return replace(pyproject_result, warnings=unprovisioned)
 
     seen_files: list[str] = []
     parsed_cache: dict[str, list[DependencyRequest]] = {}
@@ -1596,9 +1650,11 @@ def _select(
         warning: tuple[str, ...] = ()
         if pyproject_result is not None:
             warning = (
-                ("pyproject_groups_merged_with_requirements",)
+                "pyproject_groups_merged_with_requirements"
                 if merged_groups
-                else ("pyproject_declares_no_dependencies",)
+                else "pyproject_declares_no_dependencies",
+                # the requirements files supply the runtime: dynamic dependencies are not missed
+                *(w for w in unprovisioned if w != "pyproject_dynamic_dependencies_unread"),
             )
         runtime = _apply_constraints(_merge_list(runtime_list), constraints)
         test_dev = _apply_constraints(_merge_list([*test_dev_list, *groups.test_dev]), constraints)
@@ -1668,13 +1724,6 @@ def inventory_repository_tree(
     except DependencyPolicyError:
         return failed_inventory()
     return scan_repository(reader, target_env or default_target_environment())
-
-
-def inventory_dependency_files(
-    files: Mapping[str, bytes], *, target_env: TargetEnvironment | None = None
-) -> RepositoryInventory:
-    """The inventory of an in-memory file map alone. Never raises."""
-    return scan_repository(_MappingRepoReader(files), target_env or default_target_environment())
 
 
 def safe_policy_detail(error: DependencyPolicyError) -> str | None:

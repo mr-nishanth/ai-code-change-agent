@@ -9,7 +9,7 @@ import asyncio
 import hashlib
 import re
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -110,6 +110,7 @@ from ai_code_change_agent.domain.dependencies.manifests import (
     CategorizedDependencies,
     ManifestDiscoveryResult,
     discover_repository_dependencies,
+    inventory_repository_tree,
     merge_dependency_requests,
     safe_policy_detail,
 )
@@ -297,16 +298,23 @@ def _storable_inventory(inventory: RepositoryInventory) -> RepositoryInventory:
 
 def _discovery_summary(found: ManifestDiscoveryResult) -> dict[str, Any]:
     """Counts and fixed codes only, for the one log line of a discovery."""
-    inventory = found.inventory
     return {
         "source_kind": found.source_kind,
         "provisioned": len(found.provisioned),
+        **_inventory_summary(found.inventory, found.warnings),
+    }
+
+
+def _inventory_summary(
+    inventory: RepositoryInventory, warnings: Sequence[str] = ()
+) -> dict[str, Any]:
+    return {
         "manifests": len(inventory.manifests),
         "lockfiles": len(inventory.lockfiles),
         "python_declarations": len(inventory.python_declarations),
         "test_configs": len(inventory.test_configs),
         "excluded": len(inventory.excluded),
-        "warnings": sorted({*found.warnings, *(n.code for n in inventory.warnings)}),
+        "warnings": sorted({*warnings, *(n.code for n in inventory.warnings)}),
         "conflicts": sorted({n.code for n in inventory.conflicts}),
     }
 
@@ -1012,18 +1020,22 @@ class CodeChangeSteps:
         try:
             story = await self._story(a)
             async with self._workspace(a, writable=False) as (handle, sandbox, monitor):
+                baseline_tree = self._d.runtime.tree_path(handle, "baseline")
                 try:
                     discovered = await asyncio.to_thread(
                         discover_repository_dependencies,
-                        self._d.runtime.tree_path(handle, "baseline"),
+                        baseline_tree,
                         max_packages=self._d.max_dependency_packages,
                         expected_index_url=self._d.dependency_index_url,
                     )
                 except DependencyPolicyError as exc:
+                    # what the repository holds, so the refusal can be understood (never raises)
+                    inventory = await asyncio.to_thread(inventory_repository_tree, baseline_tree)
                     _log.warning(
                         "repository_dependencies_refused",
                         code=exc.code,
                         detail=safe_policy_detail(exc),
+                        **_inventory_summary(inventory),
                     )
                     raise
                 _log.info("repository_dependencies_discovered", **_discovery_summary(discovered))
