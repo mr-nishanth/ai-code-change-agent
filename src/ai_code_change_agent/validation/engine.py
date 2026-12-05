@@ -41,10 +41,13 @@ from ai_code_change_agent.validation.security_scanner import secrets
 from ai_code_change_agent.validation.test_evidence import (
     BaselineTests,
     ChangeFocus,
+    pytest_plugin_modules,
     touches_test_config,
 )
 
 BaselineFactory = Callable[[], Awaitable[BaselineSource]]
+MAX_CONFTESTS_READ = 200  # baseline conftest.py files read for pytest_plugins (more: dynamic)
+MAX_CONFTEST_BYTES = 256 * 1024
 
 # Workspace error codes that only the changeset can cause, when raised while applying it
 # (DockerWorkspaceRuntime.apply_changes and execution/fs.py): an unsafe, protected, duplicate,
@@ -186,8 +189,9 @@ class ValidationEngine:
             baseline_text = await self._baseline_text(handle, data)
             from ai_code_change_agent.validation.test_runner import BaselineCollectionError
 
+            touched = await self._config_touched(handle, data, baseline, baseline_text)
             try:
-                tests = await self._baseline_tests(handle, data, baseline)
+                tests = await self._baseline_tests(handle, data, baseline, touched)
             except BaselineCollectionError as exc:
                 # F10: never a silent fallback to the weaker rule; BLOCKED, retryable
                 failed = ReasonCode.BASELINE_COLLECTION_FAILED.value
@@ -234,6 +238,7 @@ class ValidationEngine:
                 changes=data.changes,
                 baseline_paths=baseline.paths,
                 baseline_tests=tests,
+                config_touched=touched,
             )
             return (
                 CheckRecord(kind=CheckKind.REBUILD_INTEGRITY, status=CheckStatus.PASSED),
@@ -258,8 +263,41 @@ class ValidationEngine:
             if handle is not None:
                 await self._runtime.destroy(handle)
 
+    async def _config_touched(
+        self,
+        handle: WorkspaceHandle,
+        data: ValidationInput,
+        baseline: TreeManifest,
+        baseline_text: dict[str, bytes],
+    ) -> bool:
+        """Can the change alter what pytest selects (F5, review 6 N1)? A configuration file, a
+        hook or plugin list it adds to any module, or a module that a baseline conftest loads
+        through pytest_plugins (read from the syntax tree; an unreadable, unparsable or dynamic
+        list, or more conftests than are read, makes every .py change count)."""
+        conftests = sorted(p for p in baseline.paths if p.rsplit("/", 1)[-1] == "conftest.py")
+        modules: set[str] = set()
+        dynamic = len(conftests) > MAX_CONFTESTS_READ
+        for path in conftests[:MAX_CONFTESTS_READ]:
+            try:
+                text = await self._runtime.read_file(
+                    handle, path, tree="baseline", max_bytes=MAX_CONFTEST_BYTES
+                )
+            except WorkspaceError:
+                dynamic = True
+                continue
+            names, unknown = pytest_plugin_modules(text)
+            modules |= names
+            dynamic = dynamic or unknown
+        return touches_test_config(
+            data.changes, baseline_text, frozenset(modules), plugins_dynamic=dynamic
+        )
+
     async def _baseline_tests(
-        self, handle: WorkspaceHandle, data: ValidationInput, baseline: TreeManifest
+        self,
+        handle: WorkspaceHandle,
+        data: ValidationInput,
+        baseline: TreeManifest,
+        config_touched: bool,
     ) -> dict[str, BaselineTests] | None:
         """R4/F4/F5: when the change modifies or deletes existing test files, or touches pytest
         configuration, every test command runs a platform collect-only on the BASELINE tree (the
@@ -268,7 +306,7 @@ class ValidationEngine:
         afterwards. None when nothing needs a baseline. A collection that could not complete
         raises BaselineCollectionError."""
         existing = [p for p in ChangeFocus.of(data.changes).existing if p in baseline.paths]
-        if not existing and not touches_test_config(data.changes):
+        if not existing and not config_touched:
             return None
         from ai_code_change_agent.validation.test_runner import collect_baseline_tests
 

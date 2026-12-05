@@ -345,7 +345,7 @@ def test_deselected_tests_are_counted(tmp_path: Path) -> None:
     }
     run = run_launcher(tmp_path, files, focus=("tests/test_new.py",))
     f = frame_of(run)
-    assert f.deselected == 1 and f.focus == []
+    assert f.deselected == 1 and [o for _, _, o in f.focus] == ["deselected"]
     focus = ChangeFocus(frozenset({"tests/test_new.py"}), frozenset(), frozenset())
     v = verdict(run, focus)
     assert v.required and not changeset_requirement([v])  # BLOCKED by the engine (F3)

@@ -16,9 +16,11 @@ Validation runs a repository's pytest test command through this file instead of
    first on sys.path; the console script "pytest": nothing of the workspace), calls pytest.main
    with the unchanged arguments, and writes exactly one result frame:
 
-       \nACCA-PYTEST-RESULT v2 <nonce> <length> <sha256>\n<json>\n
+       \nACCA-PYTEST-RESULT v3 <nonce> <length> <sha256>\n<json>\n
 
-   The frame holds counts, per-file counts and fixed-size hashes of the change's node ids. If the
+   The frame holds counts, per-file collected, passed and deselected counts, fixed-size hashes of
+   the change's node ids (deselected ones included), the config file and rootdir pytest chose,
+   the workspace files registered as plugins and the collectors that failed. If the
    descriptor cannot be written (a test closed it), no frame is written: the worker fails closed.
 
 5. It exits with pytest's return code through os._exit, so no atexit handler registered by the
@@ -37,7 +39,7 @@ import os
 import sys
 
 MAGIC = "ACCA-PYTEST-RESULT"
-PROTOCOL = "v2"
+PROTOCOL = "v3"
 MAX_REQUEST_BYTES = 256 * 1024
 MAX_FOCUS_FILES = 200
 # The change's own tests are listed as fixed-size hashes of their node ids (never the ids, so a
@@ -51,6 +53,13 @@ MAX_FILES = 10_000
 MAX_FILE_PATH_BYTES = 384 * 1024
 MAX_FOCUS_PATH_BYTES = 128 * 1024
 MAX_PATH_CHARS = 1024
+# Workspace files registered as pytest plugins (every conftest.py and every module a conftest
+# loads through pytest_plugins), and the files or directories whose collection failed; beyond the
+# bounds the list is dropped and its flag is false (the worker then fails closed where it matters).
+MAX_PLUGIN_FILES = 2000
+MAX_PLUGIN_PATH_BYTES = 256 * 1024
+MAX_COLLECTION_ERRORS = 200
+OUTSIDE = "<outside>"  # a config file, rootdir or failed collector outside the workspace
 MAX_SAMPLES = 20  # node ids (cut to SAMPLE_CHARS) of the change's tests that did not pass
 SAMPLE_CHARS = 200
 WORKSPACE = "/workspace"
@@ -142,6 +151,14 @@ class ResultPlugin:
         self.file_counts: dict[str, int] = {}  # workspace-relative file -> collected items
         self.focus_ids: dict[str, str] = {}  # node id -> workspace-relative file
         self.deselected = 0
+        self.deselected_files: dict[str, int] = {}  # workspace-relative file -> deselected items
+        self.focus_deselected: dict[str, str] = {}  # deselected node id of a focus file -> file
+        self.config_file: str | None = None
+        self.rootdir = OUTSIDE
+        self.rootpath = ""
+        self.plugin_files: list[str] = []
+        self.plugin_files_complete = False  # set when collection finished
+        self.collection_errors: dict[str, None] = {}
         self.current: dict[str, dict[str, object]] = {}
         self.finals: list[tuple[str, str]] = []
         self.exitstatus: int | None = None
@@ -152,6 +169,12 @@ class ResultPlugin:
         self.mode = "run"
 
     def pytest_configure(self, config: object) -> None:
+        inipath = getattr(config, "inipath", None)
+        if inipath is not None:
+            self.config_file = _relative(inipath, self.root) or OUTSIDE
+        rootpath = getattr(config, "rootpath", None)
+        self.rootpath = str(rootpath or "")
+        self.rootdir = (_relative(rootpath, self.root) or OUTSIDE) if rootpath else OUTSIDE
         option = getattr(config, "option", None)
         if getattr(option, "collectonly", False):
             self.mode = "collect"
@@ -169,8 +192,40 @@ class ResultPlugin:
 
     def pytest_deselected(self, items: list[object]) -> None:
         self.deselected += len(items)
+        for item in items:
+            relative = _relative(getattr(item, "path", None), self.root)
+            if relative is None:
+                continue
+            self.deselected_files[relative] = self.deselected_files.get(relative, 0) + 1
+            if relative in self.focus:
+                self.focus_deselected[str(getattr(item, "nodeid", ""))] = relative
+
+    def pytest_collectreport(self, report: object) -> None:
+        """A collector that failed (a module that cannot be imported, a directory whose conftest
+        fails): its path, from the node id relative to the rootdir."""
+        if not getattr(report, "failed", False):
+            return
+        part = str(getattr(report, "nodeid", "")).split("::", 1)[0]
+        base = self.rootpath or os.getcwd()
+        path = os.path.join(base, part) if part else base
+        self.collection_errors[_relative(path, self.root) or OUTSIDE] = None
 
     def pytest_collection_finish(self, session: object) -> None:
+        config = getattr(session, "config", None)
+        manager = getattr(config, "pluginmanager", None)
+        found: dict[str, None] = {}
+        for plugin in manager.get_plugins() if manager is not None else ():
+            path = getattr(plugin, "__file__", None)
+            relative = _relative(path, self.root) if isinstance(path, str) else None
+            if relative is not None:
+                found[relative] = None
+        names = sorted(found)
+        self.plugin_files_complete = (
+            len(names) <= MAX_PLUGIN_FILES
+            and all(len(n) <= MAX_PATH_CHARS for n in names)
+            and len(json.dumps(names)) <= MAX_PLUGIN_PATH_BYTES
+        )
+        self.plugin_files = names if self.plugin_files_complete else []
         items = list(getattr(session, "items", []))
         self.collected = len(items)
         for item in items:
@@ -223,18 +278,26 @@ class ResultPlugin:
             final_ids[nodeid] = final_ids.get(nodeid, 0) + 1
             last[nodeid] = outcome
         files, files_complete = self._files(last)
-        focus_files = sorted(set(self.focus_ids.values()))
+        # the change's tests that were collected, and the ones that were deselected
+        listed = {**self.focus_deselected, **self.focus_ids}
+        focus_files = sorted(set(listed.values()))
         focus_complete = (
-            len(self.focus_ids) <= MAX_FOCUS_IDS
-            and len(json.dumps(focus_files)) <= MAX_FOCUS_PATH_BYTES
+            len(listed) <= MAX_FOCUS_IDS and len(json.dumps(focus_files)) <= MAX_FOCUS_PATH_BYTES
         )
         if not focus_complete:
             focus_files = []
         index = {f: i for i, f in enumerate(focus_files)}
         focus = (
-            sorted([node_hash(n), index[f], last.get(n)] for n, f in self.focus_ids.items())
+            sorted(
+                [node_hash(n), index[f], last.get(n) if n in self.focus_ids else "deselected"]
+                for n, f in listed.items()
+            )
             if focus_complete
             else []
+        )
+        errors = sorted(self.collection_errors)
+        errors_complete = len(errors) <= MAX_COLLECTION_ERRORS and all(
+            len(e) <= MAX_PATH_CHARS for e in errors
         )
         samples = sorted(
             [node_hash(n), n[:SAMPLE_CHARS]]
@@ -242,7 +305,7 @@ class ResultPlugin:
             if self.mode == "run" and last.get(n) != "passed"
         )[:MAX_SAMPLES]
         return {
-            "protocol": 2,
+            "protocol": 3,
             "exit_code": exit_code,
             "exitstatus": self.exitstatus,
             "session_complete": self.session_complete,
@@ -261,23 +324,33 @@ class ResultPlugin:
             "focus": focus,
             "focus_complete": focus_complete,
             "samples": samples,
+            "config_file": self.config_file,
+            "rootdir": self.rootdir,
+            "plugin_files": self.plugin_files,
+            "plugin_files_complete": self.plugin_files_complete,
+            "collection_errors": errors if errors_complete else [],
+            "collection_errors_complete": errors_complete,
         }
 
     def _files(self, last: dict[str, str]) -> tuple[list[list[object]], bool]:
-        """[file, collected, passed] for every collected file inside the workspace."""
+        """[file, collected, passed, deselected] for every file inside the workspace with a
+        collected or a deselected item."""
         passed: dict[str, int] = {}
         for nodeid, outcome in last.items():
             relative = self.item_files.get(nodeid)
             if relative is not None and outcome == "passed":
                 passed[relative] = passed.get(relative, 0) + 1
-        names = sorted(self.file_counts)
+        names = sorted(set(self.file_counts) | set(self.deselected_files))
         if (
             len(names) > MAX_FILES
             or any(len(n) > MAX_PATH_CHARS for n in names)
             or len(json.dumps(names)) > MAX_FILE_PATH_BYTES
         ):
             return [], False
-        return [[n, self.file_counts[n], passed.get(n, 0)] for n in names], True
+        return [
+            [n, self.file_counts.get(n, 0), passed.get(n, 0), self.deselected_files.get(n, 0)]
+            for n in names
+        ], True
 
 
 def _final(phases: dict[str, object], teardown: str) -> str:

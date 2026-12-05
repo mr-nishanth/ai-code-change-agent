@@ -118,8 +118,8 @@ async def collect_baseline_tests(
     the BASELINE tree, before the change is applied, listing the node hashes under `files`,
     per-file counts and the deselected count (R4, F5). A command that cannot be captured (not
     pytest, refused by policy) has no entry. A run that completed but produced no usable frame is
-    unavailable (the documented fallback); one that could not complete raises
-    BaselineCollectionError."""
+    unavailable (the documented fallback), a run interrupted only by collection errors keeps the
+    files that collected (N3); one that could not complete raises BaselineCollectionError."""
     found: dict[str, BaselineTests] = {}
     for spec in profile.commands:
         if spec.kind is not CommandKind.TEST:
@@ -173,6 +173,7 @@ async def _run_test(
     focus: ChangeFocus,
     tests: BaselineTests | None,
     changeset: str,
+    config_touched: bool,
 ) -> tuple[CommandRecord, Verdict | None]:
     started = datetime.now(UTC)
     if not is_pytest(approved.argv):  # nothing but pytest can be captured: fail closed
@@ -191,8 +192,9 @@ async def _run_test(
             exit_code=result.exit_code,
             focus=focus,
             baseline=tests,
-            config_touched=touches_test_config(changes),
+            config_touched=config_touched,
             changed=changed_paths(changes),
+            changes=changes,
         )
         if result.status is CommandStatus.PASSED
         else Verdict(None, None, "not_evaluated")
@@ -284,10 +286,14 @@ async def run_commands(
     changes: Sequence[FileChange] = (),
     baseline_paths: Iterable[str] = (),
     baseline_tests: Mapping[str, BaselineTests] | None = None,
+    config_touched: bool | None = None,
 ) -> list[CommandRecord]:
     """`baseline_tests`: per test command id, its collect-only run on the baseline tree (None
-    when no baseline collection was needed). The change's-tests rule is judged once, after every
+    when no baseline collection was needed). `config_touched`: the engine's verdict that the
+    change can alter pytest's selection (None: judged from the changes alone, every line of a
+    modified file counted as added). The change's-tests rule is judged once, after every
     command ran, over the required test commands (F3)."""
+    touched = touches_test_config(changes) if config_touched is None else config_touched
     records: list[CommandRecord] = []
     verdicts: list[tuple[int, Verdict]] = []
     baseline = frozenset(baseline_paths)
@@ -320,7 +326,7 @@ async def run_commands(
         if approved.kind is CommandKind.TEST:
             tests = None if baseline_tests is None else baseline_tests.get(spec.id, UNAVAILABLE)
             record, verdict = await _run_test(
-                runtime, handle, approved, changes, baseline, focus, tests, changeset
+                runtime, handle, approved, changes, baseline, focus, tests, changeset, touched
             )
             if verdict is not None and record.required:
                 verdicts.append((len(records), verdict))

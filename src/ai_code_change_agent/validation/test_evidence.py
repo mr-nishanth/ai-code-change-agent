@@ -4,7 +4,7 @@ capture"; ADR-023).
 The image's launcher (docker/execution/acca_pytest_launcher.py) runs pytest with a platform plugin
 and writes ONE result frame to a private duplicate of stdout:
 
-    \nACCA-PYTEST-RESULT v2 <nonce> <length> <sha256>\n<json>\n
+    \nACCA-PYTEST-RESULT v3 <nonce> <length> <sha256>\n<json>\n
 
 This module finds that frame in a command's stdout (the head the runner kept, or its bounded tail
 ring when the output was cut), checks that it is exactly one well-formed frame of THIS execution
@@ -17,6 +17,7 @@ process, so it is evidence of an HONEST run (attestation "in_process"), not proo
 that runs inside that process and forges it (docs/SECURITY.md).
 """
 
+import ast
 import hashlib
 import re
 from collections.abc import Mapping, Sequence
@@ -33,6 +34,7 @@ from ai_code_change_agent.application.workspaces.models import (
     ChangeOp,
     FileChange,
 )
+from ai_code_change_agent.application.workspaces.paths import PYTEST_CONFIG_NAMES
 from ai_code_change_agent.validation.classification import ReasonCode, is_test_file
 from ai_code_change_agent.validation.schemas import (
     SAMPLE_MAX,
@@ -42,7 +44,7 @@ from ai_code_change_agent.validation.schemas import (
 )
 
 FRAME_MAGIC = b"ACCA-PYTEST-RESULT"
-FRAME_PROTOCOL = b"v2"
+FRAME_PROTOCOL = b"v3"
 FRAME_TAIL_BYTES = CAPTURE_TAIL_BYTES
 OUTPUT_TAIL_KEPT = 64 * 1024  # of the tail, after the cut marker, for classification and repair
 TRUNCATED_MARKER = b"\n[output truncated]\n"
@@ -53,18 +55,25 @@ _LENGTH = re.compile(rb"[0-9]{1,9}")
 _DEFINES_TEST = re.compile(
     rb"^[ \t]*(?:async[ \t]+)?def[ \t]+test|^[ \t]*class[ \t]+Test", re.MULTILINE
 )
-# pytest configuration a change can use to hide existing tests (F5): ini-style files and
-# pyproject.toml anywhere (the rootdir can be a subdirectory), and every conftest.py
-TEST_CONFIG_FILES = frozenset(
-    {"pytest.ini", ".pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml", "conftest.py"}
-)
+# pytest configuration a change can use to hide existing tests (F5, review 6 N1): every file name
+# pytest 9.2 discovers as configuration, anywhere (the rootdir can be a subdirectory), every
+# conftest.py, and setup.py (without a config file pytest roots the run at the nearest setup.py)
+TEST_CONFIG_FILES = frozenset(PYTEST_CONFIG_NAMES) | {"conftest.py", "setup.py"}
+# a line a change adds that defines a pytest hook or a plugin list, in any module (a conftest can
+# import hooks from a helper, and a plugin module can have any name)
+_ADDS_HOOK = re.compile(r"^\s*(?:async\s+)?def\s+pytest_\w+|^\s*pytest_plugins\b")
+OUTSIDE = "<outside>"  # the launcher's name for a config file, rootdir or collector outside
 MAX_FOCUS_IDS = 20_000
 MAX_FILES = 10_000
+MAX_PLUGIN_FILES = 2000
+MAX_COLLECTION_ERRORS = 200
 __all__ = ["FRAME_TAIL_BYTES", "LAUNCHER_PATH", "MAX_FRAME_BYTES"]
 _R = ReasonCode
 _P, _B = CheckStatus.PASSED, CheckStatus.BLOCKED
 
-Outcome = Literal["passed", "failed", "error", "skipped", "xfailed", "xpassed", "not_run"]
+Outcome = Literal[
+    "passed", "failed", "error", "skipped", "xfailed", "xpassed", "not_run", "deselected"
+]
 _STRICT = ConfigDict(extra="forbid", frozen=True, strict=True)
 
 
@@ -102,12 +111,16 @@ _Sample = Annotated[str, Field(min_length=1, max_length=200)]
 class RunnerFrame(BaseModel):
     """The launcher's frame payload, parsed strictly: an unknown or missing field, a wrong type
     or an unknown protocol makes the whole frame invalid. Node ids of the change's test files
-    are fixed-size hashes; files lists every collected file with its collected and passed
-    counts. Either list can be incomplete (its flag false) without invalidating the frame."""
+    are fixed-size hashes (a deselected one has the outcome "deselected"); files lists every
+    file with a collected or deselected item and its collected, passed and deselected counts.
+    config_file and rootdir are what pytest chose (workspace-relative, OUTSIDE when outside;
+    config_file None: no config file); plugin_files are the workspace files registered as
+    plugins; collection_errors the collectors (files or directories) that failed. A list can be
+    incomplete (its flag false) without invalidating the frame."""
 
     model_config = _STRICT
 
-    protocol: Literal[2]
+    protocol: Literal[3]
     exit_code: int
     exitstatus: int | None
     session_complete: bool
@@ -120,12 +133,18 @@ class RunnerFrame(BaseModel):
     outcomes: FrameOutcomes
     ids_consistent: bool
     unsupported: list[str] = Field(max_length=10)
-    files: list[tuple[_Path, _Count, _Count]] = Field(max_length=MAX_FILES)
+    files: list[tuple[_Path, _Count, _Count, _Count]] = Field(max_length=MAX_FILES)
     files_complete: bool
     focus_files: list[_Path] = Field(max_length=200)
     focus: list[tuple[_Hash, _Index, Outcome | None]] = Field(max_length=MAX_FOCUS_IDS)
     focus_complete: bool
     samples: list[tuple[_Hash, _Sample]] = Field(max_length=20)
+    config_file: _Path | None
+    rootdir: _Path
+    plugin_files: list[_Path] = Field(max_length=MAX_PLUGIN_FILES)
+    plugin_files_complete: bool
+    collection_errors: list[_Path] = Field(max_length=MAX_COLLECTION_ERRORS)
+    collection_errors_complete: bool
 
     @model_validator(mode="after")
     def _indexes(self) -> Self:
@@ -141,7 +160,10 @@ class RunnerFrame(BaseModel):
         return nodes
 
     def file_counts(self) -> dict[str, tuple[int, int]]:
-        return {f: (collected, passed) for f, collected, passed in self.files}
+        return {f: (collected, passed) for f, collected, passed, _ in self.files}
+
+    def file_deselected(self) -> dict[str, int]:
+        return {f: deselected for f, _, _, deselected in self.files}
 
 
 @dataclass(frozen=True)
@@ -302,9 +324,73 @@ class ChangeFocus:
         return tuple(sorted(self.modified | self.deleted))
 
 
-def touches_test_config(changes: Sequence[FileChange]) -> bool:
-    """The change creates, modifies or deletes pytest configuration (F5)."""
-    return any(PurePosixPath(c.path).name in TEST_CONFIG_FILES for c in changes)
+def pytest_plugin_modules(conftest: bytes) -> tuple[frozenset[str], bool]:
+    """(module names, dynamic) of a conftest's module-level `pytest_plugins`, read from the syntax
+    tree (never imported). dynamic: a value that is not a string literal, or a file that does not
+    parse, so the modules it loads are unknown."""
+    try:
+        tree = ast.parse(conftest)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return frozenset(), True
+    names: set[str] = set()
+    dynamic = False
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            targets: list[ast.expr] = node.targets
+        elif isinstance(node, ast.AnnAssign | ast.AugAssign):
+            targets = [node.target]
+        else:
+            continue
+        if not any(isinstance(t, ast.Name) and t.id == "pytest_plugins" for t in targets):
+            continue
+        value = node.value
+        items = value.elts if isinstance(value, ast.List | ast.Tuple) else [value]
+        for item in items:
+            if isinstance(item, ast.Constant) and isinstance(item.value, str):
+                names.add(item.value)
+            else:
+                dynamic = True
+    return frozenset(names), dynamic
+
+
+def _module_path(path: str, modules: frozenset[str]) -> bool:
+    """`path` can be the file of one of these dotted module names (at any source root)."""
+    for module in modules:
+        stem = module.replace(".", "/")
+        for candidate in (f"{stem}.py", f"{stem}/__init__.py"):
+            if path == candidate or path.endswith("/" + candidate):
+                return True
+    return False
+
+
+def touches_test_config(
+    changes: Sequence[FileChange],
+    baseline_text: Mapping[str, bytes] | None = None,
+    plugin_modules: frozenset[str] = frozenset(),
+    *,
+    plugins_dynamic: bool = False,
+) -> bool:
+    """The change can alter what pytest selects (F5, review 6 N1): it creates, modifies or
+    deletes a configuration file pytest reads (TEST_CONFIG_FILES), a module a baseline conftest
+    loads through pytest_plugins (`plugin_modules`; any .py file when a plugin list is dynamic),
+    or adds a line that defines a pytest hook or a plugin list to any .py file. `baseline_text`:
+    baseline content of modified files (a modified file without one counts every line as added).
+    """
+    from ai_code_change_agent.validation.rules import added_lines
+
+    for c in changes:
+        if PurePosixPath(c.path).name in TEST_CONFIG_FILES:
+            return True
+        if not c.path.endswith(".py"):
+            continue
+        if plugins_dynamic or _module_path(c.path, plugin_modules):
+            return True
+        if c.op is ChangeOp.DELETE:
+            continue
+        old = (baseline_text or {}).get(c.path) if c.op is ChangeOp.MODIFY else None
+        if any(_ADDS_HOOK.match(line) for line in added_lines(c.content, old)):
+            return True
+    return False
 
 
 def changed_paths(changes: Sequence[FileChange]) -> frozenset[str]:
@@ -321,35 +407,54 @@ class BaselineTests:
 
     available: bool
     files: Mapping[str, int] | None = None
-    ids: Mapping[str, frozenset[str]] | None = None
-    deselected: int = 0
+    ids: Mapping[str, frozenset[str]] | None = None  # collected or deselected
+    deselected_ids: Mapping[str, frozenset[str]] | None = None  # of ids: the deselected ones
+    deselected: Mapping[str, int] | None = None  # per file (with files)
+    config: tuple[str | None, str] | None = None  # (config file, rootdir) pytest chose
+    errored: frozenset[str] = frozenset()  # files or directories whose collection failed (N3)
 
 
 UNAVAILABLE = BaselineTests(available=False)
 
 
 def baseline_tests(extraction: Extraction, *, exit_code: int | None) -> BaselineTests:
+    """A completed baseline collection (exit 0 or 5), or one that pytest interrupted only because
+    of collection errors (exit 2 with every failed collector listed inside the workspace): then
+    the files that did collect are compared and the failed ones are kept as `errored` (N3)."""
     frame = extraction.frame
     if (
         extraction.state != "found"
         or frame is None
-        or exit_code not in (0, 5)
+        or exit_code not in (0, 2, 5)
         or frame.mode != "collect"
         or frame.exit_code != exit_code
         or frame.exitstatus != exit_code
         or not frame.session_complete
-        or frame.interrupted
         or frame.stopped_early
         or frame.unsupported
+        or not frame.collection_errors_complete
+        or OUTSIDE in frame.collection_errors
+        or frame.interrupted != (exit_code == 2)
+        or (exit_code == 2 and not frame.collection_errors)
     ):
         return UNAVAILABLE
     files = {f: c for f, (c, _) in frame.file_counts().items()} if frame.files_complete else None
-    ids = (
-        {f: frozenset(h for h, _ in nodes) for f, nodes in frame.focus_nodes().items()}
-        if frame.focus_complete
-        else None
+    nodes = frame.focus_nodes() if frame.focus_complete else None
+    ids = None if nodes is None else {f: frozenset(h for h, _ in n) for f, n in nodes.items()}
+    deselected_ids = (
+        None
+        if nodes is None
+        else {f: frozenset(h for h, o in n if o == "deselected") for f, n in nodes.items()}
     )
-    return BaselineTests(available=True, files=files, ids=ids, deselected=frame.deselected)
+    return BaselineTests(
+        available=True,
+        files=files,
+        ids=ids,
+        deselected_ids=deselected_ids,
+        deselected=frame.file_deselected() if frame.files_complete else None,
+        config=(frame.config_file, frame.rootdir),
+        errored=frozenset(frame.collection_errors),
+    )
 
 
 def attribute(
@@ -411,36 +516,135 @@ def attribute(
     return tests, required
 
 
+def created_files_status(
+    frame: RunnerFrame, focus: ChangeFocus
+) -> tuple[frozenset[str], frozenset[str]]:
+    """(created test files with a test that passed, created test files with a deselected test) in
+    this command's run (from the hashed ids, or the per-file counts when they were too many)."""
+    if frame.focus_complete:
+        nodes = frame.focus_nodes()
+        outcomes = {f: {o for _, o in nodes.get(f, [])} for f in focus.created}
+        return (
+            frozenset(f for f, o in outcomes.items() if "passed" in o),
+            frozenset(f for f, o in outcomes.items() if "deselected" in o),
+        )
+    counts, deselected = frame.file_counts(), frame.file_deselected()
+    return (
+        frozenset(f for f in focus.created if counts.get(f, (0, 0))[1]),
+        frozenset(f for f in focus.created if deselected.get(f, 0)),
+    )
+
+
 def changeset_requirement(verdicts: Sequence["Verdict"]) -> bool:
     """F3: judged once over every required test command that passed: when any of them says the
     requirement applies, at least one of them must have run one of the change's tests that
-    PASSED."""
+    PASSED. N2: and a created test file that some command deselected must have a test that
+    passed in some command (a new file whose every test is deselected never counts as run)."""
     if not any(v.required for v in verdicts):
         return True
+    passed_files = frozenset().union(*(v.created_passed for v in verdicts))
+    deselected_files = frozenset().union(*(v.created_deselected for v in verdicts))
+    if deselected_files - passed_files:
+        return False
     return any(
         v.changeset_tests is not None and v.changeset_tests.introduced_passed for v in verdicts
     )
 
 
+def _under(path: str, root: str) -> bool:
+    return root == "." or path == root or path.startswith(root.rstrip("/") + "/")
+
+
 def selection_change(
-    frame: RunnerFrame, baseline: BaselineTests | None, changed: frozenset[str]
+    frame: RunnerFrame,
+    baseline: BaselineTests | None,
+    changed: frozenset[str] = frozenset(),
+    changes: Sequence[FileChange] = (),
 ) -> str | None:
-    """F5: a change to pytest configuration must not hide existing tests. None when every file the
-    baseline collected (other than files the change modifies or deletes) still has at least as
-    many collected items and no more items are deselected; else a fixed detail code."""
+    """F5 (review 6 N2, N3): a change that can alter pytest's selection must not hide existing
+    tests. None when, compared with this command's baseline collection:
+    - every file the baseline collected that the change does not modify or delete still has at
+      least as many collected items (else test_files_dropped), and a test file the change
+      modifies that still defines tests still collects or deselects some (test_files_dropped);
+    - every file or directory whose collection FAILED at baseline (the change may be repairing
+      it) and that the change does not modify or delete now collects at least one item, with
+      no deselected item in files the baseline could not count (else collection_error_dropped);
+    - no file the change does not create or change has more deselected items, and no node id the
+      baseline selected in a file the change modifies is now deselected (deselection_increased;
+      ids by hash where the frame lists them, else per-file counts). The change's own new tests
+      never count here; a created file whose every test is deselected fails the change's-tests
+      rule instead (changeset_requirement).
+    Else a fixed detail code."""
     if (
         baseline is None
         or not baseline.available
         or baseline.files is None
+        or baseline.deselected is None
         or not frame.files_complete
     ):
         return "selection_unverifiable"
+    changed = changed | changed_paths(changes)
+    created = frozenset(c.path for c in changes if c.op is ChangeOp.CREATE)
     work = {f: c for f, (c, _) in frame.file_counts().items()}
+    work_deselected = frame.file_deselected()
     if any(work.get(f, 0) < n for f, n in baseline.files.items() if f not in changed):
         return "test_files_dropped"
-    if frame.deselected > baseline.deselected:
-        return "deselection_increased"
+    for c in changes:
+        if (
+            c.op is ChangeOp.MODIFY
+            and is_test_file(c.path)
+            and defines_tests(c.content)
+            and baseline.files.get(c.path, 0) > 0
+            and not work.get(c.path, 0)
+            and not work_deselected.get(c.path, 0)
+        ):
+            return "test_files_dropped"
+    for root in sorted(baseline.errored - changed):
+        inside = [f for f in work if _under(f, root) and f not in created]
+        uncounted = [f for f in inside if f not in baseline.files]
+        if not any(work[f] for f in inside) or any(work_deselected.get(f, 0) for f in uncounted):
+            return "collection_error_dropped"
+    for f, count in work_deselected.items():
+        if f in changed or f in created or any(_under(f, r) for r in baseline.errored):
+            continue
+        if count > baseline.deselected.get(f, 0):
+            return "deselection_increased"
+    nodes = frame.focus_nodes() if frame.focus_complete else None
+    for c in changes:
+        if c.op is not ChangeOp.MODIFY:
+            continue
+        f = c.path
+        before = None if baseline.ids is None else baseline.ids.get(f)
+        if nodes is None or before is None or f not in frame.focus_files:
+            if work_deselected.get(f, 0) > baseline.deselected.get(f, 0):
+                return "deselection_increased"
+            continue
+        selected = before - (baseline.deselected_ids or {}).get(f, frozenset())
+        if any(h in selected and o == "deselected" for h, o in nodes.get(f, [])):
+            return "deselection_increased"
     return None
+
+
+def selection_forced(
+    frame: RunnerFrame, baseline: BaselineTests | None, changes: Sequence[FileChange]
+) -> bool:
+    """N1: the run itself says configuration may have changed, whatever the file names: pytest
+    used a config file whose name is not one pytest 9.2 is known to discover (or one outside
+    the workspace), the list of workspace plugin files is incomplete or contains a file the
+    change touched, or the config file or rootdir differs from the baseline collection's."""
+    config = frame.config_file
+    if config is not None and PurePosixPath(config).name not in PYTEST_CONFIG_NAMES:
+        return True
+    if not frame.plugin_files_complete:
+        return True
+    if {c.path for c in changes} & set(frame.plugin_files):
+        return True
+    return (
+        baseline is not None
+        and baseline.available
+        and baseline.config is not None
+        and baseline.config != (frame.config_file, frame.rootdir)
+    )
 
 
 # ----- verification of a run that exited 0 (R3) ----------------------------------------------
@@ -454,6 +658,8 @@ class Verdict:
     changeset_tests: ChangesetTests | None = None
     detail: str | None = None  # a fixed code (why the selection check blocked)
     required: bool = False  # the change's requirement applies through this command (F3)
+    created_passed: frozenset[str] = frozenset()  # created test files with a passed test
+    created_deselected: frozenset[str] = frozenset()  # created test files with a deselected test
 
 
 def runner_counts(frame: RunnerFrame) -> RunnerCounts:
@@ -487,10 +693,12 @@ def verify_run(
     baseline: BaselineTests | None,
     config_touched: bool = False,
     changed: frozenset[str] = frozenset(),
+    changes: Sequence[FileChange] = (),
 ) -> Verdict:
     """PASSED only for exit 0 with exactly one well-formed frame of this execution whose run is
     complete, consistent, failure-free, executed at least one test that passed and, when the
-    change touched pytest configuration, hid no existing test (F5). Anything else on exit 0 is
+    change touched pytest configuration or the run says configuration may have changed, hid no
+    existing test (F5, selection_forced). Anything else on exit 0 is
     BLOCKED with a stable code, never repair eligible. The change's own tests are attributed
     here and judged over every command by the caller (changeset_requirement, F3)."""
     if exit_code != 0:
@@ -515,7 +723,18 @@ def verify_run(
         return _rejected(_R.TEST_RESULT_INCONSISTENT)
     if o.not_run or not o.passed:
         return _rejected(_R.NO_TESTS_EXECUTED)
-    if config_touched and (detail := selection_change(frame, baseline, changed)):
+    if (config_touched or selection_forced(frame, baseline, changes)) and (
+        detail := selection_change(frame, baseline, changed, changes)
+    ):
         return _rejected(_R.TEST_SELECTION_CHANGED, detail)
     tests, required = attribute(frame, focus, baseline)
-    return Verdict(_P, None, "verified", tests, required=required)
+    passed_files, deselected_files = created_files_status(frame, focus)
+    return Verdict(
+        _P,
+        None,
+        "verified",
+        tests,
+        required=required,
+        created_passed=passed_files,
+        created_deselected=deselected_files,
+    )

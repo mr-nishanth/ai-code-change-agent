@@ -57,10 +57,10 @@ BLOCKED_HINTS: dict[str, str] = {
         "skipped, xfailed, deselected or not collected"
     ),
     "test_selection_changed": (
-        "the change touches pytest configuration (pytest.ini, tox.ini, setup.cfg, pyproject.toml "
-        "or a conftest.py) and existing tests it did not modify were no longer collected, or more "
-        "were deselected, than on the baseline (or that could not be checked); a person must "
-        "review the configuration change"
+        "the change can alter what pytest selects (pytest configuration, a conftest.py, setup.py, "
+        "a pytest_plugins module or an added hook) and existing tests were hidden compared with "
+        "the baseline (fewer collected, more deselected, a file that failed to collect no longer "
+        "collected, or that could not be checked); a person must review the change"
     ),
     "baseline_collection_failed": (
         "the platform's collect-only run on the baseline tree did not complete (a timeout, the "

@@ -36,7 +36,7 @@ B, F, P = CheckStatus.BLOCKED, CheckStatus.FAILED, CheckStatus.PASSED
 NO_FOCUS = ChangeFocus(frozenset(), frozenset(), frozenset())
 
 
-def _raw(nonce: str, body: bytes, *, version: str = "v2", digest: str | None = None) -> bytes:
+def _raw(nonce: str, body: bytes, *, version: str = "v3", digest: str | None = None) -> bytes:
     digest = digest or hashlib.sha256(body).hexdigest()
     return f"\nACCA-PYTEST-RESULT {version} {nonce} {len(body)} {digest}\n".encode() + body + b"\n"
 
@@ -97,13 +97,13 @@ def test_no_frame_is_missing() -> None:
         (_raw(NONCE, json.dumps({**payload(), "extra": 1}).encode()), "schema_invalid"),
         (_raw(NONCE, json.dumps({**payload(), "protocol": 1}).encode()), "schema_invalid"),
         (_raw(NONCE, b"not json"), "schema_invalid"),
-        (b"\nACCA-PYTEST-RESULT v2 " + NONCE.encode() + b" 12\n{}", "header_malformed"),
+        (b"\nACCA-PYTEST-RESULT v3 " + NONCE.encode() + b" 12\n{}", "header_malformed"),
         (
-            b"\nACCA-PYTEST-RESULT v2 " + NONCE.encode() + b" 999 " + b"a" * 64 + b"\n{}",
+            b"\nACCA-PYTEST-RESULT v3 " + NONCE.encode() + b" 999 " + b"a" * 64 + b"\n{}",
             "frame_truncated",
         ),
         (
-            b"\nACCA-PYTEST-RESULT v2 "
+            b"\nACCA-PYTEST-RESULT v3 "
             + NONCE.encode()
             + f" {MAX_FRAME_BYTES + 1} ".encode()
             + b"a" * 64
@@ -433,12 +433,22 @@ def test_baseline_collection_needs_a_complete_collect_only_frame() -> None:
         available=True,
         files={MOD.path: 4},
         ids={MOD.path: frozenset({node_hash(f"{MOD.path}::test_o")})},
+        deselected_ids={MOD.path: frozenset()},
+        deselected={MOD.path: 0},
+        config=("pytest.ini", "."),
     )
     none = frame(
         mode="collect", outcomes={"passed": 0}, finished=0, collected=0, exit_code=5, exitstatus=5
     )
     assert baseline_tests(extract_frame(none, none, truncated=False, nonce=NONCE), exit_code=5) == (
-        BaselineTests(available=True, files={}, ids={})
+        BaselineTests(
+            available=True,
+            files={},
+            ids={},
+            deselected_ids={},
+            deselected={},
+            config=("pytest.ini", "."),
+        )
     )
     partial = frame(
         mode="collect", outcomes={"passed": 0}, finished=0, focus_complete=False, focus=[]

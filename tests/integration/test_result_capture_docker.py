@@ -614,3 +614,143 @@ async def test_two_test_commands_judge_the_changes_tests_once(tmp_path: Path) ->
     )
     report = await validate(tmp_path, (TOUCH, skipped_new), TWO_BASE, profile=_two_commands())
     assert {c.reason_code for c in report.commands} == {"changeset_tests_not_executed"}
+
+
+# ----- fix wave 2 (real Docker, review 6) -------------------------------------------------------
+
+
+async def test_a_new_pytest_toml_hiding_a_failing_test_is_blocked(tmp_path: Path) -> None:
+    """N1: pytest 9 reads pytest.toml natively; it is configuration like pytest.ini."""
+    config = FileChange(
+        "pytest.toml", ChangeOp.CREATE, b'[pytest]\naddopts = ["--ignore=tests/test_broken.py"]\n'
+    )
+    new = new_test_file(b"def test_new():\n    assert True\n")
+    report = await validate(
+        tmp_path, (TOUCH, new, config), {**BASE, "tests/test_broken.py": BROKEN}
+    )
+    rec = test_of(report)
+    assert (rec.outcome, rec.reason_code, rec.repair_eligible) == (
+        B,
+        "test_selection_changed",
+        False,
+    )
+    assert rec.evidence is not None and rec.evidence.detail == "test_files_dropped"
+
+
+async def test_a_pytest_plugins_module_that_hides_a_failing_test_is_blocked(tmp_path: Path) -> None:
+    """N1: a module a conftest loads through pytest_plugins is configuration too."""
+    base = {
+        **BASE,
+        "conftest.py": b"pytest_plugins = ['helpers']\n",
+        "helpers.py": b"import pytest\n",
+        "tests/test_broken.py": BROKEN,
+    }
+    hide = FileChange(
+        "helpers.py",
+        ChangeOp.MODIFY,
+        b"import pytest\n\n\ndef pytest_configure(config):\n"
+        b"    config.option.ignore = ['tests/test_broken.py']\n",
+    )
+    report = await validate(tmp_path, (TOUCH, hide), base)
+    assert outcome(report) == (B, "test_selection_changed")
+
+
+SLOW_REPO = {
+    **BASE,
+    "pyproject.toml": b"[tool.pytest.ini_options]\naddopts = \"-m 'not slow'\"\n"
+    b'markers = ["slow: slow"]\n',
+}
+
+
+async def test_a_new_slow_test_beside_a_normal_one_passes_under_a_default_deselection(
+    tmp_path: Path,
+) -> None:
+    """N2: the change's own deselected test is not counted as hiding."""
+    edit = FileChange("pyproject.toml", ChangeOp.MODIFY, SLOW_REPO["pyproject.toml"] + b"# note\n")
+    new = new_test_file(
+        b"import pytest\n\n\ndef test_new():\n    assert True\n\n\n"
+        b"@pytest.mark.slow\ndef test_new_slow():\n    assert True\n"
+    )
+    report = await validate(tmp_path, (TOUCH, edit, new), SLOW_REPO)
+    assert report.decision is Decision.PASSED, report.reasons
+
+
+async def test_a_new_test_file_whose_every_test_is_deselected_is_blocked(tmp_path: Path) -> None:
+    edit = FileChange("pyproject.toml", ChangeOp.MODIFY, SLOW_REPO["pyproject.toml"] + b"# note\n")
+    slow = new_test_file(b"import pytest\n\n\n@pytest.mark.slow\ndef test_slow():\n    pass\n")
+    report = await validate(tmp_path, (TOUCH, edit, slow), SLOW_REPO)
+    assert outcome(report) == (B, "changeset_tests_not_executed")
+
+
+async def test_registering_a_marker_under_strict_markers_passes(tmp_path: Path) -> None:
+    """N3: the baseline did not collect tests/test_s.py; the change repairs it."""
+    strict = b'[tool.pytest.ini_options]\naddopts = "--strict-markers"\n'
+    base = {
+        **BASE,
+        "pyproject.toml": strict,
+        "tests/test_s.py": b"import pytest\n\n\n@pytest.mark.slow\ndef test_s():\n    assert True\n",
+    }
+    fix = FileChange("pyproject.toml", ChangeOp.MODIFY, strict + b'markers = ["slow: slow"]\n')
+    report = await validate(tmp_path, (fix,), base)
+    assert report.decision is Decision.PASSED, report.reasons
+
+
+async def test_fixing_a_missing_import_with_a_conftest_fixture_passes(tmp_path: Path) -> None:
+    base = {
+        **BASE,
+        "tests/test_sub_old.py": b"from app import sub\n\n\ndef test_old():\n    assert sub(1, 1) == 0\n",
+    }
+    changes = (
+        FileChange("app.py", ChangeOp.MODIFY, APP + b"\n\ndef sub(a, b):\n    return a - b\n"),
+        FileChange(
+            "tests/conftest.py",
+            ChangeOp.CREATE,
+            b"import pytest\n\n\n@pytest.fixture\ndef one():\n    return 1\n",
+        ),
+        new_test_file(
+            b"from app import sub\n\n\ndef test_sub(one):\n    assert sub(2, one) == 1\n",
+            "tests/test_sub.py",
+        ),
+    )
+    report = await validate(tmp_path, changes, base)
+    assert report.decision is Decision.PASSED, report.reasons
+
+
+async def test_hiding_a_file_that_failed_to_collect_at_baseline_is_blocked(tmp_path: Path) -> None:
+    """N3: never a false PASS: the broken file must collect after the change, not disappear."""
+    base = {
+        **BASE,
+        "tests/test_dep.py": b"import acca_not_installed\n\n\ndef test_x():\n    pass\n",
+    }
+    hide = FileChange(
+        "pytest.ini", ChangeOp.CREATE, b"[pytest]\naddopts = --ignore=tests/test_dep.py\n"
+    )
+    report = await validate(tmp_path, (TOUCH, hide), base)
+    rec = test_of(report)
+    assert (rec.outcome, rec.reason_code) == (B, "test_selection_changed")
+    assert rec.evidence is not None and rec.evidence.detail == "collection_error_dropped"
+
+
+@pytest.mark.parametrize(
+    "conftest",
+    [
+        b"import pytest\n\n\n@pytest.hookimpl(hookwrapper=True)\ndef pytest_runtest_call(item):\n"
+        b"    outcome = yield\n    outcome.force_result(None)\n",
+        b"import pytest\n\n\ndef pytest_runtest_setup(item):\n    if 'broken' in item.nodeid:\n"
+        b"        pytest.skip('flaky')\n",
+        b"def pytest_itemcollected(item):\n    if 'broken' in item.nodeid:\n"
+        b"        setattr(item, 'runtest', lambda: None)\n",
+    ],
+    ids=["runtest-call", "setup-skip", "setattr-runtest"],
+)
+async def test_cheap_in_conftest_forgeries_are_blocked_as_tamper_risk(
+    tmp_path: Path, conftest: bytes
+) -> None:
+    """N4: each of these reported a verified PASS over a failing test before fix wave 2."""
+    base = {**BASE, "tests/test_broken.py": BROKEN}
+    report = await validate(
+        tmp_path, (TOUCH, FileChange("conftest.py", ChangeOp.CREATE, conftest)), base
+    )
+    tamper = next(c for c in report.checks if c.kind is CheckKind.TEST_EVIDENCE_INTEGRITY)
+    assert (tamper.status, tamper.reason_code) == (B, "test_evidence_tamper_risk")
+    assert report.decision is Decision.BLOCKED

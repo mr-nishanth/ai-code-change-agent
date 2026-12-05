@@ -30,7 +30,7 @@ def test_more_than_1000_focus_tests_are_listed_as_hashes(tmp_path: Path) -> None
     }
     run = run_launcher(tmp_path, files, focus=("test_big.py",))
     version, body = raw_frame(run)
-    assert run.exit_code == 0 and version == "v2" and body["protocol"] == 2
+    assert run.exit_code == 0 and version == "v3" and body["protocol"] == 3
     assert body["focus_complete"] is True and body["focus_files"] == ["test_big.py"]
     assert len(body["focus"]) == 1001
     assert all(_HEX32.fullmatch(h) and i == 0 and o == "passed" for h, i, o in body["focus"])
@@ -64,7 +64,7 @@ def test_over_the_id_cap_only_per_file_counts_are_sent() -> None:
     plugin.collected = 4
     body = plugin.payload(0)
     assert (body["focus"], body["focus_complete"]) == ([], False)
-    assert (body["files"], body["files_complete"]) == ([["t.py", 4, 4]], True)
+    assert (body["files"], body["files_complete"]) == ([["t.py", 4, 4, 0]], True)
 
 
 def test_every_collected_file_has_collected_and_passed_counts(tmp_path: Path) -> None:
@@ -75,7 +75,8 @@ def test_every_collected_file_has_collected_and_passed_counts(tmp_path: Path) ->
     }
     run = run_launcher(tmp_path, files, "-k", "not test_b")
     _, body = raw_frame(run)
-    assert body["files"] == [["tests/test_a.py", 2, 1]] and body["files_complete"] is True
+    assert body["files"] == [["tests/test_a.py", 2, 1, 0], ["tests/test_b.py", 0, 0, 1]]
+    assert body["files_complete"] is True
     assert body["deselected"] == 1
 
 

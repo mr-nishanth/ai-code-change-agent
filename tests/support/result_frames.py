@@ -60,7 +60,7 @@ def payload(**overrides: Any) -> dict[str, Any]:
     }
     outcomes.update(overrides.pop("outcomes", {}))
     body: dict[str, Any] = {
-        "protocol": 2,
+        "protocol": 3,
         "exit_code": 0,
         "exitstatus": 0,
         "session_complete": True,
@@ -79,8 +79,16 @@ def payload(**overrides: Any) -> dict[str, Any]:
         "focus": [],
         "focus_complete": True,
         "samples": [],
+        "config_file": "pytest.ini",
+        "rootdir": ".",
+        "plugin_files": [],
+        "plugin_files_complete": True,
+        "collection_errors": [],
+        "collection_errors_complete": True,
     }
     body.update(overrides)
+    # files as [file, collected, passed] are honest frames with nothing deselected
+    body["files"] = [[*f, 0] if len(f) == 3 else f for f in body["files"]]
     return body
 
 

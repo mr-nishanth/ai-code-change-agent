@@ -50,18 +50,23 @@ def validate_relative_path(value: str) -> str:
     return path
 
 
+# The configuration files pytest 9.2 discovers by name, in its precedence order
+# (_pytest.config.findpaths.CONFIG_LOADERS_BY_NAME; a unit test keeps the two equal). The dotted
+# names are protected paths, so a change can never touch them.
+PYTEST_CONFIG_NAMES = (
+    "pytest.toml",
+    ".pytest.toml",
+    "pytest.ini",
+    ".pytest.ini",
+    "pyproject.toml",
+    "tox.ini",
+    "setup.cfg",
+)
+
 # Test-harness files a changeset may touch only when the approved plan names that exact path.
 # Not part of is_protected: a plan that lists one is allowed to change it.
 _HARNESS_CONTROL_NAMES = frozenset(
-    {
-        "conftest.py",
-        "pytest.ini",
-        "pytest.toml",
-        "tox.ini",
-        "setup.cfg",
-        "pyproject.toml",
-        "noxfile.py",
-    }
+    {n for n in PYTEST_CONFIG_NAMES if not n.startswith(".")} | {"conftest.py", "noxfile.py"}
 )
 
 

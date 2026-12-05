@@ -179,6 +179,9 @@ def test_pytest_configuration_files_are_recognised(path: str, touched: bool) -> 
 
 
 def _baseline(files: list[list[object]], deselected: int = 0) -> BaselineTests:
+    """deselected: items deselected in the first file (per-file counts since fix wave 2)."""
+    if deselected:
+        files = [[*files[0][:3], deselected], *files[1:]]
     out = frame(
         mode="collect",
         outcomes={"passed": 0},
@@ -192,6 +195,8 @@ def _baseline(files: list[list[object]], deselected: int = 0) -> BaselineTests:
 
 
 def _work(files: list[list[object]], deselected: int = 0) -> bytes:
+    if deselected:
+        files = [[*files[0][:3], deselected], *files[1:]]
     passed = sum(int(f[2]) for f in files)  # type: ignore[call-overload]
     return frame(outcomes={"passed": passed}, deselected=deselected, files=files)
 
@@ -278,7 +283,7 @@ def test_a_baseline_frame_keeps_per_file_counts_ids_and_deselection() -> None:
         **focus(("tests/test_m.py::a", "tests/test_m.py", None)),
     )
     base = baseline_tests(_extract(out), exit_code=0)
-    assert base.available and base.deselected == 3
+    assert base.available and base.deselected == {"tests/test_m.py": 0}
     assert base.files == {"tests/test_m.py": 2}
     assert base.ids is not None and len(base.ids["tests/test_m.py"]) == 1
 
