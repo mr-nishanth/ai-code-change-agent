@@ -17,7 +17,7 @@ Persistence is AWS-native ([ADR-015](decisions/ADR-015-dynamodb-sqs-s3-persisten
 | Workflow | Python / LangGraph | One workflow per attempt, gates, retries |
 | Coding agent | Python / Deep Agents | Plans and implements inside the sandbox |
 | Execution sandbox | Python Docker image (`execution-python:0.3.0`) | Offline, hardened; runs **Python repositories only** |
-| Validation | Python, independent of the agent | Fresh offline container; runs the profile's Python commands |
+| Validation | Python, independent of the agent | Fresh offline container; runs the profile's Python commands; a test command passes only on verified platform-captured evidence (ADR-024) |
 | Persistence | AWS DynamoDB, SQS, S3 (locally Floci) | DynamoDB: domain state (with the authorised repository targets), job state and outbox, cost ledger, checkpoints; SQS (+ DLQ): job delivery; S3: artifacts and large checkpoint payloads |
 
 **Scope:** multi-repository means several **Python** repositories per Story, each authorised by the same live check, (for example a backend API and a Python client, SDK or worker). Node.js, React/Next.js, Android, Kotlin/Java, Flutter and iOS/Swift repositories are out of scope.

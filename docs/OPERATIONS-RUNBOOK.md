@@ -155,6 +155,15 @@ The agent runs a ReAct loop (model call, tool calls, model call ...) inside one 
 | job retried, attempt still `IMPLEMENTING` with the same `repair_count` | a transient provider or infrastructure failure during a run: a job attempt (`JOB_MAX_ATTEMPTS`), not a repair cycle | nothing; after the job's attempts the dead hook ends it `job_attempts_exhausted` |
 | startup error `MAX_REPAIR_ATTEMPTS is deprecated and disagrees with AGENT_MAX_REPAIR_CYCLES` | an old `.env` sets `MAX_REPAIR_ATTEMPTS` (repairs only) and a different `AGENT_MAX_REPAIR_CYCLES` | remove `MAX_REPAIR_ATTEMPTS`; `AGENT_MAX_REPAIR_CYCLES` = old value + 1 |
 
+### Upgrading to platform test result capture (ADR-024)
+
+1. Build the new execution image: `make image-build` (tag `ai-code-change-agent/execution-python:0.3.0`).
+2. Set `WORKSPACE_IMAGE` to that tag in `.env` (an older image ends validation BLOCKED, never PASSED).
+3. Drain and stop every worker, then start the new one: old workers cannot read reports a new worker writes.
+4. In-flight attempts: one waiting at FINAL approval with an older report fails at publish (`validation_evidence_missing`); nothing is written to GitHub. File the Story again.
+
+The `validation_report` artifact now holds, per test command, `evidence` (verification, reason, runner counts, binding, the change's tests). Jira and the draft PR show the counts; node ids and output never leave the artifact.
+
 ### Validation BLOCKED: reason codes
 
 `make story-status` shows the attempt BLOCKED with the code; the `validation_report` artifact holds each command's `outcome`, `reason_code` and a redacted output tail (never in Jira). Full classification: [LLD 7.4.2](architecture/LLD.md#742-outcomes-and-aggregation).
@@ -163,7 +172,17 @@ The agent runs a ReAct loop (model call, tool calls, model call ...) inside one 
 |---|---|---|
 | `no_tests_found` | pytest collected nothing (exit 5) and the repository has no `test_*.py`/`*_test.py` files | add tests to the repository (the change did not touch tests; when it does, exit 5 is `FAILED` `changeset_tests_not_collected` and repaired) |
 | `tests_present_not_collected` | exit 5 although test files exist | check `testpaths`, `python_files` and the test file naming |
-| `no_tests_executed` | exit 0 but every test was skipped or deselected, only collected, or "no tests ran" (`--setup-plan`, `--setup-only`, `--fixtures`) | check skip markers, `-k`/`-m` and `addopts` in the repository's configuration |
+| `no_tests_executed` | exit 0 but the platform evidence shows no passed test: every test skipped, xfailed or deselected, only collected, or no call phase (`--setup-plan`, `--setup-only`, `--collect-only` in `addopts`) | check skip markers, `-k`/`-m` and `addopts` in the repository's configuration |
+| `test_result_missing` | exit 0 but no platform result frame: the process ended before pytest finished (`os._exit`, `--help` in `addopts`) or the repository disabled the plugin | look for `os._exit`/early exits in the repository and its conftest; the printed summary is never accepted |
+| `test_result_invalid` | a frame of another execution, a duplicate (something printed a fake one), a modified, oversized or malformed frame; the record's `evidence.detail` names which | inspect the test suite for code that writes to stdout outside pytest; never retried as a pass |
+| `test_result_inconsistent` | exit 0 while the evidence counts failures or errors, or collected tests have no final outcome (a conftest forcing the exit status) | fix the repository hook that overrides the exit status |
+| `tests_interrupted` | `pytest.exit(...)`, a KeyboardInterrupt or a stop request ended the session early | remove the early exit from the tests |
+| `changeset_tests_not_executed` | none of the tests the change added passed (skipped, xfailed, deselected, outside `testpaths`, not collected) | check why the new tests do not run in the offline sandbox (missing optional dependency, markers, `testpaths`); file a new Story |
+| `test_result_unsupported_runner` | the test command is not pytest, or pytest-xdist, pytest-rerunfailures or flaky is active | remove `-n`/`--reruns` from the repository's `addopts` (results of those plugins cannot be attributed) |
+| `test_evidence_tamper_risk` | the change adds a line with `os._exit`, `pytest.exit(`, `pluginmanager`, `pytest_runtest_makereport`/`logreport` or the platform's names | a person reviews the change; adjust the Story if the line was legitimate |
+| `no_required_test_command` | every test command of the profile is optional | fix the profile |
+| `validation_evidence_missing`, `validation_evidence_mismatch`, `validation_report_inconsistent` | the report lacks verified evidence bound to this attempt and changeset (for example written by an older worker), or contradicts itself | at FINAL or publish the attempt ends FAILED and nothing is written; file the Story again with an up-to-date worker |
+| `validation_infrastructure_unavailable` after `execution_image_outdated` in the log | `WORKSPACE_IMAGE` names an image older than 0.3.0 (no result launcher) | `make image-build` and set `WORKSPACE_IMAGE=ai-code-change-agent/execution-python:0.3.0`, restart the worker |
 | `test_runner_missing` | pytest is not importable in the container | declare pytest as a test dependency so the bundle carries it |
 | `pytest_plugin_unavailable` | every failure is a plugin that is not active: async tests without pytest-asyncio (or an unmarked async test in strict mode), a plugin fixture (`mocker`, `httpx_mock`, `requests_mock`, `benchmark`, `freezer`) or a plugin mark under `--strict-markers` (`django_db`, `asyncio`, `anyio`, `trio`, `timeout`, `flaky`); `Missing required plugins`; `--cov`/`--asyncio*` options without the plugin | declare the plugin as a test dependency; only pytest-asyncio, anyio and pytest-cov are loaded by the platform (autoload is off), so another plugin (pytest-mock, pytest-django, ...) needs a reviewed allow-list change |
 | `pytest_plugin_conflict` | "Plugin already registered under a different name": the repository loads a plugin by module name where the platform cannot see it (nested `conftest.py`, `pytest_plugins` in a test module, a subdirectory configuration) | load it in the root configuration, `conftest.py` or `tests/conftest.py` (then the platform does not load it again), or drop the module-form load |
