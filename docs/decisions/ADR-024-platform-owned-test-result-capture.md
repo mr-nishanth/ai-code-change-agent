@@ -22,13 +22,13 @@ deselected or not collected while other tests passed.
    pytest and its plugin while the workspace is not on `sys.path`, then reproduces the command's
    path semantics (`python -m pytest`: the working directory first; the console script `pytest`:
    not) and calls `pytest.main` with the same arguments. It
-   writes one frame (`ACCA-PYTEST-RESULT v2 <nonce> <length> <sha256>` + JSON) and exits with
+   writes one frame (`ACCA-PYTEST-RESULT v3 <nonce> <length> <sha256>` + JSON) and exits with
    pytest's code through `os._exit`. Not a second runner, no new mount, no privilege, no
    supervisor; autoload stays off and the plugin allow-list, the sandbox hardening and the agent
    sandbox are unchanged. A command that is not pytest is BLOCKED
    `test_result_unsupported_runner`; an image without the launcher is BLOCKED
    `execution_image_outdated`, and the worker refuses to start on an image whose
-   `ai-code-change-agent.test-result-protocol` label is not the current protocol (`v2`).
+   `ai-code-change-agent.test-result-protocol` label is not the current protocol (`v3`).
 2. **Contract.** The worker keeps the head and a bounded tail ring of stdout, extracts exactly one
    frame of this execution (nonce, length, digest, protocol, strict schema) and stores a
    worker-built `ResultEvidence` on the existing `CommandRecord` inside the existing
@@ -48,16 +48,25 @@ deselected or not collected while other tests passed.
    pytest configuration, every test command runs a platform collect-only on the baseline tree (same
    sandbox and argv, before the change is applied; the tree is rebuilt afterwards); introduced ids
    are a command's work ids not in its own baseline plus every id under a created test file. A
-   baseline collection that completed without a usable frame: at least one test in a changed test
+   baseline collection that pytest interrupted only because of collection errors keeps the files
+   that collected (the failed ones must collect after the change, never disappear); one that
+   completed without another usable frame: at least one test in a changed test
    file must pass (attribution `unavailable`); one that could not complete (timeout,
    infrastructure, a limit) is BLOCKED `baseline_collection_failed`. Removed ids are counted,
    never blocking.
-5. **Tamper-risk check.** Lines the change adds to `.py` files containing `os._exit`, `pytest.exit(`, `.pluginmanager.register`/`.unregister`/`.set_blocked`, `pytest_runtest_makereport`, `pytest_runtest_logreport`, `pytest_pyfunc_call`, `pytest_collection_modifyitems`, `pytest_sessionfinish`, `collect_ignore`, `.runtest =`, `_getframe`, `f_locals`, `gc.get_objects`, `acca_pytest` or `ACCA-PYTEST` make the mandatory `test_evidence_integrity` check BLOCKED `test_evidence_tamper_risk`, which ends the attempt before any repair cycle even when a test also failed. A bypassable bar-raiser with possible false positives (a change adding an ordinary `pytest_collection_modifyitems` marker hook is blocked for review).
-6. **Configuration-driven hiding.** When the change touches `pytest.ini`, `.pytest.ini`,
-   `tox.ini`, `setup.cfg`, `pyproject.toml` or any `conftest.py`, each test command's run is
-   compared with its baseline collection: a file the change does not modify or delete that
-   collects fewer items, more deselected items, or a comparison that cannot be made is BLOCKED
-   `test_selection_changed`, never repaired.
+5. **Tamper-risk check.** Lines the change adds to `.py` files containing `os._exit`, `pytest.exit(`, `.pluginmanager.register`/`.unregister`/`.set_blocked`, `pytest_runtest_makereport`, `pytest_runtest_logreport`, `pytest_runtest_call`, `pytest_runtest_setup`, `pytest_runtest_protocol`, `pytest_pyfunc_call`, `pytest_collection_modifyitems`, `pytest_ignore_collect`, `pytest_sessionfinish`, `force_result`, `force_exception`, `collect_ignore`, `.runtest =`, `setattr(<x>, "runtest"`, `_getframe`, `f_locals`, `gc.get_objects`, `acca_pytest` or `ACCA-PYTEST` make the mandatory `test_evidence_integrity` check BLOCKED `test_evidence_tamper_risk`, which ends the attempt before any repair cycle even when a test also failed. A bypassable bar-raiser with possible false positives (a change adding an ordinary `pytest_collection_modifyitems` marker hook, a custom skip marker in `pytest_runtest_setup` or a cleanup `pytest_sessionfinish` is blocked for review).
+6. **Configuration-driven hiding.** When the change touches a configuration file pytest 9.2
+   discovers (`pytest.toml`, `.pytest.toml`, `pytest.ini`, `.pytest.ini`, `pyproject.toml`,
+   `tox.ini`, `setup.cfg`), any `conftest.py`, `setup.py`, a module a baseline conftest loads
+   through `pytest_plugins`, or adds a pytest hook or plugin list to any module, or when the run's
+   frame says configuration may have changed (an unknown config file name, a config file or
+   rootdir other than the baseline's, a changed plugin file), each test command's run is compared
+   with its baseline collection: an unchanged file that collects fewer items, a modified test file
+   that still defines tests but collects none, an existing test or unchanged file with more
+   deselected items (the change's own new tests excluded), a file that failed to collect at
+   baseline and does not collect after the change, or a comparison that cannot be made is BLOCKED
+   `test_selection_changed`, never repaired. A new test file whose every test is deselected ends
+   `changeset_tests_not_executed`.
 7. **Delivery.** One eligibility function guards the manifest, the automatic FINAL policy and the
    publish step (revisions and multi-repository children included): decision PASSED and consistent
    with its checks, every mandatory check present and passed, at least one required test command,
@@ -91,7 +100,7 @@ draft-PR review. Both known forgeries are pinned by tests
 
 - Repositories that passed only by exit status (no tests executed, quiet configurations over
   skipped suites, the change's tests skipped) are now BLOCKED with a fixed hint.
-- Operators must build image 0.3.0 (result protocol label `v2`; `make image-build` rebuilds an
+- Operators must build image 0.3.0 (result protocol label `v3`; `make image-build` rebuilds an
   existing tag whose label is older) and point `WORKSPACE_IMAGE` at it; the worker refuses to
   start on an older image, and one that slips through ends validation BLOCKED
   `execution_image_outdated` with fix-first advice, never PASSED.
