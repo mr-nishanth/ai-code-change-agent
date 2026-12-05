@@ -188,8 +188,10 @@ def test_every_current_reference_names_the_capture_image_tag() -> None:
     ]
     for name in current:
         assert stale not in (ROOT / name).read_text(), name
+    # this file and the stale-image Docker test name the old tag on purpose
+    deliberate = {"test_execution_image.py", "test_result_capture_docker.py"}
     for path in (ROOT / "tests").rglob("*.py"):
-        if path.name != "test_execution_image.py":
+        if path.name not in deliberate:
             assert stale not in path.read_text(), path
 
 

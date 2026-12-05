@@ -418,3 +418,21 @@ def test_the_launcher_and_the_worker_agree_on_the_frame_format() -> None:
     assert module.MAGIC.encode() == test_evidence.FRAME_MAGIC
     assert module.PROTOCOL.encode() == test_evidence.FRAME_PROTOCOL
     assert module.MAX_FOCUS_NODES * (module.MAX_NODEID_CHARS + 1100) < MAX_FRAME_BYTES
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "../tests/test_new.py",
+        "/workspace/tests/test_new.py",
+        "tests/../tests/test_new.py",
+        "x/test_new.py",
+    ],
+)
+def test_frame_paths_outside_the_changeset_are_never_attributed(path: str) -> None:
+    """The frame is a stdout record, not a file, so there is no path to traverse; the
+    equivalent: a node whose file is not exactly a changed test path (traversal, absolute,
+    unnormalised or another file) never counts as one of the change's tests."""
+    nodes = [{"nodeid": f"{path}::test_n", "file": path, "outcome": "passed"}]
+    v = _verify(_run_with(nodes, 2), focus=_focus([NEW, APP]))
+    assert (v.outcome, v.reason_code) == (B, "changeset_tests_not_executed")
