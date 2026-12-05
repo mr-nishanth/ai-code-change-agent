@@ -35,7 +35,7 @@ from ai_code_change_agent.execution.docker.runtime import (
 from tests.support.directory_baseline import DirectoryBaseline
 
 pytestmark = pytest.mark.docker
-IMAGE = os.environ.get("WORKSPACE_IMAGE", "ai-code-change-agent/execution-python:0.2.0")
+IMAGE = os.environ.get("WORKSPACE_IMAGE", "ai-code-change-agent/execution-python:0.3.0")
 MEMORY_MB, PIDS = 256, 64
 
 

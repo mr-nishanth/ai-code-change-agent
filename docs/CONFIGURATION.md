@@ -334,7 +334,7 @@ Shell or Compose variables, never read by `Settings` (commented out at the end o
 | ACCA_FLOCI_ENDPOINT_URL | http://127.0.0.1:4566 | `tests/support/floci.py` and `infra/floci/init/*.sh` (loopback `http` only) |
 | ACCA_FLOCI_INIT_DIR, ACCA_FLOCI_HEALTHY | (set by the scripts) | internal to `infra/floci/init/` |
 | ACCA_DYNAMODB_RECREATE_ON_DRIFT | unset | `infra/floci/init/60-dynamodb.sh`: `1` deletes and recreates a local table whose indexes drifted from `infra/floci/schema` (its items are lost) |
-| WORKSPACE_IMAGE (shell) | ai-code-change-agent/execution-python:0.2.0 | the Docker integration and e2e tests read it from the process environment to pick the image |
+| WORKSPACE_IMAGE (shell) | ai-code-change-agent/execution-python:0.3.0 | the Docker integration and e2e tests read it from the process environment to pick the image |
 | DOCKER_HOST, DOCKER_CONTEXT | unset | passed through from the process environment to the `docker` CLI, never settings |
 
 The Floci container itself is configured only with documented `FLOCI_*` variables in `infra/docker-compose.yml`.

@@ -17,7 +17,7 @@ from ai_code_change_agent.execution.docker.process import SubprocessRunner
 from ai_code_change_agent.execution.docker.resolver_network import ResolverEgress, egress_hosts
 
 pytestmark = pytest.mark.docker
-IMAGE = os.environ.get("WORKSPACE_IMAGE", "ai-code-change-agent/execution-python:0.2.0")
+IMAGE = os.environ.get("WORKSPACE_IMAGE", "ai-code-change-agent/execution-python:0.3.0")
 NETWORK = "aica-test-dep-resolver"
 
 PROBE = r"""

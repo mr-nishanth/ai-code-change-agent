@@ -43,7 +43,7 @@ from tests.support.fake_github import DOWNLOAD_HOST, FAKE_PAT, FakeGitHub
 from tests.support.jira import EVENT, SECRET
 from tests.support.models import ScriptedChatModel
 
-IMAGE_DEFAULT = "ai-code-change-agent/execution-python:0.2.0"
+IMAGE_DEFAULT = "ai-code-change-agent/execution-python:0.3.0"
 ISSUE_KEY = "SHOP-1"
 PROJECT = "SHOP"
 REPO_ID = 424242

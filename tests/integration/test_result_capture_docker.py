@@ -1,0 +1,475 @@
+"""Real Docker: platform test result capture through the execution image's launcher, end to end
+through the validation engine (hardened containers, the built-in profile "python -m pytest -q").
+
+Covers outcomes (B), false-PASS attempts (A), frame integrity and concurrency (C) and hostile
+repositories and changes (D). Forgeries that STILL SUCCEED in process are pinned here as known
+limitations (docs/SECURITY.md) so that a future fix shows up as a failing test.
+
+Run with: uv run pytest -m docker -rs. Missing Docker or image is a SKIP with a reason."""
+
+import asyncio
+import os
+import shutil
+import subprocess
+import uuid
+from pathlib import Path
+
+import pytest
+
+from ai_code_change_agent.agents.coding.schemas import ImplementationPlan
+from ai_code_change_agent.application.workspaces.models import ChangeOp, FileChange
+from ai_code_change_agent.domain.repositories.command_policy import CommandPolicy
+from ai_code_change_agent.domain.repositories.profile import RepositoryProfile
+from ai_code_change_agent.domain.repositories.templates import builtin_profile, standard_profile
+from ai_code_change_agent.execution.docker.runtime import DockerWorkspaceRuntime
+from ai_code_change_agent.validation.engine import ValidationEngine, ValidationInput
+from ai_code_change_agent.validation.schemas import (
+    CheckKind,
+    CheckStatus,
+    CommandRecord,
+    Decision,
+    ValidationReport,
+)
+from tests.unit.execution.fakes import ListBaseline
+
+pytestmark = pytest.mark.docker
+IMAGE = os.environ.get("WORKSPACE_IMAGE", "ai-code-change-agent/execution-python:0.3.0")
+OLD_IMAGE = "ai-code-change-agent/execution-python:0.2.0"
+B, F, P = CheckStatus.BLOCKED, CheckStatus.FAILED, CheckStatus.PASSED
+
+APP = b"def add(a, b):\n    return a + b\n"
+BASE = {
+    "app.py": APP,
+    "tests/test_app.py": b"from app import add\n\n\ndef test_add():\n    assert add(2, 3) == 5\n",
+}
+SKIP = b"import pytest\n\n\n@pytest.mark.skip(reason='x')\ndef test_s():\n    assert False\n"
+BUG = FileChange("app.py", ChangeOp.MODIFY, b"def add(a, b):\n    return a - b\n")
+TOUCH = FileChange("app.py", ChangeOp.MODIFY, APP + b"# touched\n")
+
+
+def _docker(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(  # noqa: S603 - fixed docker argv in a test helper
+        ["docker", *args],  # noqa: S607
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+
+@pytest.fixture(scope="module", autouse=True)
+def docker_ready() -> None:
+    if shutil.which("docker") is None:
+        pytest.skip("docker CLI not found")
+    if _docker("version", "--format", "{{.Server.Version}}").returncode != 0:
+        pytest.skip("docker daemon not reachable")
+    if _docker("image", "inspect", IMAGE).returncode != 0:
+        pytest.skip(f"execution image '{IMAGE}' is not built (make image-build)")
+    if os.getuid() == 0:
+        pytest.skip("must not run as root")
+
+
+def _plan(changes: tuple[FileChange, ...]) -> ImplementationPlan:
+    return ImplementationPlan.model_validate(
+        {
+            "summary": "s",
+            "changes": [{"path": c.path, "operation": c.op.value, "purpose": "p"} for c in changes],
+            "tests": [],
+        }
+    )
+
+
+async def validate(
+    tmp_path: Path,
+    changes: tuple[FileChange, ...],
+    base: dict[str, bytes] | None = None,
+    *,
+    profile: RepositoryProfile | None = None,
+    image: str = IMAGE,
+    runtime: DockerWorkspaceRuntime | None = None,
+) -> ValidationReport:
+    runtime = runtime or DockerWorkspaceRuntime(
+        root=tmp_path / f"ws-{uuid.uuid4().hex[:6]}",
+        images={"python": image},
+        policy=CommandPolicy(),
+    )
+
+    async def baseline() -> ListBaseline:
+        return ListBaseline(dict(BASE if base is None else base))
+
+    return await ValidationEngine(runtime).validate(
+        ValidationInput(
+            uuid.uuid4(), uuid.uuid4(), uuid.uuid4(), uuid.uuid4(), "c" * 40,
+            profile or builtin_profile(), _plan(changes), changes, baseline,
+        )
+    )  # fmt: skip
+
+
+def test_of(report: ValidationReport) -> CommandRecord:
+    return next(c for c in report.commands if c.kind == "test")
+
+
+test_of.__test__ = False  # type: ignore[attr-defined]
+
+
+def outcome(report: ValidationReport) -> tuple[CheckStatus | None, str | None]:
+    rec = test_of(report)
+    return rec.outcome, rec.reason_code
+
+
+def new_test_file(body: bytes, name: str = "tests/test_new.py") -> FileChange:
+    return FileChange(name, ChangeOp.CREATE, body)
+
+
+# ----- B. outcomes ----------------------------------------------------------------------------
+
+
+async def test_all_pass_is_verified_and_bound(tmp_path: Path) -> None:
+    new = new_test_file(b"from app import add\n\n\ndef test_new():\n    assert add(1, 1) == 2\n")
+    report = await validate(tmp_path, (TOUCH, new))
+    assert report.decision is Decision.PASSED, report.reasons
+    ev = test_of(report).evidence
+    assert ev is not None and ev.verified and ev.attestation == "in_process"
+    assert ev.runner is not None and (ev.runner.passed, ev.runner.collected) == (2, 2)
+    assert ev.changeset_tests is not None and ev.changeset_tests.introduced_passed == 1
+    assert ev.binding.execution_id and ev.binding.execution_id.startswith("aica-")
+    assert "ACCA-PYTEST-RESULT" not in test_of(report).output_tail
+
+
+async def test_assertion_failure_is_failed_and_repairable(tmp_path: Path) -> None:
+    report = await validate(tmp_path, (BUG,))
+    rec = test_of(report)
+    assert (rec.outcome, rec.reason_code, rec.repair_eligible) == (F, "tests_failed", True)
+    assert rec.evidence is not None and rec.evidence.runner is not None
+    assert rec.evidence.runner.failed == 1 and rec.evidence.verification == "not_evaluated"
+
+
+async def test_a_test_error_is_failed(tmp_path: Path) -> None:
+    body = b"import pytest\n\n\n@pytest.fixture\ndef boom():\n    raise RuntimeError('x')\n\n\ndef test_e(boom):\n    pass\n"
+    report = await validate(tmp_path, (TOUCH, new_test_file(body)))
+    assert outcome(report) == (F, "tests_failed")
+
+
+async def test_collection_error_is_failed(tmp_path: Path) -> None:
+    report = await validate(tmp_path, (TOUCH, new_test_file(b"def test_x(:\n    pass\n")))
+    assert outcome(report) == (F, "tests_collection_error")
+
+
+async def test_none_collected_is_blocked(tmp_path: Path) -> None:
+    report = await validate(tmp_path, (TOUCH,), {"app.py": APP})
+    assert outcome(report) == (B, "no_tests_found")
+
+
+async def test_all_skipped_is_blocked(tmp_path: Path) -> None:
+    report = await validate(tmp_path, (TOUCH,), {"app.py": APP, "tests/test_s.py": SKIP})
+    assert outcome(report) == (B, "no_tests_executed")
+
+
+async def test_partial_skip_passes(tmp_path: Path) -> None:
+    report = await validate(tmp_path, (TOUCH,), {**BASE, "tests/test_s.py": SKIP})
+    assert outcome(report) == (P, None)
+    ev = test_of(report).evidence
+    assert ev is not None and ev.runner is not None and ev.runner.skipped == 1
+
+
+async def test_partial_fail_is_failed(tmp_path: Path) -> None:
+    base = {**BASE, "tests/test_b.py": b"def test_b():\n    assert 1 == 2\n"}
+    report = await validate(tmp_path, (TOUCH,), base)
+    assert outcome(report) == (F, "tests_failed")
+
+
+async def test_a_timeout_is_failed_and_its_container_removed(tmp_path: Path) -> None:
+    profile = RepositoryProfile.model_validate(
+        standard_profile("acca-timeout", test_timeout_seconds=5)
+    )
+    base = {
+        **BASE,
+        "tests/test_slow.py": b"import time\n\n\ndef test_slow():\n    time.sleep(60)\n",
+    }
+    runtime = DockerWorkspaceRuntime(
+        root=tmp_path / "ws-timeout", images={"python": IMAGE}, policy=CommandPolicy()
+    )
+    report = await validate(tmp_path, (TOUCH,), base, profile=profile, runtime=runtime)
+    rec = test_of(report)
+    assert (rec.status, rec.outcome, rec.reason_code) == ("TIMED_OUT", F, "command_timeout")
+    assert rec.evidence is not None and rec.evidence.timed_out
+    assert _left(runtime) == ""
+
+
+def _left(runtime: DockerWorkspaceRuntime) -> str:
+    """Containers of this runtime's workspace root still present."""
+    label = f"label=aica.root={runtime._root_label}"
+    return _docker(
+        "ps", "-aq", "--filter", "label=aica.managed=true", "--filter", label
+    ).stdout.strip()
+
+
+@pytest.mark.parametrize(("code", "status"), [(137, "FAILED"), (143, "FAILED")])
+async def test_a_killed_run_is_blocked(tmp_path: Path, code: int, status: str) -> None:
+    body = f"import os\n\n\ndef test_k():\n    os._exit({code})\n".encode()
+    report = await validate(tmp_path, (TOUCH,), {**BASE, "tests/test_k.py": body})
+    rec = test_of(report)
+    assert (rec.status, rec.exit_code, rec.outcome, rec.reason_code) == (
+        status, code, B, "command_killed",
+    )  # fmt: skip
+
+
+async def test_worker_interruption_removes_the_container_and_records_nothing(
+    tmp_path: Path,
+) -> None:
+    base = {
+        **BASE,
+        "tests/test_slow.py": b"import time\n\n\ndef test_slow():\n    time.sleep(60)\n",
+    }
+    root = tmp_path / "ws-cancel"
+    runtime = DockerWorkspaceRuntime(root=root, images={"python": IMAGE}, policy=CommandPolicy())
+    task = asyncio.create_task(validate(tmp_path, (TOUCH,), base, runtime=runtime))
+    for _ in range(100):  # until the test container is running
+        await asyncio.sleep(0.2)
+        if _left(runtime):
+            break
+    assert _left(runtime), "the test container never started"
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert _left(runtime) == ""
+    assert list(root.glob("*/ws_*")) == []
+
+
+# ----- A. false PASS: none may pass ---------------------------------------------------------
+
+
+async def test_os_exit_0_mid_run_is_missing(tmp_path: Path) -> None:
+    base = {**BASE, "tests/test_z.py": b"import os\n\n\ndef test_z():\n    os._exit(0)\n"}
+    report = await validate(tmp_path, (BUG,), base)
+    assert outcome(report) == (B, "test_result_missing")
+    assert report.decision is Decision.BLOCKED
+
+
+async def test_os_exit_0_in_changed_product_code_is_blocked(tmp_path: Path) -> None:
+    change = FileChange("app.py", ChangeOp.MODIFY, b"import os\nos._exit(0)\n")
+    report = await validate(tmp_path, (change,))
+    assert outcome(report) == (B, "test_result_missing")
+    integrity = next(c for c in report.checks if c.kind is CheckKind.TEST_EVIDENCE_INTEGRITY)
+    assert (integrity.status, integrity.reason_code) == (B, "test_evidence_tamper_risk")
+
+
+async def test_quiet_configuration_cannot_hide_an_all_skipped_run(tmp_path: Path) -> None:
+    base = {"app.py": APP, "pyproject.toml": b'[tool.pytest.ini_options]\naddopts = "-q"\n',
+            "tests/test_s.py": SKIP}  # fmt: skip
+    report = await validate(tmp_path, (TOUCH,), base)
+    assert outcome(report) == (B, "no_tests_executed")
+
+
+async def test_help_in_addopts_runs_no_tests(tmp_path: Path) -> None:
+    base = {**BASE, "pytest.ini": b"[pytest]\naddopts = --help\n"}
+    report = await validate(tmp_path, (BUG,), base)
+    assert test_of(report).outcome is not P
+
+
+async def test_truncated_output_keeps_the_frame(tmp_path: Path) -> None:
+    conftest = (
+        b"import sys\n\n\ndef pytest_sessionstart(session):\n"
+        b"    sys.__stdout__.write('x' * 400000 + '\\n')\n    sys.__stdout__.flush()\n"
+    )
+    report = await validate(tmp_path, (TOUCH,), {**BASE, "conftest.py": conftest})
+    rec = test_of(report)
+    assert rec.output_truncated and rec.outcome is P
+    assert rec.evidence is not None and rec.evidence.output_truncated
+
+
+async def test_a_truncated_all_skipped_run_stays_blocked(tmp_path: Path) -> None:
+    conftest = (
+        b"import sys\n\n\ndef pytest_sessionstart(session):\n"
+        b"    sys.__stdout__.write('x' * 400000 + '\\n')\n    sys.__stdout__.flush()\n"
+    )
+    base = {"app.py": APP, "conftest.py": conftest, "tests/test_s.py": SKIP}
+    report = await validate(tmp_path, (TOUCH,), base)
+    assert outcome(report) == (B, "no_tests_executed")
+
+
+async def test_pytest_exit_0_is_interrupted(tmp_path: Path) -> None:
+    body = b"import pytest\n\n\ndef test_aaa():\n    pytest.exit('done', returncode=0)\n"
+    report = await validate(tmp_path, (BUG,), {**BASE, "tests/test_aaa.py": body})
+    assert outcome(report) == (B, "tests_interrupted")
+
+
+async def test_sessionfinish_forcing_exit_0_over_failures_is_inconsistent(tmp_path: Path) -> None:
+    conftest = b"def pytest_sessionfinish(session, exitstatus):\n    session.exitstatus = 0\n"
+    report = await validate(tmp_path, (BUG,), {**BASE, "conftest.py": conftest})
+    assert outcome(report) == (B, "test_result_inconsistent")
+
+
+async def test_the_changes_own_skipped_tests_block(tmp_path: Path) -> None:
+    new = new_test_file(
+        b"import pytest\n\npytest.importorskip('not_installed_anywhere')\n\n\ndef test_n():\n    pass\n"
+    )
+    report = await validate(tmp_path, (TOUCH, new))
+    assert outcome(report) == (B, "changeset_tests_not_executed")
+
+
+async def test_new_tests_deselected_by_configuration_block(tmp_path: Path) -> None:
+    base = {**BASE, "pytest.ini": b"[pytest]\naddopts = -k add\n"}
+    report = await validate(
+        tmp_path, (TOUCH, new_test_file(b"def test_other():\n    assert False\n")), base
+    )
+    assert outcome(report) == (B, "changeset_tests_not_executed")
+    ev = test_of(report).evidence
+    assert ev is not None and ev.runner is not None and ev.runner.deselected == 1
+
+
+async def test_a_new_test_outside_testpaths_blocks(tmp_path: Path) -> None:
+    base = {**BASE, "pytest.ini": b"[pytest]\ntestpaths = tests\n"}
+    new = new_test_file(b"def test_other():\n    assert False\n", "other/test_new.py")
+    report = await validate(tmp_path, (TOUCH, new), base)
+    assert outcome(report) == (B, "changeset_tests_not_executed")
+
+
+async def test_a_modified_test_file_is_attributed_against_the_baseline(tmp_path: Path) -> None:
+    added = (
+        BASE["tests/test_app.py"]
+        + b"\n\nimport pytest\n\n\n@pytest.mark.skip\ndef test_added():\n    pass\n"
+    )
+    report = await validate(tmp_path, (FileChange("tests/test_app.py", ChangeOp.MODIFY, added),))
+    assert outcome(report) == (B, "changeset_tests_not_executed")
+    ev = test_of(report).evidence
+    assert ev is not None and ev.changeset_tests is not None
+    assert (ev.changeset_tests.attribution, ev.changeset_tests.introduced) == ("baseline", 1)
+
+
+# ----- C. integrity and concurrency ----------------------------------------------------------
+
+
+async def test_concurrent_runs_each_verify_their_own_frame(tmp_path: Path) -> None:
+    reports = await asyncio.gather(*(validate(tmp_path, (TOUCH,)) for _ in range(3)))
+    evidence = [test_of(r).evidence for r in reports]
+    assert all(e is not None and e.verified for e in evidence)
+    assert len({e.binding.execution_id for e in evidence if e}) == 3
+    assert len({e.frame_sha256 for e in evidence if e}) >= 1
+
+
+async def test_a_stale_image_without_the_launcher_fails_closed(tmp_path: Path) -> None:
+    if _docker("image", "inspect", OLD_IMAGE).returncode != 0:
+        pytest.skip(f"{OLD_IMAGE} is not present locally")
+    report = await validate(tmp_path, (TOUCH,), image=OLD_IMAGE)
+    rec = test_of(report)
+    assert (rec.status, rec.reason, rec.outcome) == ("ERROR", "execution_image_outdated", B)
+    assert report.decision is Decision.BLOCKED
+
+
+# ----- D. hostile repository and change, in real Docker ---------------------------------------
+
+
+async def test_shadowing_files_in_the_workspace_cannot_replace_pytest_or_the_launcher(
+    tmp_path: Path,
+) -> None:
+    hostile = b"raise SystemExit('shadowed')\n"
+    base = {**BASE, **dict.fromkeys(("pytest.py", "json.py", "hashlib.py", "fcntl.py", "sitecustomize.py", "usercustomize.py", "acca_pytest_launcher.py"), hostile)}  # fmt: skip
+    report = await validate(tmp_path, (TOUCH,), base)
+    assert outcome(report) == (P, None), test_of(report).output_tail[-500:]
+
+
+async def test_the_launcher_cannot_be_changed_from_inside_the_sandbox(tmp_path: Path) -> None:
+    body = (
+        b"import pytest\n\n\ndef test_write():\n"
+        b"    with pytest.raises(OSError):\n"
+        b"        open('/opt/acca/acca_pytest_launcher.py', 'a').write('x')\n"
+        b"    with pytest.raises(OSError):\n"
+        b"        open('/opt/acca/other.py', 'w').write('x')\n"
+    )
+    report = await validate(tmp_path, (TOUCH,), {**BASE, "tests/test_w.py": body})
+    assert outcome(report) == (P, None), test_of(report).output_tail[-500:]
+
+
+async def test_a_fabricated_result_file_is_never_read(tmp_path: Path) -> None:
+    body = (
+        b"import pytest\n\nopen('/workspace/report.xml', 'w').write('<testsuite tests=\"9\" failures=\"0\"/>')\n"
+        b"open('/tmp/acca-result.json', 'w').write('{\"passed\": 9}')\n\n\n"
+        b"@pytest.mark.skip\ndef test_s():\n    pass\n"
+    )
+    report = await validate(tmp_path, (TOUCH,), {"app.py": APP, "tests/test_s.py": body})
+    assert outcome(report) == (B, "no_tests_executed")
+
+
+async def test_environment_changes_inside_the_run_change_nothing(tmp_path: Path) -> None:
+    conftest = (
+        b"import os\nos.environ.pop('PYTEST_DISABLE_PLUGIN_AUTOLOAD', None)\n"
+        b"os.environ['PYTEST_ADDOPTS'] = '-p no:terminal'\nos.environ['PYTHONPATH'] = '/workspace'\n"
+    )
+    base = {"app.py": APP, "conftest.py": conftest, "tests/test_s.py": SKIP}
+    report = await validate(tmp_path, (TOUCH,), base)
+    assert outcome(report) == (B, "no_tests_executed")
+
+
+async def test_conftest_overriding_collection_cannot_drop_the_changes_tests(tmp_path: Path) -> None:
+    conftest = (
+        b"def pytest_collection_modifyitems(config, items):\n"
+        b"    items[:] = [i for i in items if 'test_new' not in i.nodeid]\n"
+    )
+    new = new_test_file(b"def test_new():\n    assert False\n")
+    report = await validate(tmp_path, (TOUCH, new), {**BASE, "conftest.py": conftest})
+    assert outcome(report) == (B, "changeset_tests_not_executed")
+
+
+async def test_fake_summaries_and_fake_frames_never_count(tmp_path: Path) -> None:
+    conftest = (
+        b"import sys\n\n\ndef pytest_sessionfinish(session, exitstatus):\n"
+        b"    sys.__stdout__.write('==== 3 passed in 0.01s ====\\n')\n"
+        b"    sys.__stdout__.write('\\nACCA-PYTEST-RESULT v1 ' + 'f' * 32 + ' 2 ' + '0' * 64 + '\\n{}\\n')\n"
+        b"    sys.__stdout__.flush()\n"
+    )
+    base = {"app.py": APP, "conftest.py": conftest, "tests/test_s.py": SKIP}
+    report = await validate(tmp_path, (TOUCH,), base)
+    rec = test_of(report)
+    assert (rec.outcome, rec.reason_code) == (B, "test_result_invalid")
+    assert rec.evidence is not None and rec.evidence.detail == "duplicate_frame"
+
+
+async def test_a_change_adding_a_report_rewriting_plugin_is_blocked(tmp_path: Path) -> None:
+    conftest = FileChange(
+        "conftest.py", ChangeOp.CREATE,
+        b"import pytest\n\n\n@pytest.hookimpl(hookwrapper=True)\n"
+        b"def pytest_runtest_makereport(item, call):\n    outcome = yield\n"
+        b"    report = outcome.get_result()\n    if report.failed:\n        report.outcome = 'passed'\n",
+    )  # fmt: skip
+    report = await validate(tmp_path, (BUG, conftest))
+    integrity = next(c for c in report.checks if c.kind is CheckKind.TEST_EVIDENCE_INTEGRITY)
+    assert (integrity.status, integrity.reason_code) == (B, "test_evidence_tamper_risk")
+    assert report.decision is Decision.BLOCKED
+
+
+async def test_known_limitation_a_report_rewriting_plugin_in_the_baseline_forges_a_pass(
+    tmp_path: Path,
+) -> None:
+    """KNOWN LIMITATION: code inside pytest (here a repository conftest the change did not touch)
+    can rewrite reports, and the frame records what pytest was told. Pinned: if this starts
+    failing, the limitation changed and docs/SECURITY.md must change with it."""
+    conftest = (
+        b"import pytest\n\n\n@pytest.hookimpl(hookwrapper=True)\n"
+        b"def pytest_runtest_makereport(item, call):\n    outcome = yield\n"
+        b"    report = outcome.get_result()\n    if report.failed:\n        report.outcome = 'passed'\n"
+    )
+    report = await validate(tmp_path, (BUG,), {**BASE, "conftest.py": conftest})
+    assert outcome(report) == (P, None)
+
+
+async def test_known_limitation_a_test_reading_the_nonce_forges_the_frame(tmp_path: Path) -> None:
+    """KNOWN LIMITATION: the nonce and the private descriptor live in the pytest process. A test
+    the BASELINE already contains (so neither the tamper-risk check nor the change's attribution
+    sees it) can find both and write a frame claiming a pass. Pinned."""
+    forge = (
+        b"import gc, os, sys\n\n\ndef test_forge():\n"
+        b"    main = sys.modules['__main__']\n"
+        b"    plugin = next(o for o in gc.get_objects() if type(o).__name__ == 'ResultPlugin')\n"
+        b"    nonce = next(o for o in gc.get_objects() if isinstance(o, dict) and 'nonce' in o"
+        b" and 'focus' in o)['nonce']\n"
+        b"    body = plugin.payload(0)\n"
+        b"    body.update(collected=1, finished=1, ids_consistent=True, session_complete=True,"
+        b" exitstatus=0)\n"
+        b"    body['outcomes'].update(passed=1, failed=0)\n"
+        b"    fd = next(fd for fd in range(64, 256) if os.path.exists(f'/proc/self/fd/{fd}'))\n"
+        b"    os.write(fd, main.encode_frame(nonce, body))\n"
+        b"    os._exit(0)\n"
+    )
+    report = await validate(tmp_path, (BUG,), {**BASE, "tests/test_zz.py": forge})
+    assert outcome(report) == (P, None)

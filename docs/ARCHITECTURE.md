@@ -16,7 +16,7 @@ Persistence is AWS-native ([ADR-015](decisions/ADR-015-dynamodb-sqs-s3-persisten
 | Webhook ingress | API Gateway HTTP API → native Python Lambda | Jira webhook intake only; never runs agents |
 | Workflow | Python / LangGraph | One workflow per attempt, gates, retries |
 | Coding agent | Python / Deep Agents | Plans and implements inside the sandbox |
-| Execution sandbox | Python Docker image (`execution-python:0.2.0`) | Offline, hardened; runs **Python repositories only** |
+| Execution sandbox | Python Docker image (`execution-python:0.3.0`) | Offline, hardened; runs **Python repositories only** |
 | Validation | Python, independent of the agent | Fresh offline container; runs the profile's Python commands |
 | Persistence | AWS DynamoDB, SQS, S3 (locally Floci) | DynamoDB: domain state (with the authorised repository targets), job state and outbox, cost ledger, checkpoints; SQS (+ DLQ): job delivery; S3: artifacts and large checkpoint payloads |
 

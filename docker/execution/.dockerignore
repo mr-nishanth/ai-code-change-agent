@@ -1,4 +1,6 @@
-# Only the hash-locked requirements and the Dockerfile belong to the build context.
+# Only the hash-locked requirements, the Dockerfile and the platform pytest result launcher belong
+# to the build context.
 *
 !Dockerfile
 !requirements.txt
+!acca_pytest_launcher.py

@@ -119,7 +119,7 @@ All variables are described in [CONFIGURATION.md](CONFIGURATION.md).
 ```bash
 make infra-up                         # Floci: DynamoDB, SQS, S3 on 127.0.0.1:4566
 make infra-bootstrap                  # tables, job queue + DLQ, bucket (idempotent)
-make image-build                      # ai-code-change-agent/execution-python:0.2.0 (skipped when present; FORCE=1 rebuilds)
+make image-build                      # ai-code-change-agent/execution-python:0.3.0 (skipped when present; FORCE=1 rebuilds)
 make image-build-browser              # restricted browser image (S2138; optional until browser access is enabled)
 make lambda-deploy-local              # webhook Lambda + HTTP API on Floci (section 10)
 ```

@@ -23,7 +23,7 @@ from ai_code_change_agent.execution.docker.process import ProcessResult
 from ai_code_change_agent.execution.docker.resolver_network import OWNER_HOST
 from tests.support.dependency_fakes import TEST_NETWORK, TEST_PROXY, PublishedVerifier, StaticEgress
 
-IMAGE = "ai-code-change-agent/execution-python:0.2.0"
+IMAGE = "ai-code-change-agent/execution-python:0.3.0"
 
 
 def mounts(argv: Sequence[str]) -> dict[str, str]:

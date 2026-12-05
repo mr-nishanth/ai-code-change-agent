@@ -46,7 +46,7 @@ from ai_code_change_agent.execution.docker.sandbox import SandboxLimits, sandbox
 from tests.support.dependency_fakes import PublishedVerifier
 
 pytestmark = pytest.mark.docker
-IMAGE = os.environ.get("WORKSPACE_IMAGE", "ai-code-change-agent/execution-python:0.2.0")
+IMAGE = os.environ.get("WORKSPACE_IMAGE", "ai-code-change-agent/execution-python:0.3.0")
 RESOLVER_NETWORK = "aica-test-dep-resolver"
 INDEX_HOST = "index.acca-tls.test"
 INDEX_URL = f"https://{INDEX_HOST}/simple"

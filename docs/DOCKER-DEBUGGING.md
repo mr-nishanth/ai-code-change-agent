@@ -133,8 +133,8 @@ Useful to watch a sandbox against its limits (`WORKSPACE_CPU_LIMIT`, `WORKSPACE_
 ## dive (image layers)
 
 ```bash
-dive ai-code-change-agent/execution-python:0.2.0           # docker/execution/Dockerfile (the sandbox image)
-CI=true dive ai-code-change-agent/execution-python:0.2.0   # non-interactive efficiency report
+dive ai-code-change-agent/execution-python:0.3.0           # docker/execution/Dockerfile (the sandbox image)
+CI=true dive ai-code-change-agent/execution-python:0.3.0   # non-interactive efficiency report
 ```
 
 Check that no `.env`, key file, `var/` workspace or cache ended up in a layer, and what each layer adds.

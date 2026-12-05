@@ -19,7 +19,7 @@ from ai_code_change_agent.execution.docker.dependencies import DockerDependencyP
 from ai_code_change_agent.execution.docker.process import ProcessResult
 from tests.support.dependency_fakes import PublishedVerifier, StaticEgress
 
-IMAGE = "ai-code-change-agent/execution-python:0.2.0"
+IMAGE = "ai-code-change-agent/execution-python:0.3.0"
 WHEEL = b"W" * 4096
 
 

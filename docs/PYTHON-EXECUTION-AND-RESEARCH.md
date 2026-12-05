@@ -6,14 +6,14 @@ Repository execution is **Python only**. The coding agent and the independent va
 
 | Item | Value |
 |---|---|
-| Image | `ai-code-change-agent/execution-python:0.2.0` (`WORKSPACE_IMAGE`) |
+| Image | `ai-code-change-agent/execution-python:0.3.0` (`WORKSPACE_IMAGE`) |
 | Local image id | `sha256:da4b7d657e0edad2f9f061e25e13083d8f610b1b1e552f9475a4a7f274f87aa4` (a local build id, not a registry digest) |
 | Built from | `docker/execution/Dockerfile` |
 | Base | `python:3.12-slim@sha256:191083cdf6c7bda8c76158983163ead5d5cf7b77cf3033e805bb0f5296f51b4b` |
 | Tools | Python 3.12.16, pytest 9.2.0, ruff 0.17.6, mypy 2.4.1 |
 | Packages | pinned with `--require-hashes` from `docker/execution/requirements.txt` |
 
-Build it once: `docker build -t ai-code-change-agent/execution-python:0.2.0 docker/execution`.
+Build it once: `docker build -t ai-code-change-agent/execution-python:0.3.0 docker/execution`.
 
 ## Allowed commands
 

@@ -6,7 +6,7 @@
   python3 scripts/check_execution_image.py build  [--target ...] [--force]
 
 The canonical execution image is WORKSPACE_IMAGE (default
-ai-code-change-agent/execution-python:0.2.0, built from docker/execution/Dockerfile); the browser
+ai-code-change-agent/execution-python:0.3.0, built from docker/execution/Dockerfile); the browser
 image is BROWSER_IMAGE (default ai-code-change-agent/browser:0.2.0, docker/browser/Dockerfile).
 The image name comes from the environment, else from that single key in .env (no other key
 is read, nothing is printed), else the default.
@@ -50,7 +50,7 @@ TARGETS = {
     "execution": Target(
         "execution",
         "WORKSPACE_IMAGE",
-        "ai-code-change-agent/execution-python:0.2.0",
+        "ai-code-change-agent/execution-python:0.3.0",
         "docker/execution",
     ),
     "browser": Target(

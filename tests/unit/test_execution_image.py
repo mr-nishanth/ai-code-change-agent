@@ -17,7 +17,7 @@ from ai_code_change_agent.core.errors import ConfigurationError
 from ai_code_change_agent.execution.docker import runtime as rt
 
 ROOT = Path(__file__).resolve().parents[2]
-IMAGE = "ai-code-change-agent/execution-python:0.2.0"
+IMAGE = "ai-code-change-agent/execution-python:0.3.0"
 
 
 class FakeDocker:
@@ -147,6 +147,50 @@ def test_build_context_is_only_dockerfile_and_requirements(name: str) -> None:
     lines = [x for x in text.splitlines() if x and not x.startswith("#")]
     assert lines[0] == "*"
     assert {"!Dockerfile", "!requirements.txt"} <= set(lines)
+
+
+def test_the_execution_image_ships_the_result_launcher_root_owned_and_read_only() -> None:
+    """Platform test result capture: the launcher is copied into the image (not mounted), owned
+    by root and read-only, at the path the runtime runs; the build context allows only it."""
+    from ai_code_change_agent.application.workspaces.models import LAUNCHER_PATH
+
+    text = (ROOT / "docker" / "execution" / "Dockerfile").read_text()
+    code = [line for line in text.splitlines() if not line.lstrip().startswith("#")]
+    copy = [line for line in code if line.startswith("COPY") and "acca_pytest_launcher.py" in line]
+    assert copy == [f"COPY --chown=0:0 --chmod=0444 acca_pytest_launcher.py {LAUNCHER_PATH}"]
+    assert any("ai-code-change-agent.test-result-protocol" in line for line in code)
+    # the directory exists before the COPY, traversable (a --chmod=0444 parent would not be)
+    assert "RUN install -d -o 0 -g 0 -m 0755 /opt/acca" in code
+    assert code.index("RUN install -d -o 0 -g 0 -m 0755 /opt/acca") < code.index(copy[0])
+    ignore = (ROOT / "docker" / "execution" / ".dockerignore").read_text().splitlines()
+    assert "!acca_pytest_launcher.py" in ignore
+    assert (ROOT / "docker" / "execution" / "acca_pytest_launcher.py").is_file()
+
+
+def test_every_current_reference_names_the_capture_image_tag() -> None:
+    """A stale tag anywhere a person or a test picks the image would run validation on an image
+    without the launcher (which fails closed as BLOCKED, but should not be the default)."""
+    stale = "execution-python:0.2.0"
+    current = [
+        ".env.example",
+        "Makefile",
+        "README.md",
+        "scripts/check_execution_image.py",
+        "docker/execution/Dockerfile",
+        "docs/CONFIGURATION.md",
+        "docs/ARCHITECTURE.md",
+        "docs/GETTING-STARTED.md",
+        "docs/DOCKER-DEBUGGING.md",
+        "docs/PYTHON-EXECUTION-AND-RESEARCH.md",
+        "docs/decisions/ADR-013-multi-repository-fan-out.md",
+        "tests/e2e/world.py",
+        "tests/support/crash_worker.py",
+    ]
+    for name in current:
+        assert stale not in (ROOT / name).read_text(), name
+    for path in (ROOT / "tests").rglob("*.py"):
+        if path.name != "test_execution_image.py":
+            assert stale not in path.read_text(), path
 
 
 def test_runtime_distinguishes_image_missing_from_other_start_failures() -> None:

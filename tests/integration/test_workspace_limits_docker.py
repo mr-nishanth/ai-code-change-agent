@@ -33,7 +33,7 @@ from ai_code_change_agent.execution.docker.sandbox import (
 from tests.unit.execution.fakes import ListBaseline, spec
 
 pytestmark = pytest.mark.docker
-IMAGE = os.environ.get("WORKSPACE_IMAGE", "ai-code-change-agent/execution-python:0.2.0")
+IMAGE = os.environ.get("WORKSPACE_IMAGE", "ai-code-change-agent/execution-python:0.3.0")
 MB = 1024 * 1024
 
 

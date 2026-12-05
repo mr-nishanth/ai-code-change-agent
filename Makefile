@@ -142,7 +142,7 @@ jira-sim: ## SENDS a signed delivery for REAL Story ISSUE=KAN-123 (reads Jira; D
 	$(UV) run python -m scripts.jira_webhook_simulator.cli --issue $(ISSUE) --target local-api $(if $(DRY_RUN),--dry-run)
 
 # ---- container images (built locally; nothing is ever pulled at run time) ------------------------
-# Canonical tags: WORKSPACE_IMAGE (default ai-code-change-agent/execution-python:0.2.0, docker/execution)
+# Canonical tags: WORKSPACE_IMAGE (default ai-code-change-agent/execution-python:0.3.0, docker/execution)
 # and BROWSER_IMAGE (default ai-code-change-agent/browser:0.2.0, docker/browser). Behind a TLS-inspecting
 # proxy export ACCA_CORPORATE_CA_FILE=/path/to/your-ca.pem: it is passed as BuildKit secret
 # "corporate_ca" to the dependency-install step only and never reaches an image layer.
