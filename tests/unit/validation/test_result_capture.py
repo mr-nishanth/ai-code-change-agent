@@ -433,6 +433,8 @@ def test_frame_paths_outside_the_changeset_are_never_attributed(path: str) -> No
     """The frame is a stdout record, not a file, so there is no path to traverse; the
     equivalent: a node whose file is not exactly a changed test path (traversal, absolute,
     unnormalised or another file) never counts as one of the change's tests."""
-    nodes = [{"nodeid": f"{path}::test_n", "file": path, "outcome": "passed"}]
+    nodes: list[dict[str, object]] = [
+        {"nodeid": f"{path}::test_n", "file": path, "outcome": "passed"}
+    ]
     v = _verify(_run_with(nodes, 2), focus=_focus([NEW, APP]))
     assert (v.outcome, v.reason_code) == (B, "changeset_tests_not_executed")
