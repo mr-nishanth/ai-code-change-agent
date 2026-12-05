@@ -473,3 +473,144 @@ async def test_known_limitation_a_test_reading_the_nonce_forges_the_frame(tmp_pa
     )
     report = await validate(tmp_path, (BUG,), {**BASE, "tests/test_zz.py": forge})
     assert outcome(report) == (P, None)
+
+
+# ----- fix wave 1 (real Docker) -----------------------------------------------------------------
+
+
+async def test_a_large_parametrized_new_test_file_and_a_long_id_pass(tmp_path: Path) -> None:
+    """F1: 1001 tests in one new file plus a 600-character node id are verified, never invalid."""
+    body = (
+        b"import pytest\n\n\n@pytest.mark.parametrize('n', range(1001))\n"
+        b"def test_n(n):\n    assert n >= 0\n\n\n"
+        b"@pytest.mark.parametrize('v', [1], ids=['x' * 600])\n"
+        b"def test_long(v):\n    assert v\n"
+    )
+    report = await validate(tmp_path, (TOUCH, new_test_file(body)))
+    assert report.decision is Decision.PASSED, report.reasons
+    ev = test_of(report).evidence
+    assert ev is not None and ev.changeset_tests is not None
+    assert (ev.changeset_tests.introduced, ev.changeset_tests.introduced_passed) == (1002, 1002)
+
+
+BROKEN = b"def test_broken():\n    assert 1 == 2\n"
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        FileChange("pytest.ini", ChangeOp.CREATE, b"[pytest]\naddopts = --ignore=tests/test_broken.py\n"),
+        FileChange("pytest.ini", ChangeOp.CREATE, b"[pytest]\naddopts = -k 'not test_broken'\n"),
+        FileChange("setup.cfg", ChangeOp.CREATE, b"[tool:pytest]\naddopts = --deselect tests/test_broken.py::test_broken\n"),
+    ],
+    ids=["ignore", "keyword", "deselect"],
+)  # fmt: skip
+async def test_a_config_change_hiding_a_failing_test_is_blocked(
+    tmp_path: Path, config: FileChange
+) -> None:
+    """F5 (review 1 H1, review 2 M2): the baseline collection shows the hidden test."""
+    base = {**BASE, "tests/test_broken.py": BROKEN}
+    report = await validate(tmp_path, (TOUCH, config), base)
+    rec = test_of(report)
+    assert (rec.outcome, rec.reason_code, rec.repair_eligible) == (
+        B,
+        "test_selection_changed",
+        False,
+    )
+    assert report.decision is Decision.BLOCKED
+
+
+async def test_a_config_change_that_hides_nothing_passes(tmp_path: Path) -> None:
+    config = FileChange("pytest.ini", ChangeOp.CREATE, b"[pytest]\naddopts = -q\n")
+    report = await validate(tmp_path, (TOUCH, config))
+    assert report.decision is Decision.PASSED, report.reasons
+
+
+async def test_noisy_stderr_keeps_a_missing_module_blocked(tmp_path: Path) -> None:
+    """F2 (review 3 M1, review 4 H2): stderr past the output cap no longer duplicates stdout."""
+    conftest = (  # after pytest's capture has ended, straight to the container's stderr
+        b"import os\n\nimport pytest\n\n\n@pytest.hookimpl(trylast=True)\n"
+        b"def pytest_unconfigure(config):\n    os.write(2, b'n' * 600_000)\n"
+    )
+    test = b"import acca_not_installed_anywhere\n\n\ndef test_x():\n    pass\n"
+    base = {**BASE, "conftest.py": conftest, "tests/test_dep.py": test}
+    report = await validate(tmp_path, (TOUCH,), base)
+    rec = test_of(report)
+    assert rec.output_truncated
+    assert (rec.outcome, rec.reason_code, rec.repair_eligible) == (
+        B,
+        "missing_python_module",
+        False,
+    ), rec.output_tail[-800:]
+
+
+async def test_a_test_closing_the_frame_descriptor_is_missing_not_failed(tmp_path: Path) -> None:
+    """F11 (review 3 L2): the frame write fails closed as a missing result, not tests_failed."""
+    body = b"import os\n\n\ndef test_close():\n    os.closerange(60, 400)\n"
+    report = await validate(tmp_path, (TOUCH,), {**BASE, "tests/test_close.py": body})
+    assert outcome(report) == (B, "test_result_missing")
+
+
+async def test_a_failing_subtest_counts_as_a_failed_test(tmp_path: Path) -> None:
+    """F11 (review 2 M3)."""
+    body = (
+        b"import unittest\n\n\nclass T(unittest.TestCase):\n    def test_sub(self):\n"
+        b"        for i in range(2):\n            with self.subTest(i=i):\n"
+        b"                self.assertEqual(i, 0)\n"
+    )
+    report = await validate(tmp_path, (TOUCH,), {**BASE, "tests/test_sub.py": body})
+    rec = test_of(report)
+    assert (rec.outcome, rec.reason_code) == (F, "tests_failed")
+    assert rec.evidence is not None and rec.evidence.runner is not None
+    assert rec.evidence.runner.failed == 1
+
+
+def _two_commands() -> RepositoryProfile:
+    from tests.support.changes import python_profile
+
+    def cmd(cid: str, *argv: str) -> dict[str, object]:
+        return {
+            "id": cid,
+            "kind": "test",
+            "toolchain": "python",
+            "argv": list(argv),
+            "network": "none",
+            "timeout_seconds": 120,
+        }
+
+    return RepositoryProfile.model_validate(
+        python_profile(
+            commands=[
+                cmd("unit", "python", "-m", "pytest", "-q", "tests/unit"),
+                cmd("integ", "python", "-m", "pytest", "-q", "tests/integration"),
+            ]
+        )
+    )
+
+
+TWO_BASE = {
+    "app.py": APP,
+    "tests/unit/test_u.py": b"from app import add\n\n\ndef test_u():\n    assert add(1, 2) == 3\n",
+    "tests/integration/test_i.py": b"import pytest\n\n\n@pytest.mark.skip\ndef test_s():\n"
+    b"    pass\n\n\ndef test_i():\n    assert True\n",
+}
+
+
+async def test_two_test_commands_judge_the_changes_tests_once(tmp_path: Path) -> None:
+    """F3 and F4 (review 2 H1/H2): a new test in one command's paths satisfies the rule; editing
+    a file only the second command collects is attributed against that command's own baseline."""
+    new = new_test_file(b"def test_new():\n    assert True\n", "tests/integration/test_new.py")
+    edit = FileChange(
+        "tests/integration/test_i.py",
+        ChangeOp.MODIFY,
+        TWO_BASE["tests/integration/test_i.py"] + b"# edited\n",
+    )
+    for changes in ((TOUCH, new), (TOUCH, edit)):
+        report = await validate(tmp_path, changes, TWO_BASE, profile=_two_commands())
+        assert report.decision is Decision.PASSED, report.reasons
+    skipped_new = new_test_file(
+        b"import pytest\n\n\n@pytest.mark.skip\ndef test_new():\n    pass\n",
+        "tests/integration/test_new.py",
+    )
+    report = await validate(tmp_path, (TOUCH, skipped_new), TWO_BASE, profile=_two_commands())
+    assert {c.reason_code for c in report.commands} == {"changeset_tests_not_executed"}
