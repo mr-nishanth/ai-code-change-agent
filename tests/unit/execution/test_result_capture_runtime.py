@@ -55,6 +55,7 @@ async def test_a_captured_test_command_runs_through_the_launcher(tmp_path: Path)
         "focus": ["tests/test_new.py"],
         "collect_only": False,
         "workspace": "/workspace",
+        "module": True,
     }
     assert _stdin(fake).endswith(b"\n")
     # the execution id is the container's name, never reused
@@ -183,3 +184,76 @@ async def test_a_child_that_never_reads_stdin_does_not_hang_the_runner() -> None
         stdin=b"x" * 1_000_000,
     )
     assert result.exit_code == 0
+
+
+# ----- fix wave 1 -------------------------------------------------------------------------------
+
+
+def _command(*argv: str) -> ApprovedCommand:
+    return ApprovedCommand("tests", "python", CommandKind.TEST, argv, ".", 60)
+
+
+@pytest.mark.parametrize(
+    ("argv", "module"),
+    [
+        (("python", "-m", "pytest", "-q"), True),
+        (("pytest", "-q"), False),
+    ],
+)
+async def test_the_request_names_the_commands_path_mode(
+    tmp_path: Path, argv: tuple[str, ...], module: bool
+) -> None:
+    """F11: only "python -m pytest" puts the working directory first on sys.path; the console
+    script "pytest" runs with its own path semantics."""
+    runtime, fake, h = await created(tmp_path)
+    await runtime.run_command(h, _command(*argv), capture=CAPTURE)
+    assert json.loads(_stdin(fake).split(b"\n")[0])["module"] is module
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ("python", "-W", "error", "-m", "pytest"),
+        ("python", "-X", "dev", "-m", "pytest"),
+        ("python", "-O", "-m", "pytest"),  # would strip assert statements
+        ("python3", "-m", "pytest"),
+    ],
+)
+async def test_interpreter_options_before_dash_m_pytest_are_refused_by_the_command_policy(
+    tmp_path: Path, argv: tuple[str, ...]
+) -> None:
+    """F11 (documented, not widened): the platform command policy admits only the prefixes
+    "pytest" and "python -m pytest", so a test command with interpreter options never reaches
+    capture; nothing runs."""
+    runtime, fake, h = await created(tmp_path)
+    result = await runtime.run_command(h, _command(*argv), capture=CAPTURE)
+    assert (result.status, result.reason) == (CommandStatus.BLOCKED, "command_rejected_by_policy")
+    assert fake.runs() == []
+
+
+async def test_stdout_truncation_is_reported_apart_from_stderr(tmp_path: Path) -> None:
+    runtime, fake, h = await created(tmp_path)
+    fake.on_run = lambda argv: ProcessResult(
+        0, b"out", b"e" * 10, True, False, b"out", stdout_truncated=False, stdout_bytes=3
+    )
+    result = await runtime.run_command(h, PYTEST, capture=CAPTURE)
+    assert (result.output_truncated, result.stdout_truncated, result.stdout_bytes) == (
+        True,
+        False,
+        3,
+    )
+
+
+async def test_the_subprocess_runner_counts_stdout_and_cuts_only_the_stream_that_overflowed() -> (
+    None
+):
+    script = "import sys; sys.stdout.write('o' * 10); sys.stderr.write('e' * 5000)"
+    result = await SubprocessRunner().run(
+        [sys.executable, "-c", script], deadline=30, max_output=1000, stdin=b"", tail=100
+    )
+    assert result.truncated and result.stdout_truncated is False and result.stdout_bytes == 10
+    script = "import sys; sys.stdout.write('o' * 5000)"
+    result = await SubprocessRunner().run(
+        [sys.executable, "-c", script], deadline=30, max_output=1000, stdin=b"", tail=100
+    )
+    assert result.stdout_truncated is True and result.stdout_bytes == 5000

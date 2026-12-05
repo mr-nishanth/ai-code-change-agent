@@ -19,7 +19,7 @@ from ai_code_change_agent.domain.changes.states import AttemptStatus
 from ai_code_change_agent.execution.docker.process import ProcessResult
 from ai_code_change_agent.orchestration.steps import CodeChangeSteps
 from ai_code_change_agent.validation.schemas import ValidationReport
-from tests.support.result_frames import OTHER_NONCE, captured, frame, honest
+from tests.support.result_frames import OTHER_NONCE, captured, focus, frame, honest
 from tests.support.workflow import GOOD, Rig, make_rig
 from tests.unit.execution.fakes import runs_tests
 
@@ -114,14 +114,10 @@ async def test_blocked_evidence_ends_blocked_without_a_cycle(
 
 
 async def test_the_changes_own_tests_skipped_blocks_without_a_cycle(tmp_path: Path) -> None:
-    node = {
-        "nodeid": "tests/test_greeting.py::test_bye",
-        "file": "tests/test_greeting.py",
-        "outcome": "skipped",
-    }
+    node = ("tests/test_greeting.py::test_bye", "tests/test_greeting.py", "skipped")
     rig = await automatic(
         tmp_path,
-        captured(0, b"", outcomes={"passed": 1, "skipped": 1}, focus=[node]),
+        captured(0, b"", outcomes={"passed": 1, "skipped": 1}, **focus(node)),
         max_repairs=2,
     )
     rig.agent.edits = [
@@ -142,19 +138,48 @@ async def test_a_tamper_risk_blocks_without_a_cycle(tmp_path: Path) -> None:
     assert att.repair_count == 0 and rig.publisher.requests == []
 
 
-async def test_a_stale_execution_image_is_infrastructure(tmp_path: Path) -> None:
-    stale = ProcessResult(
-        2,
-        b"",
-        b"python3: can't open file '/opt/acca/acca_pytest_launcher.py': [Errno 2]",
-        False,
-        False,
-    )
-    rig = await automatic(tmp_path, stale, max_repairs=2)
+async def test_a_tamper_risk_wins_over_a_failing_test_and_spends_no_cycle(tmp_path: Path) -> None:
+    """F7: a person must review a tamper risk; a failing test in the same run never sends the
+    change back to the agent first."""
+    rig = await automatic(tmp_path, FAILING, max_repairs=2)
+    rig.agent.edits = [{"app/greeting.py": GOOD + b"import os\nos._exit(0)\n"}]
     att = await run(rig)
-    assert att.status is S.BLOCKED
-    assert att.failure_code == "validation_infrastructure_unavailable"
+    assert att.status is S.BLOCKED and att.failure_code == "test_evidence_tamper_risk"
+    assert att.repair_count == 0 and rig.agent.feedback == [None]
+    assert rig.publisher.requests == []
+
+
+STALE = ProcessResult(
+    2,
+    b"",
+    b"python3: can't open file '/opt/acca/acca_pytest_launcher.py': [Errno 2]",
+    False,
+    False,
+)
+
+
+@pytest.mark.parametrize(
+    "edits",
+    [
+        None,  # the work run hits the stale image
+        [{"app/greeting.py": GOOD, "tests/test_greeting.py": b"def test_bye():\n    pass\n"}],
+    ],
+    ids=["work_run", "baseline_collection"],
+)
+async def test_a_stale_execution_image_ends_outdated_with_fix_first_advice(
+    tmp_path: Path, edits: Any
+) -> None:
+    """F8: a stale image is permanent until an operator rebuilds it: its own code, its hint and
+    fix-first advice, never "temporary"."""
+    rig = await automatic(tmp_path, STALE, max_repairs=2)
+    if edits is not None:
+        rig.agent.edits = edits
+    att = await run(rig)
+    assert att.status is S.BLOCKED and att.failure_code == "execution_image_outdated"
     assert att.repair_count == 0
+    ((_, text),) = rig.reporter.reports
+    assert "make image-build" in text and "temporar" not in text
+    assert "Retryable: no, fix the cause first" in text
 
 
 # ----- missing or invalid evidence never reaches the publisher -------------------------------
@@ -257,6 +282,15 @@ async def test_a_person_approving_ineligible_evidence_still_publishes_nothing(
     after = await rig.deps.changes.get_attempt(att.id)
     assert after.status is S.FAILED and after.failure_code == code
     assert rig.publisher.requests == []
+    # F9: the refusal names the operator's remedy and the branch an earlier run may have left
+    manifest = await load_verified(
+        rig.artifacts, CodeChangeSteps._scope(after), str(after.manifest_ref),
+        str(after.manifest_sha256), DeliveryManifest,
+    )  # fmt: skip
+    ((_, text),) = rig.reporter.reports
+    assert f"Hint ({code}): {BLOCKED_HINTS[code]}" in text
+    assert "Retryable: no, an operator must" in text and "temporar" not in text
+    assert f"branch {manifest.branch}" in text and "draft pull request" in text
 
 
 async def test_an_ineligible_report_from_the_engine_gets_no_manifest(tmp_path: Path) -> None:

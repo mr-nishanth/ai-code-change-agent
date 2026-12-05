@@ -35,6 +35,10 @@ class ReasonCode(StrEnum):
     TEST_RESULT_UNSUPPORTED_RUNNER = "test_result_unsupported_runner"
     TEST_EVIDENCE_TAMPER_RISK = "test_evidence_tamper_risk"
     NO_REQUIRED_TEST_COMMAND = "no_required_test_command"
+    # a change to pytest configuration hid existing tests, or that could not be checked (F5)
+    TEST_SELECTION_CHANGED = "test_selection_changed"
+    # the baseline collect-only run could not complete (timeout, infrastructure, limit; F10)
+    BASELINE_COLLECTION_FAILED = "baseline_collection_failed"
     # the command did not run to a verdict
     COMMAND_TIMEOUT = "command_timeout"  # FAILED: the change most often causes it (repairable)
     COMMAND_ERROR = "command_error"

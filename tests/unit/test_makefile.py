@@ -1,5 +1,6 @@
 """The Makefile's local POC contract: required targets exist and are phony, safe cleanup, guards."""
 
+import os
 import re
 import shutil
 import subprocess
@@ -123,11 +124,15 @@ def test_local_stack_never_starts_ngrok() -> None:
 @pytest.mark.skipif(shutil.which("make") is None, reason="make not installed")
 @pytest.mark.parametrize("issue", ["", "kan-1", "KAN-0", "KAN-1;rm"])
 def test_run_story_rejects_a_missing_or_malformed_issue(issue: str) -> None:
+    # the image-check prerequisite runs first: name the current execution image so a local
+    # WORKSPACE_IMAGE that predates the result protocol does not decide this test
+    env = {**os.environ, "WORKSPACE_IMAGE": "ai-code-change-agent/execution-python:0.3.0"}
     result = subprocess.run(  # noqa: S603
         ["make", "-s", "-C", str(MAKEFILE.parent), "run-story", f"ISSUE={issue}"],  # noqa: S607
         capture_output=True,
         text=True,
         check=False,
+        env=env,
     )
     assert result.returncode != 0
     assert "usage: make run-story ISSUE=" in result.stdout

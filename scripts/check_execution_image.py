@@ -21,6 +21,7 @@ RUN step only. Verification is never disabled.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import subprocess
@@ -100,6 +101,37 @@ def inspect_image(image: str, run: Run = subprocess.run) -> tuple[str, str | Non
     return "docker_unavailable", None
 
 
+_PROTOCOL_LABEL = "ai-code-change-agent.test-result-protocol"
+_PROTOCOL_LINE = re.compile(_PROTOCOL_LABEL.replace(".", r"\.") + r'="([^"]+)"')
+
+
+def expected_protocol(target: Target, root: Path = ROOT) -> str | None:
+    """The result-protocol label the target's Dockerfile declares (None: it declares none)."""
+    try:
+        text = (root / target.context / "Dockerfile").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    match = _PROTOCOL_LINE.search(text)
+    return match.group(1) if match else None
+
+
+def image_protocol(image: str, run: Run = subprocess.run) -> str | None:
+    """The result-protocol label of a local image (None: none, or unreadable). No pull."""
+    try:
+        done = run(
+            ["docker", "image", "inspect", "--format", "{{json .Config.Labels}}", image],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        labels = json.loads(done.stdout or "null") if done.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+    value = labels.get(_PROTOCOL_LABEL) if isinstance(labels, dict) else None
+    return value if isinstance(value, str) else None
+
+
 def ca_file(env: Mapping[str, str]) -> Path | None:
     """The CA bundle named by ACCA_CORPORATE_CA_FILE if readable (never opened here)."""
     raw = env.get(CA_ENV)
@@ -141,11 +173,23 @@ def main(
         return 2
     state, short = inspect_image(image, run)
     hint = "make image-build" if target.name == "execution" else "make image-build-browser"
+    protocol = expected_protocol(target, root)
+    if state == "present" and protocol is not None and image_protocol(image, run) != protocol:
+        state = "outdated"  # the same tag built from an older launcher: the worker refuses it
 
     if args.command in ("status", "check"):
         if state == "present":
             print(f"image {image}: present (id {short})", file=out)
             return 0
+        if state == "outdated":
+            print(
+                f"image {image}: outdated (id {short}; built before test result protocol "
+                f"{protocol})",
+                file=out,
+            )
+            if args.command == "check":
+                print(f"Rebuild it from this checkout. Run: {hint}", file=err)
+            return 1
         if state == "missing":
             print(f"image {image}: missing", file=out)
             if args.command == "check":

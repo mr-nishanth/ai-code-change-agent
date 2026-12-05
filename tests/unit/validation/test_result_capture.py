@@ -5,6 +5,8 @@ the image writes."""
 
 import hashlib
 import json
+from collections.abc import Sequence
+from dataclasses import replace
 
 import pytest
 
@@ -16,23 +18,47 @@ from ai_code_change_agent.validation.test_evidence import (
     BaselineTests,
     ChangeFocus,
     baseline_tests,
+    changeset_requirement,
     extract_frame,
     verify_run,
 )
-from tests.support.result_frames import NONCE, OTHER_NONCE, frame, launcher_module, payload
+from tests.support.result_frames import (
+    NONCE,
+    OTHER_NONCE,
+    focus,
+    frame,
+    launcher_module,
+    node_hash,
+    payload,
+)
 
 B, F, P = CheckStatus.BLOCKED, CheckStatus.FAILED, CheckStatus.PASSED
 NO_FOCUS = ChangeFocus(frozenset(), frozenset(), frozenset())
 
 
-def _raw(nonce: str, body: bytes, *, version: str = "v1", digest: str | None = None) -> bytes:
+def _raw(nonce: str, body: bytes, *, version: str = "v2", digest: str | None = None) -> bytes:
     digest = digest or hashlib.sha256(body).hexdigest()
     return f"\nACCA-PYTEST-RESULT {version} {nonce} {len(body)} {digest}\n".encode() + body + b"\n"
 
 
 def _verify(out: bytes, *, exit_code: int = 0, focus: ChangeFocus = NO_FOCUS, baseline=None):  # type: ignore[no-untyped-def]
+    """The verdict of one run as the engine judges a single-command profile: the change's-tests
+    requirement (changeset_requirement, judged over every required test command) applied."""
     extraction = extract_frame(out, out[-FRAME_TAIL_BYTES:], truncated=False, nonce=NONCE)
-    return verify_run(extraction, exit_code=exit_code, focus=focus, baseline=baseline)
+    v = verify_run(extraction, exit_code=exit_code, focus=focus, baseline=baseline)
+    if v.outcome is P and not changeset_requirement([v]):
+        return replace(
+            v, outcome=B, reason_code="changeset_tests_not_executed", verification="rejected"
+        )
+    return v
+
+
+def _base(*nodeids: str) -> BaselineTests:
+    """An available baseline listing these node ids (per file, hashed like the launcher)."""
+    ids: dict[str, set[str]] = {}
+    for n in nodeids:
+        ids.setdefault(n.split("::")[0], set()).add(node_hash(n))
+    return BaselineTests(available=True, files={}, ids={f: frozenset(h) for f, h in ids.items()})
 
 
 # ----- C. frame integrity ---------------------------------------------------------------------
@@ -66,18 +92,18 @@ def test_no_frame_is_missing() -> None:
         (frame() + frame(), "duplicate_frame"),
         (frame(OTHER_NONCE) + frame(), "duplicate_frame"),
         (_raw(NONCE, b'{"protocol": 1}', digest="0" * 64), "digest_mismatch"),
-        (_raw(NONCE, json.dumps(payload()).encode(), version="v2"), "protocol_version"),
+        (_raw(NONCE, json.dumps(payload()).encode(), version="v1"), "protocol_version"),
         (_raw(NONCE, json.dumps({"protocol": 1}).encode()), "schema_invalid"),
         (_raw(NONCE, json.dumps({**payload(), "extra": 1}).encode()), "schema_invalid"),
-        (_raw(NONCE, json.dumps({**payload(), "protocol": 2}).encode()), "schema_invalid"),
+        (_raw(NONCE, json.dumps({**payload(), "protocol": 1}).encode()), "schema_invalid"),
         (_raw(NONCE, b"not json"), "schema_invalid"),
-        (b"\nACCA-PYTEST-RESULT v1 " + NONCE.encode() + b" 12\n{}", "header_malformed"),
+        (b"\nACCA-PYTEST-RESULT v2 " + NONCE.encode() + b" 12\n{}", "header_malformed"),
         (
-            b"\nACCA-PYTEST-RESULT v1 " + NONCE.encode() + b" 999 " + b"a" * 64 + b"\n{}",
+            b"\nACCA-PYTEST-RESULT v2 " + NONCE.encode() + b" 999 " + b"a" * 64 + b"\n{}",
             "frame_truncated",
         ),
         (
-            b"\nACCA-PYTEST-RESULT v1 "
+            b"\nACCA-PYTEST-RESULT v2 "
             + NONCE.encode()
             + f" {MAX_FRAME_BYTES + 1} ".encode()
             + b"a" * 64
@@ -108,7 +134,9 @@ def test_wrong_field_types_and_unknown_outcomes_are_invalid() -> None:
         {**payload(), "collected": "1"},
         {**payload(), "collected": -1},
         {**payload(), "mode": "other"},
-        {**payload(), "focus": [{"nodeid": "t.py::a", "file": "t.py", "outcome": "won"}]},
+        {**payload(), "focus_files": ["t.py"], "focus": [["0" * 32, 0, "won"]]},
+        {**payload(), "focus_files": ["t.py"], "focus": [["t.py::a", 0, "passed"]]},
+        {**payload(), "files": [["t.py", -1, 0]]},
         {**payload(), "outcomes": {"passed": 1}},
     ):
         out = _raw(NONCE, json.dumps(bad).encode())
@@ -184,7 +212,12 @@ def test_a_complete_consistent_run_with_a_passed_test_is_verified() -> None:
             "rejected",
         ),
         (frame(outcomes={"passed": 0}), "no_tests_executed", "rejected"),
-        (frame(focus_overflow=True), "test_result_invalid", "invalid"),
+        # a focus entry pointing past the file list
+        (
+            frame(focus_files=["t.py"], focus=[["0" * 32, 1, "passed"]]),
+            "test_result_invalid",
+            "invalid",
+        ),
     ],
 )
 def test_exit_0_without_complete_consistent_platform_evidence_is_blocked(
@@ -225,8 +258,8 @@ def test_new_reason_codes_are_registered_and_not_repairable() -> None:
 # ----- E. attribution of the change's own tests ---------------------------------------------
 
 
-def _node(file: str, name: str, outcome: str | None) -> dict[str, object]:
-    return {"nodeid": f"{file}::{name}", "file": file, "outcome": outcome}
+def _node(file: str, name: str, outcome: str | None) -> tuple[str, str, str | None]:
+    return (f"{file}::{name}", file, outcome)
 
 
 def _focus(changes: list[FileChange], _existing: set[str] | None = None) -> ChangeFocus:
@@ -239,8 +272,8 @@ DEL = FileChange("tests/test_gone.py", ChangeOp.DELETE, None)
 APP = FileChange("app.py", ChangeOp.MODIFY, b"X = 2\n")
 
 
-def _run_with(focus_nodes: list[dict[str, object]], passed: int = 1, **outcomes: int):  # type: ignore[no-untyped-def]
-    return frame(outcomes={"passed": passed, **outcomes}, focus=focus_nodes)
+def _run_with(focus_nodes: Sequence[tuple[str, str, str | None]], passed: int = 1, **outcomes: int):  # type: ignore[no-untyped-def]
+    return frame(outcomes={"passed": passed, **outcomes}, **focus(*focus_nodes))
 
 
 def test_a_new_test_that_passed_satisfies_the_change() -> None:
@@ -297,7 +330,7 @@ def test_a_change_without_test_files_has_no_requirement() -> None:
 
 def test_a_modified_test_file_without_new_tests_has_no_requirement() -> None:
     nodes = [_node(MOD.path, "test_o", "skipped")]
-    baseline = BaselineTests(available=True, ids=frozenset({f"{MOD.path}::test_o"}))
+    baseline = _base(f"{MOD.path}::test_o")
     v = _verify(_run_with(nodes, 1, skipped=1), focus=_focus([MOD], {MOD.path}), baseline=baseline)
     assert (v.outcome, v.reason_code) == (P, None)
     assert v.changeset_tests is not None
@@ -305,7 +338,7 @@ def test_a_modified_test_file_without_new_tests_has_no_requirement() -> None:
 
 
 def test_a_new_test_in_a_modified_file_must_pass() -> None:
-    baseline = BaselineTests(available=True, ids=frozenset({f"{MOD.path}::test_o"}))
+    baseline = _base(f"{MOD.path}::test_o")
     nodes = [_node(MOD.path, "test_o", "passed"), _node(MOD.path, "test_added", "skipped")]
     v = _verify(_run_with(nodes, 1, skipped=1), focus=_focus([MOD], {MOD.path}), baseline=baseline)
     assert (v.outcome, v.reason_code) == (B, "changeset_tests_not_executed")
@@ -315,7 +348,7 @@ def test_a_new_test_in_a_modified_file_must_pass() -> None:
 
 
 def test_renamed_tests_are_new_by_full_node_id() -> None:
-    baseline = BaselineTests(available=True, ids=frozenset({f"{MOD.path}::test_before"}))
+    baseline = _base(f"{MOD.path}::test_before")
     nodes = [_node(MOD.path, "test_after", "skipped")]
     v = _verify(_run_with(nodes, 1, skipped=1), focus=_focus([MOD], {MOD.path}), baseline=baseline)
     assert (v.outcome, v.reason_code) == (B, "changeset_tests_not_executed")
@@ -325,9 +358,7 @@ def test_renamed_tests_are_new_by_full_node_id() -> None:
 
 def test_parametrized_and_colliding_names_are_told_apart_by_node_id() -> None:
     other = FileChange("tests/sub/test_new.py", ChangeOp.CREATE, b"def test_n(): pass\n")
-    baseline = BaselineTests(
-        available=True, ids=frozenset({f"{MOD.path}::test_p[1]", f"{MOD.path}::test_p[2]"})
-    )
+    baseline = _base(f"{MOD.path}::test_p[1]", f"{MOD.path}::test_p[2]")
     nodes = [
         _node(MOD.path, "test_p[1]", "passed"),
         _node(MOD.path, "test_p[2]", "passed"),
@@ -346,9 +377,7 @@ def test_parametrized_and_colliding_names_are_told_apart_by_node_id() -> None:
 
 
 def test_deleted_test_files_are_counted_never_blocking() -> None:
-    baseline = BaselineTests(
-        available=True, ids=frozenset({f"{DEL.path}::test_a", f"{DEL.path}::test_b"})
-    )
+    baseline = _base(f"{DEL.path}::test_a", f"{DEL.path}::test_b")
     v = _verify(frame(), focus=_focus([DEL, APP], {DEL.path}), baseline=baseline)
     assert (v.outcome, v.reason_code) == (P, None)
     assert v.changeset_tests is not None
@@ -356,7 +385,7 @@ def test_deleted_test_files_are_counted_never_blocking() -> None:
 
 
 def test_without_baseline_collection_a_test_in_a_changed_test_file_must_pass() -> None:
-    unavailable = BaselineTests(available=False, ids=frozenset())
+    unavailable = BaselineTests(available=False)
     nodes = [_node(MOD.path, "test_o", "skipped")]
     v = _verify(
         _run_with(nodes, 1, skipped=1), focus=_focus([MOD], {MOD.path}), baseline=unavailable
@@ -376,7 +405,8 @@ def test_change_focus_uses_test_file_names_only() -> None:
             DEL,
             APP,
             FileChange("tests/conftest.py", ChangeOp.CREATE, b""),
-            FileChange("tests/helpers_test.py", ChangeOp.CREATE, b""),
+            FileChange("tests/helpers_test.py", ChangeOp.CREATE, b"def test_h():\n    pass\n"),
+            FileChange("tests/test_helpers.py", ChangeOp.CREATE, b"VALUE = 1\n"),  # F12
         ],
         {MOD.path, DEL.path},
     )
@@ -389,26 +419,41 @@ def test_change_focus_uses_test_file_names_only() -> None:
 
 def test_baseline_collection_needs_a_complete_collect_only_frame() -> None:
     nodes = [_node(MOD.path, "test_o", None)]
-    good = frame(mode="collect", outcomes={"passed": 0}, finished=0, collected=4, focus=nodes)
+    good = frame(
+        mode="collect",
+        outcomes={"passed": 0},
+        finished=0,
+        collected=4,
+        files=[[MOD.path, 4, 0]],
+        **focus(*nodes),
+    )
     out = b"4 tests collected\n" + good
     ok = baseline_tests(extract_frame(out, out, truncated=False, nonce=NONCE), exit_code=0)
-    assert ok == BaselineTests(available=True, ids=frozenset({f"{MOD.path}::test_o"}))
+    assert ok == BaselineTests(
+        available=True,
+        files={MOD.path: 4},
+        ids={MOD.path: frozenset({node_hash(f"{MOD.path}::test_o")})},
+    )
     none = frame(
         mode="collect", outcomes={"passed": 0}, finished=0, collected=0, exit_code=5, exitstatus=5
     )
     assert baseline_tests(extract_frame(none, none, truncated=False, nonce=NONCE), exit_code=5) == (
-        BaselineTests(available=True, ids=frozenset())
+        BaselineTests(available=True, files={}, ids={})
     )
+    partial = frame(
+        mode="collect", outcomes={"passed": 0}, finished=0, focus_complete=False, focus=[]
+    )
+    got = baseline_tests(extract_frame(partial, partial, truncated=False, nonce=NONCE), exit_code=0)
+    assert got.available and got.ids is None
     for bad, code in (
         (frame(mode="run"), 0),
         (frame(mode="collect", interrupted=True, outcomes={"passed": 0}, finished=0), 0),
         (frame(mode="collect", outcomes={"passed": 0}, finished=0, exitstatus=2, exit_code=2), 2),
-        (frame(mode="collect", outcomes={"passed": 0}, finished=0, focus_overflow=True), 0),
         (frame(OTHER_NONCE, mode="collect"), 0),
         (b"", 0),
     ):
         got = baseline_tests(extract_frame(bad, bad, truncated=False, nonce=NONCE), exit_code=code)
-        assert got == BaselineTests(available=False, ids=frozenset()), bad
+        assert got == BaselineTests(available=False), bad
 
 
 def test_the_launcher_and_the_worker_agree_on_the_frame_format() -> None:
@@ -417,7 +462,15 @@ def test_the_launcher_and_the_worker_agree_on_the_frame_format() -> None:
     module = launcher_module()
     assert module.MAGIC.encode() == test_evidence.FRAME_MAGIC
     assert module.PROTOCOL.encode() == test_evidence.FRAME_PROTOCOL
-    assert module.MAX_FOCUS_NODES * (module.MAX_NODEID_CHARS + 1100) < MAX_FRAME_BYTES
+    assert module.MAX_FOCUS_IDS == test_evidence.MAX_FOCUS_IDS
+    assert module.MAX_FILES == test_evidence.MAX_FILES
+    # the largest frame the launcher can write stays well under the worker's bound: a focus entry
+    # is a 32-character hash, an index and an outcome; files are bounded by their path bytes
+    entry = len('["' + "0" * 32 + '",199,"xpassed"],')
+    files = module.MAX_FILE_PATH_BYTES + module.MAX_FILES * len('["",10000000,10000000],')
+    samples = module.MAX_SAMPLES * (module.SAMPLE_CHARS * 6 + 40)  # worst-case JSON escaping
+    paths = module.MAX_FOCUS_PATH_BYTES
+    assert module.MAX_FOCUS_IDS * entry + files + samples + paths + 4096 < MAX_FRAME_BYTES
 
 
 @pytest.mark.parametrize(
@@ -433,8 +486,6 @@ def test_frame_paths_outside_the_changeset_are_never_attributed(path: str) -> No
     """The frame is a stdout record, not a file, so there is no path to traverse; the
     equivalent: a node whose file is not exactly a changed test path (traversal, absolute,
     unnormalised or another file) never counts as one of the change's tests."""
-    nodes: list[dict[str, object]] = [
-        {"nodeid": f"{path}::test_n", "file": path, "outcome": "passed"}
-    ]
+    nodes = [(f"{path}::test_n", path, "passed")]
     v = _verify(_run_with(nodes, 2), focus=_focus([NEW, APP]))
     assert (v.outcome, v.reason_code) == (B, "changeset_tests_not_executed")

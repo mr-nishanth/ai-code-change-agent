@@ -14,10 +14,11 @@ from ai_code_change_agent.validation.test_evidence import (
     ChangeFocus,
     RunnerFrame,
     Verdict,
+    changeset_requirement,
     extract_frame,
     verify_run,
 )
-from tests.support.result_frames import LauncherRun, run_launcher
+from tests.support.result_frames import LauncherRun, node_hash, run_launcher
 
 B, P = CheckStatus.BLOCKED, CheckStatus.PASSED
 NO_FOCUS = ChangeFocus(frozenset(), frozenset(), frozenset())
@@ -314,11 +315,12 @@ def test_focus_nodes_carry_the_change_s_tests_with_outcomes(tmp_path: Path) -> N
     }
     run = run_launcher(tmp_path, files, focus=("tests/test_new.py",))
     f = frame_of(run)
-    assert {(n.nodeid, n.outcome) for n in f.focus} == {
-        ("tests/test_new.py::test_p[1]", "passed"),
-        ("tests/test_new.py::test_p[2]", "passed"),
-        ("tests/test_new.py::test_s", "skipped"),
+    assert set(f.focus_nodes()["tests/test_new.py"]) == {
+        (node_hash("tests/test_new.py::test_p[1]"), "passed"),
+        (node_hash("tests/test_new.py::test_p[2]"), "passed"),
+        (node_hash("tests/test_new.py::test_s"), "skipped"),
     }
+    assert [text for _, text in f.samples] == ["tests/test_new.py::test_s"]
     focus = ChangeFocus(frozenset({"tests/test_new.py"}), frozenset(), frozenset())
     assert verdict(run, focus).outcome is P
 
@@ -328,10 +330,11 @@ def test_collect_only_request_lists_baseline_ids_without_running(tmp_path: Path)
     run = run_launcher(tmp_path, files, focus=("tests/test_old.py",), collect_only=True)
     f = frame_of(run)
     assert run.exit_code == 0 and f.mode == "collect" and f.finished == 0
-    assert {n.nodeid for n in f.focus} == {
-        "tests/test_old.py::test_bad",
-        "tests/test_old.py::test_more",
+    assert {h for h, _ in f.focus_nodes()["tests/test_old.py"]} == {
+        node_hash("tests/test_old.py::test_bad"),
+        node_hash("tests/test_old.py::test_more"),
     }
+    assert f.samples == []  # nothing ran: no "not passed" samples from a collection
 
 
 def test_deselected_tests_are_counted(tmp_path: Path) -> None:
@@ -344,7 +347,8 @@ def test_deselected_tests_are_counted(tmp_path: Path) -> None:
     f = frame_of(run)
     assert f.deselected == 1 and f.focus == []
     focus = ChangeFocus(frozenset({"tests/test_new.py"}), frozenset(), frozenset())
-    assert verdict(run, focus).reason_code == "changeset_tests_not_executed"
+    v = verdict(run, focus)
+    assert v.required and not changeset_requirement([v])  # BLOCKED by the engine (F3)
 
 
 def test_the_frame_is_the_last_thing_written(tmp_path: Path) -> None:

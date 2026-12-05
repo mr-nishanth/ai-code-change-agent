@@ -38,7 +38,11 @@ from ai_code_change_agent.validation.schemas import (
     ValidationReport,
 )
 from ai_code_change_agent.validation.security_scanner import secrets
-from ai_code_change_agent.validation.test_evidence import BaselineTests, ChangeFocus
+from ai_code_change_agent.validation.test_evidence import (
+    BaselineTests,
+    ChangeFocus,
+    touches_test_config,
+)
 
 BaselineFactory = Callable[[], Awaitable[BaselineSource]]
 
@@ -180,7 +184,23 @@ class ValidationEngine:
             handle = await self._runtime.create(spec, await data.baseline())
             baseline: TreeManifest = await self._runtime.manifest(handle, "baseline")
             baseline_text = await self._baseline_text(handle, data)
-            tests = await self._baseline_tests(handle, data, baseline)
+            from ai_code_change_agent.validation.test_runner import BaselineCollectionError
+
+            try:
+                tests = await self._baseline_tests(handle, data, baseline)
+            except BaselineCollectionError as exc:
+                # F10: never a silent fallback to the weaker rule; BLOCKED, retryable
+                failed = ReasonCode.BASELINE_COLLECTION_FAILED.value
+                return (
+                    CheckRecord(
+                        kind=CheckKind.REBUILD_INTEGRITY,
+                        status=CheckStatus.BLOCKED,
+                        detail=str(exc),
+                        reason_code=failed,
+                    ),
+                    [],
+                    baseline_text,
+                )
             applying = True
             await self._runtime.apply_changes(
                 handle,
@@ -240,21 +260,24 @@ class ValidationEngine:
 
     async def _baseline_tests(
         self, handle: WorkspaceHandle, data: ValidationInput, baseline: TreeManifest
-    ) -> BaselineTests | None:
-        """R4: when the change modifies or deletes existing test files, a platform collect-only
-        run on the BASELINE tree lists their node ids (the change is not applied yet, so it cannot
-        influence them); the work tree is rebuilt from the baseline afterwards. None when no
-        existing test file is touched."""
+    ) -> dict[str, BaselineTests] | None:
+        """R4/F4/F5: when the change modifies or deletes existing test files, or touches pytest
+        configuration, every test command runs a platform collect-only on the BASELINE tree (the
+        change is not applied yet, so it cannot influence it), listing those files' node hashes,
+        per-file counts and the deselected count; the work tree is rebuilt from the baseline
+        afterwards. None when nothing needs a baseline. A collection that could not complete
+        raises BaselineCollectionError."""
         existing = [p for p in ChangeFocus.of(data.changes).existing if p in baseline.paths]
-        if not existing:
+        if not existing and not touches_test_config(data.changes):
             return None
         from ai_code_change_agent.validation.test_runner import collect_baseline_tests
 
-        tests = await collect_baseline_tests(
-            self._runtime, handle, data.profile, self._policy, existing
-        )
-        await self._runtime.reset_work(handle)  # whatever the collection wrote is gone
-        return tests
+        try:
+            return await collect_baseline_tests(
+                self._runtime, handle, data.profile, self._policy, existing
+            )
+        finally:
+            await self._runtime.reset_work(handle)  # whatever the collection wrote is gone
 
     @staticmethod
     def _acceptance(

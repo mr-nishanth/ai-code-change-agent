@@ -53,16 +53,28 @@ BLOCKED_HINTS: dict[str, str] = {
         "or a stop request), so not every collected test ran"
     ),
     "changeset_tests_not_executed": (
-        "none of the tests the change added passed: they were skipped, xfailed, deselected or "
-        "not collected"
+        "none of the tests the change added passed in any required test command: they were "
+        "skipped, xfailed, deselected or not collected"
+    ),
+    "test_selection_changed": (
+        "the change touches pytest configuration (pytest.ini, tox.ini, setup.cfg, pyproject.toml "
+        "or a conftest.py) and existing tests it did not modify were no longer collected, or more "
+        "were deselected, than on the baseline (or that could not be checked); a person must "
+        "review the configuration change"
+    ),
+    "baseline_collection_failed": (
+        "the platform's collect-only run on the baseline tree did not complete (a timeout, the "
+        "container or a workspace limit), so the change's tests could not be attributed; an "
+        "operator should check the worker host and the profile's test timeout"
     ),
     "test_result_unsupported_runner": (
         "the test command is not pytest, or uses a pytest plugin whose results the platform "
         "cannot verify (pytest-xdist, pytest-rerunfailures, flaky)"
     ),
     "test_evidence_tamper_risk": (
-        "the change adds code that can end pytest early or rewrite its results (os._exit, "
-        "pytest.exit, the plugin manager or report hooks); a person must review the change"
+        "the change adds code that can end pytest early, rewrite or drop its results or read the "
+        "platform's capture (os._exit, pytest.exit, plugin registration, report, call, collection "
+        "or session hooks, collect_ignore, frame or heap walks); a person must review the change"
     ),
     "no_required_test_command": "the repository profile defines no required test command",
     "execution_image_outdated": (

@@ -23,9 +23,22 @@ TAMPER_RISK = "test_evidence_tamper_risk"
 TAMPER_PATTERNS = (
     "os._exit",
     "pytest.exit(",
-    "pluginmanager",
+    # registering, removing or blocking plugins (queries such as .hasplugin are left alone)
+    ".pluginmanager.register",
+    ".pluginmanager.unregister",
+    ".pluginmanager.set_blocked",
+    # hooks that replace a test's call, rewrite or drop collected items, or rewrite the outcome
     "pytest_runtest_makereport",
     "pytest_runtest_logreport",
+    "pytest_pyfunc_call",
+    "pytest_collection_modifyitems",
+    "pytest_sessionfinish",
+    "collect_ignore",
+    ".runtest =",
+    # walking frames or the heap (to read the platform's nonce or rewrite its state)
+    "_getframe",
+    "f_locals",
+    "gc.get_objects",
     "acca_pytest",
     "ACCA-PYTEST",
 )

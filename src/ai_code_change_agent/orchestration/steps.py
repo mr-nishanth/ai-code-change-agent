@@ -62,6 +62,7 @@ from ai_code_change_agent.application.git_providers.delivery import (
     DeliveryTarget,
 )
 from ai_code_change_agent.application.jira.comment_lines import (
+    BLOCKED_HINTS,
     NO_EXECUTION_IMAGE,
     blocked_by_validation,
     blocked_notice,
@@ -72,7 +73,7 @@ from ai_code_change_agent.application.jira.comment_lines import (
 )
 from ai_code_change_agent.application.jira.ports import JiraIssueReader
 from ai_code_change_agent.application.jira.story import story_of
-from ai_code_change_agent.application.jobs.queue import JobRetryableError
+from ai_code_change_agent.application.jobs.queue import JobRetryableError, current_claim
 from ai_code_change_agent.application.repositories.profile_reader import ProfileReader
 from ai_code_change_agent.application.revisions.ports import RevisionConflictError
 from ai_code_change_agent.application.workspaces.errors import (
@@ -140,13 +141,18 @@ from ai_code_change_agent.orchestration.repair import (
 from ai_code_change_agent.orchestration.transient import GITHUB_TRANSIENT_CODES, transient_cause
 from ai_code_change_agent.validation.classification import ReasonCode
 from ai_code_change_agent.validation.decision import blocking_reason, command_outcome
-from ai_code_change_agent.validation.eligibility import VALIDATION_NOT_PASSED, delivery_refusals
+from ai_code_change_agent.validation.eligibility import (
+    REFUSAL_CODES,
+    VALIDATION_NOT_PASSED,
+    delivery_refusals,
+)
 from ai_code_change_agent.validation.engine import ValidationEngine, ValidationInput
 from ai_code_change_agent.validation.git_inspector import (
     changed_paths,
     changeset,
     expected_manifest,
 )
+from ai_code_change_agent.validation.rules import TAMPER_RISK
 from ai_code_change_agent.validation.schemas import (
     ChangesetDocument,
     CheckStatus,
@@ -351,6 +357,7 @@ VALIDATION_INFRA_CODES = INFRA_CODES | {
     "sandbox_start_failed",
 }
 VALIDATION_INFRASTRUCTURE_UNAVAILABLE = "validation_infrastructure_unavailable"
+EXECUTION_IMAGE_OUTDATED = "execution_image_outdated"
 _CLASSIFICATION_CODES = frozenset(c.value for c in ReasonCode)
 VALIDATION_COMMAND_NOT_FOUND = "validation_command_not_found"
 # A policy failure of dependency preparation (domain.dependencies.policy, `dependency_*`) at any
@@ -397,6 +404,26 @@ _CODE_ADVICE = {
         "repository uses and remove the other. " + _NEW_STORY
     ),
 }
+_OPERATOR_REVALIDATE = (
+    "no, an operator must check the worker version and re-run the Story on a current worker: a "
+    "validation report without verified platform test evidence bound to this attempt (one written "
+    "before evidence capture, or altered) is never deliverable. " + _NEW_STORY
+)
+_CODE_ADVICE.update(
+    {
+        "execution_image_outdated": (
+            "no, fix the cause first: the execution image predates platform test result capture; "
+            "an operator must rebuild it (make image-build) and point WORKSPACE_IMAGE at it. "
+            + _NEW_STORY
+        ),
+        "baseline_collection_failed": (
+            "no, fix the cause first: the platform's baseline test collection did not complete (a "
+            "timeout, the container or a workspace limit); an operator should check the worker "
+            "host and the profile's test timeout. " + _NEW_STORY
+        ),
+        **dict.fromkeys(REFUSAL_CODES - {VALIDATION_NOT_PASSED}, _OPERATOR_REVALIDATE),
+    }
+)
 # Git host refusals after the Story's repository was authorised (terminal; retrying cannot help).
 _PAT = "the fine-grained personal access token of the repository's owner (GITHUB_PAT_TOKENS)"
 _CODE_ADVICE.update(
@@ -1194,7 +1221,11 @@ class CodeChangeSteps:
             ChangesetDocument,
         )  # fmt: skip
         refusals = delivery_refusals(
-            report, attempt_id=a.id, changes=doc.changes(), base_commit_sha=manifest.base_commit_sha
+            report,
+            attempt_id=a.id,
+            changes=doc.changes(),
+            base_commit_sha=manifest.base_commit_sha,
+            profile=(await self._d.profiles.get(a.profile_version_id)).profile,
         )
         reasons += [r for r in refusals if r != VALIDATION_NOT_PASSED]  # already stated above
         return reasons
@@ -1379,8 +1410,14 @@ class CodeChangeSteps:
             )
             if not report.passed:
                 return await self._not_passed(a, report, cs_sha)
+            claim = current_claim()
             refusals = delivery_refusals(
-                report, attempt_id=a.id, changes=changes, base_commit_sha=commit
+                report,
+                attempt_id=a.id,
+                changes=changes,
+                base_commit_sha=commit,
+                profile=loaded.profile,
+                job_id=str(claim.job_id) if claim else None,
             )
             if refusals:  # the engine's own report must be deliverable before any manifest
                 _log.error(
@@ -1404,7 +1441,9 @@ class CodeChangeSteps:
         attempt BLOCKED with a reason code: no repair run, the repair count and evidence untouched,
         no manifest. Only a FAILED report reaches the bounded repair loop.
 
-        Precedence (as before, now ending BLOCKED): infrastructure (in a mandatory check's detail
+        Precedence: a tamper risk (a person must review the change, whatever else failed); a stale
+        execution image (its own code: rebuilding is the remedy, not waiting); then, as before,
+        infrastructure (in a mandatory check's detail
         or reason code, or a command's runtime reason) wins over a command that failed in the
         same run, so no repair is spent on broken Docker; then a workspace limit (a command's
         reason, or a BLOCKED check such as low host disk when the fresh workspace was created);
@@ -1419,6 +1458,10 @@ class CodeChangeSteps:
         blocked = {c.reason_code for c in checks if c.status is CheckStatus.BLOCKED}
         reasons = {c.reason for c in report.commands if c.reason}
         details = {c.detail or "" for c in checks} | {c.reason_code or "" for c in checks}
+        if TAMPER_RISK in blocked:  # a person must review it: never a repair cycle first (F7)
+            return await self._block(a.id, TAMPER_RISK)
+        if EXECUTION_IMAGE_OUTDATED in details | reasons:  # permanent until rebuilt (F8)
+            return await self._block(a.id, EXECUTION_IMAGE_OUTDATED)
         if details & VALIDATION_INFRA_CODES or reasons & VALIDATION_INFRA_CODES:
             return await self._block(a.id, VALIDATION_INFRASTRUCTURE_UNAVAILABLE)
         limit = next((c for c in WORKSPACE_LIMIT_HINTS if c in reasons | blocked), None)
@@ -1571,8 +1614,12 @@ class CodeChangeSteps:
             attempt_id=a.id,
             changes=doc.changes(),
             base_commit_sha=manifest.base_commit_sha,
+            profile=(await self._d.profiles.get(a.profile_version_id)).profile,
         )
         if refusals:
+            # DELIVERING cannot end BLOCKED; the report names the remedy and the branch an earlier
+            # worker version may already have written (_delivery_started_line)
+            _log.error("delivery_refused", attempt_id=str(a.id), codes=refusals)
             return await self._fail(a.id, refusals[0])
         target = await self._delivery_target(a)
         if target is None:
@@ -1867,8 +1914,29 @@ class CodeChangeSteps:
             f"Outcome: {a.status.value} at the {stage} stage (attempt {a.number}, {a.id}).\n"
             f"Reason: {reason}\n"
             f"{_blocked_lines(a)}"
+            f"{_refusal_lines(a)}"
+            f"{await self._delivery_started_line(a)}"
             f"{await self._failure_detail(a)}"
             f"Retryable: {advice}.\n" + _pull_request_line(a, await self._pushed_branch(a))
+        )
+
+    async def _delivery_started_line(self, a: CodeChangeAttempt) -> str:
+        """An attempt refused at publish had already entered delivery: nothing was written by the
+        refusing run, but a worker of an earlier version may have pushed the branch or opened the
+        draft pull request before it stopped. Name the branch so it is never silently orphaned."""
+        if not (
+            a.status is S.FAILED and a.failure_code in REFUSAL_CODES and a.manifest_ref
+            and a.manifest_sha256
+        ):  # fmt: skip
+            return ""
+        manifest = await load_verified(
+            self._d.artifacts, self._scope(a), a.manifest_ref, a.manifest_sha256, DeliveryManifest
+        )
+        return (
+            "Delivery had started when the report was refused: this run wrote nothing to the Git "
+            "host, but an earlier worker may have left the branch "
+            f"{safe_line(manifest.branch, 200)} or a draft pull request on "
+            f"{await self._repository_name(a)}; check before filing a new Story.\n"
         )
 
     async def _pushed_branch(self, a: CodeChangeAttempt) -> str | None:
@@ -2077,6 +2145,15 @@ def _blocked_stage(code: str | None) -> str:
     if (code or "").startswith(DEPENDENCY_PREFIX):
         return "dependency preparation"
     return "preparation" if code == NO_EXECUTION_IMAGE else "validation"
+
+
+def _refusal_lines(a: CodeChangeAttempt) -> str:
+    """The hint of a delivery refusal that ended a DELIVERING attempt FAILED (DELIVERING cannot
+    end BLOCKED, so _blocked_lines does not apply)."""
+    code = a.failure_code
+    if a.status is not S.FAILED or code not in REFUSAL_CODES or code not in BLOCKED_HINTS:
+        return ""
+    return f"Hint ({code}): {BLOCKED_HINTS[code]}.\n"
 
 
 def _blocked_lines(a: CodeChangeAttempt) -> str:

@@ -6,16 +6,20 @@ Validation runs a repository's pytest test command through this file instead of
     /usr/local/bin/python3 -P -s /opt/acca/acca_pytest_launcher.py <the same pytest arguments>
 
 1. Before anything else it reads ONE JSON request line from stdin (a per-execution random nonce,
-   the change's test files and the mode), then replaces stdin with /dev/null.
+   the change's test files, the mode and the path mode), then replaces stdin with /dev/null.
 2. It keeps a private close-on-exec duplicate of stdout (a high descriptor) for its result frame.
 3. It imports pytest and its own plugin while the workspace is NOT on sys.path ("-P": no script
    or working directory entry; "-s": no user site), so repository files named pytest.py, json.py,
    sitecustomize.py or acca_*.py cannot replace them. Only the platform's PYTHONPATH (the verified,
    read-only dependency bundle) stays, exactly as for "python -m pytest".
-4. It then reproduces "python -m pytest" path semantics (the working directory first on sys.path),
-   calls pytest.main with the unchanged arguments, and writes exactly one result frame:
+4. It then reproduces the command's path semantics ("python -m pytest": the working directory
+   first on sys.path; the console script "pytest": nothing of the workspace), calls pytest.main
+   with the unchanged arguments, and writes exactly one result frame:
 
-       \nACCA-PYTEST-RESULT v1 <nonce> <length> <sha256>\n<json>\n
+       \nACCA-PYTEST-RESULT v2 <nonce> <length> <sha256>\n<json>\n
+
+   The frame holds counts, per-file counts and fixed-size hashes of the change's node ids. If the
+   descriptor cannot be written (a test closed it), no frame is written: the worker fails closed.
 
 5. It exits with pytest's return code through os._exit, so no atexit handler registered by the
    tests runs after the frame.
@@ -33,11 +37,22 @@ import os
 import sys
 
 MAGIC = "ACCA-PYTEST-RESULT"
-PROTOCOL = "v1"
+PROTOCOL = "v2"
 MAX_REQUEST_BYTES = 256 * 1024
 MAX_FOCUS_FILES = 200
-MAX_FOCUS_NODES = 1000
-MAX_NODEID_CHARS = 500
+# The change's own tests are listed as fixed-size hashes of their node ids (never the ids, so a
+# long or unusual id cannot overflow anything), at most MAX_FOCUS_IDS of them; beyond that only
+# the per-file counts below are sent (focus_complete false) and the frame stays valid.
+MAX_FOCUS_IDS = 20_000
+# Per-file counts of every collected file (collected, passed), bounded by count and by the JSON
+# size of the paths; beyond either bound the list is dropped (files_complete false) and the frame
+# stays valid. The change's focus files are bounded the same way (focus_complete false).
+MAX_FILES = 10_000
+MAX_FILE_PATH_BYTES = 384 * 1024
+MAX_FOCUS_PATH_BYTES = 128 * 1024
+MAX_PATH_CHARS = 1024
+MAX_SAMPLES = 20  # node ids (cut to SAMPLE_CHARS) of the change's tests that did not pass
+SAMPLE_CHARS = 200
 WORKSPACE = "/workspace"
 _FRAME_FD_FLOOR = 64
 _INTERNAL_ERROR = 3  # pytest's own "internal error" code: the worker never reads it as a pass
@@ -50,6 +65,11 @@ def encode_frame(nonce: str, payload: dict[str, object]) -> bytes:
     body = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
     digest = hashlib.sha256(body).hexdigest()
     return f"\n{MAGIC} {PROTOCOL} {nonce} {len(body)} {digest}\n".encode() + body + b"\n"
+
+
+def node_hash(nodeid: str) -> str:
+    """The fixed-size identity of a node id in a frame (the worker compares hashes only)."""
+    return hashlib.sha256(nodeid.encode("utf-8", "surrogateescape")).hexdigest()[:32]
 
 
 def _fail(message: str) -> None:
@@ -82,11 +102,13 @@ def _read_request() -> dict[str, object]:
     if not (
         isinstance(focus, list)
         and len(focus) <= MAX_FOCUS_FILES
-        and all(isinstance(f, str) for f in focus)
+        and all(isinstance(f, str) and 0 < len(f) <= MAX_PATH_CHARS for f in focus)
     ):
         _fail("capture request focus is invalid")
     if not isinstance(request.get("collect_only", False), bool):
         _fail("capture request mode is invalid")
+    if not isinstance(request.get("module", False), bool):
+        _fail("capture request path mode is invalid")
     workspace = request.get("workspace", WORKSPACE)
     if not (isinstance(workspace, str) and workspace.startswith("/")):
         _fail("capture request workspace is invalid")
@@ -116,6 +138,8 @@ class ResultPlugin:
         self.root = root
         self.collected = 0
         self.collected_ids: dict[str, int] = {}
+        self.item_files: dict[str, str] = {}  # node id -> workspace-relative file
+        self.file_counts: dict[str, int] = {}  # workspace-relative file -> collected items
         self.focus_ids: dict[str, str] = {}  # node id -> workspace-relative file
         self.deselected = 0
         self.current: dict[str, dict[str, object]] = {}
@@ -153,7 +177,11 @@ class ResultPlugin:
             nodeid = str(getattr(item, "nodeid", ""))
             self.collected_ids[nodeid] = self.collected_ids.get(nodeid, 0) + 1
             relative = _relative(getattr(item, "path", None), self.root)
-            if relative is not None and relative in self.focus:
+            if relative is None:
+                continue
+            self.item_files[nodeid] = relative
+            self.file_counts[relative] = self.file_counts.get(relative, 0) + 1
+            if relative in self.focus:
                 self.focus_ids[nodeid] = relative
 
     def pytest_runtest_logreport(self, report: object) -> None:
@@ -164,7 +192,12 @@ class ResultPlugin:
         if when == "setup":
             self.current[nodeid] = {"setup": (outcome, xfail)}
         elif when == "call":
-            self.current.setdefault(nodeid, {})["call"] = (outcome, xfail)
+            # one test can report its call phase more than once (subtests): any failed report
+            # makes the call failed, whatever is reported after it
+            phases = self.current.setdefault(nodeid, {})
+            previous = phases.get("call")
+            if not (isinstance(previous, tuple) and previous[0] == "failed"):
+                phases["call"] = (outcome, xfail)
         elif when == "teardown":
             phases = self.current.pop(nodeid, {})
             self.finals.append((nodeid, _final(phases, outcome)))
@@ -189,19 +222,27 @@ class ResultPlugin:
             outcomes[outcome] = outcomes.get(outcome, 0) + 1
             final_ids[nodeid] = final_ids.get(nodeid, 0) + 1
             last[nodeid] = outcome
-        overflow = len(self.focus_ids) > MAX_FOCUS_NODES or any(
-            len(n) > MAX_NODEID_CHARS for n in self.focus_ids
+        files, files_complete = self._files(last)
+        focus_files = sorted(set(self.focus_ids.values()))
+        focus_complete = (
+            len(self.focus_ids) <= MAX_FOCUS_IDS
+            and len(json.dumps(focus_files)) <= MAX_FOCUS_PATH_BYTES
         )
+        if not focus_complete:
+            focus_files = []
+        index = {f: i for i, f in enumerate(focus_files)}
         focus = (
-            []
-            if overflow
-            else [
-                {"nodeid": n, "file": f, "outcome": last.get(n)}
-                for n, f in sorted(self.focus_ids.items())
-            ]
+            sorted([node_hash(n), index[f], last.get(n)] for n, f in self.focus_ids.items())
+            if focus_complete
+            else []
         )
+        samples = sorted(
+            [node_hash(n), n[:SAMPLE_CHARS]]
+            for n in self.focus_ids
+            if self.mode == "run" and last.get(n) != "passed"
+        )[:MAX_SAMPLES]
         return {
-            "protocol": 1,
+            "protocol": 2,
             "exit_code": exit_code,
             "exitstatus": self.exitstatus,
             "session_complete": self.session_complete,
@@ -214,9 +255,29 @@ class ResultPlugin:
             "outcomes": outcomes,
             "ids_consistent": final_ids == self.collected_ids,
             "unsupported": self.unsupported,
+            "files": files,
+            "files_complete": files_complete,
+            "focus_files": focus_files,
             "focus": focus,
-            "focus_overflow": overflow,
+            "focus_complete": focus_complete,
+            "samples": samples,
         }
+
+    def _files(self, last: dict[str, str]) -> tuple[list[list[object]], bool]:
+        """[file, collected, passed] for every collected file inside the workspace."""
+        passed: dict[str, int] = {}
+        for nodeid, outcome in last.items():
+            relative = self.item_files.get(nodeid)
+            if relative is not None and outcome == "passed":
+                passed[relative] = passed.get(relative, 0) + 1
+        names = sorted(self.file_counts)
+        if (
+            len(names) > MAX_FILES
+            or any(len(n) > MAX_PATH_CHARS for n in names)
+            or len(json.dumps(names)) > MAX_FILE_PATH_BYTES
+        ):
+            return [], False
+        return [[n, self.file_counts[n], passed.get(n, 0)] for n in names], True
 
 
 def _final(phases: dict[str, object], teardown: str) -> str:
@@ -256,15 +317,22 @@ def main() -> None:
     args = sys.argv[1:]
     if request.get("collect_only"):
         args = [*args, "--collect-only"]
-    sys.path.insert(0, os.getcwd())  # "python -m pytest": the working directory comes first
+    if request.get("module"):
+        sys.path.insert(0, os.getcwd())  # "python -m pytest": the working directory comes first
+    # the console script "pytest" puts only its own directory first: nothing of the workspace
     code = int(pytest.main(args, plugins=[plugin]))
     for stream in (sys.stdout, sys.stderr):
         with contextlib.suppress(OSError, ValueError, AttributeError):
             stream.flush()
     frame = encode_frame(nonce, plugin.payload(code))
-    while frame:
-        written = os.write(out, frame)
-        frame = frame[written:]
+    try:
+        with contextlib.suppress(OSError):
+            os.set_blocking(out, True)
+        while frame:
+            written = os.write(out, frame)
+            frame = frame[written:]
+    except OSError:
+        pass  # a test closed or broke the descriptor: no frame, so the worker fails closed
     os._exit(code & 0xFF)
 
 

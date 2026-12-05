@@ -31,6 +31,8 @@ from ai_code_change_agent.application.workspaces.models import (
     CAPTURE_TAIL_BYTES,
     LAUNCHER_PATH,
     LAUNCHER_PYTHON,
+    TEST_RESULT_PROTOCOL,
+    TEST_RESULT_PROTOCOL_LABEL,
     ApprovedCommand,
     BaselineFile,
     ChangeLimits,
@@ -1019,6 +1021,9 @@ class DockerWorkspaceRuntime:
                 "focus": list(capture.focus),
                 "collect_only": capture.collect_only,
                 "workspace": "/workspace",
+                # "python -m pytest" puts the working directory first on sys.path; the console
+                # script "pytest" does not
+                "module": PurePosixPath(argv[0]).name not in {"pytest", "py.test"},
             }
             stdin = json.dumps(request, separators=(",", ":")).encode() + b"\n"
         started = time.perf_counter()
@@ -1067,6 +1072,8 @@ class DockerWorkspaceRuntime:
                 reason,
                 result.stdout_tail,
                 name,
+                result.stdout_truncated,
+                result.stdout_bytes,
             )
 
         if breach is not None:
@@ -1222,10 +1229,11 @@ def _image_missing(stderr: bytes | str) -> bool:
 
 
 def check_image_present(image: str, docker: str = "docker") -> str:
-    """'present', 'missing' or 'docker_unavailable' for one local image. Never pulls."""
+    """'present', 'outdated' (built before the current test result protocol: its label is not
+    TEST_RESULT_PROTOCOL), 'missing' or 'docker_unavailable' for one local image. Never pulls."""
     try:
         done = subprocess.run(  # noqa: S603 - fixed argv; image validated by the caller
-            [docker, "image", "inspect", "--format", "{{.Id}}", image],
+            [docker, "image", "inspect", "--format", "{{json .Config.Labels}}", image],
             capture_output=True,
             timeout=30,
             check=False,
@@ -1233,7 +1241,12 @@ def check_image_present(image: str, docker: str = "docker") -> str:
     except (OSError, subprocess.TimeoutExpired):
         return "docker_unavailable"
     if done.returncode == 0:
-        return "present"
+        try:
+            labels = json.loads(done.stdout or b"null")
+        except ValueError:
+            labels = None
+        found = labels.get(TEST_RESULT_PROTOCOL_LABEL) if isinstance(labels, dict) else None
+        return "present" if found == TEST_RESULT_PROTOCOL else "outdated"
     err = done.stderr.lower()
     return "missing" if _image_missing(err) or b"no such object" in err else "docker_unavailable"
 

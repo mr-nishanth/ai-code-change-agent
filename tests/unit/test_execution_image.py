@@ -123,6 +123,59 @@ def test_unreadable_ca_is_ignored_with_a_warning(tmp_path: Path) -> None:
     assert all("--secret" not in c for c in fake.calls)
 
 
+class LabelledDocker(FakeDocker):
+    """An image that exists with the given result-protocol label (None: no labels)."""
+
+    def __init__(self, protocol: str | None) -> None:
+        super().__init__(inspect_rc=0)
+        self.protocol = protocol
+
+    def __call__(self, cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[1] == "image" and "{{json .Config.Labels}}" in cmd:
+            self.calls.append(list(cmd))
+            labels = (
+                "null"
+                if self.protocol is None
+                else ('{"ai-code-change-agent.test-result-protocol":"' + self.protocol + '"}')
+            )
+            return subprocess.CompletedProcess(cmd, 0, labels + "\n", "")
+        if cmd[1] == "build":
+            self.protocol = "v2"  # the rebuilt image carries the Dockerfile's label
+        return super().__call__(cmd, **kwargs)
+
+
+def _dockerfile(tmp: Path) -> None:
+    (tmp / "docker" / "execution").mkdir(parents=True)
+    (tmp / "docker" / "execution" / "Dockerfile").write_text(
+        'FROM x\nLABEL ai-code-change-agent.test-result-protocol="v2" \\\n      a="b"\n'
+    )
+
+
+@pytest.mark.parametrize("protocol", ["v1", None])
+def test_an_image_built_before_the_result_protocol_is_outdated_and_rebuilt(
+    tmp_path: Path, protocol: str | None
+) -> None:
+    """F8: "make image-build" is the advised remedy, so it must rebuild an existing tag whose label
+    is older than the Dockerfile's (the same tag built from an older launcher)."""
+    _dockerfile(tmp_path)
+    code, out, err = _run(["check"], LabelledDocker(protocol), {}, tmp_path)
+    assert code == 1 and "outdated" in out and "Run: make image-build" in err
+    fake = LabelledDocker(protocol)
+    code, out, _ = _run(["build"], fake, {}, tmp_path)
+    assert code == 0 and any(call[1] == "build" for call in fake.calls)
+    assert "skipped" not in out
+
+
+def test_an_image_with_the_current_protocol_is_present_and_not_rebuilt(tmp_path: Path) -> None:
+    _dockerfile(tmp_path)
+    code, out, _ = _run(["check"], LabelledDocker("v2"), {}, tmp_path)
+    assert code == 0 and "present" in out
+    fake = LabelledDocker("v2")
+    code, out, _ = _run(["build"], fake, {}, tmp_path)
+    assert code == 0 and "skipped" in out
+    assert all(call[1] != "build" for call in fake.calls)
+
+
 @pytest.mark.parametrize("name", ["execution", "browser"])
 def test_dockerfiles_use_ca_secret_only_for_the_install_step(name: str) -> None:
     text = (ROOT / "docker" / name / "Dockerfile").read_text()
@@ -235,4 +288,49 @@ def test_check_image_present_never_pulls(monkeypatch: pytest.MonkeyPatch) -> Non
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     assert rt.check_image_present("a:b") == "missing"
-    assert calls == [["docker", "image", "inspect", "--format", "{{.Id}}", "a:b"]]
+    assert calls == [["docker", "image", "inspect", "--format", "{{json .Config.Labels}}", "a:b"]]
+
+
+@pytest.mark.parametrize(
+    ("labels", "state"),
+    [
+        (b'{"ai-code-change-agent.test-result-protocol":"v2","x":"y"}', "present"),
+        (b'{"ai-code-change-agent.test-result-protocol":"v1"}', "outdated"),
+        (b'{"org.opencontainers.image.title":"t"}', "outdated"),
+        (b"null", "outdated"),
+        (b"not json", "outdated"),
+    ],
+)
+def test_check_image_present_reads_the_result_protocol_label(
+    monkeypatch: pytest.MonkeyPatch, labels: bytes, state: str
+) -> None:
+    """F8: an image built before the current result protocol (an older tag, or the same tag built
+    from an older launcher) is refused at worker start, before any job is paid for."""
+
+    def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.CompletedProcess(cmd, 0, labels + b"\n", b"")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert rt.check_image_present("a:b") == state
+
+
+def test_worker_start_refuses_an_image_older_than_the_result_protocol() -> None:
+    s = _settings(workspace_root="/var/acca-test", workspace_image=IMAGE)
+    with pytest.raises(ConfigurationError, match="test result protocol") as raised:
+        require_execution_image(s, lambda _image: "outdated")
+    assert "make image-build" in str(raised.value)
+
+
+def test_the_dockerfile_label_is_the_protocol_the_worker_requires() -> None:
+    from ai_code_change_agent.application.workspaces.models import TEST_RESULT_PROTOCOL
+
+    text = (ROOT / "docker" / "execution" / "Dockerfile").read_text()
+    assert f'ai-code-change-agent.test-result-protocol="{TEST_RESULT_PROTOCOL}"' in text
+    assert launcher_protocol() == TEST_RESULT_PROTOCOL
+
+
+def launcher_protocol() -> str:
+    from tests.support.result_frames import launcher_module
+
+    value: str = launcher_module().PROTOCOL
+    return value

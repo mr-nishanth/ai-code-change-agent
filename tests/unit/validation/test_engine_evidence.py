@@ -34,6 +34,7 @@ from ai_code_change_agent.validation.schemas import (
 from tests.support.changes import python_profile
 from tests.support.result_frames import (
     OTHER_NONCE,
+    focus,
     frame,
     honest_response,
     launcher_module,
@@ -223,12 +224,8 @@ async def test_secret_like_node_ids_are_never_persisted(tmp_path: Path) -> None:
 
     def leaky(argv: list[str]) -> ProcessResult:
         nonce = json.loads(runner.stdins[-1].split(b"\n")[0])["nonce"]  # type: ignore[union-attr]
-        node = {
-            "nodeid": f"tests/test_new.py::test_x[{secret}]",
-            "file": NEW.path,
-            "outcome": "skipped",
-        }
-        body = payload(outcomes={"passed": 1, "skipped": 1}, focus=[node])
+        node = (f"tests/test_new.py::test_x[{secret}]", NEW.path, "skipped")
+        body = payload(outcomes={"passed": 1, "skipped": 1}, **focus(node))
         return ProcessResult(0, launcher_module().encode_frame(nonce, body), b"", False, False)
 
     runner.on_run = leaky

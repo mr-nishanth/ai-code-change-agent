@@ -19,6 +19,10 @@ class ProcessResult:
     truncated: bool
     timed_out: bool
     stdout_tail: bytes = b""  # the last `tail` bytes of stdout (when a tail was requested)
+    # whether STDOUT itself was cut and how many bytes it had (`truncated` covers both streams);
+    # None from a runner that does not report them: read as "stdout cut, size unknown"
+    stdout_truncated: bool | None = None
+    stdout_bytes: int | None = None
 
 
 class ProcessRunner(Protocol):
@@ -44,12 +48,15 @@ class StdinProcessRunner(Protocol):
 
 async def _drain(
     stream: asyncio.StreamReader, cap: int, tail: int = 0
-) -> tuple[bytes, bool, bytes]:
-    """The first `cap` bytes, whether more came, and the last `tail` bytes (a bounded ring)."""
+) -> tuple[bytes, bool, bytes, int]:
+    """The first `cap` bytes, whether more came, the last `tail` bytes (a bounded ring) and how
+    many bytes the stream had."""
     kept = bytearray()
     ring = bytearray()
     truncated = False
+    total = 0
     while chunk := await stream.read(65_536):
+        total += len(chunk)
         room = cap - len(kept)
         if room > 0:
             kept += chunk[:room]
@@ -59,7 +66,7 @@ async def _drain(
             ring += chunk
             if len(ring) > tail:
                 del ring[: len(ring) - tail]
-    return bytes(kept), truncated, bytes(ring)
+    return bytes(kept), truncated, bytes(ring), total
 
 
 async def _feed(writer: asyncio.StreamWriter | None, data: bytes) -> None:
@@ -105,14 +112,14 @@ class SubprocessRunner:
             except TimeoutError:
                 self._kill(proc)
                 await proc.wait()
-                out, t1, ring = await out_task
-                err, t2, _ = await err_task
+                out, t1, ring, size = await out_task
+                err, t2, _, _ = await err_task
                 in_task.cancel()
-                return ProcessResult(None, out, err, t1 or t2, True, ring)
-            out, t1, ring = await out_task
-            err, t2, _ = await err_task
+                return ProcessResult(None, out, err, t1 or t2, True, ring, t1, size)
+            out, t1, ring, size = await out_task
+            err, t2, _, _ = await err_task
             await in_task
-            return ProcessResult(proc.returncode, out, err, t1 or t2, False, ring)
+            return ProcessResult(proc.returncode, out, err, t1 or t2, False, ring, t1, size)
         except BaseException:  # includes cancellation: never leave the client running
             self._kill(proc)
             for task in (out_task, err_task, in_task):

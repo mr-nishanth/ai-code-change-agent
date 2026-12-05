@@ -47,6 +47,7 @@ from ai_code_change_agent.application.multirepo.models import MultiRepoStore
 from ai_code_change_agent.application.references.ports import SearchResult
 from ai_code_change_agent.application.repositories.live_resolver import LiveRepositoryResolver
 from ai_code_change_agent.application.repositories.profile_reader import ProfileReader
+from ai_code_change_agent.application.workspaces.models import TEST_RESULT_PROTOCOL
 from ai_code_change_agent.application.workspaces.reaper import (
     ReapPolicy,
     ServiceAttemptStatus,
@@ -621,9 +622,10 @@ def build_change_service(settings: Settings, aws: AwsClients) -> CodeChangeServi
 
 
 def require_execution_image(settings: Settings, check: Callable[[str], str] | None = None) -> None:
-    """Fail fast, before the worker takes a job, when WORKSPACE_IMAGE is not built locally. Nothing
-    is pulled (the sandbox runs with --pull never); the remedy is the local build. A worker without
-    WORKSPACE_ROOT/WORKSPACE_IMAGE is refused later by worker_app with its own message."""
+    """Fail fast, before the worker takes a job, when WORKSPACE_IMAGE is not built locally or was
+    built before the current test result protocol (its label). Nothing is pulled (the sandbox runs
+    with --pull never); the remedy is the local build. A worker without WORKSPACE_ROOT or
+    WORKSPACE_IMAGE is refused later by worker_app with its own message."""
     if settings.workspace_root is None or settings.workspace_image is None:
         return
     state = (check or check_image_present)(settings.workspace_image)
@@ -631,6 +633,13 @@ def require_execution_image(settings: Settings, check: Callable[[str], str] | No
         msg = (
             f"execution image {settings.workspace_image} is not built on this machine "
             f"(the sandbox never pulls images). {IMAGE_BUILD_HINT}"
+        )
+        raise ConfigurationError(msg)
+    if state == "outdated":
+        msg = (
+            f"execution image {settings.workspace_image} was built before the current test "
+            f"result protocol ({TEST_RESULT_PROTOCOL}): validation would block every attempt. "
+            f"Rebuild it from this checkout. {IMAGE_BUILD_HINT}"
         )
         raise ConfigurationError(msg)
     if state != "present":

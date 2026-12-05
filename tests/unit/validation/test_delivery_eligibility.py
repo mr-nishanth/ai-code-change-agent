@@ -7,6 +7,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from ai_code_change_agent.application.workspaces.models import ChangeOp, FileChange
 from ai_code_change_agent.domain.repositories.profile import RepositoryProfile
 from ai_code_change_agent.validation.eligibility import delivery_refusals
@@ -50,6 +52,8 @@ def refusals(report: ValidationReport, attempt: uuid.UUID, **kw: Any) -> list[st
         attempt_id=attempt,
         changes=kw.get("changes", CHANGES),
         base_commit_sha=kw.get("base", "c" * 40),
+        profile=kw.get("profile"),
+        job_id=kw.get("job_id"),
     )
 
 
@@ -167,3 +171,130 @@ def test_refusal_codes_are_fixed() -> None:
         == eligibility.REFUSAL_CODES
     )
     assert isinstance(CommandRecord, type)
+
+
+# ----- fix wave 1 (F9) ----------------------------------------------------------------------------
+
+
+def _runner(report: ValidationReport, **update: Any) -> ValidationReport:
+    test = next(c for c in report.commands if c.kind == "test")
+    assert test.evidence is not None and test.evidence.runner is not None
+    runner = test.evidence.runner.model_copy(update=update)
+    return _evidence(report, runner=runner)
+
+
+@pytest.mark.parametrize(
+    "update",
+    [
+        {"failed": 3},
+        {"errors": 1},
+        {"interrupted": True},
+        {"session_complete": False},
+        {"stopped_early": True},
+        {"not_run": 1},
+        {"exitstatus": 1},
+        {"exitstatus": None},
+        {"passed": 0, "skipped": 2},
+        {"collected": 99},
+    ],
+)
+async def test_verified_evidence_that_contradicts_a_pass_is_refused(
+    tmp_path: Path, update: dict[str, Any]
+) -> None:
+    report, attempt = await passed(tmp_path)
+    assert "validation_report_inconsistent" in refusals(_runner(report, **update), attempt)
+
+
+@pytest.mark.parametrize(
+    "update",
+    [
+        {"timed_out": True},
+        {"process_status": "TIMED_OUT"},
+        {"reason_code": "tests_interrupted"},
+        {"output_truncated": False, "exit_code": 0, "detail": "duplicate_frame"},
+    ],
+)
+async def test_verified_evidence_with_a_contradicting_process_fact_is_refused(
+    tmp_path: Path, update: dict[str, Any]
+) -> None:
+    report, attempt = await passed(tmp_path)
+    assert "validation_report_inconsistent" in refusals(_evidence(report, **update), attempt)
+
+
+async def test_evidence_bound_to_another_job_or_argv_or_without_an_execution_is_refused(
+    tmp_path: Path,
+) -> None:
+    report, attempt = await passed(tmp_path)
+    test = next(c for c in report.commands if c.kind == "test")
+    assert test.evidence is not None
+    binding = test.evidence.binding
+
+    def bound(**update: Any) -> ValidationReport:
+        return _evidence(report, binding=binding.model_copy(update=update))
+
+    with_job = bound(job_id="job-a")
+    assert refusals(with_job, attempt, job_id="job-a", profile=PROFILE) == []
+    assert "validation_evidence_mismatch" in refusals(with_job, attempt, job_id="job-b")
+    assert "validation_evidence_mismatch" in refusals(report, attempt, job_id="job-b")
+    assert "validation_evidence_mismatch" in refusals(
+        bound(argv_sha256="0" * 64), attempt, profile=PROFILE
+    )
+    assert "validation_evidence_mismatch" in refusals(bound(execution_id=None), attempt)
+
+
+async def test_a_report_missing_a_test_command_of_the_profile_is_refused(tmp_path: Path) -> None:
+    report, attempt = await passed(tmp_path)
+    doc = python_profile()
+    extra = dict(doc["commands"][0], id="test-integration")
+    two = RepositoryProfile.model_validate({**doc, "commands": [*doc["commands"], extra]})
+    assert refusals(report, attempt, profile=PROFILE) == []
+    assert "validation_evidence_mismatch" in refusals(report, attempt, profile=two)
+
+
+async def test_a_legacy_report_is_refused_first_as_missing_evidence(tmp_path: Path) -> None:
+    report, attempt = await passed(tmp_path)
+    legacy = _test_command(report, evidence=None).model_copy(update={"evidence_version": 0})
+    without_check = legacy.model_copy(
+        update={
+            "checks": [c for c in legacy.checks if c.kind is not CheckKind.TEST_EVIDENCE_INTEGRITY]
+        }
+    )
+    for old in (legacy, without_check):
+        assert refusals(old, attempt)[0] == "validation_evidence_missing"
+
+
+async def test_optional_commands_are_not_held_to_the_required_rules(tmp_path: Path) -> None:
+    report, attempt = await passed(tmp_path)
+    optional_lint = CommandRecord(
+        command_id="lint-extra",
+        kind="lint",
+        status="FAILED",
+        exit_code=1,
+        duration_ms=1,
+        outcome=CheckStatus.FAILED,
+        reason_code="command_failed",
+        repair_eligible=True,
+        required=False,
+    )
+    optional_test = CommandRecord(
+        command_id="test-extra",
+        kind="test",
+        status="FAILED",
+        exit_code=1,
+        duration_ms=1,
+        outcome=CheckStatus.FAILED,
+        reason_code="tests_failed",
+        repair_eligible=True,
+        required=False,
+    )
+    with_optional = report.model_copy(
+        update={"commands": [*report.commands, optional_lint, optional_test]}
+    )
+    assert refusals(with_optional, attempt) == []
+    # an optional record must still be consistent in itself
+    lying = optional_lint.model_copy(
+        update={"outcome": CheckStatus.PASSED, "reason_code": None, "repair_eligible": False}
+    )
+    assert "validation_report_inconsistent" in refusals(
+        report.model_copy(update={"commands": [*report.commands, lying]}), attempt
+    )

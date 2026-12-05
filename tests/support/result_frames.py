@@ -28,6 +28,25 @@ def launcher_module() -> ModuleType:
     return module
 
 
+def node_hash(nodeid: str) -> str:
+    digest: str = launcher_module().node_hash(nodeid)
+    return digest
+
+
+def focus(*nodes: tuple[str, str, str | None]) -> dict[str, Any]:
+    """Frame fields listing the change's tests: (node id, file, outcome) each, as the launcher
+    sends them (hashed ids, a file index, samples of the ones that did not pass)."""
+    files = sorted({f for _, f, _ in nodes})
+    return {
+        "focus_files": files,
+        "focus": sorted([node_hash(n), files.index(f), o] for n, f, o in nodes),
+        "focus_complete": True,
+        "samples": sorted(
+            [node_hash(n), n[:200]] for n, _, o in nodes if o not in ("passed", None)
+        ),
+    }
+
+
 def payload(**overrides: Any) -> dict[str, Any]:
     """An honest frame payload: one collected test that passed, nothing else."""
     outcomes = {
@@ -41,7 +60,7 @@ def payload(**overrides: Any) -> dict[str, Any]:
     }
     outcomes.update(overrides.pop("outcomes", {}))
     body: dict[str, Any] = {
-        "protocol": 1,
+        "protocol": 2,
         "exit_code": 0,
         "exitstatus": 0,
         "session_complete": True,
@@ -54,8 +73,12 @@ def payload(**overrides: Any) -> dict[str, Any]:
         "outcomes": outcomes,
         "ids_consistent": True,
         "unsupported": [],
+        "files": [],
+        "files_complete": True,
+        "focus_files": [],
         "focus": [],
-        "focus_overflow": False,
+        "focus_complete": True,
+        "samples": [],
     }
     body.update(overrides)
     return body
@@ -66,27 +89,35 @@ def frame(nonce: str = NONCE, **overrides: Any) -> bytes:
     return encoded
 
 
+OTHER_TEST_FILE = "tests/test_existing.py"
+
+
 def honest_response(stdin: bytes | None, **overrides: Any) -> bytes:
     """What an honest launcher prints for the request on stdin: one passing test per focus file
-    (node id "<file>::test_change"), plus one other passing test; collect-only lists them."""
+    (node id "<file>::test_change"), plus one other passing test in OTHER_TEST_FILE; collect-only
+    lists them."""
     request = json.loads((stdin or b"{}").split(b"\n", 1)[0] or b"{}")
-    focus = list(request.get("focus", []))
+    files = list(request.get("focus", []))
+    counted = sorted({*files, OTHER_TEST_FILE})
     if request.get("collect_only"):
-        nodes = [{"nodeid": f"{f}::test_change", "file": f, "outcome": None} for f in focus]
         body = payload(
             mode="collect",
             outcomes={"passed": 0},
-            collected=len(focus) + 1,
+            collected=len(files) + 1,
             finished=0,
-            focus=nodes,
             ids_consistent=False,
+            files=[[f, 1, 0] for f in counted],
+            **focus(*((f"{f}::test_change", f, None) for f in files)),
         )
     else:
-        nodes = [{"nodeid": f"{f}::test_change", "file": f, "outcome": "passed"} for f in focus]
-        body = payload(outcomes={"passed": len(focus) + 1}, focus=nodes)
+        body = payload(
+            outcomes={"passed": len(files) + 1},
+            files=[[f, 1, 1] for f in counted],
+            **focus(*((f"{f}::test_change", f, "passed") for f in files)),
+        )
     body.update(overrides)
     encoded: bytes = launcher_module().encode_frame(request["nonce"], body)
-    return b"." * (len(focus) + 1) + b"\n" + encoded
+    return b"." * (len(files) + 1) + b"\n" + encoded
 
 
 @dataclass(frozen=True)
@@ -106,10 +137,12 @@ def run_launcher(
     collect_only: bool = False,
     nonce: str = NONCE,
     request: bytes | None = None,
+    module: bool = True,
 ) -> LauncherRun:
     """Run the image's launcher with this environment's interpreter and pytest, exactly as the
     container runs it ("-P -s", plugin autoload off, nonce request on stdin), over a throwaway
-    project in tmp_path."""
+    project in tmp_path. module=False: the console-script "pytest" form (no working directory
+    on sys.path)."""
     root = tmp_path / "proj"
     root.mkdir(parents=True, exist_ok=True)
     for name, content in files.items():
@@ -128,6 +161,7 @@ def run_launcher(
             "focus": list(focus),
             "collect_only": collect_only,
             "workspace": str(root.resolve()),
+            "module": module,
         }
     ).encode()
     proc = subprocess.run(  # noqa: S603 - this interpreter, fixed arguments

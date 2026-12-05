@@ -10,17 +10,23 @@ to this exact changeset. Reports written before platform evidence existed (evide
 stay readable for reporting but are never deliverable. Kept out of the model validators so that
 historical reports always load."""
 
+import hashlib
+import json
 import uuid
 from collections.abc import Sequence
 
 from ai_code_change_agent.application.workspaces.models import FileChange
+from ai_code_change_agent.domain.repositories.command_policy import CommandKind
+from ai_code_change_agent.domain.repositories.profile import RepositoryProfile
 from ai_code_change_agent.validation.decision import command_outcome, decide
 from ai_code_change_agent.validation.git_inspector import changeset_sha256
 from ai_code_change_agent.validation.schemas import (
     REPORT_EVIDENCE_VERSION,
     CheckKind,
     CheckStatus,
+    CommandRecord,
     Decision,
+    ResultEvidence,
     ValidationReport,
 )
 
@@ -48,6 +54,38 @@ MANDATORY_KINDS = frozenset(
 )
 
 
+def _verified_contradiction(command: CommandRecord, ev: ResultEvidence) -> bool:
+    """Verified evidence must describe a complete, failure-free run that executed a passing test:
+    anything else contradicts the verification itself (a worker bug or an altered artifact)."""
+    r = ev.runner
+    if r is None:
+        return True
+    counted = r.passed + r.failed + r.errors + r.skipped + r.xfailed + r.xpassed + r.not_run
+    return bool(
+        ev.reason_code is not None
+        or ev.detail is not None
+        or ev.timed_out
+        or ev.process_status != "PASSED"
+        or ev.exit_code != command.exit_code
+        or r.exitstatus != 0
+        or not r.session_complete
+        or r.interrupted
+        or r.stopped_early
+        or r.failed
+        or r.errors
+        or r.not_run
+        or r.passed <= 0
+        or counted != r.collected
+    )
+
+
+def _record_inconsistent(c: CommandRecord) -> bool:
+    """A record whose outcome claims PASSED must have run to exit 0 (optional ones included)."""
+    if command_outcome(c) is CheckStatus.PASSED:
+        return c.status != "PASSED" or c.exit_code != 0
+    return False
+
+
 def _inconsistent(report: ValidationReport) -> bool:
     if decide(report.checks)[0] is not report.decision:
         return True
@@ -55,11 +93,31 @@ def _inconsistent(report: ValidationReport) -> bool:
     if not passed >= MANDATORY_KINDS:
         return True
     for c in report.commands:
-        if command_outcome(c) is not CheckStatus.PASSED:
+        if _record_inconsistent(c):
             return True
-        if c.status != "PASSED" or c.exit_code != 0:
+        if c.required and command_outcome(c) is not CheckStatus.PASSED:
+            return True
+        ev = c.evidence
+        verified = c.required and c.kind == "test" and ev is not None and ev.verified
+        if verified and ev is not None and _verified_contradiction(c, ev):
             return True
     return not any(c.kind == "test" and c.required for c in report.commands)
+
+
+def _argv_sha256(argv: Sequence[str]) -> str:
+    return hashlib.sha256(json.dumps(list(argv)).encode()).hexdigest()
+
+
+def _profile_mismatch(tests: Sequence[CommandRecord], profile: RepositoryProfile) -> bool:
+    """The report's required test commands are exactly the profile's test commands, each bound to
+    the argv the profile defines (a report that omits or alters a test command is refused)."""
+    expected = {c.id: _argv_sha256(c.argv) for c in profile.commands if c.kind is CommandKind.TEST}
+    if {c.command_id for c in tests} != set(expected):
+        return True
+    return any(
+        c.evidence is not None and c.evidence.binding.argv_sha256 != expected[c.command_id]
+        for c in tests
+    )
 
 
 def delivery_refusals(
@@ -68,29 +126,44 @@ def delivery_refusals(
     attempt_id: uuid.UUID | str,
     changes: Sequence[FileChange],
     base_commit_sha: str,
+    profile: RepositoryProfile | None = None,
+    job_id: str | None = None,
 ) -> list[str]:
     """Why `report` must not be delivered for this attempt and changeset (fixed codes, in a
-    stable order); empty when it is eligible."""
+    stable order); empty when it is eligible. `profile`: the attempt's published profile (the
+    report's required test commands must be exactly its test commands, bound to their argv).
+    `job_id`: the job that ran this validation, when the caller IS that job (the validate step);
+    later steps run in other jobs and only check that every test command names the same job.
+    A report from before platform evidence existed is refused first as evidence missing."""
     found: list[str] = []
+    legacy = report.evidence_version < REPORT_EVIDENCE_VERSION
+    tests = [c for c in report.commands if c.kind == "test" and c.required]
+    if legacy or any(c.evidence is None or not c.evidence.verified for c in tests):
+        found.append(EVIDENCE_MISSING)
     if report.decision is not Decision.PASSED:
         found.append(VALIDATION_NOT_PASSED)
     if _inconsistent(report):
         found.append(REPORT_INCONSISTENT)
-    tests = [c for c in report.commands if c.kind == "test"]
-    if report.evidence_version < REPORT_EVIDENCE_VERSION or any(
-        c.evidence is None or not c.evidence.verified for c in tests
-    ):
-        found.append(EVIDENCE_MISSING)
     expected = changeset_sha256(tuple(changes))
     mismatch = report.base_commit_sha != base_commit_sha or report.changeset_sha256 != expected
+    jobs = {c.evidence.binding.job_id for c in tests if c.evidence is not None}
+    if len(jobs) > 1 or (job_id is not None and jobs and jobs != {job_id}):
+        mismatch = True
     for c in tests:
         ev = c.evidence
         if ev is not None and (
             ev.binding.attempt_id != str(attempt_id)
             or ev.binding.changeset_sha256 != report.changeset_sha256
             or ev.binding.command_id != c.command_id
+            or (ev.verified and not ev.binding.execution_id)
         ):
             mismatch = True
+    if profile is not None and _profile_mismatch(tests, profile):
+        mismatch = True
     if mismatch:
         found.append(EVIDENCE_MISMATCH)
+    if legacy:  # the documented code first (docs/OPERATIONS-RUNBOOK.md, in-flight attempts)
+        found.sort(key=lambda code: code != EVIDENCE_MISSING)
+    else:
+        found.sort(key=lambda code: code != VALIDATION_NOT_PASSED)
     return found
