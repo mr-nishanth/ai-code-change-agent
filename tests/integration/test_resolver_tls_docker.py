@@ -279,8 +279,18 @@ class RecordingRunner(SubprocessRunner):
         super().__init__()
         self.resolver_output = b""
 
-    async def run(self, argv: Sequence[str], *, deadline: float, max_output: int) -> ProcessResult:
-        result = await super().run(argv, deadline=deadline, max_output=max_output)
+    async def run(
+        self,
+        argv: Sequence[str],
+        *,
+        deadline: float,
+        max_output: int,
+        stdin: bytes | None = None,
+        tail: int = 0,
+    ) -> ProcessResult:
+        result = await super().run(
+            argv, deadline=deadline, max_output=max_output, stdin=stdin, tail=tail
+        )
         if "download" in argv:
             self.resolver_output = (result.stdout or b"") + (result.stderr or b"")
         return result

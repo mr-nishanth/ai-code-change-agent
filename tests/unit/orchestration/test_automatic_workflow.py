@@ -33,7 +33,9 @@ from ai_code_change_agent.orchestration.steps import (
 from tests.support import workflow
 from tests.support.changes import python_profile
 from tests.support.jira_reports import MemoryReportStore
+from tests.support.result_frames import captured, honest
 from tests.support.workflow import make_rig
+from tests.unit.execution.fakes import runs_tests
 
 S = AttemptStatus
 # what a single-repository failure comment advises: a failure reaching Jira is final for the
@@ -533,9 +535,16 @@ def _quality_profile() -> dict[str, Any]:
     return profile
 
 
-def _container(target: str, result: ProcessResult | BaseException) -> Any:
+def _container(target: str, result: Any) -> Any:
+    """Every container passes (the test command with honest platform evidence) except the one
+    running `target` (the test command runs through the image's result launcher)."""
     argv = list(_QUALITY_ARGV[target])
-    return lambda cli: result if cli[-len(argv) :] == argv else _OK
+
+    def answer(cli: list[str]) -> Any:
+        hit = runs_tests(cli) if target == "test" else cli[-len(argv) :] == argv
+        return result if hit else honest
+
+    return answer
 
 
 _EXIT_1 = ProcessResult(1, b"failed", b"", False, False)
@@ -612,12 +621,12 @@ async def test_no_validation_failure_mode_reaches_the_publisher(tmp_path: Path, 
     "result",
     [
         ProcessResult(5, b"\nno tests ran in 0.01s\n", b"", False, False),
-        ProcessResult(0, b"s\n1 skipped in 0.01s\n", b"", False, False),
+        captured(0, b"s\n1 skipped in 0.01s\n", outcomes={"passed": 0, "skipped": 1}),
     ],
     ids=["no_tests_collected", "every_test_skipped"],
 )
 async def test_a_blocked_validation_report_never_reaches_the_publisher(
-    tmp_path: Path, result: ProcessResult
+    tmp_path: Path, result: Any
 ) -> None:
     """A run that proves nothing (no test collected, or every test skipped) is BLOCKED, not
     PASSED: no delivery manifest, no final approval, nothing published. (How a BLOCKED attempt
@@ -644,12 +653,12 @@ async def test_an_infrastructure_failure_wins_over_a_co_occurring_command_failur
     rig = await make_rig(
         tmp_path, approval_mode="automatic", max_repairs=1, profile=_quality_profile()
     )
-    lint, test = list(_QUALITY_ARGV["lint"]), list(_QUALITY_ARGV["test"])
+    lint = list(_QUALITY_ARGV["lint"])
 
     def on_run(cli: list[str]) -> ProcessResult:
         if cli[-len(lint) :] == lint:
             return _EXIT_1
-        if cli[-len(test) :] == test:
+        if runs_tests(cli):
             return ProcessResult(125, b"", b"docker: error", False, False)
         return _OK
 

@@ -29,13 +29,14 @@ from ai_code_change_agent.validation.schemas import (
     Decision,
     ValidationReport,
 )
+from tests.support.result_frames import captured, honest
 from tests.support.workflow import GOOD, Rig, make_rig
+from tests.unit.execution.fakes import runs_tests
 
 S = AttemptStatus
-PYTEST = ["-m", "pytest", "-q"]
 OK = ProcessResult(0, b"ok", b"", False, False)
 NO_TESTS = ProcessResult(5, b"\nno tests ran in 0.01s\n", b"", False, False)
-ALL_SKIPPED = ProcessResult(0, b"s\n1 skipped in 0.01s\n", b"", False, False)
+ALL_SKIPPED = captured(0, b"s\n1 skipped in 0.01s\n", outcomes={"passed": 0, "skipped": 1})
 FAILING = ProcessResult(
     1,
     b"F\nFAILED tests/test_greeting.py::test_bye - assert 1\n1 failed in 0.01s\n",
@@ -46,12 +47,13 @@ FAILING = ProcessResult(
 IMAGE_GONE = ProcessResult(125, b"", b"Unable to find image 'x:y' locally", False, False)
 
 
-def on_test(*results: ProcessResult) -> Any:
-    """The test command returns `results` in order (the last one repeats); others pass."""
+def on_test(*results: Any) -> Any:
+    """The test command returns `results` in order (the last one repeats); others pass. A
+    result is a ProcessResult or an answer built from the capture request (result_frames)."""
     queue = list(results)
 
-    def run(cli: list[str]) -> ProcessResult:
-        if cli[-3:] != PYTEST:
+    def run(cli: list[str]) -> Any:
+        if not runs_tests(cli):
             return OK
         return queue.pop(0) if len(queue) > 1 else queue[0]
 
@@ -63,7 +65,7 @@ def bad() -> dict[str, bytes]:
     return {"app/greeting.py": b"x = 1\n", "app/extra.py": b"y = 2\n"}
 
 
-async def rig_with(tmp_path: Path, *results: ProcessResult, max_repairs: int = 2) -> Rig:
+async def rig_with(tmp_path: Path, *results: Any, max_repairs: int = 2) -> Rig:
     rig = await make_rig(tmp_path, approval_mode="automatic", max_repairs=max_repairs)
     rig.deps.runtime._runner.on_run = on_test(*results)  # type: ignore[attr-defined]
     return rig
@@ -93,13 +95,13 @@ async def assert_blocked_without_delivery(rig: Rig, att: Any, code: str) -> str:
 
 
 async def test_a_pass_spends_no_repair_cycle(tmp_path: Path) -> None:
-    rig = await rig_with(tmp_path, OK)
+    rig = await rig_with(tmp_path, honest)
     att = await run(rig)
     assert att.status is S.COMPLETED and att.repair_count == 0 and rig.agent.feedback == [None]
 
 
 async def test_an_actionable_failure_consumes_exactly_one_cycle(tmp_path: Path) -> None:
-    rig = await rig_with(tmp_path, FAILING, OK)
+    rig = await rig_with(tmp_path, FAILING, honest)
     att = await run(rig)
     assert att.status is S.COMPLETED and att.repair_count == 1
     assert len(rig.agent.feedback) == 2 and "tests/test_greeting.py::test_bye" in str(
@@ -109,10 +111,11 @@ async def test_an_actionable_failure_consumes_exactly_one_cycle(tmp_path: Path) 
 
 @pytest.mark.parametrize("max_repairs", [0, 2])
 @pytest.mark.parametrize(
-    ("result", "code"), [(NO_TESTS, "no_tests_found"), (ALL_SKIPPED, "no_tests_executed")]
+    ("result", "code", "exit_code"),
+    [(NO_TESTS, "no_tests_found", 5), (ALL_SKIPPED, "no_tests_executed", 0)],
 )
 async def test_a_blocked_validation_ends_blocked_without_a_cycle(
-    tmp_path: Path, result: ProcessResult, code: str, max_repairs: int
+    tmp_path: Path, result: Any, code: str, exit_code: int, max_repairs: int
 ) -> None:
     rig = await rig_with(tmp_path, result, max_repairs=max_repairs)
     att = await run(rig)
@@ -124,7 +127,7 @@ async def test_a_blocked_validation_ends_blocked_without_a_cycle(
     assert f"Reason: {code}\n" in text and f"Hint ({code}): " in text
     assert (
         "Validation detail:" in text
-        and f"- blocked command test (exit {result.exit_code}): {code}" in text
+        and f"- blocked command test (exit {exit_code}): {code}" in text
     )
     assert "validation_failed" not in text and "preparation" not in text
     assert "Retryable: no, fix the cause first" in text
@@ -208,7 +211,7 @@ async def test_a_repository_refusal_while_validating_is_blocked_with_its_code(
 ) -> None:
     """The Git host refuses the baseline read during validation (archived meanwhile): the rebuild
     is BLOCKED, the attempt ends BLOCKED repository_archived, no repair run."""
-    rig = await rig_with(tmp_path, OK)
+    rig = await rig_with(tmp_path, honest)
     switch = FailingAfterImplementation(rig)
     real = rig.reader.read
 
@@ -228,7 +231,7 @@ async def test_a_repository_refusal_while_validating_is_blocked_with_its_code(
 async def test_low_host_disk_at_validation_is_a_workspace_limit_without_a_cycle(
     tmp_path: Path,
 ) -> None:
-    rig = await rig_with(tmp_path, OK)
+    rig = await rig_with(tmp_path, honest)
     switch = FailingAfterImplementation(rig)
     real = rig.deps.runtime.create
 
@@ -251,7 +254,7 @@ async def test_a_validation_workspace_left_by_a_crashed_run_is_cleaned_before_va
     validation workspace. It is destroyed first (as the implement phase does), so the attempt is
     validated normally instead of ending BLOCKED workspace_exists. Only this attempt's directory
     is touched."""
-    rig = await rig_with(tmp_path, OK)
+    rig = await rig_with(tmp_path, honest)
     real = rig.agent.implement
     runtime: Any = rig.deps.runtime
     stale = runtime._attempt_dir(rig.attempt_id) / ("ws_" + "0" * 32)

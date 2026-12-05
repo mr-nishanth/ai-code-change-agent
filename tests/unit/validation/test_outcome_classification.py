@@ -11,6 +11,7 @@ import time
 import uuid
 from collections.abc import Sequence
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from pydantic import ValidationError
@@ -30,7 +31,7 @@ from ai_code_change_agent.application.workspaces.paths import is_test_harness_co
 from ai_code_change_agent.domain.repositories.command_policy import CommandPolicy
 from ai_code_change_agent.domain.repositories.profile import RepositoryProfile
 from ai_code_change_agent.execution.docker.process import ProcessResult
-from ai_code_change_agent.validation.classification import ReasonCode, classify
+from ai_code_change_agent.validation.classification import Classification, ReasonCode, classify
 from ai_code_change_agent.validation.decision import commands_check, decide, required_tests
 from ai_code_change_agent.validation.engine import ValidationEngine, ValidationInput
 from ai_code_change_agent.validation.schemas import (
@@ -41,11 +42,13 @@ from ai_code_change_agent.validation.schemas import (
     Decision,
     ValidationReport,
 )
+from ai_code_change_agent.validation.test_evidence import ChangeFocus, extract_frame, verify_run
 from ai_code_change_agent.validation.test_runner import run_commands
 from tests.support.changes import python_profile
 from tests.support.local_artifact_store import LocalFilesystemArtifactStore
+from tests.support.result_frames import run_launcher
 from tests.support.workflow import FILES, PLAN
-from tests.unit.execution.fakes import ListBaseline, make_runtime
+from tests.unit.execution.fakes import ListBaseline, make_runtime, runs_tests
 
 PYTEST = ("python", "-m", "pytest", "-q")
 PROFILE = RepositoryProfile.model_validate(python_profile())
@@ -95,17 +98,34 @@ def classify_run(
 OK_TEST = {"test_a.py": "def test_a():\n    assert True\n"}
 
 
+def classify_captured(
+    tmp_path: Path, files: dict[str, str], *args: str
+) -> tuple[int, tuple[CheckStatus, str | None]]:
+    """Run the image's launcher over a throwaway project (as validation does) and classify the
+    result with its platform-captured evidence. Returns (exit code, classification)."""
+    run = run_launcher(tmp_path, files, *args)
+    extraction = extract_frame(run.stdout, run.stdout, truncated=False, nonce=run.nonce)
+    verdict = verify_run(
+        extraction, exit_code=run.exit_code, focus=ChangeFocus.of(()), baseline=None
+    )
+    evidence = (
+        None if verdict.outcome is None else Classification(verdict.outcome, verdict.reason_code)
+    )
+    status = "PASSED" if run.exit_code == 0 else "FAILED"
+    output = (extraction.output + b"\n" + run.stderr).decode()
+    got = classify(status, run.exit_code, None, output, PYTEST, (), BASELINE, evidence=evidence)
+    return run.exit_code, (got.outcome, got.reason_code)
+
+
 def test_exit_0_with_tests_that_ran_passes(tmp_path: Path) -> None:
-    run = run_pytest(tmp_path, OK_TEST)
-    assert run[1] == 0 and classify_run(run) == (P, None)
+    assert classify_captured(tmp_path, OK_TEST) == (0, (P, None))
 
 
 def test_exit_0_with_every_test_skipped_is_blocked(tmp_path: Path) -> None:
     files = {
         "test_a.py": "import pytest\n@pytest.mark.skip(reason='x')\ndef test_a():\n    assert False\n"
     }
-    run = run_pytest(tmp_path, files)
-    assert run[1] == 0 and classify_run(run) == (B, "no_tests_executed")
+    assert classify_captured(tmp_path, files) == (0, (B, "no_tests_executed"))
 
 
 def test_exit_0_from_a_collect_only_config_is_blocked(tmp_path: Path) -> None:
@@ -113,8 +133,7 @@ def test_exit_0_from_a_collect_only_config_is_blocked(tmp_path: Path) -> None:
         "test_a.py": "def test_a():\n    assert False\n",
         "pytest.toml": '[pytest]\naddopts = ["--collect-only"]\n',
     }
-    run = run_pytest(tmp_path, files)
-    assert run[1] == 0 and classify_run(run) == (B, "no_tests_executed")
+    assert classify_captured(tmp_path, files) == (0, (B, "no_tests_executed"))
 
 
 def test_exit_1_assertion_failure_is_failed(tmp_path: Path) -> None:
@@ -304,12 +323,21 @@ def test_non_pytest_commands() -> None:
     assert tuple(classify("PASSED", 0, None, "1 skipped in 0.1s", ruff, (), ())) == (P, None)
 
 
-def test_empty_or_unknown_pytest_output_on_exit_0_stays_passed() -> None:
-    assert tuple(classify("PASSED", 0, None, "", PYTEST, (), ())) == (P, None)
-    assert tuple(classify("PASSED", 0, None, "ok", PYTEST, (), ())) == (P, None)
+def test_pytest_exit_0_without_platform_evidence_is_blocked() -> None:
+    """Exit 0 with empty, unknown or even a well-formed summary is not a pass: only verified
+    platform-captured evidence is (this test used to pin the opposite)."""
+    missing = (B, "test_result_missing")
+    assert tuple(classify("PASSED", 0, None, "", PYTEST, (), ())) == missing
+    assert tuple(classify("PASSED", 0, None, "ok", PYTEST, (), ())) == missing
     assert tuple(classify("PASSED", 0, None, "3 passed, 1 skipped in 0.2s", PYTEST, (), ())) == (
-        P,
-        None,
+        missing
+    )
+    verified = Classification(P, None)
+    assert tuple(classify("PASSED", 0, None, "", PYTEST, (), (), evidence=verified)) == (P, None)
+    # evidence is never read for a run that did not exit 0
+    assert tuple(classify("FAILED", 1, None, "", PYTEST, (), (), evidence=verified)) == (
+        F,
+        "tests_failed",
     )
 
 
@@ -625,7 +653,7 @@ def _input(
 def _pytest_result(code: int, out: bytes) -> object:
     return lambda argv: (
         ProcessResult(code, out, b"", False, False)
-        if "pytest" in argv
+        if runs_tests(argv)
         else ProcessResult(0, b"ok", b"", False, False)
     )
 
@@ -675,7 +703,13 @@ async def test_the_engine_marks_static_skips_with_a_reason_code(tmp_path: Path) 
         _input((FileChange(".env", ChangeOp.CREATE, b"X=1\n"),))
     )
     skipped = [c for c in report.checks if c.status is S]
-    assert len(skipped) == 3 and all(c.reason_code == "static_checks_failed" for c in skipped)
+    assert [c.kind for c in skipped] == [
+        CheckKind.REBUILD_INTEGRITY,
+        CheckKind.TEST_EVIDENCE_INTEGRITY,
+        CheckKind.REQUIRED_TESTS,
+        CheckKind.COMMANDS,
+    ]
+    assert all(c.reason_code == "static_checks_failed" for c in skipped)
     assert report.decision is Decision.FAILED
 
 
@@ -776,8 +810,13 @@ class _Runtime:
     def __init__(self, result: CommandResult) -> None:
         self.result = result
 
-    async def run_command(self, handle: object, command: object) -> CommandResult:
+    async def run_command(
+        self, handle: object, command: object, *, capture: object = None
+    ) -> CommandResult:
         return self.result
+
+
+HANDLE = SimpleNamespace(attempt_id=uuid.uuid4())
 
 
 def _result(
@@ -789,7 +828,7 @@ def _result(
 async def _records(
     result: CommandResult, profile: RepositoryProfile = PROFILE
 ) -> list[CommandRecord]:
-    return await run_commands(_Runtime(result), object(), profile, CommandPolicy())  # type: ignore[arg-type]
+    return await run_commands(_Runtime(result), HANDLE, profile, CommandPolicy())  # type: ignore[arg-type]
 
 
 async def test_every_record_is_classified() -> None:
@@ -870,7 +909,7 @@ async def test_classification_sees_the_unredacted_output() -> None:
         + b"x" * 9000
         + b"\n=== short test summary info ===\nERROR tests/test_a.py\n1 error in 0.1s\n"
     )
-    records = await run_commands(_Runtime(_result(out, 2)), object(), PROFILE, CommandPolicy())  # type: ignore[arg-type]
+    records = await run_commands(_Runtime(_result(out, 2)), HANDLE, PROFILE, CommandPolicy())  # type: ignore[arg-type]
     test = next(r for r in records if r.kind == "test")
     assert (test.outcome, test.reason_code) == (B, "missing_python_module")  # the line was cut off
 
@@ -914,9 +953,10 @@ SKIPPED_TEST = {
 
 
 def test_coloured_output_is_read_like_plain_output(tmp_path: Path) -> None:
-    run = run_pytest(tmp_path / "skip", SKIPPED_TEST, "--color=yes")
-    assert run[1] == 0 and "\x1b[" in run[2]
-    assert classify_run(run) == (B, "no_tests_executed")
+    assert classify_captured(tmp_path / "skip", SKIPPED_TEST, "--color=yes") == (
+        0,
+        (B, "no_tests_executed"),
+    )
     run = run_pytest(tmp_path / "async", {"test_a.py": ASYNC_TEST}, "--color=yes")
     assert run[1] == 1 and "\x1b[" in run[2]
     assert classify_run(run) == (B, "pytest_plugin_unavailable")
@@ -924,9 +964,7 @@ def test_coloured_output_is_read_like_plain_output(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("option", ["--setup-plan", "--setup-only"])
 def test_exit_0_where_no_tests_ran_is_blocked(tmp_path: Path, option: str) -> None:
-    run = run_pytest(tmp_path, OK_TEST, option)
-    assert run[1] == 0 and "no tests ran" in run[2]
-    assert classify_run(run) == (B, "no_tests_executed")
+    assert classify_captured(tmp_path, OK_TEST, option) == (0, (B, "no_tests_executed"))
 
 
 def test_async_tests_without_a_plugin_are_blocked_whatever_the_length_of_their_ids(
@@ -1137,7 +1175,9 @@ def test_hostile_output_is_classified_quickly(name: str) -> None:
 
 def test_a_huge_number_in_a_summary_shaped_line_does_not_crash_classification() -> None:
     run = ("PASSED", 0, "9" * 5000 + " passed in 1s")
-    assert classify_run(run)[0] is P
+    assert classify_run(run) == (B, "test_result_missing")  # printed text is never a pass
+    run = ("FAILED", 1, "9" * 5000 + " failed in 1s")
+    assert classify_run(run)[0] is F
 
 
 @pytest.mark.parametrize("name", ["main.py", "config/__init__.py"])

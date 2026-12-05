@@ -394,12 +394,12 @@ async def test_cancellation_removes_the_container_and_propagates(tmp_path: Path)
     started = asyncio.Event()
 
     class Hanging(FakeRunner):
-        async def run(self, argv, *, deadline, max_output):  # type: ignore[no-untyped-def]
+        async def run(self, argv, *, deadline, max_output, **kw):  # type: ignore[no-untyped-def]
             if len(argv) > 1 and argv[1] == "run":
                 self.calls.append(list(argv))
                 started.set()
                 await asyncio.Event().wait()  # a container that never finishes
-            return await super().run(argv, deadline=deadline, max_output=max_output)
+            return await super().run(argv, deadline=deadline, max_output=max_output, **kw)
 
     runner = Hanging()
     runtime, _ = make_runtime(tmp_path, runner)
@@ -483,7 +483,7 @@ async def test_destroy_never_deletes_while_docker_cannot_confirm_the_containers_
     base = tmp_path / "ws" / str(h.attempt_id) / h.id
     real_run = fake.run
 
-    async def broken(argv, *, deadline, max_output):  # type: ignore[no-untyped-def]
+    async def broken(argv, *, deadline, max_output, **kw):  # type: ignore[no-untyped-def]
         raise FileNotFoundError
 
     fake.run = broken  # type: ignore[method-assign]
@@ -499,11 +499,11 @@ async def test_destroy_never_deletes_when_a_container_survives_rm(tmp_path: Path
     base = tmp_path / "ws" / str(h.attempt_id) / h.id
     real_run = fake.run
 
-    async def stubborn(argv, *, deadline, max_output):  # type: ignore[no-untyped-def]
+    async def stubborn(argv, *, deadline, max_output, **kw):  # type: ignore[no-untyped-def]
         if argv[1] == "rm":
             fake.calls.append(list(argv))
             return ProcessResult(1, b"", b"device busy", False, False)  # rm -f did not take
-        return await real_run(argv, deadline=deadline, max_output=max_output)
+        return await real_run(argv, deadline=deadline, max_output=max_output, **kw)
 
     fake.containers = ["abcdef123456"]
     fake.run = stubborn  # type: ignore[method-assign]

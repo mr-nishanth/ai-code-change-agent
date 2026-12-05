@@ -5,7 +5,8 @@ into one of the validation outcomes and a stable reason code. Only FAILED is evi
 change and repair eligible; BLOCKED means the checks could not prove anything (environment, runtime,
 policy, missing dependency or plugin, configuration the change did not touch, nothing collected).
 Command output is untrusted text: every pattern here can only move a result toward BLOCKED or
-FAILED, never to PASSED (exit 0 is the only way to PASSED).
+FAILED, never to PASSED. Exit 0 is necessary but not enough: a pytest command PASSES only with
+verified platform-captured evidence (validation/test_evidence.py), never from its printed summary.
 """
 
 import itertools
@@ -24,8 +25,16 @@ class ReasonCode(StrEnum):
     """Every reason code the validation engine itself assigns (runtime, policy and workspace codes
     are passed through unchanged). Stored in reports: never rename a value."""
 
-    # exit 0
+    # exit 0: platform-captured test evidence (validation/test_evidence.py)
     NO_TESTS_EXECUTED = "no_tests_executed"
+    TEST_RESULT_MISSING = "test_result_missing"
+    TEST_RESULT_INVALID = "test_result_invalid"
+    TEST_RESULT_INCONSISTENT = "test_result_inconsistent"
+    TESTS_INTERRUPTED = "tests_interrupted"
+    CHANGESET_TESTS_NOT_EXECUTED = "changeset_tests_not_executed"
+    TEST_RESULT_UNSUPPORTED_RUNNER = "test_result_unsupported_runner"
+    TEST_EVIDENCE_TAMPER_RISK = "test_evidence_tamper_risk"
+    NO_REQUIRED_TEST_COMMAND = "no_required_test_command"
     # the command did not run to a verdict
     COMMAND_TIMEOUT = "command_timeout"  # FAILED: the change most often causes it (repairable)
     COMMAND_ERROR = "command_error"
@@ -73,8 +82,6 @@ _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")  # colour and cursor sequences 
 _COUNT = r"\d{1,12} [a-z]+(?: [a-z]+)?"
 _SUMMARY = re.compile(rf"((?:{_COUNT}, )*{_COUNT}|no tests ran) in \d")
 _SUMMARY_ITEM = re.compile(r"(\d{1,12}) ([a-z]+(?: [a-z]+)?)")
-_EXECUTED = frozenset({"passed", "failed", "xfailed", "xpassed", "error", "errors", "rerun"})
-_NOT_EXECUTED = frozenset({"skipped", "deselected"})
 _RUNNER_MISSING = ": No module named pytest"
 _ASYNC_MESSAGE = "async def functions are not natively supported."
 _MISSING_MODULE = re.compile(r"ModuleNotFoundError: No module named '([A-Za-z_][\w.]*)'")
@@ -134,14 +141,6 @@ def _summary(tail: str) -> dict[str, int] | None:
                 counts[word] = counts.get(word, 0) + int(number)
             return counts
     return None
-
-
-def _nothing_executed(counts: dict[str, int]) -> bool:
-    """pytest positively reported that no test ran: "no tests ran", only skipped/deselected, or
-    collect-only ("N tests collected")."""
-    words = set(counts)
-    collected = any(w.endswith("collected") for w in words)
-    return not (words & _EXECUTED) and (not words or collected or bool(words & _NOT_EXECUTED))
 
 
 def _sections(output: str) -> list[list[str]]:
@@ -308,15 +307,19 @@ def classify(
     argv: Sequence[str],
     changes: Sequence[FileChange] = (),
     baseline_paths: Iterable[str] = (),
+    *,
+    evidence: Classification | None = None,
 ) -> Classification:
     """The outcome and reason code of one command result. `status` is the execution status
     (CommandStatus value), `reason` the runtime's fixed code, `output` the decoded, unredacted
-    output, `changes` the changeset and `baseline_paths` the baseline manifest's paths."""
+    output, `changes` the changeset and `baseline_paths` the baseline manifest's paths.
+    `evidence` is the verdict of the platform-captured result of a pytest run that exited 0
+    (validation/test_evidence.verify_run); without it such a run is BLOCKED test_result_missing:
+    pytest's printed summary is never evidence of a pass."""
     output = _ANSI.sub("", output)
     if status == "PASSED":
-        counts = _summary(output[-_TAIL:]) if is_pytest(argv) else None
-        if counts is not None and _nothing_executed(counts):
-            return Classification(_B, R.NO_TESTS_EXECUTED)
+        if is_pytest(argv):
+            return evidence or Classification(_B, R.TEST_RESULT_MISSING)
         return Classification(_P, None)
     if status == "TIMED_OUT":  # deliberate: the profile's budget, most often exceeded by the change
         return Classification(_F, R.COMMAND_TIMEOUT)

@@ -1,6 +1,7 @@
 """Deterministic changeset rules (no model involvement)."""
 
-from collections.abc import Sequence
+from collections import Counter
+from collections.abc import Mapping, Sequence
 
 from ai_code_change_agent.agents.coding.schemas import ImplementationPlan
 from ai_code_change_agent.application.workspaces.errors import UnsafePathError
@@ -14,7 +15,20 @@ from ai_code_change_agent.application.workspaces.paths import (
 from ai_code_change_agent.domain.repositories.profile import RepositoryProfile
 from ai_code_change_agent.validation.schemas import CheckKind, CheckRecord, CheckStatus
 
-P, F = CheckStatus.PASSED, CheckStatus.FAILED
+P, F, B = CheckStatus.PASSED, CheckStatus.FAILED, CheckStatus.BLOCKED
+TAMPER_RISK = "test_evidence_tamper_risk"
+# Substrings of lines a change ADDS to .py files that can end pytest early, rewrite its reports or
+# reach the platform's result capture. A bar-raiser, not a boundary: trivially bypassed with
+# getattr or string tricks, and a legitimate line can match (docs/SECURITY.md).
+TAMPER_PATTERNS = (
+    "os._exit",
+    "pytest.exit(",
+    "pluginmanager",
+    "pytest_runtest_makereport",
+    "pytest_runtest_logreport",
+    "acca_pytest",
+    "ACCA-PYTEST",
+)
 
 
 def _list(paths: Sequence[str]) -> str:
@@ -92,3 +106,36 @@ def change_limits(changes: Sequence[FileChange], profile: RepositoryProfile) -> 
     if size > lim.max_diff_bytes:
         return CheckRecord(kind=CheckKind.CHANGE_LIMITS, status=F, detail="diff_too_large")
     return CheckRecord(kind=CheckKind.CHANGE_LIMITS, status=P)
+
+
+def added_lines(new: bytes | None, old: bytes | None) -> list[str]:
+    """Lines of `new` that `old` does not have (as a multiset; order and moves ignored)."""
+    before = Counter((old or b"").decode("utf-8", "replace").splitlines())
+    added: list[str] = []
+    for line in (new or b"").decode("utf-8", "replace").splitlines():
+        if before[line] > 0:
+            before[line] -= 1
+        else:
+            added.append(line)
+    return added
+
+
+def test_evidence_tamper(
+    changes: Sequence[FileChange], baseline_text: Mapping[str, bytes]
+) -> CheckRecord:
+    """BLOCKED (never repaired) when a line the change adds to a .py file matches a pattern that
+    can manipulate test results. `baseline_text` holds the baseline content of modified files; a
+    modified file whose baseline could not be read counts every line as added."""
+    hits: list[str] = []
+    for c in changes:
+        if c.op is ChangeOp.DELETE or not c.path.endswith(".py"):
+            continue
+        old = baseline_text.get(c.path) if c.op is ChangeOp.MODIFY else None
+        if any(p in line for line in added_lines(c.content, old) for p in TAMPER_PATTERNS):
+            hits.append(c.path)
+    return CheckRecord(
+        kind=CheckKind.TEST_EVIDENCE_INTEGRITY,
+        status=B if hits else P,
+        detail=f"{TAMPER_RISK}: {_list(hits)}" if hits else None,
+        reason_code=TAMPER_RISK if hits else None,
+    )

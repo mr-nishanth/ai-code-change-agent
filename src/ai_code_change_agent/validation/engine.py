@@ -15,6 +15,7 @@ from ai_code_change_agent.agents.coding.schemas import ImplementationPlan
 from ai_code_change_agent.application.workspaces.errors import WorkspaceError
 from ai_code_change_agent.application.workspaces.models import (
     ChangeLimits,
+    ChangeOp,
     FileChange,
     TreeManifest,
     WorkspaceHandle,
@@ -28,6 +29,7 @@ from ai_code_change_agent.validation.classification import ReasonCode, error_cod
 from ai_code_change_agent.validation.decision import commands_check, decide, required_tests
 from ai_code_change_agent.validation.git_inspector import changeset_sha256, expected_manifest
 from ai_code_change_agent.validation.schemas import (
+    REPORT_EVIDENCE_VERSION,
     ChangedFile,
     CheckKind,
     CheckRecord,
@@ -36,6 +38,7 @@ from ai_code_change_agent.validation.schemas import (
     ValidationReport,
 )
 from ai_code_change_agent.validation.security_scanner import secrets
+from ai_code_change_agent.validation.test_evidence import BaselineTests, ChangeFocus
 
 BaselineFactory = Callable[[], Awaitable[BaselineSource]]
 
@@ -103,15 +106,21 @@ class ValidationEngine:
         commands: list[CommandRecord] = []
         static_ok = all(c.status is CheckStatus.PASSED for c in checks)
         if static_ok:
-            rebuild, commands = await self._fresh_run(data)
+            rebuild, commands, baseline_text = await self._fresh_run(data)
             checks.append(rebuild)
+            checks.append(rules.test_evidence_tamper(changes, baseline_text))
             if rebuild.status is CheckStatus.PASSED:
                 checks += [
                     required_tests(commands),
                     commands_check(commands, data.validation_policy),
                 ]
         else:  # nothing is executed for a changeset that already fails a static rule
-            for kind in (CheckKind.REBUILD_INTEGRITY, CheckKind.REQUIRED_TESTS, CheckKind.COMMANDS):
+            for kind in (
+                CheckKind.REBUILD_INTEGRITY,
+                CheckKind.TEST_EVIDENCE_INTEGRITY,
+                CheckKind.REQUIRED_TESTS,
+                CheckKind.COMMANDS,
+            ):
                 checks.append(
                     CheckRecord(
                         kind=kind,
@@ -131,11 +140,34 @@ class ValidationEngine:
             checks=checks,
             commands=commands,
             reasons=reasons,
+            evidence_version=REPORT_EVIDENCE_VERSION,
         )
 
-    async def _fresh_run(self, data: ValidationInput) -> tuple[CheckRecord, list[CommandRecord]]:
+    async def _baseline_text(
+        self, handle: WorkspaceHandle, data: ValidationInput
+    ) -> dict[str, bytes]:
+        """Baseline content of the .py files the change modifies (for the tamper-risk check's
+        added lines); a file that cannot be read is left out (all its lines count as added)."""
+        texts: dict[str, bytes] = {}
+        for c in data.changes:
+            if c.op is ChangeOp.MODIFY and c.path.endswith(".py"):
+                try:
+                    texts[c.path] = await self._runtime.read_file(
+                        handle,
+                        c.path,
+                        tree="baseline",
+                        max_bytes=data.profile.limits.max_diff_bytes,
+                    )
+                except WorkspaceError:
+                    continue
+        return texts
+
+    async def _fresh_run(
+        self, data: ValidationInput
+    ) -> tuple[CheckRecord, list[CommandRecord], dict[str, bytes]]:
         handle: WorkspaceHandle | None = None
         applying = False
+        baseline_text: dict[str, bytes] = {}
         try:
             spec = WorkspaceSpec(
                 data.request_id,
@@ -147,6 +179,8 @@ class ValidationEngine:
             )
             handle = await self._runtime.create(spec, await data.baseline())
             baseline: TreeManifest = await self._runtime.manifest(handle, "baseline")
+            baseline_text = await self._baseline_text(handle, data)
+            tests = await self._baseline_tests(handle, data, baseline)
             applying = True
             await self._runtime.apply_changes(
                 handle,
@@ -160,12 +194,16 @@ class ValidationEngine:
             applying = False
             rebuilt = await self._runtime.manifest(handle, "work")
             if rebuilt.tree_hash != expected_manifest(baseline, data.changes).tree_hash:
-                return CheckRecord(
-                    kind=CheckKind.REBUILD_INTEGRITY,
-                    status=CheckStatus.FAILED,
-                    detail=ReasonCode.REBUILT_TREE_DIFFERS.value,
-                    reason_code=ReasonCode.REBUILT_TREE_DIFFERS.value,
-                ), []
+                return (
+                    CheckRecord(
+                        kind=CheckKind.REBUILD_INTEGRITY,
+                        status=CheckStatus.FAILED,
+                        detail=ReasonCode.REBUILT_TREE_DIFFERS.value,
+                        reason_code=ReasonCode.REBUILT_TREE_DIFFERS.value,
+                    ),
+                    [],
+                    baseline_text,
+                )
             from ai_code_change_agent.validation.test_runner import run_commands
 
             commands = await run_commands(
@@ -175,23 +213,48 @@ class ValidationEngine:
                 self._policy,
                 changes=data.changes,
                 baseline_paths=baseline.paths,
+                baseline_tests=tests,
             )
-            return CheckRecord(
-                kind=CheckKind.REBUILD_INTEGRITY, status=CheckStatus.PASSED
-            ), commands
+            return (
+                CheckRecord(kind=CheckKind.REBUILD_INTEGRITY, status=CheckStatus.PASSED),
+                commands,
+                baseline_text,
+            )
         except WorkspaceError as exc:
             # only a change that cannot be applied is the agent's to fix; anything else (Docker,
             # disk, baseline, workspace state) means the checks could not run: BLOCKED
             caused_by_change = applying and exc.code in CHANGESET_ERROR_CODES
-            return CheckRecord(
-                kind=CheckKind.REBUILD_INTEGRITY,
-                status=CheckStatus.FAILED if caused_by_change else CheckStatus.BLOCKED,
-                detail=str(exc)[:200],
-                reason_code=error_code(exc),
-            ), []
+            return (
+                CheckRecord(
+                    kind=CheckKind.REBUILD_INTEGRITY,
+                    status=CheckStatus.FAILED if caused_by_change else CheckStatus.BLOCKED,
+                    detail=str(exc)[:200],
+                    reason_code=error_code(exc),
+                ),
+                [],
+                baseline_text,
+            )
         finally:
             if handle is not None:
                 await self._runtime.destroy(handle)
+
+    async def _baseline_tests(
+        self, handle: WorkspaceHandle, data: ValidationInput, baseline: TreeManifest
+    ) -> BaselineTests | None:
+        """R4: when the change modifies or deletes existing test files, a platform collect-only
+        run on the BASELINE tree lists their node ids (the change is not applied yet, so it cannot
+        influence them); the work tree is rebuilt from the baseline afterwards. None when no
+        existing test file is touched."""
+        existing = [p for p in ChangeFocus.of(data.changes).existing if p in baseline.paths]
+        if not existing:
+            return None
+        from ai_code_change_agent.validation.test_runner import collect_baseline_tests
+
+        tests = await collect_baseline_tests(
+            self._runtime, handle, data.profile, self._policy, existing
+        )
+        await self._runtime.reset_work(handle)  # whatever the collection wrote is gone
+        return tests
 
     @staticmethod
     def _acceptance(
@@ -200,7 +263,7 @@ class ValidationEngine:
         """Informational: did the change touch the tests the plan promised, and did tests run?
         Whether acceptance criteria are truly met is a human judgement at the final gate."""
         touched = {c.path for c in changes} & set(plan.tests)
-        ran = any(c.kind == "test" and c.status == "PASSED" for c in commands)
+        ran = any(c.kind == "test" and c.outcome is CheckStatus.PASSED for c in commands)
         detail = (
             f"{len(plan.acceptance_criteria)} criteria; planned tests touched: "
             f"{len(touched)}/{len(plan.tests)}; tests passed: {ran}"

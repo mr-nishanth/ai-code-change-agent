@@ -682,17 +682,14 @@ async def test_a_blocked_revision_leaves_the_pull_request_untouched_and_spends_n
     with the reason code, no repair cycle, nothing pushed, and the revision is reported failed
     with the BLOCKED wording, never as a verdict on the change."""
     from ai_code_change_agent.application.jira.comment_lines import BLOCKED_HEADLINE
+    from ai_code_change_agent.application.workspaces.models import LAUNCHER_PATH
     from ai_code_change_agent.execution.docker.process import ProcessResult
 
     ctx = await delivered(tmp_path, max_repairs=2)
     runs = len(ctx.agent.feedback)
     no_tests = ProcessResult(5, b"\nno tests ran in 0.01s\n", b"", False, False)
     ctx.rig.deps.runtime._runner.on_run = (  # type: ignore[attr-defined]
-        lambda cli: (
-            no_tests
-            if cli[-3:] == ["-m", "pytest", "-q"]
-            else ProcessResult(0, b"", b"", False, False)
-        )
+        lambda cli: no_tests if LAUNCHER_PATH in cli else ProcessResult(0, b"", b"", False, False)
     )
     revision = await ctx.revise()
     assert revision.status is R.REVISION_FAILED

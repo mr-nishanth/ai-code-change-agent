@@ -22,12 +22,15 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, cast
 
 from ai_code_change_agent.application.artifacts.errors import ArtifactStorageError
 from ai_code_change_agent.application.jobs.queue import current_claim
 from ai_code_change_agent.application.workspaces import errors as e
 from ai_code_change_agent.application.workspaces.models import (
+    CAPTURE_TAIL_BYTES,
+    LAUNCHER_PATH,
+    LAUNCHER_PYTHON,
     ApprovedCommand,
     BaselineFile,
     ChangeLimits,
@@ -36,6 +39,7 @@ from ai_code_change_agent.application.workspaces.models import (
     CommandResult,
     CommandStatus,
     FileChange,
+    ResultCapture,
     TreeManifest,
     WorkspaceHandle,
     WorkspaceSpec,
@@ -63,6 +67,7 @@ from ai_code_change_agent.execution.artifacts import ensure_private_root
 from ai_code_change_agent.execution.docker.dependency_mount import dependency_args
 from ai_code_change_agent.execution.docker.process import (
     ProcessRunner,
+    StdinProcessRunner,
     SubprocessRunner,
 )
 from ai_code_change_agent.execution.docker.pytest_env import BASE_ADDOPTS, pytest_env
@@ -105,6 +110,21 @@ def _runs_pytest(argv: Sequence[str]) -> bool:
     if head in {"pytest", "py.test"}:
         return True
     return len(argv) >= 3 and head.startswith("python") and argv[1] == "-m" and argv[2] == "pytest"
+
+
+def _launcher_argv(argv: Sequence[str]) -> list[str] | None:
+    """A pytest command run through the image's result launcher with the same pytest arguments
+    ("-P -s": the workspace is not on sys.path while pytest and the plugin load); None when the
+    command is not pytest."""
+    if not _runs_pytest(argv):
+        return None
+    start = 1 if PurePosixPath(argv[0]).name in {"pytest", "py.test"} else 3
+    return [LAUNCHER_PYTHON, "-P", "-s", LAUNCHER_PATH, *argv[start:]]
+
+
+def _stale_image(result_stderr: bytes, exit_code: int | None) -> bool:
+    """The interpreter could not open the launcher: an execution image older than the capture."""
+    return exit_code == 2 and f"can't open file '{LAUNCHER_PATH}'".encode() in result_stderr
 
 
 def _container_env(
@@ -930,8 +950,16 @@ class DockerWorkspaceRuntime:
             )
 
     # ----- commands ------------------------------------------------------------------------
-    async def run_command(self, handle: WorkspaceHandle, command: ApprovedCommand) -> CommandResult:
-        """Re-check the policy now; refuse anything that needs the network; then run."""
+    async def run_command(
+        self,
+        handle: WorkspaceHandle,
+        command: ApprovedCommand,
+        *,
+        capture: ResultCapture | None = None,
+    ) -> CommandResult:
+        """Re-check the policy now; refuse anything that needs the network; then run. With
+        `capture` a pytest command runs through the image's result launcher (the approved argv's
+        pytest arguments unchanged, the request on stdin); anything else cannot be captured."""
         findings = self._policy.check(
             field_path=f"commands.{command.command_id}",
             family=command.family,
@@ -947,6 +975,8 @@ class DockerWorkspaceRuntime:
         image = self._images.get(command.family)
         if image is None:
             return self._blocked(command.command_id, "no_image_for_toolchain")
+        if capture is not None and _launcher_argv(command.argv) is None:
+            return self._blocked(command.command_id, "test_result_unsupported_runner")
         return await self._execute(
             handle,
             command_id=command.command_id,
@@ -955,6 +985,7 @@ class DockerWorkspaceRuntime:
             cwd=command.cwd,
             deadline_seconds=command.timeout_seconds,
             env=command.env,
+            capture=capture,
         )
 
     @staticmethod
@@ -971,6 +1002,7 @@ class DockerWorkspaceRuntime:
         cwd: str,
         deadline_seconds: float,
         env: Mapping[str, str],
+        capture: ResultCapture | None = None,
     ) -> CommandResult:
         """Run one container. Internal: callers outside this class go through `run_command`
         (only the Docker security tests call this directly, to probe the sandbox itself)."""
@@ -978,7 +1010,17 @@ class DockerWorkspaceRuntime:
         if not _IMAGE.fullmatch(image):
             raise e.WorkspaceRuntimeError("image_name_invalid")
         name = f"aica-{str(handle.attempt_id)[:8]}-{uuid.uuid4().hex[:10]}"
-        cli = self._docker_run_argv(handle, name, image, work, argv, cwd, env)
+        run_argv = _launcher_argv(argv) if capture is not None else None
+        cli = self._docker_run_argv(handle, name, image, work, argv, cwd, env, run_argv=run_argv)
+        stdin = None
+        if capture is not None:
+            request = {
+                "nonce": capture.nonce,
+                "focus": list(capture.focus),
+                "collect_only": capture.collect_only,
+                "workspace": "/workspace",
+            }
+            stdin = json.dumps(request, separators=(",", ":")).encode() + b"\n"
         started = time.perf_counter()
 
         async def kill(_breach: LimitBreach) -> None:
@@ -991,9 +1033,19 @@ class DockerWorkspaceRuntime:
         )
         async with monitor:
             try:
-                result = await self._runner.run(
-                    cli, deadline=deadline_seconds, max_output=self._limits.max_output_bytes
-                )  # on expiry the container is removed by name below
+                if stdin is None:
+                    result = await self._runner.run(
+                        cli, deadline=deadline_seconds, max_output=self._limits.max_output_bytes
+                    )  # on expiry the container is removed by name below
+                else:
+                    capturing = cast("StdinProcessRunner", self._runner)
+                    result = await capturing.run(
+                        cli,
+                        deadline=deadline_seconds,
+                        max_output=self._limits.max_output_bytes,
+                        stdin=stdin,
+                        tail=CAPTURE_TAIL_BYTES,
+                    )
             except asyncio.CancelledError:
                 await asyncio.shield(self._remove_named(name))
                 raise
@@ -1013,6 +1065,8 @@ class DockerWorkspaceRuntime:
                 result.truncated,
                 ms,
                 reason,
+                result.stdout_tail,
+                name,
             )
 
         if breach is not None:
@@ -1026,6 +1080,9 @@ class DockerWorkspaceRuntime:
             return finish(CommandStatus.ERROR, "container_start_failed")
         if result.exit_code == _COMMAND_NOT_FOUND:
             return finish(CommandStatus.ERROR, "command_not_found")
+        if capture is not None and _stale_image(result.stderr, result.exit_code):
+            _log.error("execution_image_outdated", image=image, remedy=IMAGE_BUILD_HINT)
+            return finish(CommandStatus.ERROR, "execution_image_outdated")
         status = CommandStatus.PASSED if result.exit_code == 0 else CommandStatus.FAILED
         _log.info(
             "workspace_command",
@@ -1046,7 +1103,12 @@ class DockerWorkspaceRuntime:
         argv: Sequence[str],
         cwd: str,
         env: Mapping[str, str],
+        *,
+        run_argv: Sequence[str] | None = None,
     ) -> list[str]:
+        """The hardened `docker run` command line. `run_argv` (result capture) replaces the
+        command; the environment is still derived from the approved `argv`, and the only other
+        difference is `--interactive` (stdin carries the capture request)."""
         lim = self._limits
         fsize = lim.file_size_bytes or lim.max_workspace_bytes
         workdir = "/workspace" if cwd == "." else f"/workspace/{validate_relative_path(cwd)}"
@@ -1098,7 +1160,9 @@ class DockerWorkspaceRuntime:
         ]
         for key, value in _container_env(argv, env, work, handle.dependency_dir).items():
             cli += ["--env", f"{key}={value}"]
-        return [*cli, image, *argv]
+        if run_argv is not None:
+            cli.append("--interactive")
+        return [*cli, image, *(run_argv if run_argv is not None else argv)]
 
     # ----- container housekeeping ---------------------------------------------------------
     async def _docker_call(self, *args: str, deadline: float = 30) -> tuple[int | None, bytes]:

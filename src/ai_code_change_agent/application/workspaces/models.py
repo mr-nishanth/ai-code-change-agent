@@ -113,6 +113,26 @@ class ApprovedCommand:
     network_requested: bool = False
 
 
+# Platform test result capture (docs/architecture/LLD.md): the launcher the execution image ships,
+# the most a result frame may hold, and how much of the END of stdout the runner keeps besides its
+# head so that a long output never pushes the frame out of reach.
+LAUNCHER_PATH = "/opt/acca/acca_pytest_launcher.py"
+LAUNCHER_PYTHON = "/usr/local/bin/python3"
+MAX_FRAME_BYTES = 2 * 1024 * 1024
+CAPTURE_TAIL_BYTES = MAX_FRAME_BYTES + 64 * 1024
+
+
+@dataclass(frozen=True)
+class ResultCapture:
+    """Run a pytest test command through the image's launcher. The nonce is fresh for every
+    execution and only travels on the container's stdin; focus names the change's test files
+    whose node ids the frame lists; collect_only asks for a collect-only run (baseline tree)."""
+
+    nonce: str
+    focus: tuple[str, ...] = ()
+    collect_only: bool = False
+
+
 class CommandStatus(StrEnum):
     PASSED = "PASSED"  # exit code 0
     FAILED = "FAILED"  # the command ran and returned non-zero
@@ -131,6 +151,8 @@ class CommandResult:
     output_truncated: bool
     duration_ms: int
     reason: str | None = None  # fixed code when the command did not run to completion
+    stdout_tail: bytes = b""  # the bounded END of stdout (captured test commands)
+    execution_id: str | None = None  # the container name of this execution
 
 
 @dataclass(frozen=True)

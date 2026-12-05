@@ -50,6 +50,11 @@ def required_tests(commands: Sequence[CommandRecord]) -> CheckRecord:
         return CheckRecord(
             kind=CheckKind.REQUIRED_TESTS, status=CheckStatus.BLOCKED, detail=none, reason_code=none
         )
+    if not any(c.required for c in tests):  # optional test commands alone never pass vacuously
+        none = ReasonCode.NO_REQUIRED_TEST_COMMAND.value
+        return CheckRecord(
+            kind=CheckKind.REQUIRED_TESTS, status=CheckStatus.BLOCKED, detail=none, reason_code=none
+        )
     status, code = _aggregate(tests)
     failed = [c.command_id for c in tests if command_outcome(c) is CheckStatus.FAILED]
     blocked = [

@@ -30,7 +30,7 @@ from ai_code_change_agent.validation.security_scanner import secrets
 from tests.support.changes import python_profile
 from tests.support.local_artifact_store import LocalFilesystemArtifactStore
 from tests.support.workflow import FILES, PLAN
-from tests.unit.execution.fakes import ListBaseline, make_runtime
+from tests.unit.execution.fakes import FakeRunner, ListBaseline, make_runtime, runs_tests
 
 PROFILE = RepositoryProfile.model_validate(python_profile())
 GOOD = (FileChange("app/greeting.py", ChangeOp.MODIFY, b"def greet():\n    return 'Bye'\n"),)
@@ -171,7 +171,7 @@ async def test_a_failing_test_command_fails_validation_with_its_output(tmp_path:
     runtime, runner = make_runtime(tmp_path)
     runner.on_run = lambda argv: (
         ProcessResult(1, b"1 failed: assert 'Bye'", b"", False, False)
-        if "pytest" in argv
+        if runs_tests(argv)
         else ProcessResult(0, b"ok", b"", False, False)
     )
     report = await ValidationEngine(runtime).validate(_input(GOOD))
@@ -233,11 +233,16 @@ def quality_profile() -> RepositoryProfile:
     return RepositoryProfile.model_validate(doc)
 
 
-def outcome_for(target: str, result: ProcessResult | BaseException) -> Any:
-    """Every validation container passes except the one running `target`'s argv."""
+def outcome_for(target: str, result: ProcessResult | BaseException, runner: FakeRunner) -> Any:
+    """Every validation container passes (the test command with honest platform evidence)
+    except the one running `target`'s argv (the test command runs through the launcher)."""
     argv = list(QUALITY_ARGV[target])
-    ok = ProcessResult(0, b"ok", b"", False, False)
-    return lambda cli: result if cli[-len(argv) :] == argv else ok
+
+    def answer(cli: list[str]) -> ProcessResult | BaseException:
+        hit = runs_tests(cli) if target == "test" else cli[-len(argv) :] == argv
+        return result if hit else runner.honest(cli)
+
+    return answer
 
 
 TIMED_OUT = ProcessResult(None, b"partial output", b"", False, True)
@@ -255,7 +260,7 @@ async def test_each_validation_command_failing_or_not_running_fails_closed(
     tmp_path: Path, target: str, result: ProcessResult, status: str
 ) -> None:
     runtime, runner = make_runtime(tmp_path)
-    runner.on_run = outcome_for(target, result)
+    runner.on_run = outcome_for(target, result, runner)
     report = await ValidationEngine(runtime).validate(_input(GOOD, quality_profile()))
     # a missing executable cannot be fixed by a code change: BLOCKED (never delivered either)
     outcome = CheckStatus.BLOCKED if status == "ERROR" else CheckStatus.FAILED
@@ -276,7 +281,7 @@ async def test_each_validation_command_failing_or_not_running_fails_closed(
 async def test_a_stored_report_without_command_reasons_still_loads(tmp_path: Path) -> None:
     """Reports written before CommandRecord.reason existed stay readable (hash-verified)."""
     runtime, runner = make_runtime(tmp_path)
-    runner.on_run = outcome_for("test", NOT_FOUND)
+    runner.on_run = outcome_for("test", NOT_FOUND, runner)
     report = await ValidationEngine(runtime).validate(_input(GOOD, quality_profile()))
     doc = report.model_dump(mode="json")
     for command in doc["commands"]:
@@ -296,7 +301,7 @@ async def test_a_stored_report_without_command_reasons_still_loads(tmp_path: Pat
 
 async def test_a_docker_crash_while_running_tests_fails_rebuild_integrity(tmp_path: Path) -> None:
     runtime, runner = make_runtime(tmp_path)
-    runner.on_run = outcome_for("test", OSError("docker daemon went away"))
+    runner.on_run = outcome_for("test", OSError("docker daemon went away"), runner)
     report = await ValidationEngine(runtime).validate(_input(GOOD, quality_profile()))
     assert not report.passed and report.commands == []
     rebuild = next(c for c in report.checks if c.kind is CheckKind.REBUILD_INTEGRITY)
@@ -309,7 +314,7 @@ async def test_an_unexpected_runtime_error_propagates_and_still_destroys_the_wor
     tmp_path: Path,
 ) -> None:
     runtime, runner = make_runtime(tmp_path)
-    runner.on_run = outcome_for("test", RuntimeError("runner bug"))
+    runner.on_run = outcome_for("test", RuntimeError("runner bug"), runner)
     with pytest.raises(RuntimeError, match="runner bug"):
         await ValidationEngine(runtime).validate(_input(GOOD, quality_profile()))
     assert list((tmp_path / "ws").glob("*/ws_*")) == []

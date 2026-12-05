@@ -1,8 +1,9 @@
 """Validation report: the engine's decision and the evidence behind it."""
 
 import base64
+from datetime import datetime
 from enum import StrEnum
-from typing import Any, Self
+from typing import Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -21,6 +22,8 @@ class CheckKind(StrEnum):
     REBUILD_INTEGRITY = "rebuild_integrity"
     REQUIRED_TESTS = "required_tests"
     COMMANDS = "commands"
+    # added lines that can manipulate pytest's results or the platform's capture (R5)
+    TEST_EVIDENCE_INTEGRITY = "test_evidence_integrity"
     ACCEPTANCE_EVIDENCE = "acceptance_evidence"  # informational
 
 
@@ -78,6 +81,121 @@ class CheckRecord(BaseModel):
         return self
 
 
+EVIDENCE_SCHEMA_VERSION: Literal[1] = 1
+# The report-level evidence version: 0 (absent) for reports written before platform-captured test
+# evidence existed; such a report stays readable but is never deliverable (validation/eligibility).
+REPORT_EVIDENCE_VERSION = 1
+SAMPLE_MAX = 5
+SAMPLE_CHARS = 200
+_COUNT = Field(ge=0, le=10_000_000)
+
+
+class RunnerCounts(BaseModel):
+    """What pytest reported from inside the run (through the platform plugin): self-reported by
+    the process under test, never stronger than an honest run (docs/SECURITY.md)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    exitstatus: int | None
+    collected: int = _COUNT
+    passed: int = _COUNT
+    failed: int = _COUNT
+    errors: int = _COUNT
+    skipped: int = _COUNT
+    xfailed: int = _COUNT
+    xpassed: int = _COUNT
+    not_run: int = _COUNT
+    deselected: int = _COUNT
+    session_complete: bool
+    interrupted: bool
+    stopped_early: bool = False
+
+
+class ChangesetTests(BaseModel):
+    """The change's own tests (R4): counts only, plus a few redacted node ids that did not pass."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    # baseline: new ids found against a collect-only run of the baseline tree; created_files: only
+    # created test files; unavailable: baseline collection failed; not_required: no test file
+    attribution: Literal["baseline", "created_files", "unavailable", "not_required"]
+    test_files_created: int = _COUNT
+    test_files_modified: int = _COUNT
+    test_files_deleted: int = _COUNT
+    introduced: int = _COUNT
+    introduced_passed: int = _COUNT
+    removed: int = _COUNT
+    not_passed_samples: list[str] = Field(default_factory=list, max_length=SAMPLE_MAX)
+
+    @field_validator("not_passed_samples", mode="before")
+    @classmethod
+    def _storable_samples(cls, value: Any) -> Any:
+        if isinstance(value, list):
+            return [
+                storable_text(v, SAMPLE_CHARS, keep="head") if isinstance(v, str) else v
+                for v in value[:SAMPLE_MAX]
+            ]
+        return value
+
+
+class EvidenceBinding(BaseModel):
+    """Worker-side facts that bind one captured result to one execution."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    job_id: str | None = Field(default=None, max_length=64)
+    attempt_id: str = Field(max_length=64)
+    command_id: str = Field(max_length=64)
+    execution_id: str | None = Field(default=None, max_length=64)
+    argv_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    changeset_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    started_at: datetime
+    ended_at: datetime
+
+
+class ResultEvidence(BaseModel):
+    """Platform-captured evidence of one test command (docs/architecture/LLD.md, "Platform test
+    result capture"). Process facts come from the kernel through Docker; runner facts from the
+    platform pytest plugin inside the run (attestation "in_process"); the verification is the
+    worker's own."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    schema_version: Literal[1] = EVIDENCE_SCHEMA_VERSION
+    exit_code: int | None
+    process_status: str = Field(max_length=16)
+    timed_out: bool
+    output_truncated: bool
+    runner: RunnerCounts | None = None
+    # verified: exit 0 and complete, consistent platform evidence; rejected: a valid frame that
+    # proves no pass (reason_code); missing / invalid: no usable frame; not_evaluated: the process
+    # did not exit 0, so the exit-code classifier decided; unsupported: not a pytest command
+    verification: Literal[
+        "verified", "rejected", "missing", "invalid", "not_evaluated", "unsupported"
+    ]
+    reason_code: str | None = Field(default=None, max_length=64, pattern=r"^[a-z][a-z0-9_]*$")
+    detail: str | None = Field(default=None, max_length=64, pattern=r"^[a-z][a-z0-9_]*$")
+    attestation: Literal["in_process"] | None = None
+    frame_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    binding: EvidenceBinding
+    changeset_tests: ChangesetTests | None = None
+
+    @model_validator(mode="after")
+    def _verified_needs_evidence(self) -> Self:
+        if self.verification == "verified" and not (
+            self.attestation == "in_process"
+            and self.runner is not None
+            and self.frame_sha256 is not None
+            and self.exit_code == 0
+        ):
+            raise ValueError("verified evidence needs a frame, runner facts and exit 0")
+        return self
+
+    @property
+    def verified(self) -> bool:
+        return self.verification == "verified"
+
+
 class CommandRecord(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -97,6 +215,10 @@ class CommandRecord(BaseModel):
     # The single "actionable and repair eligible" flag: True exactly when the outcome is FAILED.
     repair_eligible: bool | None = None
     required: bool = True
+    # Platform-captured test evidence (test commands only). Absent from reports stored before it
+    # existed: such a record stays readable but is never deliverable.
+    evidence: ResultEvidence | None = None
+    output_truncated: bool = False
 
     @model_validator(mode="after")
     def _consistent_outcome(self) -> Self:
@@ -174,6 +296,8 @@ class ValidationReport(BaseModel):
     checks: list[CheckRecord]
     commands: list[CommandRecord]
     reasons: list[str] = Field(default_factory=list)
+    # 0 for reports written before platform-captured test evidence (never deliverable)
+    evidence_version: int = Field(default=0, ge=0, le=100)
 
     @property
     def passed(self) -> bool:

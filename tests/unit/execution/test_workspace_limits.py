@@ -200,7 +200,7 @@ async def test_a_validation_command_growing_past_the_limit_is_killed_by_name(
             await asyncio.sleep(0.01)
         return ProcessResult(0, b"", b"", False, False)
 
-    async def run(argv: Any, *, deadline: float, max_output: int) -> ProcessResult:
+    async def run(argv: Any, *, deadline: float, max_output: int, **kw: Any) -> ProcessResult:
         fake.calls.append(list(argv))
         if argv[1] == "run":
             return await slow_fill(list(argv))
