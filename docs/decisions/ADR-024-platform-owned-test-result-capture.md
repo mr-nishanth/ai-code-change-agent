@@ -19,42 +19,66 @@ deselected or not collected while other tests passed.
    `/usr/local/bin/python3 -P -s /opt/acca/acca_pytest_launcher.py <the approved pytest arguments>`.
    The launcher reads a per-execution 128-bit nonce from stdin (`docker run --interactive`)
    before anything from the workspace is importable, keeps a close-on-exec copy of stdout, imports
-   pytest and its plugin while the workspace is not on `sys.path`, then reproduces
-   `python -m pytest` path semantics and calls `pytest.main` with the same arguments. It
-   writes one frame (`ACCA-PYTEST-RESULT v1 <nonce> <length> <sha256>` + JSON) and exits with
+   pytest and its plugin while the workspace is not on `sys.path`, then reproduces the command's
+   path semantics (`python -m pytest`: the working directory first; the console script `pytest`:
+   not) and calls `pytest.main` with the same arguments. It
+   writes one frame (`ACCA-PYTEST-RESULT v2 <nonce> <length> <sha256>` + JSON) and exits with
    pytest's code through `os._exit`. Not a second runner, no new mount, no privilege, no
    supervisor; autoload stays off and the plugin allow-list, the sandbox hardening and the agent
    sandbox are unchanged. A command that is not pytest is BLOCKED
-   `test_result_unsupported_runner`; an image without the launcher is BLOCKED (infrastructure,
-   `execution_image_outdated`).
+   `test_result_unsupported_runner`; an image without the launcher is BLOCKED
+   `execution_image_outdated`, and the worker refuses to start on an image whose
+   `ai-code-change-agent.test-result-protocol` label is not the current protocol (`v2`).
 2. **Contract.** The worker keeps the head and a bounded tail ring of stdout, extracts exactly one
    frame of this execution (nonce, length, digest, protocol, strict schema) and stores a
    worker-built `ResultEvidence` on the existing `CommandRecord` inside the existing
    validation report (no new store): process facts, runner-reported counts, the worker's
    verification and stable reason, attestation `in_process`, and bindings (job, attempt,
    command, execution id, argv hash, changeset hash, start and end). Counts only, plus at most five
-   redacted node ids of the change's tests that did not pass.
+   redacted node ids of the change's tests that did not pass. The frame lists the change's node ids
+   as fixed-size hashes and every collected file's counts, so no number or length of ids makes
+   it invalid; past its bounds it drops the lists, never the run.
 3. **Classification.** A test command PASSES only on exit 0 with complete, consistent,
    failure-free platform evidence of at least one passed test and, when the change created test
-   files or introduced test ids, at least one of those passed. Anything else on exit 0 is BLOCKED
-   (`test_result_missing`, `test_result_invalid`, `test_result_inconsistent`, `tests_interrupted`, `no_tests_executed`, `changeset_tests_not_executed`),
+   files (that define a test) or introduced test ids, at least one of those passed in some required
+   test command (judged once over all of them). Anything else on exit 0 is BLOCKED
+   (`test_result_missing`, `test_result_invalid`, `test_result_inconsistent`, `tests_interrupted`, `no_tests_executed`, `changeset_tests_not_executed`, `test_selection_changed`),
    never repaired. Non-zero exits keep the existing classifier; the frame never upgrades a result.
-4. **The change's own tests.** When the change modifies or deletes existing test files, a platform
-   collect-only run on the baseline tree (same sandbox, before the change is applied; the tree is
-   rebuilt afterwards) lists their node ids; introduced ids are work ids not in that list plus every
-   id under a created test file. Baseline collection that fails: at least one test in a changed test
-   file must pass (attribution `unavailable`). Removed ids are counted, never blocking.
-5. **Tamper-risk check.** Lines the change adds to `.py` files containing `os._exit`, `pytest.exit(`, `pluginmanager`, `pytest_runtest_makereport`, `pytest_runtest_logreport`, `acca_pytest` or `ACCA-PYTEST` make the mandatory `test_evidence_integrity` check BLOCKED `test_evidence_tamper_risk`. A bypassable bar-raiser with possible false positives.
-6. **Delivery.** One eligibility function guards the manifest, the automatic FINAL policy and the
+4. **The change's own tests.** When the change modifies or deletes existing test files, or touches
+   pytest configuration, every test command runs a platform collect-only on the baseline tree (same
+   sandbox and argv, before the change is applied; the tree is rebuilt afterwards); introduced ids
+   are a command's work ids not in its own baseline plus every id under a created test file. A
+   baseline collection that completed without a usable frame: at least one test in a changed test
+   file must pass (attribution `unavailable`); one that could not complete (timeout,
+   infrastructure, a limit) is BLOCKED `baseline_collection_failed`. Removed ids are counted,
+   never blocking.
+5. **Tamper-risk check.** Lines the change adds to `.py` files containing `os._exit`, `pytest.exit(`, `.pluginmanager.register`/`.unregister`/`.set_blocked`, `pytest_runtest_makereport`, `pytest_runtest_logreport`, `pytest_pyfunc_call`, `pytest_collection_modifyitems`, `pytest_sessionfinish`, `collect_ignore`, `.runtest =`, `_getframe`, `f_locals`, `gc.get_objects`, `acca_pytest` or `ACCA-PYTEST` make the mandatory `test_evidence_integrity` check BLOCKED `test_evidence_tamper_risk`, which ends the attempt before any repair cycle even when a test also failed. A bypassable bar-raiser with possible false positives (a change adding an ordinary `pytest_collection_modifyitems` marker hook is blocked for review).
+6. **Configuration-driven hiding.** When the change touches `pytest.ini`, `.pytest.ini`,
+   `tox.ini`, `setup.cfg`, `pyproject.toml` or any `conftest.py`, each test command's run is
+   compared with its baseline collection: a file the change does not modify or delete that
+   collects fewer items, more deselected items, or a comparison that cannot be made is BLOCKED
+   `test_selection_changed`, never repaired.
+7. **Delivery.** One eligibility function guards the manifest, the automatic FINAL policy and the
    publish step (revisions and multi-repository children included): decision PASSED and consistent
    with its checks, every mandatory check present and passed, at least one required test command,
-   and every required test command with verified evidence bound to this attempt and changeset.
+   and every required test command with verified, self-consistent evidence bound to this attempt,
+   changeset, job (where it is current) and the profile's test commands and argv.
    Reports without evidence (`evidence_version` 0) stay readable and are never deliverable.
-   Optional test commands alone never satisfy `required_tests`.
+   Optional test commands alone never satisfy `required_tests` and are not held to the required
+   rules.
 
 ## Threat model and what stays open
 
-Closed: accidental, configuration-driven, text-spoofing and early-exit false passes. Not closable
+Closed: accidental, text-spoofing and early-exit false passes, and the configuration routes that
+drop collected tests or deselect more of them (`--ignore`, `-k`, `--deselect`, `testpaths`,
+`norecursedirs`, `python_files`, `collect_ignore`), checked against the baseline collection when
+the change touches pytest configuration. Still open without in-process code: a skip or xfail
+marker added to an existing test in a test file the change modifies, a configuration change that
+leaves collection unchanged (`filterwarnings`, `xfail_strict`, `--import-mode`), and fewer
+parametrized cases from data the change edited when no configuration file is touched. Accepted
+and failing closed: a process a test leaves running can flood stdout past the frame
+(`test_result_missing`), and a passing test printing the frame label under `-s` makes a
+duplicate (`test_result_invalid`). Not closable
 with in-process capture: code running inside pytest can read the nonce and the private descriptor
 from memory and forge a frame, rewrite reports through hooks, or assert nothing. A verified frame is
 therefore recorded as attestation `in_process`: evidence of an honest run, not proof against a
@@ -67,10 +91,16 @@ draft-PR review. Both known forgeries are pinned by tests
 
 - Repositories that passed only by exit status (no tests executed, quiet configurations over
   skipped suites, the change's tests skipped) are now BLOCKED with a fixed hint.
-- Operators must build image 0.3.0 and point `WORKSPACE_IMAGE` at it; an older image ends
-  validation BLOCKED (`validation_infrastructure_unavailable`), never PASSED.
+- Operators must build image 0.3.0 (result protocol label `v2`; `make image-build` rebuilds an
+  existing tag whose label is older) and point `WORKSPACE_IMAGE` at it; the worker refuses to
+  start on an older image, and one that slips through ends validation BLOCKED
+  `execution_image_outdated` with fix-first advice, never PASSED.
 - Attempts that reached the FINAL gate with an older worker's report fail at publish
-  (`validation_evidence_missing`); file the Story again.
+  (`validation_evidence_missing`, with the hint, operator advice and the manifest's branch name,
+  since an earlier worker may have pushed it); let DELIVERING attempts finish before upgrading,
+  and file the Story again.
+- Multi-repository summaries still offer `retry-child` for every BLOCKED child, including
+  tamper-risk and refusal codes whose hint says a person must review first (accepted wording gap).
 - Old workers cannot read reports written by a new worker (`extra="forbid"`): upgrade all
   workers together; roll back by draining.
 - Cost if wrong: route test commands back to `python -m pytest` (drop the capture argument);

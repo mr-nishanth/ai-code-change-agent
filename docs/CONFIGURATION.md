@@ -142,7 +142,7 @@ unless the host provides one (docs/OPERATIONS-RUNBOOK.md, optional xfs project q
 |---|---|---|---|---|
 | `WORKSPACE_ROOT` | - |  | worker | **Required**. Absolute path, `~/...` or `./...` (relative to the repository checkout, not the current directory; `.env.example` ships `./var/workspaces`) of the directory for per-attempt repository workspaces. |
 | `ARTIFACT_ROOT` | - |  | worker | **Required**. Absolute path, `~/...` or `./...` (checkout-relative; example `./var/artifacts`; bare `var/x`, `..` and `~user` are refused; the checkout path must have no spaces or non-ASCII characters) of the directory for local files such as dependency bundles (artifacts themselves go to S3). |
-| `WORKSPACE_IMAGE` | - |  | worker | **Required**. The Python execution image (the only toolchain). Must be 0.3.0 or later (`ai-code-change-agent/execution-python:0.3.0`): validation runs test commands through the image's result launcher, and an older image ends validation BLOCKED (`execution_image_outdated`) (ADR-024). |
+| `WORKSPACE_IMAGE` | - |  | worker | **Required**. The Python execution image (the only toolchain). Must be 0.3.0 or later (`ai-code-change-agent/execution-python:0.3.0`): validation runs test commands through the image's result launcher; the worker refuses to start unless the image's `ai-code-change-agent.test-result-protocol` label is `v2` (`make image-build` rebuilds an outdated tag), and an older image that reaches validation ends BLOCKED (`execution_image_outdated`) (ADR-024). |
 | `WORKSPACE_CPU_LIMIT` | `1.0` |  | worker | CPUs per sandbox container. |
 | `WORKSPACE_MEMORY_LIMIT_MB` | `2048` |  | worker | Memory per sandbox container, MiB. |
 | `WORKSPACE_PIDS_LIMIT` | `256` |  | worker | Processes per sandbox container. |
