@@ -29,6 +29,16 @@ check_tamper = rules.test_evidence_tamper
         "os._exit(0)",
         "pytest.exit('done', returncode=0)",
         "def pytest_runtest_makereport(item, call):",
+        # fix wave 2 (review 6 N4): call and setup replacement, forced results, collect skips
+        "def pytest_runtest_call(item):",
+        "def pytest_runtest_setup(item):",
+        "def pytest_runtest_protocol(item, nextitem):",
+        "    outcome.force_result(None)",
+        "    outcome.force_exception(RuntimeError())",
+        "def pytest_ignore_collect(collection_path, config):",
+        "        setattr(item, 'runtest', lambda: None)",
+        '        setattr(item, "runtest", noop)',
+        "        setattr(item,'runtest',noop)",
     ],
 )
 def test_added_lines_that_can_forge_results_are_blocked(line: str) -> None:
@@ -45,6 +55,9 @@ def test_added_lines_that_can_forge_results_are_blocked(line: str) -> None:
         "config.addinivalue_line('markers', 'slow: slow tests')",
         "def pytest_addoption(parser):",
         "def pytest_configure(config):",
+        "def pytest_runtest_teardown(item):",
+        "setattr(item, 'user_properties', [])",
+        "result = item.runtestprotocol",
     ],
 )
 def test_ordinary_conftest_lines_pass(line: str) -> None:

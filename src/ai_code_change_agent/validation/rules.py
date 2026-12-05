@@ -1,5 +1,6 @@
 """Deterministic changeset rules (no model involvement)."""
 
+import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
 
@@ -35,6 +36,15 @@ TAMPER_PATTERNS = (
     "pytest_sessionfinish",
     "collect_ignore",
     ".runtest =",
+    # fix wave 2: replacing or wrapping a test's setup, call or whole protocol, forcing a hook's
+    # result, and skipping collection from a hook (the setup hook is also the usual place for a
+    # custom skip marker: an added one is a false positive the operator reviews)
+    "pytest_runtest_call",
+    "pytest_runtest_setup",
+    "pytest_runtest_protocol",
+    "force_result",
+    "force_exception",
+    "pytest_ignore_collect",
     # walking frames or the heap (to read the platform's nonce or rewrite its state)
     "_getframe",
     "f_locals",
@@ -42,6 +52,14 @@ TAMPER_PATTERNS = (
     "acca_pytest",
     "ACCA-PYTEST",
 )
+
+
+# setattr(item, "runtest", ...) with any spacing or quotes (item.runtest = ... is a substring above)
+TAMPER_REGEXES = (re.compile(r"""setattr\(\s*[^,]+,\s*['"]runtest['"]"""),)
+
+
+def _tampers(line: str) -> bool:
+    return any(p in line for p in TAMPER_PATTERNS) or any(r.search(line) for r in TAMPER_REGEXES)
 
 
 def _list(paths: Sequence[str]) -> str:
@@ -144,7 +162,7 @@ def test_evidence_tamper(
         if c.op is ChangeOp.DELETE or not c.path.endswith(".py"):
             continue
         old = baseline_text.get(c.path) if c.op is ChangeOp.MODIFY else None
-        if any(p in line for line in added_lines(c.content, old) for p in TAMPER_PATTERNS):
+        if any(_tampers(line) for line in added_lines(c.content, old)):
             hits.append(c.path)
     return CheckRecord(
         kind=CheckKind.TEST_EVIDENCE_INTEGRITY,
