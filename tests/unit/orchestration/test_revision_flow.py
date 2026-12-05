@@ -748,3 +748,48 @@ async def test_a_revision_never_pushes_a_report_that_did_not_pass(tmp_path: Path
     assert after.status is S.FAILED and after.failure_code == "validation_not_passed"
     assert ctx.publisher.updates == []  # nothing written to GitHub
     assert (await ctx.stored(revision)).status is R.REVISION_FAILED
+
+
+async def test_a_revision_whose_report_lacks_verified_evidence_is_never_pushed(
+    tmp_path: Path,
+) -> None:
+    """The shared delivery eligibility rule also guards revisions: a PASSED report of the
+    revision attempt without verified platform test evidence (an older worker's report) is
+    refused before any GitHub write, even with a person's FINAL approval."""
+    from ai_code_change_agent.application.artifacts.hashing import load_verified, store_model
+    from ai_code_change_agent.application.artifacts.models import ArtifactKind
+    from ai_code_change_agent.application.delivery.manifest import DeliveryManifest
+    from ai_code_change_agent.validation.schemas import ValidationReport
+
+    ctx, revision, second = await paused_at_final(tmp_path)
+    scope = CodeChangeSteps._scope(second)
+    artifacts = ctx.rig.artifacts
+    manifest = await load_verified(
+        artifacts, scope, str(second.manifest_ref), str(second.manifest_sha256), DeliveryManifest
+    )
+    real = await load_verified(
+        artifacts, scope, manifest.validation_report_ref, manifest.validation_report_sha256,
+        ValidationReport,
+    )  # fmt: skip
+    legacy = real.model_copy(
+        update={
+            "evidence_version": 0,
+            "commands": [c.model_copy(update={"evidence": None}) for c in real.commands],
+        }
+    )
+    stored = await store_model(artifacts, scope, ArtifactKind.VALIDATION_REPORT, legacy)
+    forged = await store_model(
+        artifacts, scope, ArtifactKind.DELIVERY_MANIFEST,
+        manifest.model_copy(
+            update={"validation_report_ref": stored.ref, "validation_report_sha256": stored.sha256}
+        ),
+    )  # fmt: skip
+    ctx.rig.changes.force(second.id, manifest_ref=forged.ref, manifest_sha256=forged.sha256)
+    await ctx.rig.deps.changes.decide(
+        second.id, ApprovalGate.FINAL, forged.sha256, ApprovalDecision.APPROVED, "operator:alice"
+    )
+    await ctx.rig.runner.resume(second.id)
+    after = await ctx.rig.deps.changes.get_attempt(second.id)
+    assert after.status is S.FAILED and after.failure_code == "validation_evidence_missing"
+    assert ctx.publisher.updates == []
+    assert (await ctx.stored(revision)).status is R.REVISION_FAILED

@@ -7,7 +7,7 @@ from ai_code_change_agent.agents.coding.schemas import ImplementationPlan
 from ai_code_change_agent.application.artifacts.redaction import find_secrets
 from ai_code_change_agent.application.workspaces.errors import WORKSPACE_LIMIT_HINTS
 from ai_code_change_agent.validation.decision import command_outcome
-from ai_code_change_agent.validation.schemas import CheckStatus, ValidationReport
+from ai_code_change_agent.validation.schemas import CheckStatus, CommandRecord, ValidationReport
 
 WITHHELD = "[withheld: possible secret]"
 DETAIL_LINES = 8  # result lines in one comment; the rest is counted, never silently dropped
@@ -32,7 +32,52 @@ BLOCKED_HINTS: dict[str, str] = {
         "the repository profile or the image"
     ),
     "no_tests_executed": (
-        "the test command ran but executed no test (every test was skipped or deselected)"
+        "the test command ran but executed no test that passed (every test was skipped, "
+        "deselected, xfailed or only collected)"
+    ),
+    "test_result_missing": (
+        "the test command exited 0 but the platform's pytest result record is missing (the "
+        "process ended before pytest finished, or the repository disabled the platform's "
+        "result plugin); a printed summary is never accepted as evidence"
+    ),
+    "test_result_invalid": (
+        "the platform's pytest result record was malformed, duplicated, oversized or not bound "
+        "to this run"
+    ),
+    "test_result_inconsistent": (
+        "the platform's pytest result record contradicts the exit status (failures or errors "
+        "with exit 0, or collected tests without a final outcome)"
+    ),
+    "tests_interrupted": (
+        "the pytest session was interrupted or stopped early (pytest.exit, KeyboardInterrupt "
+        "or a stop request), so not every collected test ran"
+    ),
+    "changeset_tests_not_executed": (
+        "none of the tests the change added passed: they were skipped, xfailed, deselected or "
+        "not collected"
+    ),
+    "test_result_unsupported_runner": (
+        "the test command is not pytest, or uses a pytest plugin whose results the platform "
+        "cannot verify (pytest-xdist, pytest-rerunfailures, flaky)"
+    ),
+    "test_evidence_tamper_risk": (
+        "the change adds code that can end pytest early or rewrite its results (os._exit, "
+        "pytest.exit, the plugin manager or report hooks); a person must review the change"
+    ),
+    "no_required_test_command": "the repository profile defines no required test command",
+    "execution_image_outdated": (
+        "the execution image predates platform test result capture; an operator must rebuild "
+        "it (make image-build) and point WORKSPACE_IMAGE at the new tag"
+    ),
+    "validation_report_inconsistent": (
+        "the validation report contradicts itself; an operator must check the worker version"
+    ),
+    "validation_evidence_missing": (
+        "the validation report has no verified platform test evidence for every required test "
+        "command"
+    ),
+    "validation_evidence_mismatch": (
+        "the validation report's test evidence is not bound to this attempt and changeset"
     ),
     "command_timeout": "a validation command ran out of its time budget",
     "command_error": "a validation command could not run to a verdict",
@@ -115,6 +160,29 @@ def blocked_notice(code: str | None) -> str:
     return f"{BLOCKED_HEADLINE}\nHint ({safe_line(code, 64)}): {hint}.\n"
 
 
+def evidence_summary(command: CommandRecord) -> str:
+    """The platform-captured test evidence of a command in one fixed line (counts only; never
+    node ids or output). Empty for a command without evidence."""
+    ev = command.evidence
+    if ev is None:
+        return ""
+    parts = []
+    if ev.runner is not None:
+        r = ev.runner
+        label = "verified in-process" if ev.verified else f"reported in-process, {ev.verification}"
+        parts.append(
+            f"{label}: {r.passed} passed, {r.failed} failed, {r.errors} errors, "
+            f"{r.skipped} skipped, {r.xfailed} xfailed, {r.xpassed} xpassed, "
+            f"{r.deselected} deselected of {r.collected} collected"
+        )
+    elif ev.verification in ("missing", "invalid"):
+        parts.append(f"platform test evidence {ev.verification}")
+    tests = ev.changeset_tests
+    if tests is not None and tests.attribution != "not_required":
+        parts.append(f"change tests: {tests.introduced_passed} of {tests.introduced} passed")
+    return "; ".join(parts)
+
+
 def validation_detail(report: ValidationReport) -> str:
     """Why independent validation did not pass: FAILED checks (kind and fixed detail), then
     BLOCKED and SKIPPED checks, then commands whose outcome is FAILED, BLOCKED or SKIPPED, each
@@ -146,6 +214,7 @@ def validation_detail(report: ValidationReport) -> str:
         f"blocked command {c.command_id}"
         + (f" (exit {c.exit_code})" if c.exit_code is not None else "")
         + f": {c.reason_code or c.reason or 'blocked'}"
+        + (f" ({summary})" if (summary := evidence_summary(c)) else "")
         for c, outcome in outcomes
         if outcome is CheckStatus.BLOCKED
     ]

@@ -7,6 +7,8 @@ from ai_code_change_agent.application.artifacts.redaction import find_secrets
 from ai_code_change_agent.application.delivery.errors import DeliveryError
 from ai_code_change_agent.application.delivery.manifest import DeliveryManifest
 from ai_code_change_agent.application.git_providers.delivery import PullRequestSpec
+from ai_code_change_agent.application.jira.comment_lines import evidence_summary
+from ai_code_change_agent.validation.decision import command_outcome
 from ai_code_change_agent.validation.schemas import ValidationReport
 
 _KEY = re.compile(r"[A-Z][A-Z0-9_]{1,31}-[0-9]{1,10}")
@@ -43,7 +45,12 @@ def build_pull_request(
     lines += [f"- `{safe(f.path)}` ({f.operation})" for f in report.changed_files[:200]]
     lines += ["", "### Independent validation", "", "| Check | Result |", "|---|---|"]
     lines += [f"| {c.kind.value} | {c.status.value} |" for c in report.checks]
-    lines += [f"| command {safe(c.command_id)} | {c.status} |" for c in report.commands]
+    lines += [
+        f"| command {safe(c.command_id)} | {command_outcome(c).value}"
+        + (f" ({summary})" if (summary := evidence_summary(c)) else "")
+        + " |"
+        for c in report.commands
+    ]
     lines += [
         "",
         "### Notes",
@@ -52,6 +59,9 @@ def build_pull_request(
         "- Validated independently by the platform; the PLAN and FINAL gates were decided by "
         "the configured approval mode (automatic policy or an unverified operator).",
         "- This pull request is a draft and is never merged automatically.",
+        "- Test counts were captured by the platform inside the pytest process (attestation "
+        "in_process): evidence of an honest run, not proof against code that deliberately "
+        "forges results. Review the tests themselves.",
     ]
     body = "\n".join(lines)
     if len(body) > MAX_BODY or find_secrets(body):

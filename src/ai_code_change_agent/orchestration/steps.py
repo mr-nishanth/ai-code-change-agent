@@ -66,6 +66,7 @@ from ai_code_change_agent.application.jira.comment_lines import (
     blocked_by_validation,
     blocked_notice,
     clarification_detail,
+    evidence_summary,
     safe_line,
     validation_detail,
 )
@@ -139,6 +140,7 @@ from ai_code_change_agent.orchestration.repair import (
 from ai_code_change_agent.orchestration.transient import GITHUB_TRANSIENT_CODES, transient_cause
 from ai_code_change_agent.validation.classification import ReasonCode
 from ai_code_change_agent.validation.decision import blocking_reason, command_outcome
+from ai_code_change_agent.validation.eligibility import VALIDATION_NOT_PASSED, delivery_refusals
 from ai_code_change_agent.validation.engine import ValidationEngine, ValidationInput
 from ai_code_change_agent.validation.git_inspector import (
     changed_paths,
@@ -344,6 +346,7 @@ VALIDATION_INFRA_CODES = INFRA_CODES | {
     "docker_unavailable",
     "container_start_failed",
     "execution_image_missing",
+    "execution_image_outdated",  # the image predates platform test result capture
     "workspace_runtime_failed",
     "sandbox_start_failed",
 }
@@ -1186,6 +1189,14 @@ class CodeChangeSteps:
         # that exited 0 but executed nothing is BLOCKED no_tests_executed)
         if not tests or any(command_outcome(c) is not CheckStatus.PASSED for c in tests):
             reasons.append("tests_not_executed_and_passed")
+        doc = await load_verified(
+            self._d.artifacts, scope, manifest.changeset_ref, manifest.changeset_sha256,
+            ChangesetDocument,
+        )  # fmt: skip
+        refusals = delivery_refusals(
+            report, attempt_id=a.id, changes=doc.changes(), base_commit_sha=manifest.base_commit_sha
+        )
+        reasons += [r for r in refusals if r != VALIDATION_NOT_PASSED]  # already stated above
         return reasons
 
     async def _bundle(
@@ -1368,6 +1379,14 @@ class CodeChangeSteps:
             )
             if not report.passed:
                 return await self._not_passed(a, report, cs_sha)
+            refusals = delivery_refusals(
+                report, attempt_id=a.id, changes=changes, base_commit_sha=commit
+            )
+            if refusals:  # the engine's own report must be deliverable before any manifest
+                _log.error(
+                    "validation_report_not_deliverable", attempt_id=str(a.id), codes=refusals
+                )
+                return await self._block(a.id, refusals[0])
             manifest = await self._manifest(a, cs_ref, cs_sha, stored.ref, stored.sha256, changes)
             m = await store_model(
                 self._d.artifacts, scope, ArtifactKind.DELIVERY_MANIFEST, manifest
@@ -1545,6 +1564,16 @@ class CodeChangeSteps:
             manifest.changeset_sha256,
             ChangesetDocument,
         )
+        # the shared eligibility rule: verified platform evidence bound to this attempt and this
+        # changeset, a consistent report (also for revisions and multi-repository children)
+        refusals = delivery_refusals(
+            report,
+            attempt_id=a.id,
+            changes=doc.changes(),
+            base_commit_sha=manifest.base_commit_sha,
+        )
+        if refusals:
+            return await self._fail(a.id, refusals[0])
         target = await self._delivery_target(a)
         if target is None:
             return await self._fail(a.id, "repository_not_authorised")
@@ -1658,6 +1687,7 @@ class CodeChangeSteps:
             ", ".join(
                 f"{c.command_id} {command_outcome(c).value}"
                 + (f" ({c.reason_code})" if command_outcome(c) is not CheckStatus.PASSED else "")
+                + (f" ({summary})" if (summary := evidence_summary(c)) else "")
                 for c in validation.commands
             )
             or "none"
