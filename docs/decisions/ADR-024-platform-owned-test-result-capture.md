@@ -22,13 +22,13 @@ deselected or not collected while other tests passed.
    pytest and its plugin while the workspace is not on `sys.path`, then reproduces the command's
    path semantics (`python -m pytest`: the working directory first; the console script `pytest`:
    not) and calls `pytest.main` with the same arguments. It
-   writes one frame (`ACCA-PYTEST-RESULT v3 <nonce> <length> <sha256>` + JSON) and exits with
+   writes one frame (`ACCA-PYTEST-RESULT v4 <nonce> <length> <sha256>` + JSON) and exits with
    pytest's code through `os._exit`. Not a second runner, no new mount, no privilege, no
    supervisor; autoload stays off and the plugin allow-list, the sandbox hardening and the agent
    sandbox are unchanged. A command that is not pytest is BLOCKED
    `test_result_unsupported_runner`; an image without the launcher is BLOCKED
    `execution_image_outdated`, and the worker refuses to start on an image whose
-   `ai-code-change-agent.test-result-protocol` label is not the current protocol (`v3`).
+   `ai-code-change-agent.test-result-protocol` label is not the current protocol (`v4`).
 2. **Contract.** The worker keeps the head and a bounded tail ring of stdout, extracts exactly one
    frame of this execution (nonce, length, digest, protocol, strict schema) and stores a
    worker-built `ResultEvidence` on the existing `CommandRecord` inside the existing
@@ -100,7 +100,7 @@ draft-PR review. Both known forgeries are pinned by tests
 
 - Repositories that passed only by exit status (no tests executed, quiet configurations over
   skipped suites, the change's tests skipped) are now BLOCKED with a fixed hint.
-- Operators must build image 0.3.0 (result protocol label `v3`; `make image-build` rebuilds an
+- Operators must build image 0.3.0 (result protocol label `v4`; `make image-build` rebuilds an
   existing tag whose label is older) and point `WORKSPACE_IMAGE` at it; the worker refuses to
   start on an older image, and one that slips through ends validation BLOCKED
   `execution_image_outdated` with fix-first advice, never PASSED.
@@ -108,6 +108,11 @@ draft-PR review. Both known forgeries are pinned by tests
   (`validation_evidence_missing`, with the hint, operator advice and the manifest's branch name,
   since an earlier worker may have pushed it); let DELIVERING attempts finish before upgrading,
   and file the Story again.
+- Fix wave 3 (result protocol `v4`): the selection check compares which tests every unchanged
+  file selects (rootdir-independent 16-hex id hashes per file, bounded by the 2 MiB frame, with
+  per-file digests as a fail-closed fallback), not only how many. Unstable node ids (ids computed
+  from edited code or data, an added autouse parametrized fixture) are an accepted false BLOCK
+  (`test_ids_dropped`) for review.
 - Multi-repository summaries still offer `retry-child` for every BLOCKED child, including
   tamper-risk and refusal codes whose hint says a person must review first (accepted wording gap).
 - Old workers cannot read reports written by a new worker (`extra="forbid"`): upgrade all
