@@ -294,7 +294,8 @@ def test_check_image_present_never_pulls(monkeypatch: pytest.MonkeyPatch) -> Non
 @pytest.mark.parametrize(
     ("labels", "state"),
     [
-        (b'{"ai-code-change-agent.test-result-protocol":"v3","x":"y"}', "present"),
+        (b'{"ai-code-change-agent.test-result-protocol":"v4","x":"y"}', "present"),
+        (b'{"ai-code-change-agent.test-result-protocol":"v3"}', "outdated"),
         (b'{"ai-code-change-agent.test-result-protocol":"v2"}', "outdated"),
         (b'{"ai-code-change-agent.test-result-protocol":"v1"}', "outdated"),
         (b'{"org.opencontainers.image.title":"t"}', "outdated"),

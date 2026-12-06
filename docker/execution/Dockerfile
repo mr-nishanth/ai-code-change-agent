@@ -46,6 +46,6 @@ COPY --chown=0:0 --chmod=0444 acca_pytest_launcher.py /opt/acca/acca_pytest_laun
 # python3 (file reads by the Deep Agents sandbox tools), /bin/sh, coreutils timeout, grep and
 # find come from the base image. Nothing here needs root at run time.
 WORKDIR /workspace
-LABEL ai-code-change-agent.test-result-protocol="v3" \
+LABEL ai-code-change-agent.test-result-protocol="v4" \
       org.opencontainers.image.title="ai-code-change-agent-execution-python" \
       org.opencontainers.image.description="Network-less execution sandbox (python toolchain: pytest, ruff, mypy; fastapi, uvicorn, pydantic, httpx)"

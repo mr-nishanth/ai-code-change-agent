@@ -4,7 +4,7 @@ capture"; ADR-023).
 The image's launcher (docker/execution/acca_pytest_launcher.py) runs pytest with a platform plugin
 and writes ONE result frame to a private duplicate of stdout:
 
-    \nACCA-PYTEST-RESULT v3 <nonce> <length> <sha256>\n<json>\n
+    \nACCA-PYTEST-RESULT v4 <nonce> <length> <sha256>\n<json>\n
 
 This module finds that frame in a command's stdout (the head the runner kept, or its bounded tail
 ring when the output was cut), checks that it is exactly one well-formed frame of THIS execution
@@ -44,7 +44,7 @@ from ai_code_change_agent.validation.schemas import (
 )
 
 FRAME_MAGIC = b"ACCA-PYTEST-RESULT"
-FRAME_PROTOCOL = b"v3"
+FRAME_PROTOCOL = b"v4"
 FRAME_TAIL_BYTES = CAPTURE_TAIL_BYTES
 OUTPUT_TAIL_KEPT = 64 * 1024  # of the tail, after the cut marker, for classification and repair
 TRUNCATED_MARKER = b"\n[output truncated]\n"
@@ -106,13 +106,18 @@ _Count = Annotated[int, Field(ge=0, le=10_000_000)]
 _Hash = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
 _Index = Annotated[int, Field(ge=0, lt=200)]
 _Sample = Annotated[str, Field(min_length=1, max_length=200)]
+ID_HASH_CHARS = 16
+# one file's selected items: concatenated 16-hex hashes of "<workspace path>::<node id after it>"
+_Ids = Annotated[str, Field(max_length=MAX_FRAME_BYTES, pattern=r"^(?:[0-9a-f]{16})*$")]
 
 
 class RunnerFrame(BaseModel):
     """The launcher's frame payload, parsed strictly: an unknown or missing field, a wrong type
     or an unknown protocol makes the whole frame invalid. Node ids of the change's test files
     are fixed-size hashes (a deselected one has the outcome "deselected"); files lists every
-    file with a collected or deselected item and its collected, passed and deselected counts.
+    file with a collected or deselected item, its collected, passed and deselected counts and a
+    digest of its selected ids; ids (one per file, in the same order, when ids_complete) holds
+    those ids' 16-hex hashes, rootdir-independent (fix wave 3).
     config_file and rootdir are what pytest chose (workspace-relative, OUTSIDE when outside;
     config_file None: no config file); plugin_files are the workspace files registered as
     plugins; collection_errors the collectors (files or directories) that failed. A list can be
@@ -120,7 +125,7 @@ class RunnerFrame(BaseModel):
 
     model_config = _STRICT
 
-    protocol: Literal[3]
+    protocol: Literal[4]
     exit_code: int
     exitstatus: int | None
     session_complete: bool
@@ -133,7 +138,7 @@ class RunnerFrame(BaseModel):
     outcomes: FrameOutcomes
     ids_consistent: bool
     unsupported: list[str] = Field(max_length=10)
-    files: list[tuple[_Path, _Count, _Count, _Count]] = Field(max_length=MAX_FILES)
+    files: list[tuple[_Path, _Count, _Count, _Count, _Hash]] = Field(max_length=MAX_FILES)
     files_complete: bool
     focus_files: list[_Path] = Field(max_length=200)
     focus: list[tuple[_Hash, _Index, Outcome | None]] = Field(max_length=MAX_FOCUS_IDS)
@@ -145,11 +150,17 @@ class RunnerFrame(BaseModel):
     plugin_files_complete: bool
     collection_errors: list[_Path] = Field(max_length=MAX_COLLECTION_ERRORS)
     collection_errors_complete: bool
+    ids: list[_Ids] = Field(max_length=MAX_FILES)
+    ids_complete: bool
 
     @model_validator(mode="after")
     def _indexes(self) -> Self:
         if any(index >= len(self.focus_files) for _, index, _ in self.focus):
             raise ValueError("focus index out of range")
+        if self.ids_complete != (len(self.ids) == len(self.files) and self.files_complete):
+            raise ValueError("ids do not match files")
+        if not self.ids_complete and self.ids:
+            raise ValueError("ids listed while incomplete")
         return self
 
     def focus_nodes(self) -> dict[str, list[tuple[str, Outcome | None]]]:
@@ -160,10 +171,23 @@ class RunnerFrame(BaseModel):
         return nodes
 
     def file_counts(self) -> dict[str, tuple[int, int]]:
-        return {f: (collected, passed) for f, collected, passed, _ in self.files}
+        return {f: (collected, passed) for f, collected, passed, _, _ in self.files}
 
     def file_deselected(self) -> dict[str, int]:
-        return {f: deselected for f, _, _, deselected in self.files}
+        return {f: deselected for f, _, _, deselected, _ in self.files}
+
+    def file_digests(self) -> dict[str, str]:
+        return {f: digest for f, _, _, _, digest in self.files}
+
+    def file_ids(self) -> dict[str, frozenset[str]] | None:
+        """The selected id hashes per file (None when they did not fit the frame)."""
+        if not self.ids_complete:
+            return None
+        n = ID_HASH_CHARS
+        return {
+            row[0]: frozenset(s[i : i + n] for i in range(0, len(s), n))
+            for row, s in zip(self.files, self.ids, strict=True)
+        }
 
 
 @dataclass(frozen=True)
@@ -403,7 +427,9 @@ class BaselineTests:
     """One test command's collect-only run on the BASELINE tree (the change is not present, so it
     cannot influence it). available=False: the collection did not produce a usable frame.
     files: collected items per file (None when the frame could not list them); ids: node hashes
-    per existing test file of the change (None when the frame could not list them)."""
+    per existing test file of the change (None when the frame could not list them); selected:
+    the selected id hashes of every file (None when they did not fit the frame); digests: the
+    digest of every file's selected ids (with files)."""
 
     available: bool
     files: Mapping[str, int] | None = None
@@ -412,6 +438,8 @@ class BaselineTests:
     deselected: Mapping[str, int] | None = None  # per file (with files)
     config: tuple[str | None, str] | None = None  # (config file, rootdir) pytest chose
     errored: frozenset[str] = frozenset()  # files or directories whose collection failed (N3)
+    selected: Mapping[str, frozenset[str]] | None = None  # every file's selected id hashes (H1)
+    digests: Mapping[str, str] | None = None  # every file's digest of them (with files)
 
 
 UNAVAILABLE = BaselineTests(available=False)
@@ -454,6 +482,8 @@ def baseline_tests(extraction: Extraction, *, exit_code: int | None) -> Baseline
         deselected=frame.file_deselected() if frame.files_complete else None,
         config=(frame.config_file, frame.rootdir),
         errored=frozenset(frame.collection_errors),
+        selected=frame.file_ids() if frame.files_complete else None,
+        digests=frame.file_digests() if frame.files_complete else None,
     )
 
 
@@ -555,6 +585,27 @@ def _under(path: str, root: str) -> bool:
     return root == "." or path == root or path.startswith(root.rstrip("/") + "/")
 
 
+def _ids_dropped(
+    frame: RunnerFrame, baseline: BaselineTests, files: Mapping[str, int], changed: frozenset[str]
+) -> str | None:
+    """H1 (review 7): every id the baseline selected in a file the change neither modifies nor
+    deletes is still selected (a superset is fine: new parametrized cases are not hiding). When
+    either side's ids did not fit its frame, the file's digest of selected ids must be equal
+    (a fail-closed fallback: growth there is selection_unverifiable)."""
+    work_ids = frame.file_ids()
+    work_digests = frame.file_digests()
+    for f in sorted(files):
+        if f in changed:
+            continue
+        before = None if baseline.selected is None else baseline.selected.get(f)
+        if before is not None and work_ids is not None:
+            if not before <= work_ids.get(f, frozenset()):
+                return "test_ids_dropped"
+        elif baseline.digests is None or baseline.digests.get(f) != work_digests.get(f):
+            return "selection_unverifiable"
+    return None
+
+
 def selection_change(
     frame: RunnerFrame,
     baseline: BaselineTests | None,
@@ -564,12 +615,17 @@ def selection_change(
     """F5 (review 6 N2, N3): a change that can alter pytest's selection must not hide existing
     tests. None when, compared with this command's baseline collection:
     - every file the baseline collected that the change does not modify or delete still has at
-      least as many collected items (else test_files_dropped), and a test file the change
+      least as many collected items (else test_files_dropped) and still selects every id the
+      baseline selected there (review 7 H1: which tests, not how many; else test_ids_dropped;
+      when either side's ids did not fit the frame, the file's digest of its selected ids must
+      be unchanged, else selection_unverifiable), and a test file the change
       modifies that still defines tests still collects or deselects some (test_files_dropped);
     - every file or directory whose collection FAILED at baseline (the change may be repairing
       it) and that the change does not modify or delete now collects at least one item, with
       no deselected item in files the baseline could not count (else collection_error_dropped);
-    - no file the change does not create or change has more deselected items, and no node id the
+    - no file the change does not create or change has more deselected items (a file whose
+      collection partly failed at baseline is compared too, review 7 M1; only a file the baseline
+      did not count at all is left to the rule above), and no node id the
       baseline selected in a file the change modifies is now deselected (deselection_increased;
       ids by hash where the frame lists them, else per-file counts). The change's own new tests
       never count here; a created file whose every test is deselected fails the change's-tests
@@ -599,14 +655,18 @@ def selection_change(
             and not work_deselected.get(c.path, 0)
         ):
             return "test_files_dropped"
+    if detail := _ids_dropped(frame, baseline, baseline.files, changed):
+        return detail
     for root in sorted(baseline.errored - changed):
         inside = [f for f in work if _under(f, root) and f not in created]
         uncounted = [f for f in inside if f not in baseline.files]
         if not any(work[f] for f in inside) or any(work_deselected.get(f, 0) for f in uncounted):
             return "collection_error_dropped"
     for f, count in work_deselected.items():
-        if f in changed or f in created or any(_under(f, r) for r in baseline.errored):
+        if f in changed or f in created:
             continue
+        if f not in baseline.files and any(_under(f, r) for r in baseline.errored):
+            continue  # not counted at baseline (judged by the collection_error_dropped rule)
         if count > baseline.deselected.get(f, 0):
             return "deselection_increased"
     nodes = frame.focus_nodes() if frame.focus_complete else None

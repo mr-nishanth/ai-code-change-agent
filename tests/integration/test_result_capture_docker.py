@@ -754,3 +754,154 @@ async def test_cheap_in_conftest_forgeries_are_blocked_as_tamper_risk(
     tamper = next(c for c in report.checks if c.kind is CheckKind.TEST_EVIDENCE_INTEGRITY)
     assert (tamper.status, tamper.reason_code) == (B, "test_evidence_tamper_risk")
     assert report.decision is Decision.BLOCKED
+
+
+# ----- fix wave 3 (real Docker, review 7) -------------------------------------------------------
+
+X_FAIL = b"def test_ok():\n    assert True\n\n\ndef test_fail():\n    assert 1 == 2\n"
+AUTOPARAM = FileChange(
+    "conftest.py",
+    ChangeOp.CREATE,
+    b"import pytest\n\n\n@pytest.fixture(autouse=True, params=[1, 2])\ndef _p(request):\n"
+    b"    return request.param\n",
+)
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        FileChange(
+            "pytest.ini", ChangeOp.CREATE, b"[pytest]\npython_functions = test_ok test_new\n"
+        ),
+        FileChange(
+            "pytest.toml",
+            ChangeOp.CREATE,
+            b'[pytest]\npython_functions = ["test_ok", "test_new"]\n',
+        ),
+    ],
+    ids=["pytest.ini", "pytest.toml"],
+)
+async def test_count_compensation_cannot_hide_a_failing_test(
+    tmp_path: Path, config: FileChange
+) -> None:
+    """H1 (review 7): python_functions drops test_fail while an autouse parametrized fixture
+    doubles test_ok, so the per-file count stays 2. The baseline ids must still be collected."""
+    new = new_test_file(b"def test_new():\n    assert True\n")
+    report = await validate(
+        tmp_path, (TOUCH, new, AUTOPARAM, config), {"app.py": APP, "tests/test_x.py": X_FAIL}
+    )
+    rec = test_of(report)
+    assert (rec.outcome, rec.reason_code) == (B, "test_selection_changed"), report.reasons
+    assert rec.evidence is not None and rec.evidence.detail == "test_ids_dropped"
+
+
+async def test_an_unchanged_file_gaining_parametrized_cases_still_passes(tmp_path: Path) -> None:
+    """Growth is not hiding: every baseline id is still collected (a superset is fine)."""
+    base = {
+        "app.py": APP,
+        "cases.py": b"CASES = [1, 2]\n",
+        "tests/test_p.py": b"import pytest\nfrom cases import CASES\n\n\n"
+        b"@pytest.mark.parametrize('v', CASES)\ndef test_p(v):\n    assert v\n",
+    }
+    grow = FileChange("cases.py", ChangeOp.MODIFY, b"CASES = [1, 2, 3]\n")
+    conf = FileChange("pytest.ini", ChangeOp.CREATE, b"[pytest]\naddopts = -ra\n")
+    report = await validate(tmp_path, (grow, conf), base)
+    assert report.decision is Decision.PASSED, report.reasons
+
+
+def _tests_arg_profile() -> RepositoryProfile:
+    from tests.support.changes import python_profile
+
+    return RepositoryProfile.model_validate(
+        python_profile(
+            commands=[
+                {
+                    "id": "unit",
+                    "kind": "test",
+                    "toolchain": "python",
+                    "argv": ["python", "-m", "pytest", "-q", "tests"],
+                    "network": "none",
+                    "timeout_seconds": 120,
+                }
+            ]
+        )
+    )
+
+
+async def test_a_new_rootdir_does_not_change_the_compared_ids(tmp_path: Path) -> None:
+    """Ids are compared rootdir-independently (workspace path + the node id after the file):
+    without a config file pytest roots "pytest tests" at tests/, a new pytest.ini moves the
+    rootdir to the workspace and every node id changes; that alone must not BLOCK."""
+    conf = FileChange("pytest.ini", ChangeOp.CREATE, b"[pytest]\naddopts = -ra\n")
+    report = await validate(tmp_path, (TOUCH, conf), profile=_tests_arg_profile())
+    assert report.decision is Decision.PASSED, report.reasons
+    ev = test_of(report).evidence
+    assert ev is not None and ev.verified
+
+
+XC = X_FAIL + (
+    b"\n\nimport pytest\nimport app\n\n\nclass TestC:\n"
+    b"    @pytest.mark.parametrize('v', [1], ids=app.make_id)\n"
+    b"    def test_v(self, v):\n        assert v\n"
+)
+APP_BAD = APP + b"\n\ndef make_id(v):\n    raise ValueError('no id')\n"
+APP_GOOD = APP + b"\n\ndef make_id(v):\n    return 'v' + str(v)\n"
+
+
+@pytest.mark.parametrize(
+    "addopts",
+    [b"--deselect tests/test_x.py::test_fail", b"-k 'not test_fail'"],
+    ids=["deselect", "k"],
+)
+async def test_a_partly_errored_file_is_still_compared(tmp_path: Path, addopts: bytes) -> None:
+    """M1 (review 7): a class-level collection error at baseline must not exempt the rest of the
+    file: the ids that did collect are compared."""
+    config = FileChange(
+        "pyproject.toml",
+        ChangeOp.CREATE,
+        b'[tool.pytest.ini_options]\naddopts = "' + addopts + b'"\n',
+    )
+    fix = FileChange("app.py", ChangeOp.MODIFY, APP_GOOD)
+    report = await validate(tmp_path, (fix, config), {"app.py": APP_BAD, "tests/test_x.py": XC})
+    assert outcome(report) == (B, "test_selection_changed"), report.reasons
+
+
+async def test_repairing_a_class_collection_error_passes(tmp_path: Path) -> None:
+    config = FileChange(
+        "pyproject.toml", ChangeOp.CREATE, b'[tool.pytest.ini_options]\naddopts = "-ra"\n'
+    )
+    fix = FileChange("app.py", ChangeOp.MODIFY, APP_GOOD)
+    base = {"app.py": APP_BAD, "tests/test_x.py": XC.replace(b"1 == 2", b"1 == 1")}
+    report = await validate(tmp_path, (fix, config), base)
+    assert report.decision is Decision.PASSED, report.reasons
+
+
+async def test_replacing_a_failing_test_under_its_own_id_is_blocked_as_tamper_risk(
+    tmp_path: Path,
+) -> None:
+    """Same id, other body: id comparison cannot see it; the collection hook is a tamper risk."""
+    hook = FileChange(
+        "conftest.py",
+        ChangeOp.CREATE,
+        b"import pytest\n\n\ndef pytest_pycollect_makeitem(collector, name, obj):\n"
+        b"    if name == 'test_fail':\n"
+        b"        return pytest.Function.from_parent(collector, name=name, callobj=lambda: None)\n",
+    )
+    report = await validate(tmp_path, (TOUCH, hook), {"app.py": APP, "tests/test_x.py": X_FAIL})
+    assert report.decision is Decision.BLOCKED, report.reasons
+    tamper = next(c for c in report.checks if c.kind is CheckKind.TEST_EVIDENCE_INTEGRITY)
+    assert (tamper.status, tamper.reason_code) == (B, "test_evidence_tamper_risk")
+
+
+async def test_known_limitation_a_conftest_patching_a_test_under_its_own_id_still_passes(
+    tmp_path: Path,
+) -> None:
+    """Known limitation (in-process forgery, docs/SECURITY.md): a conftest that imports a test
+    module and replaces a failing test's function keeps every node id, so the id comparison
+    cannot see it and no tamper pattern matches. Pinned so a future fix shows up here."""
+    patch = FileChange(
+        "conftest.py", ChangeOp.CREATE, b"import tests.test_x as m\n\nm.test_fail = lambda: None\n"
+    )
+    base = {"app.py": APP, "tests/__init__.py": b"", "tests/test_x.py": X_FAIL}
+    report = await validate(tmp_path, (TOUCH, patch), base)
+    assert report.decision is Decision.PASSED, report.reasons

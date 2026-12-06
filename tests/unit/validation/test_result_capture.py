@@ -3,6 +3,7 @@ stdout, verifying it, and attributing the change's own tests (validation/test_ev
 Frames come from the image's launcher (encode_frame), so the format the worker parses is the one
 the image writes."""
 
+import dataclasses
 import hashlib
 import json
 from collections.abc import Sequence
@@ -36,7 +37,7 @@ B, F, P = CheckStatus.BLOCKED, CheckStatus.FAILED, CheckStatus.PASSED
 NO_FOCUS = ChangeFocus(frozenset(), frozenset(), frozenset())
 
 
-def _raw(nonce: str, body: bytes, *, version: str = "v3", digest: str | None = None) -> bytes:
+def _raw(nonce: str, body: bytes, *, version: str = "v4", digest: str | None = None) -> bytes:
     digest = digest or hashlib.sha256(body).hexdigest()
     return f"\nACCA-PYTEST-RESULT {version} {nonce} {len(body)} {digest}\n".encode() + body + b"\n"
 
@@ -97,13 +98,13 @@ def test_no_frame_is_missing() -> None:
         (_raw(NONCE, json.dumps({**payload(), "extra": 1}).encode()), "schema_invalid"),
         (_raw(NONCE, json.dumps({**payload(), "protocol": 1}).encode()), "schema_invalid"),
         (_raw(NONCE, b"not json"), "schema_invalid"),
-        (b"\nACCA-PYTEST-RESULT v3 " + NONCE.encode() + b" 12\n{}", "header_malformed"),
+        (b"\nACCA-PYTEST-RESULT v4 " + NONCE.encode() + b" 12\n{}", "header_malformed"),
         (
-            b"\nACCA-PYTEST-RESULT v3 " + NONCE.encode() + b" 999 " + b"a" * 64 + b"\n{}",
+            b"\nACCA-PYTEST-RESULT v4 " + NONCE.encode() + b" 999 " + b"a" * 64 + b"\n{}",
             "frame_truncated",
         ),
         (
-            b"\nACCA-PYTEST-RESULT v3 "
+            b"\nACCA-PYTEST-RESULT v4 "
             + NONCE.encode()
             + f" {MAX_FRAME_BYTES + 1} ".encode()
             + b"a" * 64
@@ -429,6 +430,9 @@ def test_baseline_collection_needs_a_complete_collect_only_frame() -> None:
     )
     out = b"4 tests collected\n" + good
     ok = baseline_tests(extract_frame(out, out, truncated=False, nonce=NONCE), exit_code=0)
+    assert ok.selected is not None and len(ok.selected[MOD.path]) == 4
+    assert ok.digests is not None and len(ok.digests[MOD.path]) == 32
+    ok = dataclasses.replace(ok, selected=None, digests=None)
     assert ok == BaselineTests(
         available=True,
         files={MOD.path: 4},
@@ -448,6 +452,8 @@ def test_baseline_collection_needs_a_complete_collect_only_frame() -> None:
             deselected_ids={},
             deselected={},
             config=("pytest.ini", "."),
+            selected={},
+            digests={},
         )
     )
     partial = frame(

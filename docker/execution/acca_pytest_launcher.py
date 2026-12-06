@@ -16,10 +16,12 @@ Validation runs a repository's pytest test command through this file instead of
    first on sys.path; the console script "pytest": nothing of the workspace), calls pytest.main
    with the unchanged arguments, and writes exactly one result frame:
 
-       \nACCA-PYTEST-RESULT v3 <nonce> <length> <sha256>\n<json>\n
+       \nACCA-PYTEST-RESULT v4 <nonce> <length> <sha256>\n<json>\n
 
-   The frame holds counts, per-file collected, passed and deselected counts, fixed-size hashes of
-   the change's node ids (deselected ones included), the config file and rootdir pytest chose,
+   The frame holds counts, per-file collected, passed and deselected counts with a digest and
+   the 16-hex hashes of each file's selected ids (rootdir-independent; dropped when they do not
+   fit the frame), fixed-size hashes of the change's node ids (deselected ones included), the
+   config file and rootdir pytest chose,
    the workspace files registered as plugins and the collectors that failed. If the
    descriptor cannot be written (a test closed it), no frame is written: the worker fails closed.
 
@@ -39,7 +41,13 @@ import os
 import sys
 
 MAGIC = "ACCA-PYTEST-RESULT"
-PROTOCOL = "v3"
+PROTOCOL = "v4"
+MAX_FRAME_BYTES = 2 * 1024 * 1024  # the worker's cap (application/workspaces/models.py)
+# Every collected file's selected items, as 16-hex hashes of "<workspace path>::<node id after the
+# file>" (the rootdir moves node ids, not these), one concatenated string per file, sent only when
+# all of them fit in the frame under MAX_FRAME_BYTES with FRAME_MARGIN to spare (ids_complete).
+ID_HASH_CHARS = 16
+FRAME_MARGIN = 4096
 MAX_REQUEST_BYTES = 256 * 1024
 MAX_FOCUS_FILES = 200
 # The change's own tests are listed as fixed-size hashes of their node ids (never the ids, so a
@@ -79,6 +87,22 @@ def encode_frame(nonce: str, payload: dict[str, object]) -> bytes:
 def node_hash(nodeid: str) -> str:
     """The fixed-size identity of a node id in a frame (the worker compares hashes only)."""
     return hashlib.sha256(nodeid.encode("utf-8", "surrogateescape")).hexdigest()[:32]
+
+
+def id_key(relative: str, nodeid: str) -> str:
+    """A collected item's identity independent of the rootdir: its workspace-relative file and
+    the node id after the file part."""
+    _, sep, rest = nodeid.partition("::")
+    return f"{relative}::{rest}" if sep else relative
+
+
+def id_hash(key: str) -> str:
+    return hashlib.sha256(key.encode("utf-8", "surrogateescape")).hexdigest()[:ID_HASH_CHARS]
+
+
+def ids_digest(hashes: object) -> str:
+    """The digest of one file's selected id hashes (order and duplicates do not matter)."""
+    return hashlib.sha256("".join(sorted(set(hashes))).encode()).hexdigest()[:32]  # type: ignore[call-overload]
 
 
 def _fail(message: str) -> None:
@@ -149,6 +173,7 @@ class ResultPlugin:
         self.collected_ids: dict[str, int] = {}
         self.item_files: dict[str, str] = {}  # node id -> workspace-relative file
         self.file_counts: dict[str, int] = {}  # workspace-relative file -> collected items
+        self.file_ids: dict[str, set[str]] = {}  # workspace-relative file -> selected id hashes
         self.focus_ids: dict[str, str] = {}  # node id -> workspace-relative file
         self.deselected = 0
         self.deselected_files: dict[str, int] = {}  # workspace-relative file -> deselected items
@@ -236,6 +261,7 @@ class ResultPlugin:
                 continue
             self.item_files[nodeid] = relative
             self.file_counts[relative] = self.file_counts.get(relative, 0) + 1
+            self.file_ids.setdefault(relative, set()).add(id_hash(id_key(relative, nodeid)))
             if relative in self.focus:
                 self.focus_ids[nodeid] = relative
 
@@ -304,8 +330,8 @@ class ResultPlugin:
             for n in self.focus_ids
             if self.mode == "run" and last.get(n) != "passed"
         )[:MAX_SAMPLES]
-        return {
-            "protocol": 3,
+        body: dict[str, object] = {
+            "protocol": 4,
             "exit_code": exit_code,
             "exitstatus": self.exitstatus,
             "session_complete": self.session_complete,
@@ -330,11 +356,20 @@ class ResultPlugin:
             "plugin_files_complete": self.plugin_files_complete,
             "collection_errors": errors if errors_complete else [],
             "collection_errors_complete": errors_complete,
+            "ids": [],
+            "ids_complete": False,
         }
+        if files_complete:
+            ids = ["".join(sorted(self.file_ids.get(str(f[0]), ()))) for f in files]
+            size = len(json.dumps(body, sort_keys=True, separators=(",", ":")))
+            extra = len(json.dumps(ids, separators=(",", ":"))) - 2 - 1  # "true" vs "false"
+            if size + extra <= MAX_FRAME_BYTES - FRAME_MARGIN:
+                body["ids"], body["ids_complete"] = ids, True
+        return body
 
     def _files(self, last: dict[str, str]) -> tuple[list[list[object]], bool]:
-        """[file, collected, passed, deselected] for every file inside the workspace with a
-        collected or a deselected item."""
+        """[file, collected, passed, deselected, digest of its selected ids] for every file inside
+        the workspace with a collected or a deselected item."""
         passed: dict[str, int] = {}
         for nodeid, outcome in last.items():
             relative = self.item_files.get(nodeid)
@@ -348,7 +383,13 @@ class ResultPlugin:
         ):
             return [], False
         return [
-            [n, self.file_counts.get(n, 0), passed.get(n, 0), self.deselected_files.get(n, 0)]
+            [
+                n,
+                self.file_counts.get(n, 0),
+                passed.get(n, 0),
+                self.deselected_files.get(n, 0),
+                ids_digest(self.file_ids.get(n, ())),
+            ]
             for n in names
         ], True
 

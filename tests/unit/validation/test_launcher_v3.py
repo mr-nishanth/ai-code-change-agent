@@ -15,7 +15,7 @@ def test_the_frame_names_the_config_file_and_rootdir_pytest_used(tmp_path: Path)
     files = {"pytest.toml": '[pytest]\naddopts = ["-q"]\n', "tests/test_ok.py": OK}
     run = run_launcher(tmp_path, files)
     version, body = raw_frame(run)
-    assert run.exit_code == 0 and version == "v3" and body["protocol"] == 3
+    assert run.exit_code == 0 and version == "v4" and body["protocol"] == 4
     assert (body["config_file"], body["rootdir"]) == ("pytest.toml", ".")
 
 
@@ -56,7 +56,10 @@ def test_deselected_items_are_counted_per_file_and_listed_for_focus_files(tmp_pa
     run = run_launcher(tmp_path, files, focus=("tests/test_new.py",))
     _, body = raw_frame(run)
     assert run.exit_code == 0 and body["deselected"] == 2
-    assert sorted(body["files"]) == [["tests/test_new.py", 1, 1, 1], ["tests/test_ok.py", 1, 1, 1]]
+    assert sorted(f[:4] for f in body["files"]) == [
+        ["tests/test_new.py", 1, 1, 1],
+        ["tests/test_ok.py", 1, 1, 1],
+    ]
     assert sorted(o for _, _, o in body["focus"]) == ["deselected", "passed"]
 
 

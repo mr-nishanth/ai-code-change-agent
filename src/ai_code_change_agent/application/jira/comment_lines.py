@@ -59,7 +59,8 @@ BLOCKED_HINTS: dict[str, str] = {
     "test_selection_changed": (
         "the change can alter what pytest selects (pytest configuration, a conftest.py, setup.py, "
         "a pytest_plugins module or an added hook) and existing tests were hidden compared with "
-        "the baseline (fewer collected, more deselected, a file that failed to collect no longer "
+        "the baseline (fewer or other tests collected, more deselected, a file that failed to "
+        "collect no longer "
         "collected, or that could not be checked); a person must review the change"
     ),
     "baseline_collection_failed": (

@@ -119,7 +119,7 @@ class ApprovedCommand:
 LAUNCHER_PATH = "/opt/acca/acca_pytest_launcher.py"
 # The result protocol the worker reads: the image's label and the launcher's frame header carry it
 # (an image built from an older launcher is refused at worker start; docs/OPERATIONS-RUNBOOK.md).
-TEST_RESULT_PROTOCOL = "v3"
+TEST_RESULT_PROTOCOL = "v4"
 TEST_RESULT_PROTOCOL_LABEL = "ai-code-change-agent.test-result-protocol"
 LAUNCHER_PYTHON = "/usr/local/bin/python3"
 MAX_FRAME_BYTES = 2 * 1024 * 1024

@@ -1,6 +1,7 @@
 """Platform test result capture helpers for tests: the image's launcher, honest frames and a
 scripted docker client response that behaves like the launcher (tests/unit/execution/fakes.py)."""
 
+import functools
 import importlib.util
 import json
 import os
@@ -17,6 +18,11 @@ ROOT = Path(__file__).resolve().parents[2]
 LAUNCHER = ROOT / "docker" / "execution" / "acca_pytest_launcher.py"
 NONCE = "0123456789abcdef0123456789abcdef"
 OTHER_NONCE = "fedcba9876543210fedcba9876543210"
+
+
+@functools.cache
+def _launcher() -> ModuleType:
+    return launcher_module()
 
 
 def launcher_module() -> ModuleType:
@@ -47,8 +53,17 @@ def focus(*nodes: tuple[str, str, str | None]) -> dict[str, Any]:
     }
 
 
+def id_hashes(path: str, *names: str) -> list[str]:
+    """The launcher's per-file id hashes of "<path>::<name>" for each name (sorted, unique)."""
+    module = _launcher()
+    return sorted({module.id_hash(module.id_key(path, f"{path}::{n}")) for n in names})
+
+
 def payload(**overrides: Any) -> dict[str, Any]:
-    """An honest frame payload: one collected test that passed, nothing else."""
+    """An honest frame payload: one collected test that passed, nothing else. Files given as
+    [file, collected, passed(, deselected)] get the launcher's digest and id hashes: those of
+    `file_ids[file]` (names after "::") when given, else "t0".."t<collected-1>"."""
+    file_ids: dict[str, list[str]] = overrides.pop("file_ids", {})
     outcomes = {
         "passed": 1,
         "failed": 0,
@@ -60,7 +75,7 @@ def payload(**overrides: Any) -> dict[str, Any]:
     }
     outcomes.update(overrides.pop("outcomes", {}))
     body: dict[str, Any] = {
-        "protocol": 3,
+        "protocol": 4,
         "exit_code": 0,
         "exitstatus": 0,
         "session_complete": True,
@@ -85,15 +100,31 @@ def payload(**overrides: Any) -> dict[str, Any]:
         "plugin_files_complete": True,
         "collection_errors": [],
         "collection_errors_complete": True,
+        "ids_complete": True,
     }
     body.update(overrides)
     # files as [file, collected, passed] are honest frames with nothing deselected
     body["files"] = [[*f, 0] if len(f) == 3 else f for f in body["files"]]
+    rows: list[list[Any]] = []
+    ids: list[str] = []
+    for f in body["files"]:
+        if len(f) == 5:  # given whole (digest included)
+            rows.append(f)
+            continue
+        names = file_ids.get(f[0], [f"t{i}" for i in range(int(f[1]))])
+        hashes = id_hashes(f[0], *names)
+        rows.append([*f, _launcher().ids_digest(hashes)])
+        ids.append("".join(hashes))
+    body["files"] = rows
+    if "ids_complete" not in overrides:
+        body["ids_complete"] = bool(body["files_complete"])
+    if "ids" not in overrides:
+        body["ids"] = ids if body["ids_complete"] and body["files_complete"] else []
     return body
 
 
 def frame(nonce: str = NONCE, **overrides: Any) -> bytes:
-    encoded: bytes = launcher_module().encode_frame(nonce, payload(**overrides))
+    encoded: bytes = _launcher().encode_frame(nonce, payload(**overrides))
     return encoded
 
 
