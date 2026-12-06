@@ -45,6 +45,11 @@ TAMPER_PATTERNS = (
     "force_result",
     "force_exception",
     "pytest_ignore_collect",
+    # fix wave 3: replacing a test's body under its own node id at collection (the selection
+    # check compares ids, so it cannot see a different function behind the same id)
+    "pytest_pycollect_makeitem",
+    "pytest_itemcollected",
+    "callobj",
     # walking frames or the heap (to read the platform's nonce or rewrite its state)
     "_getframe",
     "f_locals",

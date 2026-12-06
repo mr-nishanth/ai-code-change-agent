@@ -39,6 +39,10 @@ check_tamper = rules.test_evidence_tamper
         "        setattr(item, 'runtest', lambda: None)",
         '        setattr(item, "runtest", noop)',
         "        setattr(item,'runtest',noop)",
+        # fix wave 3 (review 7): a test replaced under its own id (the id check cannot see it)
+        "def pytest_pycollect_makeitem(collector, name, obj):",
+        "def pytest_itemcollected(item):",
+        "    return pytest.Function.from_parent(collector, name=name, callobj=noop)",
     ],
 )
 def test_added_lines_that_can_forge_results_are_blocked(line: str) -> None:
