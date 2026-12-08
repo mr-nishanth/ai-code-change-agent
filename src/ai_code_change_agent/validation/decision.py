@@ -106,8 +106,9 @@ def blocking_reason(checks: Sequence[CheckRecord]) -> str:
 
 def decide(checks: Sequence[CheckRecord]) -> tuple[Decision, list[str]]:
     """Any mandatory FAILED: FAILED. Else any mandatory BLOCKED or SKIPPED: BLOCKED (a mandatory
-    check is never silently skipped). Else PASSED; no checks at all: BLOCKED. The reasons list
-    every mandatory check that did not pass."""
+    check is never silently skipped), except when every one of them is SKIPPED because the Story
+    opted out of validation: NOT_VALIDATED (never a pass). Else PASSED; no checks at all: BLOCKED.
+    The reasons list every mandatory check that did not pass."""
     if not checks:
         return Decision.BLOCKED, [f"validation: {ReasonCode.NO_CHECKS_RECORDED.value}"]
     open_ = [
@@ -121,6 +122,9 @@ def decide(checks: Sequence[CheckRecord]) -> tuple[Decision, list[str]]:
     ]
     if any(c.status is CheckStatus.FAILED for c in open_):
         return Decision.FAILED, reasons
+    opted_out = ReasonCode.VALIDATION_OPTED_OUT.value
+    if open_ and all(c.status is CheckStatus.SKIPPED and c.reason_code == opted_out for c in open_):
+        return Decision.NOT_VALIDATED, reasons
     if open_:
         return Decision.BLOCKED, reasons
     return Decision.PASSED, reasons

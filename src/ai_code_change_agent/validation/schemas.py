@@ -26,6 +26,8 @@ class CheckKind(StrEnum):
     TEST_EVIDENCE_INTEGRITY = "test_evidence_integrity"
     # a changed source file is imported by a passing test, and its technology can be validated
     SOURCE_COVERAGE = "source_coverage"
+    # the Story's test-file task options (Jira), when it has one: a static, repairable rule
+    TASK_OPTIONS = "task_options"
     ACCEPTANCE_EVIDENCE = "acceptance_evidence"  # informational
 
 
@@ -43,9 +45,14 @@ class CheckStatus(StrEnum):
 
 
 class Decision(StrEnum):
+    """NOT_VALIDATED: the Story's "Skip validation" task option; every static check passed and no
+    validation command ran. Never a pass: `ValidationReport.passed` is False for it, and only the
+    explicit opt-out branch of delivery eligibility can deliver it."""
+
     PASSED = "PASSED"
     FAILED = "FAILED"
     BLOCKED = "BLOCKED"
+    NOT_VALIDATED = "NOT_VALIDATED"
 
 
 DETAIL_MAX = 500
@@ -300,10 +307,19 @@ class ValidationReport(BaseModel):
     reasons: list[str] = Field(default_factory=list)
     # 0 for reports written before platform-captured test evidence (never deliverable)
     evidence_version: int = Field(default=0, ge=0, le=100)
+    # The attempt's task-option snapshot (TaskOption values) the report was judged with, and the
+    # attempt it was written for. Absent from reports stored before them.
+    task_options: list[str] = Field(default_factory=list, max_length=8)
+    attempt_id: str | None = Field(default=None, max_length=64)
 
     @property
     def passed(self) -> bool:
         return self.decision is Decision.PASSED
+
+    @property
+    def opted_out(self) -> bool:
+        """Validation was skipped on the Story's request (never a pass)."""
+        return self.decision is Decision.NOT_VALIDATED
 
     def feedback(self) -> str:
         """Text for a bounded repair attempt: failed checks and command output tails only."""

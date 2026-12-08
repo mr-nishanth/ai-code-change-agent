@@ -776,6 +776,7 @@ async def worker_app(settings: Settings, aws: AwsClients | None = None) -> Async
             browser=browser,
             revisions=revisions,
             max_review_revisions=settings.agent_max_review_revisions,
+            allow_unvalidated_delivery=settings.allow_unvalidated_delivery,
         )
         steps = CodeChangeSteps(deps)
         runner = WorkflowRunner(build_graph(steps, saver))

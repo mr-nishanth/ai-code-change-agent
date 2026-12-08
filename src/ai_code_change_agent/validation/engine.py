@@ -9,9 +9,10 @@ network-less container, and decides PR eligibility. The fresh workspace is alway
 
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from ai_code_change_agent.agents.coding.schemas import ImplementationPlan
+from ai_code_change_agent.application.jira.task_options import NO_OPTIONS, TaskOptions
 from ai_code_change_agent.application.workspaces.errors import WorkspaceError
 from ai_code_change_agent.application.workspaces.models import (
     ChangeLimits,
@@ -24,7 +25,7 @@ from ai_code_change_agent.application.workspaces.models import (
 from ai_code_change_agent.application.workspaces.ports import BaselineSource, WorkspaceRuntime
 from ai_code_change_agent.domain.repositories.command_policy import CommandPolicy
 from ai_code_change_agent.domain.repositories.profile import RepositoryProfile
-from ai_code_change_agent.validation import rules, source_coverage
+from ai_code_change_agent.validation import rules, source_coverage, task_options_rules
 from ai_code_change_agent.validation.classification import ReasonCode, error_code
 from ai_code_change_agent.validation.decision import commands_check, decide, required_tests
 from ai_code_change_agent.validation.git_inspector import changeset_sha256, expected_manifest
@@ -78,6 +79,21 @@ class ValidationInput:
     baseline: BaselineFactory  # a fresh, verified source of the pinned baseline
     validation_policy: str = "standard"
     dependency_dir: str | None = None  # the attempt's verified dependency bundle (read-only)
+    # the attempt's task-option snapshot (the Story's Jira options; never re-read from Jira)
+    task_options: TaskOptions = NO_OPTIONS
+
+
+@dataclass(frozen=True)
+class _Run:
+    """One fresh rebuild: its integrity check, the commands it ran (none when `executed` is
+    False), the baseline text of the modified .py files and the test-file option check."""
+
+    rebuild: CheckRecord
+    commands: list[CommandRecord]
+    baseline_text: dict[str, bytes]
+    coverage: source_coverage.Evidence | None
+    options: CheckRecord | None = None
+    executed: bool = False
 
 
 def _changed(changes: tuple[FileChange, ...]) -> list[ChangedFile]:
@@ -92,6 +108,38 @@ def _changed(changes: tuple[FileChange, ...]) -> list[ChangedFile]:
         )
         for c in changes
     ]
+
+
+def _skipped(reason: str, *kinds: CheckKind) -> list[CheckRecord]:
+    return [
+        CheckRecord(kind=kind, status=CheckStatus.SKIPPED, detail=reason, reason_code=reason)
+        for kind in kinds
+    ]
+
+
+_NOT_RUN = (CheckKind.REQUIRED_TESTS, CheckKind.COMMANDS, CheckKind.SOURCE_COVERAGE)
+
+
+def _options_check(data: ValidationInput, baseline_text: dict[str, bytes]) -> CheckRecord | None:
+    """The Story's test-file options on the real changeset (None: no such option). A changed file
+    that is not created existed at baseline; its content is needed only for "No new tests" (an
+    unreadable one counts as empty, so every test in it is new: fail closed)."""
+    options = data.task_options
+    if not options.forbids_new_tests:
+        return None
+    baseline = {
+        c.path: baseline_text.get(c.path, b"") for c in data.changes if c.op is not ChangeOp.CREATE
+    }
+    found = task_options_rules.changeset_violations(options, data.changes, baseline)
+    if not found:
+        return CheckRecord(kind=CheckKind.TASK_OPTIONS, status=CheckStatus.PASSED)
+    violated = ReasonCode.TASK_OPTION_VIOLATED.value
+    return CheckRecord(
+        kind=CheckKind.TASK_OPTIONS,
+        status=CheckStatus.FAILED,
+        detail="; ".join(v.line() for v in found),
+        reason_code=violated,
+    )
 
 
 def _unsupported(changes: tuple[FileChange, ...]) -> list[CheckRecord]:
@@ -120,33 +168,37 @@ class ValidationEngine:
         commands: list[CommandRecord] = []
         static_ok = all(c.status is CheckStatus.PASSED for c in checks)
         if static_ok:
-            rebuild, commands, baseline_text, coverage = await self._fresh_run(data)
-            checks.append(rebuild)
-            checks.append(rules.test_evidence_tamper(changes, baseline_text))
-            if rebuild.status is CheckStatus.PASSED:
+            run = await self._fresh_run(data)
+            commands = run.commands
+            checks.append(run.rebuild)
+            if run.options is not None:
+                checks.append(run.options)
+            checks.append(rules.test_evidence_tamper(changes, run.baseline_text))
+            if run.rebuild.status is not CheckStatus.PASSED:
+                checks += _unsupported(changes)
+            elif not run.executed:
+                # a test-file option the change violates is a static failure: nothing executes;
+                # else the Story opted out of validation: no command runs, never a pass
+                failed = run.options is not None and run.options.status is CheckStatus.FAILED
+                reason = (
+                    ReasonCode.STATIC_CHECKS_FAILED if failed else ReasonCode.VALIDATION_OPTED_OUT
+                )
+                checks += _skipped(reason.value, *_NOT_RUN)
+            else:
                 tests = required_tests(commands)
                 checks += [tests, commands_check(commands, data.validation_policy)]
                 # the Python linkage is judged only on tests that passed (else not evaluated)
                 passed = tests.status is CheckStatus.PASSED
-                checks.append(source_coverage.evaluate(changes, coverage if passed else None))
-            else:
-                checks += _unsupported(changes)
+                checks.append(source_coverage.evaluate(changes, run.coverage if passed else None))
         else:  # nothing is executed for a changeset that already fails a static rule
-            for kind in (
+            kinds: tuple[CheckKind, ...] = (
                 CheckKind.REBUILD_INTEGRITY,
                 CheckKind.TEST_EVIDENCE_INTEGRITY,
-                CheckKind.REQUIRED_TESTS,
-                CheckKind.COMMANDS,
-                CheckKind.SOURCE_COVERAGE,
-            ):
-                checks.append(
-                    CheckRecord(
-                        kind=kind,
-                        status=CheckStatus.SKIPPED,
-                        detail=ReasonCode.STATIC_CHECKS_FAILED.value,
-                        reason_code=ReasonCode.STATIC_CHECKS_FAILED.value,
-                    )
-                )
+                *_NOT_RUN,
+            )
+            if data.task_options.forbids_new_tests:
+                kinds = (CheckKind.TASK_OPTIONS, *kinds)
+            checks += _skipped(ReasonCode.STATIC_CHECKS_FAILED.value, *kinds)
         checks.append(self._acceptance(changes, data.plan, commands))
         decision, reasons = decide(checks)
         return ValidationReport(
@@ -159,6 +211,8 @@ class ValidationEngine:
             commands=commands,
             reasons=reasons,
             evidence_version=REPORT_EVIDENCE_VERSION,
+            task_options=[o.value for o in data.task_options.codes],
+            attempt_id=str(data.attempt_id),
         )
 
     async def _baseline_text(
@@ -180,9 +234,10 @@ class ValidationEngine:
                     continue
         return texts
 
-    async def _fresh_run(
-        self, data: ValidationInput
-    ) -> tuple[CheckRecord, list[CommandRecord], dict[str, bytes], source_coverage.Evidence | None]:
+    async def _fresh_run(self, data: ValidationInput) -> _Run:
+        """Rebuild baseline + changes in a fresh workspace and run the profile's commands, unless
+        a test-file option is violated (a static failure) or the Story opted out of validation
+        (then the rebuild is still proven, nothing executes)."""
         handle: WorkspaceHandle | None = None
         applying = False
         baseline_text: dict[str, bytes] = {}
@@ -198,6 +253,11 @@ class ValidationEngine:
             handle = await self._runtime.create(spec, await data.baseline())
             baseline: TreeManifest = await self._runtime.manifest(handle, "baseline")
             baseline_text = await self._baseline_text(handle, data)
+            options = _options_check(data, baseline_text)
+            if data.task_options.skip_validation or (
+                options is not None and options.status is CheckStatus.FAILED
+            ):
+                return await self._rebuild_only(handle, data, baseline, baseline_text, options)
             from ai_code_change_agent.validation.test_runner import BaselineCollectionError
 
             touched = await self._config_touched(handle, data, baseline, baseline_text)
@@ -206,7 +266,7 @@ class ValidationEngine:
             except BaselineCollectionError as exc:
                 # F10: never a silent fallback to the weaker rule; BLOCKED, retryable
                 failed = ReasonCode.BASELINE_COLLECTION_FAILED.value
-                return (
+                return _Run(
                     CheckRecord(
                         kind=CheckKind.REBUILD_INTEGRITY,
                         status=CheckStatus.BLOCKED,
@@ -216,31 +276,14 @@ class ValidationEngine:
                     [],
                     baseline_text,
                     None,
+                    options,
                 )
             applying = True
-            await self._runtime.apply_changes(
-                handle,
-                data.changes,
-                ChangeLimits(
-                    max_files=data.profile.limits.max_files_changed,
-                    max_total_bytes=data.profile.limits.max_diff_bytes,
-                    max_file_bytes=data.profile.limits.max_diff_bytes,
-                ),
-            )
+            await self._apply(handle, data)
             applying = False
-            rebuilt = await self._runtime.manifest(handle, "work")
-            if rebuilt.tree_hash != expected_manifest(baseline, data.changes).tree_hash:
-                return (
-                    CheckRecord(
-                        kind=CheckKind.REBUILD_INTEGRITY,
-                        status=CheckStatus.FAILED,
-                        detail=ReasonCode.REBUILT_TREE_DIFFERS.value,
-                        reason_code=ReasonCode.REBUILT_TREE_DIFFERS.value,
-                    ),
-                    [],
-                    baseline_text,
-                    None,
-                )
+            rebuilt, differs = await self._rebuilt(handle, data, baseline)
+            if differs is not None:
+                return _Run(differs, [], baseline_text, None, options)
             # read before any command runs, so nothing a command writes can link a module
             tree = await self._python_tree(handle, rebuilt, data.changes)
             passed_files: set[str] = set()
@@ -259,30 +302,83 @@ class ValidationEngine:
                 passed_test_files=passed_files,
                 collected_test_files=collected_files,
             )
-            return (
+            return _Run(
                 CheckRecord(kind=CheckKind.REBUILD_INTEGRITY, status=CheckStatus.PASSED),
                 commands,
                 baseline_text,
                 source_coverage.Evidence(tree, frozenset(passed_files), frozenset(collected_files)),
+                options,
+                executed=True,
             )
         except WorkspaceError as exc:
-            # only a change that cannot be applied is the agent's to fix; anything else (Docker,
-            # disk, baseline, workspace state) means the checks could not run: BLOCKED
-            caused_by_change = applying and exc.code in CHANGESET_ERROR_CODES
-            return (
-                CheckRecord(
-                    kind=CheckKind.REBUILD_INTEGRITY,
-                    status=CheckStatus.FAILED if caused_by_change else CheckStatus.BLOCKED,
-                    detail=str(exc)[:200],
-                    reason_code=error_code(exc),
-                ),
-                [],
-                baseline_text,
-                None,
-            )
+            return self._workspace_failure(exc, applying, baseline_text)
         finally:
             if handle is not None:
                 await self._runtime.destroy(handle)
+
+    @staticmethod
+    def _workspace_failure(
+        exc: WorkspaceError, applying: bool, baseline_text: dict[str, bytes]
+    ) -> _Run:
+        # only a change that cannot be applied is the agent's to fix; anything else (Docker,
+        # disk, baseline, workspace state) means the checks could not run: BLOCKED
+        caused_by_change = applying and exc.code in CHANGESET_ERROR_CODES
+        return _Run(
+            CheckRecord(
+                kind=CheckKind.REBUILD_INTEGRITY,
+                status=CheckStatus.FAILED if caused_by_change else CheckStatus.BLOCKED,
+                detail=str(exc)[:200],
+                reason_code=error_code(exc),
+            ),
+            [],
+            baseline_text,
+            None,
+        )
+
+    async def _apply(self, handle: WorkspaceHandle, data: ValidationInput) -> None:
+        await self._runtime.apply_changes(
+            handle,
+            data.changes,
+            ChangeLimits(
+                max_files=data.profile.limits.max_files_changed,
+                max_total_bytes=data.profile.limits.max_diff_bytes,
+                max_file_bytes=data.profile.limits.max_diff_bytes,
+            ),
+        )
+
+    async def _rebuilt(
+        self, handle: WorkspaceHandle, data: ValidationInput, baseline: TreeManifest
+    ) -> tuple[TreeManifest, CheckRecord | None]:
+        """The rebuilt work tree, and the FAILED check when it is not exactly baseline + changes
+        (None when it is)."""
+        rebuilt = await self._runtime.manifest(handle, "work")
+        if rebuilt.tree_hash == expected_manifest(baseline, data.changes).tree_hash:
+            return rebuilt, None
+        differs = ReasonCode.REBUILT_TREE_DIFFERS.value
+        return rebuilt, CheckRecord(
+            kind=CheckKind.REBUILD_INTEGRITY,
+            status=CheckStatus.FAILED,
+            detail=differs,
+            reason_code=differs,
+        )
+
+    async def _rebuild_only(
+        self,
+        handle: WorkspaceHandle,
+        data: ValidationInput,
+        baseline: TreeManifest,
+        baseline_text: dict[str, bytes],
+        options: CheckRecord | None,
+    ) -> _Run:
+        """The rebuild proof without executing anything (no baseline collection, no command)."""
+        try:
+            await self._apply(handle, data)
+        except WorkspaceError as exc:
+            failed = self._workspace_failure(exc, True, baseline_text)
+            return replace(failed, options=options)
+        _, differs = await self._rebuilt(handle, data, baseline)
+        passed = CheckRecord(kind=CheckKind.REBUILD_INTEGRITY, status=CheckStatus.PASSED)
+        return _Run(differs or passed, [], baseline_text, None, options)
 
     async def _python_tree(
         self, handle: WorkspaceHandle, rebuilt: TreeManifest, changes: tuple[FileChange, ...]

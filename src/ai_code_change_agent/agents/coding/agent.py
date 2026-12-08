@@ -57,9 +57,9 @@ from ai_code_change_agent.agents.coding.configuration import (
 )
 from ai_code_change_agent.agents.coding.prompts import (
     BROWSER_RULES,
-    IMPLEMENTATION_SYSTEM,
-    PLANNING_SYSTEM,
+    implementation_system,
     implementation_task,
+    planning_system,
     planning_task,
 )
 from ai_code_change_agent.agents.coding.schemas import ImplementationPlan, ImplementationReport
@@ -77,6 +77,7 @@ from ai_code_change_agent.domain.attachments import (
     document_name,
     request_limit,
 )
+from ai_code_change_agent.domain.changes.models import TaskOption
 from ai_code_change_agent.execution.docker.sandbox import DockerSandbox
 
 # The SDK keeps oversized tool results and summarised history as files. On the sandbox backend
@@ -358,6 +359,7 @@ class CodingAgent:
         sandbox: DockerSandbox,
         thread_id: str = "",
         browser_tools: Sequence[BaseTool] = (),
+        task_options: Sequence[TaskOption] = (),
     ) -> Any:
         planning = phase is AgentPhase.PLANNING
         if planning == sandbox.writable:
@@ -413,7 +415,8 @@ class CodingAgent:
         ]
         if not planning:
             middleware.append(TodoListMiddleware())
-        system = PLANNING_SYSTEM if planning else IMPLEMENTATION_SYSTEM
+        # the Story's task options adjust the test wording (never asking for a forbidden test)
+        system = planning_system(task_options) if planning else implementation_system(task_options)
         return create_deep_agent(
             model=self._model,
             tools=[*(self._tools(thread_id) if self._tools else ()), *browser_tools],
@@ -597,7 +600,7 @@ class CodingAgent:
     ) -> ImplementationPlan:
         agent = self.build(
             AgentPhase.PLANNING, sandbox, thread_id,
-            self._browser_tools(story, browser, thread_id),
+            self._browser_tools(story, browser, thread_id), story.task_options,
         )  # fmt: skip
         return await self._run(
             agent, planning_task(story), thread_id, ImplementationPlan, story.attachments,
@@ -617,7 +620,7 @@ class CodingAgent:
     ) -> ImplementationReport:
         agent = self.build(
             AgentPhase.IMPLEMENTATION, sandbox, thread_id,
-            self._browser_tools(story, browser, thread_id),
+            self._browser_tools(story, browser, thread_id), story.task_options,
         )  # fmt: skip
         task = implementation_task(story, plan, feedback)
         return await self._run(

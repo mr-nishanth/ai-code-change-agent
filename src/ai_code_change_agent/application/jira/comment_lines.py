@@ -18,6 +18,18 @@ BLOCKED_HEADLINE = (
 # for the profile's toolchain (orchestration.steps.dependency_preparation), or a dependency policy
 # failure (`dependency_*`) ended it at any working phase.
 NO_EXECUTION_IMAGE = "no_execution_image_for_toolchain"
+# A BLOCKED attempt that planning ended before any agent run because of the Story's task options
+# (orchestration.steps.CodeChangeSteps.plan): not validation's either.
+TASK_OPTION_UNRECOGNISED = "task_option_unrecognised"
+VALIDATION_OPT_OUT_NOT_ENABLED = "validation_opt_out_not_enabled"
+VALIDATION_OPT_OUT_NOT_SUPPORTED_FOR_REVISION = "validation_opt_out_not_supported_for_revision"
+PLANNING_BLOCKS = frozenset(
+    {
+        TASK_OPTION_UNRECOGNISED,
+        VALIDATION_OPT_OUT_NOT_ENABLED,
+        VALIDATION_OPT_OUT_NOT_SUPPORTED_FOR_REVISION,
+    }
+)
 _DEPENDENCY = "dependency_"
 _INFRA_HINT = (
     "Docker or the validation runtime was unavailable (daemon, container start, execution image "
@@ -26,6 +38,30 @@ _INFRA_HINT = (
 # One short fixed hint per blocking code (validation/classification.py ReasonCode, the
 # workflow's own codes, workspace limits). Never derived from command output.
 BLOCKED_HINTS: dict[str, str] = {
+    TASK_OPTION_UNRECOGNISED: (
+        "the Story's task-options field holds a value that is not one of the known options "
+        "(Skip validation, No new tests, No new test files, No test file changes); fix the field "
+        "and file a new Story"
+    ),
+    VALIDATION_OPT_OUT_NOT_ENABLED: (
+        "the Story asked to skip validation, but unvalidated delivery is not allowed here "
+        "(ALLOW_UNVALIDATED_DELIVERY is off); remove the option, or an operator must enable it"
+    ),
+    VALIDATION_OPT_OUT_NOT_SUPPORTED_FOR_REVISION: (
+        "a review revision cannot skip validation: the existing pull request's body could not be "
+        "corrected to say NOT VALIDATED; remove the option before requesting a revision"
+    ),
+    "validation_opt_out_not_requested": (
+        "the validation report skipped validation but this attempt's recorded task options never "
+        "asked for it; a person must investigate"
+    ),
+    "validation_opted_out": (
+        "validation was skipped on the Story's request (task option Skip validation): no command "
+        "ran, which is never a pass"
+    ),
+    "task_option_violated": (
+        "the change creates, changes or adds tests although the Story's task options forbid it"
+    ),
     "validation_infrastructure_unavailable": _INFRA_HINT,
     "validation_command_not_found": (
         "a validation command is not installed in the execution image; an operator must fix "
@@ -172,7 +208,12 @@ def blocked_by_validation(status: str, failure_code: str | None) -> bool:
     """A BLOCKED attempt that validation ended (so its comment carries the BLOCKED notice and the
     validation detail); preparation and dependency blocks are not validation's."""
     code = failure_code or ""
-    return status == "BLOCKED" and not code.startswith(_DEPENDENCY) and code != NO_EXECUTION_IMAGE
+    return (
+        status == "BLOCKED"
+        and not code.startswith(_DEPENDENCY)
+        and code != NO_EXECUTION_IMAGE
+        and code not in PLANNING_BLOCKS
+    )
 
 
 def blocked_notice(code: str | None) -> str:

@@ -66,6 +66,10 @@ class ReasonCode(StrEnum):
     # checks
     PROFILE_DEFINES_NO_TEST_COMMAND = "profile_defines_no_test_command"
     STATIC_CHECKS_FAILED = "static_checks_failed"
+    # the Story's task options (Jira): "Skip validation" (SKIPPED, never a pass) and a test-file
+    # option the change violates (FAILED, repairable)
+    VALIDATION_OPTED_OUT = "validation_opted_out"
+    TASK_OPTION_VIOLATED = "task_option_violated"
     REBUILT_TREE_DIFFERS = "rebuilt_tree_differs"
     NO_CHECKS_RECORDED = "no_checks_recorded"
 

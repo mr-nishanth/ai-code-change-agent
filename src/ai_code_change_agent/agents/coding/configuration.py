@@ -4,6 +4,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
 
+from ai_code_change_agent.domain.changes.models import TaskOption
+
 
 class AgentPhase(StrEnum):
     PLANNING = "planning"
@@ -46,6 +48,8 @@ class MultiRepoBrief:
     siblings: tuple[str, ...]  # other repositories, changed by separate isolated runs
     downstream: tuple[str, ...]  # repositories that consume this one's published contract
     upstream_contracts: tuple[tuple[str, str, str], ...] = ()  # (repository key, sha256, text)
+    # upstream repositories whose run skipped validation on the Story's request (NOT VALIDATED)
+    unvalidated_upstreams: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -110,3 +114,6 @@ class StoryContext:
     # data, re-read from Jira and bounded) and the revision's number. None for a first attempt.
     review_feedback: str | None = None
     revision_number: int | None = None
+    # The attempt's task-option snapshot (the Story's Jira options field, parsed and recorded by
+    # the platform before the first agent run): stated to the agent as platform instructions.
+    task_options: tuple[TaskOption, ...] = ()

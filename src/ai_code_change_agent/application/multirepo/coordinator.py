@@ -24,6 +24,7 @@ from ai_code_change_agent.application.artifacts.hashing import load_verified, st
 from ai_code_change_agent.application.artifacts.models import ArtifactKind, ArtifactScope
 from ai_code_change_agent.application.changes.service import CodeChangeService
 from ai_code_change_agent.application.delivery.manifest import DeliveryManifest
+from ai_code_change_agent.application.delivery.pull_request import not_validated_line
 from ai_code_change_agent.application.errors import ArtifactIntegrityError
 from ai_code_change_agent.application.jira.comment_lines import (
     blocked_by_validation,
@@ -32,6 +33,7 @@ from ai_code_change_agent.application.jira.comment_lines import (
     safe_line,
     validation_detail,
 )
+from ai_code_change_agent.application.jira.task_options import TaskOptions
 from ai_code_change_agent.application.jobs.queue import JobQueue
 from ai_code_change_agent.application.multirepo.models import (
     Child,
@@ -120,6 +122,8 @@ class UpstreamContract:
     role: str | None
     sha256: str
     text: str
+    # False when the upstream's run skipped validation on the Story's request (NOT VALIDATED)
+    validated: bool = True
 
 
 @dataclass(frozen=True)
@@ -440,7 +444,7 @@ class Coordinator:
                 lines += [
                     f"   Branch: {c.branch or '-'}",
                     f"   Draft PR: {c.pr_url or 'not recorded'}",
-                    "   Validation: PASSED",
+                    f"   Validation: {await self._validation_outcome(c, issue_key)}",
                 ]
             else:
                 retry = "yes (ai-code-change changes retry-child " + str(c.id) + ")"
@@ -483,6 +487,32 @@ class Coordinator:
         if marker is not None:
             lines.append(f"Report ID: {marker}")
         return "\n".join(lines)
+
+    async def _validation_outcome(self, c: Child, issue_key: str) -> str:
+        """A completed child's real validation outcome, from the report its delivery manifest
+        names: PASSED, or NOT VALIDATED for a change that skipped validation on request. Never
+        assumed: an unreadable record says so."""
+        if c.attempt_id is None or self._artifacts is None:
+            return "not recorded"
+        try:
+            attempt = await self._changes.get_attempt(c.attempt_id)
+            if not (attempt.manifest_ref and attempt.manifest_sha256):
+                return "not recorded"
+            scope = ArtifactScope(attempt.request_id, attempt.id)
+            manifest = await load_verified(
+                self._artifacts, scope, attempt.manifest_ref, attempt.manifest_sha256,
+                DeliveryManifest,
+            )  # fmt: skip
+            report = await load_verified(
+                self._artifacts, scope, manifest.validation_report_ref,
+                manifest.validation_report_sha256, ValidationReport,
+            )  # fmt: skip
+        except Exception as exc:  # the report is still posted, without the outcome
+            _log.warning("child_outcome_unavailable", child_id=str(c.id), code=type(exc).__name__)
+            return "not recorded (report unavailable)"
+        if report.opted_out:
+            return not_validated_line(issue_key)
+        return report.decision.value
 
     async def _child_detail(self, c: Child) -> list[str]:
         """Bounded, scanned detail lines of a failed child, from its attempt's latest artifact:
@@ -639,7 +669,8 @@ class Coordinator:
             up = by_key[key]
             if not (up.attempt_id and up.contract_ref and up.contract_sha256):
                 raise MultiRepoBlockedError("upstream_contract_missing", key)
-            request = (await self._changes.get_attempt(up.attempt_id)).request_id
+            upstream = await self._changes.get_attempt(up.attempt_id)
+            request = upstream.request_id
             doc = await load_verified(  # the hash recorded at completion must still match
                 self._artifacts,
                 ArtifactScope(request, up.attempt_id),
@@ -655,7 +686,11 @@ class Coordinator:
                 str(up.attempt_id),
             ):
                 raise ArtifactIntegrityError("artifact_provenance_mismatch")
-            contracts.append(UpstreamContract(key, up.role, up.contract_sha256, doc.contract))
+            # an upstream that skipped validation completed only through the opt-out branch
+            skipped = TaskOptions.of_snapshot(upstream.task_options).skip_validation
+            contracts.append(
+                UpstreamContract(key, up.role, up.contract_sha256, doc.contract, not skipped)
+            )
         return ChildContext(
             repository_key=child.repository_key,
             role=child.role,

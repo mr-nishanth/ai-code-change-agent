@@ -47,7 +47,10 @@ from ai_code_change_agent.application.delivery.errors import (
 )
 from ai_code_change_agent.application.delivery.manifest import DeliveryManifest
 from ai_code_change_agent.application.delivery.naming import branch_name, commit_message
-from ai_code_change_agent.application.delivery.pull_request import build_pull_request
+from ai_code_change_agent.application.delivery.pull_request import (
+    build_pull_request,
+    not_validated_line,
+)
 from ai_code_change_agent.application.dependencies.ports import DependencyBundle, DependencyPreparer
 from ai_code_change_agent.application.errors import (
     ArtifactIntegrityError,
@@ -64,6 +67,10 @@ from ai_code_change_agent.application.git_providers.delivery import (
 from ai_code_change_agent.application.jira.comment_lines import (
     BLOCKED_HINTS,
     NO_EXECUTION_IMAGE,
+    PLANNING_BLOCKS,
+    TASK_OPTION_UNRECOGNISED,
+    VALIDATION_OPT_OUT_NOT_ENABLED,
+    VALIDATION_OPT_OUT_NOT_SUPPORTED_FOR_REVISION,
     blocked_by_validation,
     blocked_notice,
     clarification_detail,
@@ -73,6 +80,11 @@ from ai_code_change_agent.application.jira.comment_lines import (
 )
 from ai_code_change_agent.application.jira.ports import JiraIssueReader
 from ai_code_change_agent.application.jira.story import story_of
+from ai_code_change_agent.application.jira.task_options import (
+    TaskOptionError,
+    TaskOptions,
+    parse_task_options,
+)
 from ai_code_change_agent.application.jobs.queue import (
     JobFailedError,
     JobRetryableError,
@@ -104,6 +116,7 @@ from ai_code_change_agent.domain.changes.models import (
     ApprovalDecision,
     ApprovalGate,
     CodeChangeAttempt,
+    TaskOption,
 )
 from ai_code_change_agent.domain.changes.revisions import RevisionStatus
 from ai_code_change_agent.domain.changes.states import TERMINAL, AttemptStatus
@@ -146,6 +159,7 @@ from ai_code_change_agent.orchestration.transient import GITHUB_TRANSIENT_CODES,
 from ai_code_change_agent.validation.classification import ReasonCode
 from ai_code_change_agent.validation.decision import blocking_reason, command_outcome
 from ai_code_change_agent.validation.eligibility import (
+    OPT_OUT_REFUSAL_CODES,
     REFUSAL_CODES,
     VALIDATION_NOT_PASSED,
     delivery_refusals,
@@ -164,6 +178,7 @@ from ai_code_change_agent.validation.schemas import (
     Decision,
     ValidationReport,
 )
+from ai_code_change_agent.validation.task_options_rules import plan_violations
 
 S = AttemptStatus
 _log = get_logger("workflow")
@@ -427,6 +442,19 @@ _CODE_ADVICE.update(
             "host and the profile's test timeout. " + _NEW_STORY
         ),
         **dict.fromkeys(REFUSAL_CODES - {VALIDATION_NOT_PASSED}, _OPERATOR_REVALIDATE),
+        TASK_OPTION_UNRECOGNISED: (
+            "no, fix the cause first: correct the Story's task-options field (only the listed "
+            "options are accepted). " + _NEW_STORY
+        ),
+        VALIDATION_OPT_OUT_NOT_ENABLED: (
+            "no, fix the cause first: remove the Skip validation option, or an operator must set "
+            "ALLOW_UNVALIDATED_DELIVERY (unvalidated delivery needs both). " + _NEW_STORY
+        ),
+        VALIDATION_OPT_OUT_NOT_SUPPORTED_FOR_REVISION: (
+            "no: remove the Skip validation option from the Story, then post a new "
+            "'/acca revise <feedback>' comment (the revision limit applies)"
+        ),
+        "validation_opt_out_not_requested": _OPERATOR_REVALIDATE,
     }
 )
 # Git host refusals after the Story's repository was authorised (terminal; retrying cannot help).
@@ -651,6 +679,9 @@ class StepDependencies:
     # before its push (a gate may have held it for days); returns a refusal code or None.
     revision_check: Any = None
     browser: Any = None  # BrowserProvider (S2138): None = browser disabled, never started
+    # ALLOW_UNVALIDATED_DELIVERY: the operator's key of the Story's "Skip validation" option,
+    # read live at validation, the automatic FINAL gate and publish (docs/SECURITY.md)
+    allow_unvalidated_delivery: bool = False
 
 
 def dependency_preparation(profile: RepositoryProfile, toolchains: frozenset[str]) -> str | None:
@@ -860,10 +891,22 @@ class CodeChangeSteps:
         """Where this phase run's browser screenshots are stored: this attempt's artifacts."""
         return BrowserEvidenceContext(self._scope(a), story.issue_key, "")
 
-    async def _story(self, a: CodeChangeAttempt) -> StoryContext:
+    async def _task_options(self, a: CodeChangeAttempt, issue: Any, record: bool) -> TaskOptions:
+        """The attempt's task options: its snapshot when recorded (never Jira again); else, at
+        the first agent run (`record`: planning), parsed from the Story's options field and
+        recorded once. Raises TaskOptionError for an unknown value. An attempt from before
+        snapshots, past planning, has none (its plan ran without options)."""
+        if a.task_options is not None or not record:
+            return TaskOptions.of_snapshot(a.task_options)
+        options = parse_task_options(issue)
+        await self._d.changes.record_task_options(a.id, options.codes)
+        return options
+
+    async def _story(self, a: CodeChangeAttempt, *, record_options: bool = False) -> StoryContext:
         request = await self._d.changes.get_request(a.request_id)
         issue = await self._d.jira.get_issue(request.jira_issue_key)
         story = story_of(issue)
+        options = await self._task_options(a, issue, record_options)
         attachments: tuple[StoryAttachment, ...] = ()
         unavailable: tuple[StoryAttachmentNote, ...] = ()
         if self._d.attachments is not None:
@@ -891,6 +934,9 @@ class CodeChangeSteps:
                     upstream_contracts=tuple(
                         (c.repository_key, c.sha256, c.text) for c in ctx.upstream_contracts
                     ),
+                    unvalidated_upstreams=tuple(
+                        c.repository_key for c in ctx.upstream_contracts if not c.validated
+                    ),
                 )
         return with_browser_targets(
             StoryContext(
@@ -911,9 +957,22 @@ class CodeChangeSteps:
                 else None,
                 review_feedback=feedback,
                 revision_number=a.revision_number,
+                task_options=options.codes,
             ),
             self._d.browser,
         )
+
+    def _opt_out_refusal(self, a: CodeChangeAttempt, options: TaskOptions) -> str | None:
+        """Why a Story asking to skip validation cannot (before any agent run): the operator's
+        switch is off, or the attempt is a review revision (its pull request's body was written
+        as validated and cannot be corrected)."""
+        if not options.skip_validation:
+            return None
+        if not self._d.allow_unvalidated_delivery:
+            return VALIDATION_OPT_OUT_NOT_ENABLED
+        if a.is_revision:
+            return VALIDATION_OPT_OUT_NOT_SUPPORTED_FOR_REVISION
+        return None
 
     async def _review_feedback(self, a: CodeChangeAttempt) -> str | None:
         """A revision attempt's review feedback: the authoritative comment text the revision
@@ -1089,7 +1148,14 @@ class CodeChangeSteps:
         if a.status is not S.PLANNING:
             return StepResult(a.status.value)
         try:
-            story = await self._story(a)
+            try:  # the task options are snapshotted here, before the first agent run
+                story = await self._story(a, record_options=True)
+            except TaskOptionError as exc:
+                return await self._block(attempt_id, exc.code)
+            # before any workspace, model call or revision slot
+            refused = self._opt_out_refusal(a, TaskOptions(frozenset(story.task_options)))
+            if refused:
+                return await self._block(attempt_id, refused)
             async with self._workspace(a, writable=False) as (handle, sandbox, monitor):
                 baseline_tree = self._d.runtime.tree_path(handle, "baseline")
                 try:
@@ -1233,6 +1299,10 @@ class CodeChangeSteps:
                 reasons.append(f"plan_touches_protected_path:{path[:120]}")
         if not any(c.kind is CommandKind.TEST for c in profile.commands):
             reasons.append("profile_defines_no_test_command")
+        options = TaskOptions.of_snapshot(a.task_options)
+        planned = ((c.path, c.operation) for c in plan.changes)
+        for violation in plan_violations(options, planned):  # the file-level test options
+            reasons.append(f"plan_violates_task_option:{violation.path[:120]}")
         return reasons
 
     async def _final_policy(self, a: CodeChangeAttempt) -> list[str]:
@@ -1249,14 +1319,16 @@ class CodeChangeSteps:
             ValidationReport,
         )
         reasons: list[str] = []
-        if not report.passed:
+        # an opted-out (NOT_VALIDATED) report is judged by the eligibility branch alone
+        if not report.passed and not report.opted_out:
             reasons.append("independent_validation_not_passed")
         if manifest.plan_sha256 != a.plan_sha256:
             reasons.append("manifest_plan_mismatch")
         tests = [c for c in report.commands if c.kind == "test"]
         # every test command executed and passed: its outcome, not only its exit status (a run
         # that exited 0 but executed nothing is BLOCKED no_tests_executed)
-        if not tests or any(command_outcome(c) is not CheckStatus.PASSED for c in tests):
+        executed = tests and all(command_outcome(c) is CheckStatus.PASSED for c in tests)
+        if not report.opted_out and not executed:
             reasons.append("tests_not_executed_and_passed")
         doc = await load_verified(
             self._d.artifacts, scope, manifest.changeset_ref, manifest.changeset_sha256,
@@ -1268,6 +1340,8 @@ class CodeChangeSteps:
             changes=doc.changes(),
             base_commit_sha=manifest.base_commit_sha,
             profile=(await self._d.profiles.get(a.profile_version_id)).profile,
+            task_options=TaskOptions.of_snapshot(a.task_options),
+            allow_unvalidated=self._d.allow_unvalidated_delivery,
         )
         reasons += [r for r in refusals if r != VALIDATION_NOT_PASSED]  # already stated above
         return reasons
@@ -1399,6 +1473,7 @@ class CodeChangeSteps:
             changes = doc.changes()
             loaded = await self._d.profiles.get(a.profile_version_id)
             commit = a.base_commit_sha
+            options = TaskOptions.of_snapshot(a.task_options)  # never Jira again
             discovered = await self._discovered(a)
             bundle = await self._bundle(plan, discovered)  # the same verified bundle (cache hit)
             if bundle is not None:  # validation must use exactly what the agent worked with
@@ -1446,21 +1521,24 @@ class CodeChangeSteps:
                     baseline=fresh_baseline,
                     validation_policy=loaded.profile.validation_policy,
                     dependency_dir=bundle.site_dir if bundle else None,
+                    task_options=options,
                 )
             )
             stored = await store_model(
                 self._d.artifacts, scope, ArtifactKind.VALIDATION_REPORT, report
             )
-            if not report.passed:
+            if not report.passed and not report.opted_out:
                 return await self._not_passed(a, report, cs_sha)
             claim = current_claim()
-            refusals = delivery_refusals(
+            refusals = delivery_refusals(  # an opted-out report: the explicit opt-out branch
                 report,
                 attempt_id=a.id,
                 changes=changes,
                 base_commit_sha=commit,
                 profile=loaded.profile,
                 job_id=str(claim.job_id) if claim else None,
+                task_options=options,
+                allow_unvalidated=self._d.allow_unvalidated_delivery,
             )
             if refusals:  # the engine's own report must be deliverable before any manifest
                 _log.error(
@@ -1651,10 +1729,12 @@ class CodeChangeSteps:
             manifest.validation_report_sha256,
             ValidationReport,
         )
-        if not report.passed:
+        if not (report.passed or report.opted_out):
             # Delivery only from a passed report, whatever approved the manifest (a revision
             # builds no pull request body, so nothing else would check it): no GitHub write.
             return await self._fail(a.id, "validation_not_passed")
+        if report.opted_out and a.is_revision:  # its pull request body says validated
+            return await self._fail(a.id, VALIDATION_OPT_OUT_NOT_SUPPORTED_FOR_REVISION)
         doc = await load_verified(
             self._d.artifacts,
             scope,
@@ -1670,6 +1750,8 @@ class CodeChangeSteps:
             changes=doc.changes(),
             base_commit_sha=manifest.base_commit_sha,
             profile=(await self._d.profiles.get(a.profile_version_id)).profile,
+            task_options=TaskOptions.of_snapshot(a.task_options),
+            allow_unvalidated=self._d.allow_unvalidated_delivery,  # read live: off now = refused
         )
         if refusals:
             # DELIVERING cannot end BLOCKED; the report names the remedy and the branch an earlier
@@ -1795,6 +1877,7 @@ class CodeChangeSteps:
             )
             or "none"
         )
+        outcome, commands = _validation_outcome(validation, request.jira_issue_key, commands)
         if a.pr_number is None and result.pr_number and result.pr_url and result.pr_head_sha:
             # a dead-job recovery reached here without the pointer: restore it from the result
             branch = result.pr_branch or manifest.branch
@@ -1812,7 +1895,7 @@ class CodeChangeSteps:
                 f"New commit: {result.commit_sha}\n"
                 f"Summary: {safe_line(plan.summary, 600)}\n"
                 f"Tests and checks run by independent validation: {commands}\n"
-                f"Validation outcome: PASSED. Attempt {a.number} ({a.id}).\n"
+                f"Validation outcome: {outcome}. Attempt {a.number} ({a.id}).\n"
                 "Review and merge are human decisions."
             )
             if await self._report_pending(a):
@@ -1827,7 +1910,8 @@ class CodeChangeSteps:
             f"Draft PR: {result.pr_url}\n"
             f"Summary: {safe_line(plan.summary, 600)}\n"
             f"Tests and checks run by independent validation: {commands}\n"
-            f"Validation outcome: PASSED. Attempt {a.number} ({a.id}).\n"
+            f"{_options_line(validation)}"
+            f"Validation outcome: {outcome}. Attempt {a.number} ({a.id}).\n"
             "Review and merge are human decisions."
         )
         if await self._report_pending(a):
@@ -1925,7 +2009,7 @@ class CodeChangeSteps:
             if m.kind is ArtifactKind.AUTOMATIC_DECISION
         ]
         stage = {
-            S.BLOCKED: _blocked_stage(a.failure_code),
+            S.BLOCKED: _blocked_stage(a.failure_code, planned=a.plan_sha256 is not None),
             S.REJECTED: "automatic policy gate",
         }.get(a.status) or next((s for p, s in _STAGES if reason.startswith(p)), "workflow")
         rejection = None
@@ -1985,6 +2069,7 @@ class CodeChangeSteps:
             f"Reason: {reason}\n"
             f"{_blocked_lines(a)}"
             f"{_refusal_lines(a)}"
+            f"{_option_lines(a)}"
             f"{await self._delivery_started_line(a)}"
             f"{await self._failure_detail(a)}"
             f"Retryable: {advice}.\n" + _pull_request_line(a, await self._pushed_branch(a))
@@ -2223,11 +2308,14 @@ def _revision_failure_text(a: CodeChangeAttempt, issue_key: str, text: str) -> s
     )
 
 
-def _blocked_stage(code: str | None) -> str:
-    """Where a BLOCKED attempt stopped: dependency preparation (any phase), preparation (no
-    execution image for the toolchain) or validation (everything else)."""
+def _blocked_stage(code: str | None, *, planned: bool = True) -> str:
+    """Where a BLOCKED attempt stopped: dependency preparation (any phase), planning (the Story's
+    task options, before any plan), preparation (no execution image for the toolchain) or
+    validation (everything else)."""
     if (code or "").startswith(DEPENDENCY_PREFIX):
         return "dependency preparation"
+    if code in PLANNING_BLOCKS and not planned:
+        return "planning"
     return "preparation" if code == NO_EXECUTION_IMAGE else "validation"
 
 
@@ -2238,6 +2326,33 @@ def _refusal_lines(a: CodeChangeAttempt) -> str:
     if a.status is not S.FAILED or code not in REFUSAL_CODES or code not in BLOCKED_HINTS:
         return ""
     return f"Hint ({code}): {BLOCKED_HINTS[code]}.\n"
+
+
+def _option_lines(a: CodeChangeAttempt) -> str:
+    """The hint of an attempt the Story's task options stopped (planning, validation or
+    publish); validation BLOCKED ones carry it in _blocked_lines already."""
+    code = a.failure_code or ""
+    if code not in PLANNING_BLOCKS | OPT_OUT_REFUSAL_CODES or _blocked_lines(a):
+        return ""
+    return f"Hint ({code}): {BLOCKED_HINTS[code]}.\n"
+
+
+def _validation_outcome(report: ValidationReport, issue_key: str, commands: str) -> tuple[str, str]:
+    """The delivered report's outcome and its command list for the Jira comment: PASSED, or the
+    NOT VALIDATED line of an opted-out change (never PASSED for it)."""
+    if report.opted_out:
+        return (
+            f"{not_validated_line(issue_key)} (no validation command ran)",
+            "none (validation was skipped on request)",
+        )
+    return report.decision.value, commands
+
+
+def _options_line(report: ValidationReport) -> str:
+    if not report.task_options:
+        return ""
+    labels = TaskOptions.of_snapshot(TaskOption(v) for v in report.task_options).labels
+    return f"Task options (Jira): {', '.join(labels)}\n"
 
 
 def _blocked_lines(a: CodeChangeAttempt) -> str:
