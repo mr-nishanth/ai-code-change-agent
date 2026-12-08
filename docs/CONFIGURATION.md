@@ -291,7 +291,7 @@ Cost guards apply to every model. Usage is always recorded to the usage ledger i
 |---|---|---|---|---|
 | `DEEP_AGENT_MAX_MODEL_CALLS` | `80` |  | worker | Model calls per agent phase run. |
 | `AGENT_MAX_TOOL_CALLS_PER_RUN` | `200` |  | worker | Tool calls per agent phase run (10..5000; LangChain `ToolCallLimitMiddleware`, exit behaviour `error`). A run past it ends with `agent_tool_call_limit`; never disabled. |
-| `AGENT_MAX_REVIEW_REVISIONS` | `3` |  | worker | Same-PR review revisions per pull request (1..10, ADR-022), counted durably from revision slots (no comment wording resets it). Reaching it refuses further `/acca revise` comments with `REVISION_LIMIT_REACHED`; the PR is left untouched. |
+| `AGENT_MAX_REVIEW_REVISIONS` | `3` |  | worker | Same-PR review revisions per pull request (1..10, ADR-022), counted durably from revision slots (no comment wording resets it); a slot is consumed only when the agent starts. Reaching it refuses further `/acca revise` comments with `REVISION_LIMIT_REACHED`; the PR is left untouched. |
 | `LLM_MAX_COST_PER_PHASE_USD` | `2.0` |  | worker | USD per agent phase run; Bedrock ids use the matching Claude list price. |
 | `LLM_CAMPAIGN_BUDGET_USD` | `1.00` |  | worker | Shared USD ceiling for every job of the campaign, checked before each model call (retries count; missing usage keeps the worst-case reservation). Reserved at the worst-case price of the next call, then replaced by the priced cost. A store failure refuses the call. |
 | `LLM_CAMPAIGN_ID` | `s2131` |  | worker | Campaign counter id; a new id starts a new counter but does not raise the ceiling. DynamoDB counter item `CAMP#<id>`. |
@@ -323,7 +323,7 @@ Five counters bound one Story; none of them resets another, and none is a substi
 - No blind loop: when a repair produces the same changeset and the same failure fingerprint (failed checks, failing test ids or normalised error head) as the cycle before, the attempt ends `repair_no_progress` before the budget is used up.
 - Delivery still requires a passed validation report; an attempt never reaches the final gate on a `FAILED` or `BLOCKED` cycle, and publishing refuses a report that did not pass whatever approved it.
 - The attempt record keeps `repair_count`, the summed `model_call_count` and `tool_call_count` of every phase run, and the last cycle's `repair_fingerprint`, `repair_changeset_sha256` and `repair_note` (why the cycle ran). `changes show` prints the repair count.
-- A review revision (a reviewer asking for changes on a delivered pull request, `/acca revise`, ADR-022) is a new attempt with its own repair cycles, not a repair cycle of the delivered attempt. Revisions are counted separately (`AGENT_MAX_REVIEW_REVISIONS` per pull request, durable slots; a failed revision spends its slot). Counters stay separate: repair cycles (per attempt), model and tool calls (per phase run), job attempts (transient retries), review revisions (per pull request).
+- A review revision (a reviewer asking for changes on a delivered pull request, `/acca revise`, ADR-022) is a new attempt with its own repair cycles, not a repair cycle of the delivered attempt. Revisions are counted separately (`AGENT_MAX_REVIEW_REVISIONS` per pull request, durable slots; a revision spends its slot only if its agent started). Counters stay separate: repair cycles (per attempt), model and tool calls (per phase run), job attempts (transient retries), review revisions (per pull request).
 
 ## Local only: not settings
 
