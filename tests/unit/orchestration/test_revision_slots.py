@@ -613,3 +613,28 @@ async def test_a_run_overtaken_by_a_live_run_never_makes_the_job_dead(
             await ctx.handler(ctx.job(revision))
     assert (await ctx.stored(revision)).status is R.REVISION_RUNNING
     assert used(ctx) == [revision.id] and ctx.store.releases == 0
+
+
+async def test_an_overtaken_last_attempt_resumes_the_recorded_attempt(tmp_path: Path) -> None:
+    """The other run may have died: succeeding here without resuming would strand its attempt."""
+    ctx = await delivered(tmp_path)
+    real = ctx.handler._claim_slot
+    other = uuid.uuid4()
+    resumed: list[uuid.UUID] = []
+
+    async def claim(revision: Revision) -> int:
+        number = await real(revision)
+        await ctx.store.transition(ctx.request_id, revision.id, R.REVISION_QUEUED, number=number)
+        await ctx.store.transition(
+            ctx.request_id, revision.id, R.REVISION_RUNNING, attempt_id=other
+        )
+        return number
+
+    async def resume(revision: Revision, attempt_id: uuid.UUID) -> None:
+        resumed.append(attempt_id)
+
+    ctx.handler._claim_slot = claim  # type: ignore[method-assign]
+    ctx.handler._resume = resume  # type: ignore[method-assign]
+    job = ctx.job(ctx.store.add(ctx.request_id))
+    await ctx.handler(replace(job, attempts=job.max_attempts))
+    assert resumed == [other]

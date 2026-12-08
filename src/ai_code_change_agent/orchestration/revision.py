@@ -201,8 +201,12 @@ class ReviseHandler:
         except _OvertakenError:
             if job.attempts < job.max_attempts:
                 raise  # the retry reads the other run's record and resumes its attempt
-            # out of attempts: a DEAD job's on_dead would end the other run's attempt
+            # Out of attempts: a DEAD job's on_dead would end the other run's attempt, and
+            # succeeding without driving it would strand it if that run died. Resume it here.
             _log.warning("revision_overtaken", revision_id=str(revision.id))
+            stored = await self._revisions.get(request_id, revision_id)
+            if stored is not None and not stored.terminal and stored.attempt_id is not None:
+                await self._resume(stored, stored.attempt_id)
 
     async def _process(self, revision: Revision) -> None:
         revision = await self._adopt(revision)
