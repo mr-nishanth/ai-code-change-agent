@@ -47,7 +47,7 @@ from ai_code_change_agent.validation.test_runner import run_commands
 from tests.support.changes import python_profile
 from tests.support.local_artifact_store import LocalFilesystemArtifactStore
 from tests.support.result_frames import run_launcher
-from tests.support.workflow import FILES, PLAN
+from tests.support.workflow import FILES, PLAN, UNTESTED_FILES
 from tests.unit.execution.fakes import ListBaseline, make_runtime, runs_tests
 
 PYTEST = ("python", "-m", "pytest", "-q")
@@ -661,7 +661,7 @@ def _pytest_result(code: int, out: bytes) -> object:
 async def test_the_engine_blocks_when_no_tests_exist(tmp_path: Path) -> None:
     runtime, runner = make_runtime(tmp_path)
     runner.on_run = _pytest_result(5, b"\nno tests ran in 0.01s\n")  # type: ignore[assignment]
-    report = await ValidationEngine(runtime).validate(_input())
+    report = await ValidationEngine(runtime).validate(_input(files=UNTESTED_FILES))
     assert report.decision is Decision.BLOCKED and not report.passed
     test = next(c for c in report.commands if c.kind == "test")
     assert (test.status, test.outcome, test.reason_code, test.repair_eligible) == (
@@ -708,6 +708,7 @@ async def test_the_engine_marks_static_skips_with_a_reason_code(tmp_path: Path) 
         CheckKind.TEST_EVIDENCE_INTEGRITY,
         CheckKind.REQUIRED_TESTS,
         CheckKind.COMMANDS,
+        CheckKind.SOURCE_COVERAGE,
     ]
     assert all(c.reason_code == "static_checks_failed" for c in skipped)
     assert report.decision is Decision.FAILED

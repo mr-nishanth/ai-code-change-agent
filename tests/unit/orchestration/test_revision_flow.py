@@ -687,6 +687,7 @@ async def test_a_blocked_revision_leaves_the_pull_request_untouched_and_spends_n
 
     ctx = await delivered(tmp_path, max_repairs=2)
     runs = len(ctx.agent.feedback)
+    ctx.rig.reader.files.pop("tests/test_existing.py")  # the revision's tree has no test file
     no_tests = ProcessResult(5, b"\nno tests ran in 0.01s\n", b"", False, False)
     ctx.rig.deps.runtime._runner.on_run = (  # type: ignore[attr-defined]
         lambda cli: no_tests if LAUNCHER_PATH in cli else ProcessResult(0, b"", b"", False, False)

@@ -24,6 +24,8 @@ class CheckKind(StrEnum):
     COMMANDS = "commands"
     # added lines that can manipulate pytest's results or the platform's capture (R5)
     TEST_EVIDENCE_INTEGRITY = "test_evidence_integrity"
+    # a changed source file is imported by a passing test, and its technology can be validated
+    SOURCE_COVERAGE = "source_coverage"
     ACCEPTANCE_EVIDENCE = "acceptance_evidence"  # informational
 
 

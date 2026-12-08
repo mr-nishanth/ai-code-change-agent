@@ -30,7 +30,7 @@ from ai_code_change_agent.validation.schemas import (
     ValidationReport,
 )
 from tests.support.result_frames import captured, honest
-from tests.support.workflow import GOOD, Rig, make_rig
+from tests.support.workflow import GOOD, UNTESTED_FILES, Rig, StubReader, make_rig
 from tests.unit.execution.fakes import runs_tests
 
 S = AttemptStatus
@@ -65,8 +65,15 @@ def bad() -> dict[str, bytes]:
     return {"app/greeting.py": b"x = 1\n", "app/extra.py": b"y = 2\n"}
 
 
-async def rig_with(tmp_path: Path, *results: Any, max_repairs: int = 2) -> Rig:
-    rig = await make_rig(tmp_path, approval_mode="automatic", max_repairs=max_repairs)
+async def rig_with(
+    tmp_path: Path, *results: Any, max_repairs: int = 2, files: dict[str, bytes] | None = None
+) -> Rig:
+    rig = await make_rig(
+        tmp_path,
+        approval_mode="automatic",
+        max_repairs=max_repairs,
+        reader=StubReader(files) if files is not None else None,
+    )
     rig.deps.runtime._runner.on_run = on_test(*results)  # type: ignore[attr-defined]
     return rig
 
@@ -117,7 +124,8 @@ async def test_an_actionable_failure_consumes_exactly_one_cycle(tmp_path: Path) 
 async def test_a_blocked_validation_ends_blocked_without_a_cycle(
     tmp_path: Path, result: Any, code: str, exit_code: int, max_repairs: int
 ) -> None:
-    rig = await rig_with(tmp_path, result, max_repairs=max_repairs)
+    # a repository without any test file: pytest collects nothing (exit 5, no_tests_found)
+    rig = await rig_with(tmp_path, result, max_repairs=max_repairs, files=UNTESTED_FILES)
     att = await run(rig)
     text = await assert_blocked_without_delivery(rig, att, code)
     assert att.repair_count == 0 and rig.agent.feedback == [None]  # never a repair run
@@ -136,7 +144,7 @@ async def test_a_blocked_validation_ends_blocked_without_a_cycle(
 async def test_a_blocked_cycle_after_a_repair_spends_nothing_more(tmp_path: Path) -> None:
     """Cycle 1 FAILS (a repair is spent); cycle 2 is BLOCKED: it ends BLOCKED, the count and the
     evidence stay those of the one repair, and the budget left is never used on it."""
-    rig = await rig_with(tmp_path, NO_TESTS, max_repairs=2)
+    rig = await rig_with(tmp_path, NO_TESTS, max_repairs=2, files=UNTESTED_FILES)
     rig.agent.edits = [bad(), {"app/greeting.py": GOOD}]
     att = await run(rig)
     await assert_blocked_without_delivery(rig, att, "no_tests_found")

@@ -298,3 +298,31 @@ async def test_optional_commands_are_not_held_to_the_required_rules(tmp_path: Pa
     assert "validation_report_inconsistent" in refusals(
         report.model_copy(update={"commands": [*report.commands, lying]}), attempt
     )
+
+
+async def test_a_report_without_the_source_coverage_check_is_refused(tmp_path: Path) -> None:
+    """Reports written before the check existed are never deliverable (fail closed)."""
+    report, attempt = await passed(tmp_path)
+    assert any(c.kind is CheckKind.SOURCE_COVERAGE for c in report.checks)
+    older = report.model_copy(
+        update={"checks": [c for c in report.checks if c.kind is not CheckKind.SOURCE_COVERAGE]}
+    )
+    assert older.decision is Decision.PASSED
+    assert "validation_report_inconsistent" in refusals(older, attempt)
+
+
+async def test_a_blocked_source_coverage_check_is_refused_whatever_the_decision(
+    tmp_path: Path,
+) -> None:
+    report, attempt = await passed(tmp_path)
+    checks = [
+        CheckRecord(
+            kind=c.kind, status=CheckStatus.BLOCKED, detail="no passing test imports: app/x.py",
+            reason_code="source_change_unvalidated",
+        )
+        if c.kind is CheckKind.SOURCE_COVERAGE
+        else c
+        for c in report.checks
+    ]  # fmt: skip
+    forged = report.model_copy(update={"checks": checks})  # decision still claims PASSED
+    assert "validation_report_inconsistent" in refusals(forged, attempt)

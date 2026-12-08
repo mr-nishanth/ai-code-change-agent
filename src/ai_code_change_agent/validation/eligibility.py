@@ -7,8 +7,9 @@ consistent (its decision is what its checks decide, every mandatory check is pre
 every command that claims PASSED really exited 0), at least one required test command must exist,
 and every required test command must carry VERIFIED platform evidence bound to this attempt and
 to this exact changeset. Reports written before platform evidence existed (evidence_version 0)
-stay readable for reporting but are never deliverable. Kept out of the model validators so that
-historical reports always load."""
+stay readable for reporting but are never deliverable; so do reports written before the
+source-coverage check existed (the check is mandatory: they are refused as inconsistent). Kept
+out of the model validators so that historical reports always load."""
 
 import hashlib
 import json
@@ -50,6 +51,8 @@ MANDATORY_KINDS = frozenset(
         CheckKind.TEST_EVIDENCE_INTEGRITY,
         CheckKind.REQUIRED_TESTS,
         CheckKind.COMMANDS,
+        # reports written before the source-coverage check existed lack it: never deliverable
+        CheckKind.SOURCE_COVERAGE,
     }
 )
 

@@ -45,7 +45,8 @@ TWO = RepositoryProfile.model_validate(
 )
 TWO_FILES = {
     **FILES,
-    "tests/unit/test_u.py": b"def test_u():\n    assert True\n",
+    # imports the module APP changes (the source-coverage check)
+    "tests/unit/test_u.py": b"from app.greeting import greet\n\ndef test_u():\n    assert greet()\n",
     "tests/integration/test_int.py": b"import pytest\n\n@pytest.mark.skip\ndef test_s():\n"
     b"    pass\n",
 }

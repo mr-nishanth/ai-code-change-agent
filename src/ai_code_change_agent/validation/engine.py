@@ -24,7 +24,7 @@ from ai_code_change_agent.application.workspaces.models import (
 from ai_code_change_agent.application.workspaces.ports import BaselineSource, WorkspaceRuntime
 from ai_code_change_agent.domain.repositories.command_policy import CommandPolicy
 from ai_code_change_agent.domain.repositories.profile import RepositoryProfile
-from ai_code_change_agent.validation import rules
+from ai_code_change_agent.validation import rules, source_coverage
 from ai_code_change_agent.validation.classification import ReasonCode, error_code
 from ai_code_change_agent.validation.decision import commands_check, decide, required_tests
 from ai_code_change_agent.validation.git_inspector import changeset_sha256, expected_manifest
@@ -94,6 +94,13 @@ def _changed(changes: tuple[FileChange, ...]) -> list[ChangedFile]:
     ]
 
 
+def _unsupported(changes: tuple[FileChange, ...]) -> list[CheckRecord]:
+    """When nothing ran to judge the Python linkage, the source-coverage check is still recorded
+    if the change has a technology the platform cannot validate (BLOCKED, never repaired)."""
+    check = source_coverage.evaluate(changes, None)
+    return [check] if check.status is CheckStatus.BLOCKED else []
+
+
 class ValidationEngine:
     def __init__(self, runtime: WorkspaceRuntime, policy: CommandPolicy | None = None) -> None:
         self._runtime = runtime
@@ -113,20 +120,24 @@ class ValidationEngine:
         commands: list[CommandRecord] = []
         static_ok = all(c.status is CheckStatus.PASSED for c in checks)
         if static_ok:
-            rebuild, commands, baseline_text = await self._fresh_run(data)
+            rebuild, commands, baseline_text, coverage = await self._fresh_run(data)
             checks.append(rebuild)
             checks.append(rules.test_evidence_tamper(changes, baseline_text))
             if rebuild.status is CheckStatus.PASSED:
-                checks += [
-                    required_tests(commands),
-                    commands_check(commands, data.validation_policy),
-                ]
+                tests = required_tests(commands)
+                checks += [tests, commands_check(commands, data.validation_policy)]
+                # the Python linkage is judged only on tests that passed (else not evaluated)
+                passed = tests.status is CheckStatus.PASSED
+                checks.append(source_coverage.evaluate(changes, coverage if passed else None))
+            else:
+                checks += _unsupported(changes)
         else:  # nothing is executed for a changeset that already fails a static rule
             for kind in (
                 CheckKind.REBUILD_INTEGRITY,
                 CheckKind.TEST_EVIDENCE_INTEGRITY,
                 CheckKind.REQUIRED_TESTS,
                 CheckKind.COMMANDS,
+                CheckKind.SOURCE_COVERAGE,
             ):
                 checks.append(
                     CheckRecord(
@@ -171,7 +182,7 @@ class ValidationEngine:
 
     async def _fresh_run(
         self, data: ValidationInput
-    ) -> tuple[CheckRecord, list[CommandRecord], dict[str, bytes]]:
+    ) -> tuple[CheckRecord, list[CommandRecord], dict[str, bytes], source_coverage.Evidence | None]:
         handle: WorkspaceHandle | None = None
         applying = False
         baseline_text: dict[str, bytes] = {}
@@ -204,6 +215,7 @@ class ValidationEngine:
                     ),
                     [],
                     baseline_text,
+                    None,
                 )
             applying = True
             await self._runtime.apply_changes(
@@ -227,7 +239,12 @@ class ValidationEngine:
                     ),
                     [],
                     baseline_text,
+                    None,
                 )
+            # read before any command runs, so nothing a command writes can link a module
+            tree = await self._python_tree(handle, rebuilt, data.changes)
+            passed_files: set[str] = set()
+            collected_files: set[str] = set()
             from ai_code_change_agent.validation.test_runner import run_commands
 
             commands = await run_commands(
@@ -239,11 +256,14 @@ class ValidationEngine:
                 baseline_paths=baseline.paths,
                 baseline_tests=tests,
                 config_touched=touched,
+                passed_test_files=passed_files,
+                collected_test_files=collected_files,
             )
             return (
                 CheckRecord(kind=CheckKind.REBUILD_INTEGRITY, status=CheckStatus.PASSED),
                 commands,
                 baseline_text,
+                source_coverage.Evidence(tree, frozenset(passed_files), frozenset(collected_files)),
             )
         except WorkspaceError as exc:
             # only a change that cannot be applied is the agent's to fix; anything else (Docker,
@@ -258,10 +278,31 @@ class ValidationEngine:
                 ),
                 [],
                 baseline_text,
+                None,
             )
         finally:
             if handle is not None:
                 await self._runtime.destroy(handle)
+
+    async def _python_tree(
+        self, handle: WorkspaceHandle, rebuilt: TreeManifest, changes: tuple[FileChange, ...]
+    ) -> source_coverage.Tree:
+        """The work tree's .py files for the source-coverage check (only when the change has a
+        Python source file to judge); a file that cannot be read, or more files than are read,
+        leave the tree incomplete (its imports are not followed)."""
+        if not source_coverage.needs_tree(changes):
+            return source_coverage.Tree({}, complete=True)
+        paths = sorted(p for p in rebuilt.paths if source_coverage.is_python(p))
+        complete = len(paths) <= source_coverage.MAX_TREE_FILES
+        files: dict[str, bytes] = {}
+        for path in paths[: source_coverage.MAX_TREE_FILES]:
+            try:
+                files[path] = await self._runtime.read_file(
+                    handle, path, tree="work", max_bytes=source_coverage.MAX_FILE_BYTES
+                )
+            except WorkspaceError:
+                complete = False
+        return source_coverage.Tree(files, complete)
 
     async def _config_touched(
         self,

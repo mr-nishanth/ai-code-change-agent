@@ -39,6 +39,9 @@ class ReasonCode(StrEnum):
     TEST_SELECTION_CHANGED = "test_selection_changed"
     # the baseline collect-only run could not complete (timeout, infrastructure, limit; F10)
     BASELINE_COLLECTION_FAILED = "baseline_collection_failed"
+    # source coverage (validation/source_coverage.py)
+    SOURCE_CHANGE_UNVALIDATED = "source_change_unvalidated"  # no passing test imports it
+    UNSUPPORTED_SOURCE_TECHNOLOGY = "unsupported_source_technology"  # not Python, docs or data
     # the command did not run to a verdict
     COMMAND_TIMEOUT = "command_timeout"  # FAILED: the change most often causes it (repairable)
     COMMAND_ERROR = "command_error"

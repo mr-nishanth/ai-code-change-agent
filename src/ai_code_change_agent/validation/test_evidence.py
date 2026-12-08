@@ -720,6 +720,8 @@ class Verdict:
     required: bool = False  # the change's requirement applies through this command (F3)
     created_passed: frozenset[str] = frozenset()  # created test files with a passed test
     created_deselected: frozenset[str] = frozenset()  # created test files with a deselected test
+    passed_files: frozenset[str] = frozenset()  # files with a passed test (per-file counts)
+    collected_files: frozenset[str] = frozenset()  # files with a collected or deselected item
 
 
 def runner_counts(frame: RunnerFrame) -> RunnerCounts:
@@ -797,4 +799,6 @@ def verify_run(
         required=required,
         created_passed=passed_files,
         created_deselected=deselected_files,
+        passed_files=frozenset(f for f, (_, passed) in frame.file_counts().items() if passed),
+        collected_files=frozenset(frame.file_counts()),
     )

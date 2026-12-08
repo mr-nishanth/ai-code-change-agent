@@ -46,6 +46,8 @@ B, F, P = CheckStatus.BLOCKED, CheckStatus.FAILED, CheckStatus.PASSED
 FILES = {
     "app/greeting.py": b"def greet():\n    return 'Hello'\n",
     "tests/test_old.py": b"from app.greeting import greet\n\ndef test_old():\n    assert greet()\n",
+    # the other passing test the scripted launcher reports (result_frames.OTHER_TEST_FILE)
+    "tests/test_existing.py": b"from app import greeting\n\ndef test_existing():\n    assert greeting\n",
     "README.md": b"# Shop\n",
 }
 APP = FileChange("app/greeting.py", ChangeOp.MODIFY, b"def greet():\n    return 'Bye'\n")

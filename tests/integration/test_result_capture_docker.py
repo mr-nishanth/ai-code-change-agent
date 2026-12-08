@@ -902,6 +902,11 @@ async def test_known_limitation_a_conftest_patching_a_test_under_its_own_id_stil
     patch = FileChange(
         "conftest.py", ChangeOp.CREATE, b"import tests.test_x as m\n\nm.test_fail = lambda: None\n"
     )
-    base = {"app.py": APP, "tests/__init__.py": b"", "tests/test_x.py": X_FAIL}
+    base = {
+        "app.py": APP,
+        "tests/__init__.py": b"",
+        "tests/test_x.py": X_FAIL,
+        "tests/test_app.py": BASE["tests/test_app.py"],  # links the touched module (coverage)
+    }
     report = await validate(tmp_path, (TOUCH, patch), base)
     assert report.decision is Decision.PASSED, report.reasons

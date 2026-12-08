@@ -159,6 +159,7 @@ from ai_code_change_agent.validation.git_inspector import (
 from ai_code_change_agent.validation.rules import TAMPER_RISK
 from ai_code_change_agent.validation.schemas import (
     ChangesetDocument,
+    CheckKind,
     CheckStatus,
     Decision,
     ValidationReport,
@@ -1483,7 +1484,9 @@ class CodeChangeSteps:
         attempt BLOCKED with a reason code: no repair run, the repair count and evidence untouched,
         no manifest. Only a FAILED report reaches the bounded repair loop.
 
-        Precedence: a tamper risk (a person must review the change, whatever else failed); a stale
+        Precedence: a tamper risk (a person must review the change, whatever else failed); a
+        BLOCKED source-coverage check (no passing test imports a changed source file, or the change
+        has a technology the platform cannot validate: not repaired, even when lint failed); a stale
         execution image (its own code: rebuilding is the remedy, not waiting); then, as before,
         infrastructure (in a mandatory check's detail
         or reason code, or a command's runtime reason) wins over a command that failed in the
@@ -1502,6 +1505,16 @@ class CodeChangeSteps:
         details = {c.detail or "" for c in checks} | {c.reason_code or "" for c in checks}
         if TAMPER_RISK in blocked:  # a person must review it: never a repair cycle first (F7)
             return await self._block(a.id, TAMPER_RISK)
+        coverage = next(
+            (
+                c.reason_code
+                for c in checks
+                if c.kind is CheckKind.SOURCE_COVERAGE and c.status is CheckStatus.BLOCKED
+            ),
+            None,
+        )
+        if coverage:  # untested source or an unvalidatable technology: never a repair cycle
+            return await self._block(a.id, coverage)
         if EXECUTION_IMAGE_OUTDATED in details | reasons:  # permanent until rebuilt (F8)
             return await self._block(a.id, EXECUTION_IMAGE_OUTDATED)
         if details & VALIDATION_INFRA_CODES or reasons & VALIDATION_INFRA_CODES:

@@ -287,12 +287,17 @@ async def run_commands(
     baseline_paths: Iterable[str] = (),
     baseline_tests: Mapping[str, BaselineTests] | None = None,
     config_touched: bool | None = None,
+    passed_test_files: set[str] | None = None,
+    collected_test_files: set[str] | None = None,
 ) -> list[CommandRecord]:
     """`baseline_tests`: per test command id, its collect-only run on the baseline tree (None
     when no baseline collection was needed). `config_touched`: the engine's verdict that the
     change can alter pytest's selection (None: judged from the changes alone, every line of a
     modified file counted as added). The change's-tests rule is judged once, after every
-    command ran, over the required test commands (F3)."""
+    command ran, over the required test commands (F3). `passed_test_files`, when given, receives
+    the files with a PASSED test in each required test command whose final outcome is a verified
+    pass (the source-coverage check); `collected_test_files` the files any required test command
+    that exited 0 collected or deselected items in."""
     touched = touches_test_config(changes) if config_touched is None else config_touched
     records: list[CommandRecord] = []
     verdicts: list[tuple[int, Verdict]] = []
@@ -363,4 +368,12 @@ async def run_commands(
     if passed and not changeset_requirement([v for _, v in verdicts]):
         for index, _ in verdicts:
             records[index] = _not_executed(records[index])
+    if collected_test_files is not None:
+        for _, verdict in verdicts:
+            collected_test_files.update(verdict.collected_files)
+    if passed_test_files is not None:
+        for index, verdict in verdicts:
+            ev = records[index].evidence
+            if records[index].outcome is CheckStatus.PASSED and ev is not None and ev.verified:
+                passed_test_files.update(verdict.passed_files)
     return records

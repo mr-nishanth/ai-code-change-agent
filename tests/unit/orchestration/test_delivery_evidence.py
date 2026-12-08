@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 
+from ai_code_change_agent.agents.coding.schemas import ImplementationPlan
 from ai_code_change_agent.application.artifacts.hashing import load_verified, store_model
 from ai_code_change_agent.application.artifacts.models import ArtifactKind
 from ai_code_change_agent.application.delivery.manifest import DeliveryManifest
@@ -18,9 +19,9 @@ from ai_code_change_agent.domain.changes.models import ApprovalDecision, Approva
 from ai_code_change_agent.domain.changes.states import AttemptStatus
 from ai_code_change_agent.execution.docker.process import ProcessResult
 from ai_code_change_agent.orchestration.steps import CodeChangeSteps
-from ai_code_change_agent.validation.schemas import ValidationReport
+from ai_code_change_agent.validation.schemas import CheckKind, ValidationReport
 from tests.support.result_frames import OTHER_NONCE, captured, focus, frame, honest
-from tests.support.workflow import GOOD, Rig, make_rig
+from tests.support.workflow import FILES, GOOD, Rig, StubReader, make_rig
 from tests.unit.execution.fakes import runs_tests
 
 S = AttemptStatus
@@ -255,6 +256,13 @@ def _other_changeset(report: ValidationReport) -> ValidationReport:
     return report.model_copy(update={"changeset_sha256": "0" * 64})
 
 
+def _without_source_coverage(report: ValidationReport) -> ValidationReport:
+    """A report written before the source-coverage check existed (fail closed)."""
+    checks = [c for c in report.checks if c.kind is not CheckKind.SOURCE_COVERAGE]
+    assert len(checks) == len(report.checks) - 1
+    return report.model_copy(update={"checks": checks})
+
+
 @pytest.mark.parametrize(
     ("mutate", "code"),
     [
@@ -262,8 +270,9 @@ def _other_changeset(report: ValidationReport) -> ValidationReport:
         (_unverified, "validation_evidence_missing"),
         (_other_attempt, "validation_evidence_mismatch"),
         (_other_changeset, "validation_evidence_mismatch"),
+        (_without_source_coverage, "validation_report_inconsistent"),
     ],
-    ids=["legacy_report", "unverified", "other_attempt", "other_changeset"],
+    ids=["legacy_report", "unverified", "other_attempt", "other_changeset", "no_source_coverage"],
 )
 async def test_a_person_approving_ineligible_evidence_still_publishes_nothing(
     tmp_path: Path, mutate: Callable[[ValidationReport], ValidationReport], code: str
@@ -304,6 +313,53 @@ async def test_an_ineligible_report_from_the_engine_gets_no_manifest(tmp_path: P
     att = await run(rig)
     assert att.status is S.BLOCKED and att.failure_code == "validation_evidence_missing"
     assert att.manifest_sha256 is None and rig.publisher.requests == []
+
+
+async def test_a_source_change_no_passing_test_imports_is_blocked_without_repair(
+    tmp_path: Path,
+) -> None:
+    # the only passing test file does not import the module the agent changes
+    unlinked = {**FILES, "tests/test_existing.py": b"def test_other():\n    assert True\n"}
+    rig = await make_rig(
+        tmp_path, approval_mode="automatic", max_repairs=2, reader=StubReader(unlinked)
+    )
+    rig.deps.runtime._runner.on_run = on_test(honest)  # type: ignore[attr-defined]
+    att = await run(rig)
+    assert att.status is S.BLOCKED and att.failure_code == "source_change_unvalidated"
+    assert att.repair_count == 0 and att.manifest_sha256 is None
+    assert rig.publisher.requests == [] and len(rig.agent.feedback) == 1
+    ((_, text),) = rig.reporter.reports
+    assert f"Hint (source_change_unvalidated): {BLOCKED_HINTS['source_change_unvalidated']}" in text
+
+
+async def test_a_lint_failure_with_an_unsupported_file_is_blocked_without_repair(
+    tmp_path: Path,
+) -> None:
+    rig = await automatic(tmp_path, honest, max_repairs=2)
+    plan = ImplementationPlan.model_validate(
+        {
+            "summary": "Return Goodbye",
+            "acceptance_criteria": ["greet returns Goodbye"],
+            "changes": [
+                {"path": "app/greeting.py", "operation": "modify", "purpose": "new greeting"},
+                {"path": "web/greeting.ts", "operation": "create", "purpose": "client"},
+            ],
+            "tests": ["tests/test_greeting.py"],
+        }
+    )
+    rig.agent.plan_result = plan
+    rig.agent.edits = [{"app/greeting.py": GOOD, "web/greeting.ts": b"export const g = 1;\n"}]
+
+    def run_cli(cli: list[str]) -> Any:
+        if "ruff" in cli:
+            return ProcessResult(1, b"app/greeting.py:1:1: E999 lint\n", b"", False, False)
+        return honest if runs_tests(cli) else ProcessResult(0, b"ok", b"", False, False)
+
+    rig.deps.runtime._runner.on_run = run_cli  # type: ignore[attr-defined]
+    att = await run(rig)
+    assert att.status is S.BLOCKED and att.failure_code == "unsupported_source_technology"
+    assert att.repair_count == 0 and len(rig.agent.feedback) == 1  # no repair cycle
+    assert rig.publisher.requests == []
 
 
 # ----- Jira report and pull request accuracy --------------------------------------------------

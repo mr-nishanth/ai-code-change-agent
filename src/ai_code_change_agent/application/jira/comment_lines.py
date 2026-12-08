@@ -78,6 +78,15 @@ BLOCKED_HINTS: dict[str, str] = {
         "or session hooks, collect_ignore, frame or heap walks); a person must review the change"
     ),
     "no_required_test_command": "the repository profile defines no required test command",
+    "source_change_unvalidated": (
+        "no passing test imports the changed file (statically, directly or through other "
+        "modules), or a deleted module is still imported; a test that imports it must pass"
+    ),
+    "unsupported_source_technology": (
+        "the change touches a technology this Python-only platform cannot validate (JavaScript, "
+        "TypeScript, Java, a Node build manifest or another non-Python source); a person must "
+        "deliver it"
+    ),
     "execution_image_outdated": (
         "the execution image predates platform test result capture; an operator must rebuild "
         "it (make image-build) and point WORKSPACE_IMAGE at the new tag"

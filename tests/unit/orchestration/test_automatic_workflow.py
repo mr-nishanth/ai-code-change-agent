@@ -34,7 +34,7 @@ from tests.support import workflow
 from tests.support.changes import python_profile
 from tests.support.jira_reports import MemoryReportStore
 from tests.support.result_frames import captured, honest
-from tests.support.workflow import make_rig
+from tests.support.workflow import UNTESTED_FILES, StubReader, make_rig
 from tests.unit.execution.fakes import runs_tests
 
 S = AttemptStatus
@@ -632,7 +632,11 @@ async def test_a_blocked_validation_report_never_reaches_the_publisher(
     PASSED: no delivery manifest, no final approval, nothing published. (How a BLOCKED attempt
     ends and what Jira says about it is the workflow's routing.)"""
     rig = await make_rig(
-        tmp_path, approval_mode="automatic", max_repairs=1, profile=_quality_profile()
+        tmp_path,
+        approval_mode="automatic",
+        max_repairs=1,
+        profile=_quality_profile(),
+        reader=StubReader(UNTESTED_FILES),  # no test file: pytest collects nothing (exit 5)
     )
     rig.deps.runtime._runner.on_run = _container("test", result)  # type: ignore[attr-defined]
     assert await run(rig) is S.BLOCKED  # never COMPLETED

@@ -126,7 +126,9 @@ network-less container:
    build output or files under .git, .github or other protected paths);
 2. new behaviour has tests, and every validation command listed below passes when you run it
    from /workspace exactly as written;
-3. no secrets, tokens or credentials appear in any file.
+3. no secrets, tokens or credentials appear in any file;
+4. each Python file you create or modify is imported (directly or through other modules) by a
+   test file with a test that passes; validation blocks a change no passing test imports.
 SCOPE: never create, modify or delete a file that is not in the plan's `changes` (a test file
 may also be one listed exactly in its `tests`), even when the plan's findings or the Story
 suggest it. Validation fails such a result and a repair cannot widen the plan, so if the work

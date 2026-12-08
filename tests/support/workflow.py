@@ -59,7 +59,15 @@ TARGET = RepositoryTarget(
     resolved_at=datetime(2026, 1, 1, tzinfo=UTC),
 )
 STORY_TEXT = "Repository: acme/shop-service\nAcceptance criteria:\n- greet returns Goodbye"
-FILES = {"app/greeting.py": b"def greet():\n    return 'Hello'\n", "README.md": b"# Shop\n"}
+FILES = {
+    "app/greeting.py": b"def greet():\n    return 'Hello'\n",
+    # the passing test the scripted launcher reports (result_frames.OTHER_TEST_FILE): it imports
+    # the module the fake agent changes, as the source-coverage check requires
+    "tests/test_existing.py": b"from app.greeting import greet\n\n\ndef test_existing():\n    assert greet()\n",
+    "README.md": b"# Shop\n",
+}
+# the same repository without any test file (what pytest's "no tests ran" means)
+UNTESTED_FILES = {p: c for p, c in FILES.items() if not p.startswith("tests/")}
 PLAN = ImplementationPlan.model_validate(
     {
         "summary": "Return Goodbye",
@@ -72,7 +80,8 @@ GOOD = b"def greet():\n    return 'Goodbye'\n"
 
 
 class StubReader:
-    def __init__(self) -> None:
+    def __init__(self, files: dict[str, bytes] | None = None) -> None:
+        self.files = dict(FILES if files is None else files)
         self.pins = 0
         self.repositories: list[ProviderRepository] = []  # every repository pinned or read
 
@@ -84,7 +93,7 @@ class StubReader:
     async def read(self, repository: ProviderRepository, commit_sha: str) -> VerifiedBaseline:
         self.repositories.append(repository)
         return VerifiedBaseline(
-            commit_sha, tuple(BaselineFile(p, c) for p, c in sorted(FILES.items()))
+            commit_sha, tuple(BaselineFile(p, c) for p, c in sorted(self.files.items()))
         )
 
 
