@@ -286,3 +286,22 @@ async def test_a_failed_or_blocked_report_still_builds_no_pull_request(tmp_path:
     for decision in (Decision.FAILED, Decision.BLOCKED):
         with pytest.raises(DeliveryError):
             build_pull_request(manifest_of(report, d), _forged(report, decision=decision))
+
+
+async def test_the_opt_out_branch_requires_a_passed_task_options_check(tmp_path: Path) -> None:
+    options = opts(TaskOption.SKIP_VALIDATION, TaskOption.NO_NEW_TESTS)
+    report, d, _ = await validate(tmp_path, (APP,), options)
+
+    def judge(r: ValidationReport) -> list[str]:
+        return delivery_refusals(
+            r,
+            attempt_id=d.attempt_id,
+            changes=(APP,),
+            base_commit_sha=d.base_commit_sha,
+            task_options=options,
+            allow_unvalidated=True,
+        )
+
+    assert judge(report) == []
+    dropped = [c for c in report.checks if c.kind is not CheckKind.TASK_OPTIONS]
+    assert judge(report.model_copy(update={"checks": dropped})) == [REPORT_INCONSISTENT]

@@ -7,6 +7,7 @@ rebuilt tree is exactly baseline + changes, runs the profile's validation comman
 network-less container, and decides PR eligibility. The fresh workspace is always destroyed.
 """
 
+import asyncio
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
@@ -189,7 +190,11 @@ class ValidationEngine:
                 checks += [tests, commands_check(commands, data.validation_policy)]
                 # the Python linkage is judged only on tests that passed (else not evaluated)
                 passed = tests.status is CheckStatus.PASSED
-                checks.append(source_coverage.evaluate(changes, run.coverage if passed else None))
+                checks.append(
+                    await asyncio.to_thread(  # the import walk: off the loop, heartbeats go on
+                        source_coverage.evaluate, changes, run.coverage if passed else None
+                    )
+                )
         else:  # nothing is executed for a changeset that already fails a static rule
             kinds: tuple[CheckKind, ...] = (
                 CheckKind.REBUILD_INTEGRITY,
@@ -253,7 +258,7 @@ class ValidationEngine:
             handle = await self._runtime.create(spec, await data.baseline())
             baseline: TreeManifest = await self._runtime.manifest(handle, "baseline")
             baseline_text = await self._baseline_text(handle, data)
-            options = _options_check(data, baseline_text)
+            options = await asyncio.to_thread(_options_check, data, baseline_text)
             if data.task_options.skip_validation or (
                 options is not None and options.status is CheckStatus.FAILED
             ):
@@ -384,20 +389,27 @@ class ValidationEngine:
         self, handle: WorkspaceHandle, rebuilt: TreeManifest, changes: tuple[FileChange, ...]
     ) -> source_coverage.Tree:
         """The work tree's .py files for the source-coverage check (only when the change has a
-        Python source file to judge); a file that cannot be read, or more files than are read,
-        leave the tree incomplete (its imports are not followed)."""
+        Python source file to judge); a file that cannot be read, or more files or total bytes
+        than are read, leave the tree incomplete (its imports are not followed)."""
         if not source_coverage.needs_tree(changes):
             return source_coverage.Tree({}, complete=True)
         paths = sorted(p for p in rebuilt.paths if source_coverage.is_python(p))
         complete = len(paths) <= source_coverage.MAX_TREE_FILES
         files: dict[str, bytes] = {}
+        total = 0
         for path in paths[: source_coverage.MAX_TREE_FILES]:
             try:
-                files[path] = await self._runtime.read_file(
+                content = await self._runtime.read_file(
                     handle, path, tree="work", max_bytes=source_coverage.MAX_FILE_BYTES
                 )
             except WorkspaceError:
                 complete = False
+                continue
+            total += len(content)
+            if total > source_coverage.MAX_TREE_BYTES:
+                complete = False
+                break
+            files[path] = content
         return source_coverage.Tree(files, complete)
 
     async def _config_touched(

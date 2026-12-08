@@ -172,3 +172,72 @@ def test_options_combine_and_each_violation_is_reported_once_per_option() -> Non
         (TaskOption.NO_NEW_TESTS, "test_added"),
     ]
     assert found[0].line() == "No new test files: tests/test_new.py (test_file_added: create)"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "web/__tests__/shop.js",
+        "web/__TESTS__/data.json",
+        "src/shop.test.js",
+        "src/shop.spec.jsx",
+        "src/Shop.Test.ts",
+        "src/shop.spec.tsx",
+    ],
+)
+def test_javascript_test_paths(path: str) -> None:
+    assert is_test_path(path)
+
+
+@pytest.mark.parametrize("path", ["src/test.js", "src/spec.ts", "openapi.spec.yaml", "a.test.py"])
+def test_javascript_look_alikes_are_not_test_paths(path: str) -> None:
+    assert not is_test_path(path)
+
+
+@pytest.mark.parametrize(
+    ("added", "name"),
+    [
+        (b"test_b = helper\n", "test_b"),
+        (b"test_c = lambda: None\n", "test_c"),
+        (b"test_d: object = helper\n", "test_d"),
+        (b"a, test_e = 1, helper\n", "test_e"),
+        (b"TestC = type('TestC', (), {})\n", "TestC"),
+        (b"\n\nclass TestMore:\n    test_f = helper\n", "TestMore, TestMore.test_f"),
+    ],
+)
+def test_no_new_tests_sees_assigned_tests(added: bytes, name: str) -> None:
+    path = "tests/test_shop.py"
+    (v,) = changeset_violations(
+        NO_TESTS, [change(path, ChangeOp.MODIFY, BASE_TEST + added)], {path: BASE_TEST}
+    )
+    assert v.detail == name
+
+
+def test_assignments_inside_functions_and_to_attributes_are_not_tests() -> None:
+    path = "tests/test_shop.py"
+    added = b"\n\ndef helper():\n    test_x = 1\n\nobj.test_y = 2\nvalue = test_one\n"
+    assert changeset_violations(
+        NO_TESTS, [change(path, ChangeOp.MODIFY, BASE_TEST + added)], {path: BASE_TEST}
+    ) == ()  # fmt: skip
+
+
+def test_a_test_file_too_deep_to_parse_is_a_violation() -> None:
+    path = "tests/test_shop.py"
+    deep = b"x = " + b"1+" * 110_000 + b"1\n"
+    (v,) = changeset_violations(NO_TESTS, [change(path, ChangeOp.MODIFY, deep)], {path: BASE_TEST})
+    assert v.reason == "test_file_unparsable"
+
+
+@pytest.mark.parametrize("error", [RecursionError, MemoryError])
+def test_a_parser_resource_error_is_a_violation(
+    monkeypatch: pytest.MonkeyPatch, error: type[BaseException]
+) -> None:
+    def boom(*a: object, **k: object) -> object:
+        raise error
+
+    monkeypatch.setattr("ast.parse", boom)
+    path = "tests/test_shop.py"
+    (v,) = changeset_violations(
+        NO_TESTS, [change(path, ChangeOp.MODIFY, BASE_TEST)], {path: BASE_TEST}
+    )
+    assert v.reason == "test_file_unparsable"

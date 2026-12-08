@@ -120,7 +120,7 @@ The Lambda builds its webhook service from these variables plus `APP_ENV`, `LOG_
 | `APPROVAL_TTL_SECONDS` | `86400` |  | worker, CLI | Lifetime of a sealed approval (60..604800). A later delivery of an expired seal fails closed. |
 | `APPROVAL_AUTHORIZED_ACTORS` | (empty) |  | worker, CLI | Comma-separated extra approver names besides `cli:<name>` and `policy:automatic`. Any other actor is rejected when a signing key is configured. |
 | `CODE_CHANGE_DELIVERY_ENABLED` | `false` |  | worker | Delivery switch 1 of 2: both this and GITHUB_PR_CREATE_ENABLED must be true to open a draft PR. |
-| `ALLOW_UNVALIDATED_DELIVERY` | `false` |  | worker | Second key of the "Skip validation" task option (`JIRA_OPTIONS_FIELD`). Off: such a Story is BLOCKED (`validation_opt_out_not_enabled`). On: no validation commands run, every static check still must pass, and delivery is a Draft PR marked NOT VALIDATED; checked again at every delivery step. |
+| `ALLOW_UNVALIDATED_DELIVERY` | `false` |  | worker | Second key of the "Skip validation" task option (`JIRA_OPTIONS_FIELD`). Off: such a Story is BLOCKED (`validation_opt_out_not_enabled`). On: no validation commands run, every static check still must pass, and delivery is a Draft PR marked NOT VALIDATED; checked again at every delivery step. Read at worker start: restart the workers to revoke. |
 
 
 ## Worker: execution sandbox, artifacts and dependencies

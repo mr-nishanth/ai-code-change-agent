@@ -12,10 +12,11 @@ source-coverage check existed (the check is mandatory: they are refused as incon
 out of the model validators so that historical reports always load.
 
 One explicit branch delivers a NOT_VALIDATED report (the Story's "Skip validation" task option,
-docs/SECURITY.md "Unvalidated delivery"): only when the live ALLOW_UNVALIDATED_DELIVERY setting is
-on, the attempt's own task-option snapshot asks for it, the report says so consistently (every
-static mandatory check PASSED, exactly the validation checks SKIPPED as opted out, no command
-claiming PASSED) and the report is bound to this attempt, base commit and changeset."""
+docs/SECURITY.md "Unvalidated delivery"): only when the worker's ALLOW_UNVALIDATED_DELIVERY setting
+(read at worker start) is on, the attempt's own task-option snapshot asks for it, the report says
+so consistently (every static mandatory check PASSED, exactly the validation checks SKIPPED as
+opted out, no command claiming PASSED) and the report is bound to this attempt, base commit and
+changeset."""
 
 import hashlib
 import json
@@ -191,7 +192,7 @@ def _unvalidated_refusals(
         found.append(VALIDATION_OPT_OUT_NOT_ENABLED)
     if task_options is None or not task_options.skip_validation:
         found.append(VALIDATION_OPT_OUT_NOT_REQUESTED)
-    if _opt_out_inconsistent(report):
+    if _opt_out_inconsistent(report) or _options_unchecked(report, task_options):
         found.append(REPORT_INCONSISTENT)
     if (
         report.base_commit_sha != base_commit_sha
@@ -201,6 +202,15 @@ def _unvalidated_refusals(
     ):
         found.append(EVIDENCE_MISMATCH)
     return found
+
+
+def _options_unchecked(report: ValidationReport, options: TaskOptions | None) -> bool:
+    """A test-file option is set and the report does not show its check PASSED."""
+    if options is None or not options.forbids_new_tests:
+        return False
+    return not any(
+        c.kind is CheckKind.TASK_OPTIONS and c.status is CheckStatus.PASSED for c in report.checks
+    )
 
 
 def _options_differ(report: ValidationReport, options: TaskOptions) -> bool:
@@ -226,8 +236,8 @@ def delivery_refusals(
     later steps run in other jobs and only check that every test command names the same job.
     A report from before platform evidence existed is refused first as evidence missing.
     `task_options`: the attempt's task-option snapshot (the report must have been judged with it);
-    `allow_unvalidated`: the live ALLOW_UNVALIDATED_DELIVERY setting. A NOT_VALIDATED report takes
-    the opt-out branch alone (`_unvalidated_refusals`)."""
+    `allow_unvalidated`: the worker's ALLOW_UNVALIDATED_DELIVERY setting. A NOT_VALIDATED report
+    takes the opt-out branch alone (`_unvalidated_refusals`)."""
     if report.decision is Decision.NOT_VALIDATED:
         return _unvalidated_refusals(
             report,
@@ -244,7 +254,7 @@ def delivery_refusals(
         found.append(EVIDENCE_MISSING)
     if report.decision is not Decision.PASSED:
         found.append(VALIDATION_NOT_PASSED)
-    if _inconsistent(report):
+    if _inconsistent(report) or _options_unchecked(report, task_options):
         found.append(REPORT_INCONSISTENT)
     expected = changeset_sha256(tuple(changes))
     mismatch = report.base_commit_sha != base_commit_sha or report.changeset_sha256 != expected

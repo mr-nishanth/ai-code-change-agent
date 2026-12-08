@@ -45,24 +45,30 @@ EXEMPT_NAMES = frozenset(
     {
         "LICENSE", "NOTICE", "AUTHORS", "CHANGELOG", "README", "CODEOWNERS", "COPYING",
         "CONTRIBUTING", ".gitignore", ".gitattributes", ".editorconfig", ".flake8",
-        ".python-version", "py.typed", "MANIFEST.in",
+        ".python-version", "py.typed", "MANIFEST.in", ".coveragerc",
     }
 )  # fmt: skip
 # Node build manifests: they change what a JavaScript build does, whatever their extension.
 NODE_MANIFESTS = frozenset(
-    {"package.json", "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock"}
-)
+    {
+        "package.json", "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock",
+        "bun.lock", "angular.json",
+    }
+)  # fmt: skip
 # Other build, CI and container definitions: never docs or data, whatever their extension.
 OTHER_MANIFESTS = frozenset(
     {
         ".gitlab-ci.yml", "compose.yml", "compose.yaml", "Cargo.toml", "composer.json",
         "deno.json", "deno.jsonc", ".yarnrc.yml", "pnpm-workspace.yaml",
+        "azure-pipelines.yml", "azure-pipelines.yaml",
     }
 )  # fmt: skip
-TEST_DIRECTORIES = frozenset({"test", "tests"})
+CI_DIRECTORIES = (".github/", ".circleci/", ".gitlab/")  # at the repository root
+TEST_DIRECTORIES = frozenset({"test", "tests"})  # compared case-insensitively
 LISTED_PATHS = 5  # paths named in a check's detail
 MAX_TREE_FILES = 5000  # work-tree .py files read (more: the tree is incomplete)
 MAX_FILE_BYTES = 256 * 1024
+MAX_TREE_BYTES = 64 * 1024 * 1024  # total read (more: the tree is incomplete)
 MAX_VISITED = 10_000  # files the import walk follows
 IMPORT_ROOTS = ("", "src", "lib")  # under the repository root and under each ancestor directory
 
@@ -75,7 +81,8 @@ def is_python(path: str) -> bool:
 
 def _unsupported_manifest(path: str, name: str) -> bool:
     return (
-        path.startswith(".github/")
+        path.startswith(CI_DIRECTORIES)
+        or name.startswith(".babelrc")
         or name in NODE_MANIFESTS
         or name in OTHER_MANIFESTS
         or (name.startswith(("tsconfig", "jsconfig")) and name.endswith(".json"))
@@ -92,7 +99,8 @@ def classify(path: str, collected: frozenset[str] = frozenset()) -> PathKind:
         return "unsupported"
     if name == "conftest.py":
         return "test"
-    if is_test_file(path) and (TEST_DIRECTORIES & set(p.parts[:-1]) or path in collected):
+    directories = {part.casefold() for part in p.parts[:-1]}
+    if is_test_file(path) and (TEST_DIRECTORIES & directories or path in collected):
         return "test"
     if is_python(path):
         return "python"
@@ -160,7 +168,11 @@ def evaluate(changes: Sequence[FileChange], evidence: Evidence | None) -> CheckR
     strict = frozenset(
         c.path
         for c in changes
-        if c.op is not ChangeOp.DELETE and classify(c.path, collected) == "test"
+        if c.op is not ChangeOp.DELETE
+        and (
+            classify(c.path, collected) == "test"
+            or c.path in _package_inits(evidence.passed_test_files)
+        )
     )
     reached = reachable(evidence.tree, evidence.passed_test_files, strict)
     unvalidated = sorted(present - reached)
@@ -227,7 +239,7 @@ def import_targets(path: str, content: bytes, *, used_only: bool = False) -> set
     when the name it binds is read elsewhere in the file (a star import never counts)."""
     try:
         tree = ast.parse(content, filename=path)
-    except (SyntaxError, ValueError):
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
         return None
     used = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)} if used_only else set()
 
@@ -265,9 +277,18 @@ def import_targets(path: str, content: bytes, *, used_only: bool = False) -> set
     return targets
 
 
-def _conftests(test_file: str) -> list[str]:
-    parent = str(PurePosixPath(test_file).parent)
-    return [_join(d, "conftest.py") for d in _ancestors("" if parent == "." else parent)]
+def _beside(test_files: Iterable[str], name: str) -> set[str]:
+    """`name` in the directory of each test file and in every ancestor of it."""
+    found: set[str] = set()
+    for test in test_files:
+        parent = str(PurePosixPath(test).parent)
+        found |= {_join(d, name) for d in _ancestors("" if parent == "." else parent)}
+    return found
+
+
+def _package_inits(test_files: Iterable[str]) -> set[str]:
+    """The packages pytest imports implicitly with a test file."""
+    return _beside(test_files, "__init__.py")
 
 
 def reachable(
@@ -275,10 +296,9 @@ def reachable(
 ) -> set[str]:
     """Every work-tree file the passed test files import, transitively (bounded walk). In a
     `strict` file (a test file or conftest the change writes) only used imports count."""
-    queue: deque[str] = deque()
-    for test in sorted(test_files):
-        queue.append(test)
-        queue.extend(_conftests(test))
+    tests = sorted(test_files)
+    implicit = _beside(tests, "conftest.py") | _package_inits(tests)
+    queue: deque[str] = deque([*tests, *sorted(implicit)])
     seen: set[str] = set()
     while queue and len(seen) < MAX_VISITED:
         path = queue.popleft()

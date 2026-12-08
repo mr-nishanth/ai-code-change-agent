@@ -680,7 +680,8 @@ class StepDependencies:
     revision_check: Any = None
     browser: Any = None  # BrowserProvider (S2138): None = browser disabled, never started
     # ALLOW_UNVALIDATED_DELIVERY: the operator's key of the Story's "Skip validation" option,
-    # read live at validation, the automatic FINAL gate and publish (docs/SECURITY.md)
+    # checked at validation, the automatic FINAL gate and publish. Read once at worker start:
+    # restart the workers to revoke it (docs/SECURITY.md)
     allow_unvalidated_delivery: bool = False
 
 
@@ -1300,9 +1301,14 @@ class CodeChangeSteps:
         if not any(c.kind is CommandKind.TEST for c in profile.commands):
             reasons.append("profile_defines_no_test_command")
         options = TaskOptions.of_snapshot(a.task_options)
-        planned = ((c.path, c.operation) for c in plan.changes)
-        for violation in plan_violations(options, planned):  # the file-level test options
-            reasons.append(f"plan_violates_task_option:{violation.path[:120]}")
+        planned = [(c.path, c.operation) for c in plan.changes]
+        planned += [  # plan.tests entries that name a file count as modifying it
+            (lead.split(":", 1)[0], "modify")
+            for entry in plan.tests
+            if (lead := plan_test_path(entry))
+        ]
+        violating = (v.path for v in plan_violations(options, planned))  # file-level options
+        reasons += [f"plan_violates_task_option:{p[:120]}" for p in dict.fromkeys(violating)]
         return reasons
 
     async def _final_policy(self, a: CodeChangeAttempt) -> list[str]:
@@ -1751,7 +1757,7 @@ class CodeChangeSteps:
             base_commit_sha=manifest.base_commit_sha,
             profile=(await self._d.profiles.get(a.profile_version_id)).profile,
             task_options=TaskOptions.of_snapshot(a.task_options),
-            allow_unvalidated=self._d.allow_unvalidated_delivery,  # read live: off now = refused
+            allow_unvalidated=self._d.allow_unvalidated_delivery,  # off in this worker = refused
         )
         if refusals:
             # DELIVERING cannot end BLOCKED; the report names the remedy and the branch an earlier

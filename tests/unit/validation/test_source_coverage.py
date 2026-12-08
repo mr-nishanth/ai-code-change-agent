@@ -5,6 +5,7 @@ command; a deleted one must leave no dangling import; anything the platform cann
 real engine on a scripted docker client whose frames report which test files passed."""
 
 import json
+import threading
 import uuid
 from pathlib import Path
 from typing import Any
@@ -501,3 +502,99 @@ async def test_a_github_workflow_change_is_blocked(tmp_path: Path) -> None:
     )
     # protected paths may refuse it first; either way it never passes
     assert report.decision is not Decision.PASSED
+
+
+async def test_a_created_package_init_beside_a_passing_test_is_covered(tmp_path: Path) -> None:
+    # pytest imports the __init__.py of a test file's ancestor packages implicitly
+    changes = (new("tests/__init__.py", b""),)
+    report, _ = await validate(tmp_path, changes, passing("tests/test_unrelated.py"))
+    assert coverage(report).status is P
+
+
+def test_ancestor_package_inits_of_a_passed_test_are_reached() -> None:
+    tree = source_coverage.Tree(
+        {
+            "tests/__init__.py": b"",
+            "tests/unit/__init__.py": b"",
+            "tests/unit/test_a.py": b"def test_a():\n    pass\n",
+            "tests/other/__init__.py": b"",
+        },
+        complete=True,
+    )
+    reached = source_coverage.reachable(tree, ["tests/unit/test_a.py"])
+    assert {"tests/__init__.py", "tests/unit/__init__.py"} <= reached
+    assert "tests/other/__init__.py" not in reached
+
+
+async def test_an_unused_import_in_a_created_test_package_init_does_not_link(
+    tmp_path: Path,
+) -> None:
+    init = new("tests/__init__.py", b"import app.greeting  # noqa: F401\n")
+    report, _ = await validate(
+        tmp_path, (mod("app/greeting.py"), init), passing("tests/test_unrelated.py")
+    )
+    assert coverage(report).reason_code == "source_change_unvalidated"
+
+
+@pytest.mark.parametrize(
+    ("path", "kind"),
+    [
+        ("bun.lock", "unsupported"),
+        ("web/bun.lock", "unsupported"),
+        (".circleci/config.yml", "unsupported"),
+        (".gitlab/ci/build.yml", "unsupported"),
+        ("azure-pipelines.yml", "unsupported"),
+        ("ci/azure-pipelines.yaml", "unsupported"),
+        ("angular.json", "unsupported"),
+        (".babelrc", "unsupported"),
+        (".babelrc.json", "unsupported"),
+        ("Tests/test_x.py", "test"),
+        ("TEST/x_test.py", "test"),
+        (".coveragerc", "exempt"),
+    ],
+)
+def test_ci_node_and_case_variants_are_classified(path: str, kind: str) -> None:
+    assert source_coverage.classify(path) == kind
+
+
+TOO_DEEP = b"x = " + b"1+" * 110_000 + b"1\n"
+
+
+def test_a_file_too_deep_to_parse_is_not_followed() -> None:
+    assert source_coverage.import_targets("app/deep.py", TOO_DEEP) is None
+
+
+@pytest.mark.parametrize("error", [RecursionError, MemoryError])
+def test_a_parser_resource_error_is_not_followed(
+    monkeypatch: pytest.MonkeyPatch, error: type[BaseException]
+) -> None:
+    def boom(*a: Any, **k: Any) -> Any:
+        raise error
+
+    monkeypatch.setattr("ast.parse", boom)
+    assert source_coverage.import_targets("app/x.py", b"import app\n") is None
+
+
+async def test_the_python_tree_is_capped_in_total_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(source_coverage, "MAX_TREE_BYTES", 10, raising=False)
+    report, _ = await validate(
+        tmp_path, (mod("app/greeting.py"),), passing("tests/test_greeting.py")
+    )
+    assert coverage(report).reason_code == "source_change_unvalidated"
+
+
+async def test_the_import_walk_runs_off_the_event_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    threads: list[threading.Thread] = []
+    real = source_coverage.reachable
+
+    def spy(*a: Any, **k: Any) -> set[str]:
+        threads.append(threading.current_thread())
+        return real(*a, **k)
+
+    monkeypatch.setattr(source_coverage, "reachable", spy)
+    await validate(tmp_path, (mod("app/greeting.py"),), passing("tests/test_greeting.py"))
+    assert threads and threading.main_thread() not in threads

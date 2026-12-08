@@ -9,7 +9,9 @@ from typing import Any
 
 import pytest
 
+from ai_code_change_agent.application.jira.task_options import TaskOptions
 from ai_code_change_agent.application.workspaces.models import ChangeOp, FileChange
+from ai_code_change_agent.domain.changes.models import TaskOption
 from ai_code_change_agent.domain.repositories.profile import RepositoryProfile
 from ai_code_change_agent.validation.eligibility import delivery_refusals
 from ai_code_change_agent.validation.engine import ValidationEngine, ValidationInput
@@ -326,3 +328,25 @@ async def test_a_blocked_source_coverage_check_is_refused_whatever_the_decision(
     ]  # fmt: skip
     forged = report.model_copy(update={"checks": checks})  # decision still claims PASSED
     assert "validation_report_inconsistent" in refusals(forged, attempt)
+
+
+async def test_a_no_tests_option_requires_a_passed_task_options_check(tmp_path: Path) -> None:
+    report, attempt = await passed(tmp_path)
+    options = TaskOptions(frozenset({TaskOption.NO_NEW_TESTS}))
+    unchecked = report.model_copy(update={"task_options": [TaskOption.NO_NEW_TESTS.value]})
+
+    def judge(r: ValidationReport) -> list[str]:
+        return delivery_refusals(
+            r, attempt_id=attempt, changes=CHANGES, base_commit_sha="c" * 40, task_options=options
+        )
+
+    assert judge(unchecked) == ["validation_report_inconsistent"]
+    checked = unchecked.model_copy(
+        update={
+            "checks": [
+                *unchecked.checks,
+                CheckRecord(kind=CheckKind.TASK_OPTIONS, status=CheckStatus.PASSED),
+            ]
+        }
+    )
+    assert judge(checked) == []

@@ -166,6 +166,10 @@ The agent runs a ReAct loop (model call, tool calls, model call ...) inside one 
 
 The `validation_report` artifact now holds, per test command, `evidence` (verification, reason, runner counts, binding, the change's tests). Jira and the draft PR show the counts; node ids and output never leave the artifact.
 
+### Upgrading to the source-coverage check
+
+Before deploying, drain attempts waiting at FINAL approval or still `DELIVERING` (`make local-status`). A report written by an older worker has no `source_coverage` check and is never delivered by a new one (`validation_report_inconsistent`): the automatic FINAL policy rejects it, and an approved or `DELIVERING` attempt ends FAILED at publish. A stored report is not revalidated in place: file the Story again, after checking for a branch or draft pull request an earlier worker may have left.
+
 ### Validation BLOCKED: reason codes
 
 `make story-status` shows the attempt BLOCKED with the code; the `validation_report` artifact holds each command's `outcome`, `reason_code` and a redacted output tail (never in Jira). Full classification: [LLD 7.4.2](architecture/LLD.md#742-outcomes-and-aggregation).

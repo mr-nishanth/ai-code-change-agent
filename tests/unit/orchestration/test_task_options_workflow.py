@@ -5,6 +5,8 @@ opt-out behind its two keys (the Story's option and ALLOW_UNVALIDATED_DELIVERY).
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from ai_code_change_agent.agents.coding.schemas import ImplementationPlan
 from ai_code_change_agent.application.artifacts.hashing import load_verified
 from ai_code_change_agent.application.artifacts.models import ArtifactKind
@@ -278,3 +280,29 @@ async def test_a_revision_snapshots_its_own_options(tmp_path: Path) -> None:
     assert revision.status is RevisionStatus.REVISION_DELIVERED, second.failure_code
     assert first.task_options == () and second.task_options == (TaskOption.NO_NEW_TESTS,)
     assert ctx.agent.stories[-1].task_options == (TaskOption.NO_NEW_TESTS,)
+
+
+@pytest.mark.parametrize(
+    ("entry", "refused"),
+    [
+        ("tests/test_existing.py: cover the new greeting", True),
+        ("tests/test_existing.py::test_greet - extend it", True),
+        ("tests/test_existing.py", True),
+        ("tests/data/greetings.json::bye - expected value", True),
+        ("web/greeting.spec.ts: cover the greeting", True),
+        ("tests/test_existing.py: unchanged", False),
+        ("app/greeting.py: exercised by the existing tests", False),
+    ],
+)
+async def test_the_plan_policy_also_reads_the_paths_of_planned_tests(
+    tmp_path: Path, entry: str, refused: bool
+) -> None:
+    rig = await rig_with(tmp_path, "No test file changes")
+    rig.agent.plan_result = ImplementationPlan.model_validate(
+        workflow.PLAN.model_dump() | {"tests": [entry]}
+    )
+    await run(rig)
+    assert (len(rig.agent.stories) == 1) is refused  # refused: never implemented
+    text = " ".join(t for _, t in rig.reporter.reports)
+    path = entry.split(":", 1)[0]
+    assert (f"plan_violates_task_option:{path}" in text) is refused

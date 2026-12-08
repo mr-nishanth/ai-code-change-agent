@@ -1,8 +1,8 @@
 """The Story's test-file task options as one deterministic, static rule (no model, no command).
 
 - "No test file changes": no create, modify or delete (a rename is a delete plus a create) of a
-  test file: `test_*.py`, `*_test.py`, `conftest.py` or any file under a `tests/` or
-  `test/` directory.
+  test file: `test_*.py`, `*_test.py`, `conftest.py`, `*.test.*`/`*.spec.*` (js, jsx,
+  ts, tsx) or any file under a `tests/`, `test/` or `__tests__/` directory.
 - "No new test files": no test file that did not exist at baseline.
 - "No new tests": no test function, class or method name that did not exist in that file at
   baseline (ast; a new test file's tests count; an unparsable test file is a violation). Updating
@@ -14,6 +14,7 @@ a FAILED (repairable) check or a refused plan.
 """
 
 import ast
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import PurePosixPath
@@ -26,7 +27,8 @@ TEST_FILE_CHANGED = "test_file_changed"
 TEST_FILE_ADDED = "test_file_added"
 TEST_ADDED = "test_added"
 TEST_FILE_UNPARSABLE = "test_file_unparsable"
-_TEST_DIRS = frozenset({"tests", "test"})
+_TEST_DIRS = frozenset({"tests", "test", "__tests__"})
+_JS_TEST_NAME = re.compile(r".\.(test|spec)\.(js|jsx|ts|tsx)\Z")
 _MAX_NAMES = 10
 
 
@@ -43,8 +45,9 @@ class TaskOptionViolation:
 
 
 def is_test_path(path: str) -> bool:
-    """A test file by name (`test_*.py`, `*_test.py`, `conftest.py`) or by place (under a
-    `tests/` or `test/` directory); compared case-insensitively."""
+    """A test file by name (`test_*.py`, `*_test.py`, `conftest.py`, `*.test.*`/`*.spec.*` for
+    js, jsx, ts, tsx) or by place (under a `tests/`, `test/` or `__tests__/` directory);
+    compared case-insensitively."""
     parts = [p.casefold() for p in PurePosixPath(path).parts]
     if not parts:
         return False
@@ -52,6 +55,8 @@ def is_test_path(path: str) -> bool:
     if name == "conftest.py" or (
         name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py"))
     ):
+        return True
+    if _JS_TEST_NAME.search(name):
         return True
     return any(part in _TEST_DIRS for part in parts[:-1])
 
@@ -127,11 +132,15 @@ def _new_tests(change: FileChange, before: bytes | None) -> TaskOptionViolation 
 def _test_names(source: bytes) -> set[str] | None:
     """Qualified names of the test definitions pytest or unittest could collect: `test*`
     functions, `Test*` classes and `test*` methods of any class, also under module-level
-    `if`/`try`/`with` blocks. Function bodies are not searched. None when unparsable."""
+    `if`/`try`/`with` blocks, and module- or class-level assignments to a `test*` or `Test*`
+    name. Function bodies are not searched. None when unparsable."""
     try:
-        tree = ast.parse(source.decode("utf-8"))
-    except (SyntaxError, UnicodeDecodeError, ValueError):
+        return _collect(ast.parse(source.decode("utf-8")))
+    except (SyntaxError, UnicodeDecodeError, ValueError, RecursionError, MemoryError):
         return None
+
+
+def _collect(tree: ast.Module) -> set[str]:
     names: set[str] = set()
 
     def visit(node: ast.AST, prefix: str) -> None:
@@ -143,6 +152,16 @@ def _test_names(source: bytes) -> set[str] | None:
                 if child.name.startswith("Test"):
                     names.add(prefix + child.name)
                 visit(child, f"{prefix}{child.name}.")
+            elif isinstance(child, ast.Assign | ast.AnnAssign):
+                targets = child.targets if isinstance(child, ast.Assign) else [child.target]
+                names.update(
+                    prefix + n.id
+                    for target in targets
+                    for n in ast.walk(target)
+                    if isinstance(n, ast.Name)
+                    and isinstance(n.ctx, ast.Store)
+                    and n.id.startswith(("test", "Test"))
+                )
             elif isinstance(child, ast.stmt):
                 visit(child, prefix)
 
