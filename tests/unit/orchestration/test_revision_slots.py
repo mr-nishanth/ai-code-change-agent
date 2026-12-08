@@ -359,7 +359,7 @@ async def _overlapped(ctx: Ctx) -> Revision:
 async def test_a_move_conflict_with_a_live_run_keeps_its_reservation(tmp_path: Path) -> None:
     ctx = await delivered(tmp_path)
     stale = await _overlapped(ctx)
-    with pytest.raises(JobFailedError):
+    with pytest.raises(JobRetryableError):
         await ctx.handler._move(stale, R.REVISION_QUEUED, number=1)
     assert used(ctx) == [stale.id] and ctx.store.releases == 0
     assert (await ctx.stored(stale)).status is R.REVISION_RUNNING
@@ -547,3 +547,69 @@ async def test_a_preparation_failure_before_the_agent_spends_no_slot(
     assert used(ctx) == [] and revision.slot_released_at and revision.agent_started_at is None
     assert revision.status is R.REVISION_FAILED
     assert "No revision slot was used" in ctx.reporter.reports[-1][1]
+
+
+@pytest.mark.parametrize("status", [R.REVISION_RUNNING, R.REVISION_VALIDATING, R.REVISION_QUEUED])
+async def test_a_stale_refusal_never_ends_a_record_another_run_owns(
+    tmp_path: Path, status: RevisionStatus
+) -> None:
+    ctx = await delivered(tmp_path)
+    stale = ctx.store.add(ctx.request_id)
+    await ctx.store.claim_slot(ctx.request_id, 1, stale.id)
+    await ctx.store.transition(ctx.request_id, stale.id, R.REVISION_QUEUED, number=1)
+    if status is R.REVISION_QUEUED:  # the record already names the other run's attempt
+        await ctx.store.transition(ctx.request_id, stale.id, status, attempt_id=uuid.uuid4())
+    else:
+        await ctx.store.transition(ctx.request_id, stale.id, R.REVISION_RUNNING)
+        await ctx.store.transition(ctx.request_id, stale.id, status)
+    before, reports = await ctx.stored(stale), len(ctx.reporter.reports)
+    # AWAITING_HUMAN_INTERVENTION is also legal from RUNNING and VALIDATING
+    await ctx.handler._refuse(
+        stale, RevisionRejection.PR_HEAD_CHANGED, R.AWAITING_HUMAN_INTERVENTION
+    )
+    assert await ctx.stored(stale) == before
+    assert used(ctx) == [stale.id] and ctx.store.releases == 0
+    assert len(ctx.reporter.reports) == reports
+
+
+async def test_adopting_an_attempt_the_record_names_never_moves_it_back(tmp_path: Path) -> None:
+    ctx = await delivered(tmp_path)
+    _crash_naming_the_attempt(ctx)
+    stale = ctx.store.add(ctx.request_id)
+    with pytest.raises(RuntimeError):
+        await ctx.handler(ctx.job(stale))
+    _, own = await ctx.attempts()
+    await ctx.store.transition(ctx.request_id, stale.id, R.REVISION_RUNNING, attempt_id=own.id)
+    await ctx.store.transition(ctx.request_id, stale.id, R.REVISION_VALIDATING)
+
+    async def start(attempt_id: uuid.UUID) -> Any:
+        return None  # the other run is still working on it
+
+    ctx.handler._start = start
+    assert await ctx.handler._adopt_own(stale, await ctx.attempts())
+    assert (await ctx.stored(stale)).status is R.REVISION_VALIDATING
+
+
+@pytest.mark.parametrize("last", [False, True])
+async def test_a_run_overtaken_by_a_live_run_never_makes_the_job_dead(
+    tmp_path: Path, last: bool
+) -> None:
+    ctx = await delivered(tmp_path)
+    real = ctx.handler._claim_slot
+
+    async def claim(revision: Revision) -> int:
+        number = await real(revision)  # then the other run of this job overtakes this one
+        await ctx.store.transition(ctx.request_id, revision.id, R.REVISION_QUEUED, number=number)
+        await ctx.store.transition(ctx.request_id, revision.id, R.REVISION_RUNNING)
+        return number
+
+    ctx.handler._claim_slot = claim  # type: ignore[method-assign]
+    revision = ctx.store.add(ctx.request_id)
+    if last:  # out of attempts: a DEAD job would let on_dead end the other run's attempt
+        job = ctx.job(revision)
+        await ctx.handler(replace(job, attempts=job.max_attempts))
+    else:
+        with pytest.raises(JobRetryableError):
+            await ctx.handler(ctx.job(revision))
+    assert (await ctx.stored(revision)).status is R.REVISION_RUNNING
+    assert used(ctx) == [revision.id] and ctx.store.releases == 0

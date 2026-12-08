@@ -73,7 +73,6 @@ from ai_code_change_agent.domain.changes.revisions import (
     RevisionRejection,
     RevisionStatus,
     newest_delivered,
-    predecessors,
 )
 from ai_code_change_agent.domain.changes.states import AttemptStatus
 from ai_code_change_agent.domain.webhooks.revision_command import (
@@ -156,6 +155,13 @@ class _Refuse(Exception):  # noqa: N818 - internal control flow
         self.detail = detail
 
 
+class _OvertakenError(JobRetryableError):
+    """An overlapping run of this job moved the still-live record on under this run."""
+
+
+_UNSTARTED = frozenset({RevisionStatus.REVIEW_FEEDBACK_RECEIVED, RevisionStatus.REVISION_QUEUED})
+
+
 class ReviseHandler:
     def __init__(
         self,
@@ -190,6 +196,15 @@ class ReviseHandler:
             raise JobFailedError("revision_not_found")
         if revision.terminal:
             return  # processed already: a processed comment is never re-run
+        try:
+            await self._process(revision)
+        except _OvertakenError:
+            if job.attempts < job.max_attempts:
+                raise  # the retry reads the other run's record and resumes its attempt
+            # out of attempts: a DEAD job's on_dead would end the other run's attempt
+            _log.warning("revision_overtaken", revision_id=str(revision.id))
+
+    async def _process(self, revision: Revision) -> None:
         revision = await self._adopt(revision)
         if revision.attempt_id is not None:
             await self._resume(revision, revision.attempt_id)
@@ -275,9 +290,7 @@ class ReviseHandler:
         own = next((a for a in attempts if a.revision_id == revision.id), None)
         if own is None:
             return False
-        _log.warning("revision_attempt_adopted", revision_id=str(revision.id),
-                     attempt_id=str(own.id))  # fmt: skip
-        revision = await self._move(revision, RevisionStatus.REVISION_RUNNING, attempt_id=own.id)
+        revision = await self._name_attempt(revision, own.id)
         await self._resume(revision, own.id)
         return True
 
@@ -291,9 +304,17 @@ class ReviseHandler:
         own = next((a for a in attempts if a.revision_id == revision.id), None)
         if own is None:
             return revision
+        return await self._name_attempt(revision, own.id)
+
+    async def _name_attempt(self, revision: Revision, attempt_id: uuid.UUID) -> Revision:
+        """Record the revision's own attempt. A record that already names it is left as it is:
+        the other run may be at REVISION_VALIDATING, never moved back to REVISION_RUNNING."""
+        stored = await self._revisions.get(revision.request_id, revision.id)
+        if stored is not None and stored.attempt_id == attempt_id:
+            return stored
         _log.warning("revision_attempt_adopted", revision_id=str(revision.id),
-                     attempt_id=str(own.id))  # fmt: skip
-        return await self._move(revision, RevisionStatus.REVISION_RUNNING, attempt_id=own.id)
+                     attempt_id=str(attempt_id))  # fmt: skip
+        return await self._move(revision, RevisionStatus.REVISION_RUNNING, attempt_id=attempt_id)
 
     async def _finish(self, attempt: CodeChangeAttempt) -> None:
         """Mirror a terminal revision attempt on its record (the steps do it too; idempotent): an
@@ -414,7 +435,9 @@ class ReviseHandler:
         except RevisionConflictError as exc:
             # the record moved under this run. Finished: give back a reservation no agent used.
             # Still live: an overlapping run of this job owns it, so it is left alone.
-            if exc.current is not None and exc.current in REVISION_TERMINAL:
+            if exc.current is not None and exc.current not in REVISION_TERMINAL:
+                raise _OvertakenError(f"revision_conflict:{exc.current}"[:64]) from None
+            if exc.current is not None:
                 await self._revisions.release_slot(revision.request_id, revision.id, None)
             raise JobFailedError(f"revision_conflict:{exc.current}"[:64]) from None
 
@@ -425,14 +448,10 @@ class ReviseHandler:
         status: RevisionStatus = RevisionStatus.REVISION_REJECTED,
         detail: str | None = None,
     ) -> None:
-        # an overlapping run of this job may have moved the record on (or ended it): then this
-        # refusal is moot, and the reservation is that run's, never released here
+        # an overlapping run of this job may have started the revision's attempt (or ended the
+        # record): then this refusal is moot, and the reservation is that run's, never released
         current = await self._revisions.get(revision.request_id, revision.id)
-        if (
-            current is None
-            or current.terminal
-            or (current.status is not status and current.status not in predecessors(status))
-        ):
+        if current is None or current.attempt_id is not None or current.status not in _UNSTARTED:
             return
         # the reservation (if this revision claimed one) goes back before the record ends
         await self._revisions.release_slot(revision.request_id, revision.id, reason.value)

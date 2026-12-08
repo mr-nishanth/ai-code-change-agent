@@ -79,7 +79,7 @@ model run. **A slot is consumed only when the agent actually starts.**
   slot and sets the record's `slot_released_at` (and `reason`). A started slot is never released. A released number
   can be claimed again; starting a re-claimed slot removes the record's old `slot_released_at`.
 - **Release happens** on a refusal after the claim, a dead job, and any undelivered attempt that ended before an
-  agent ran (dependency policy, workspace, baseline, gate rejection). Release comes before the record's terminal
+  agent ran (dependency policy, workspace, baseline). Release comes before the record's terminal
   transition; if it fails the record stays non-terminal and the step is retried. The next claim also releases
   reservations left by finished revisions. The failure report says "No revision slot was used."
 - **Revalidation** of the comment (present, same author, still reporter or assignee, not restricted, not edited,
