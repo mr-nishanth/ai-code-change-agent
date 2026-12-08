@@ -63,6 +63,7 @@ _EMPTY_IS_UNSET = (
     "jira_api_token",
     "jira_webhook_secret",
     "jira_repository_field",
+    "jira_options_field",
     "github_pat_token",
     "github_pat_tokens",
     "github_pat_token_owner",
@@ -281,6 +282,9 @@ class Settings(BaseSettings):
     # The Jira multi-select field (e.g. "Target Repositories", customfield_10067) whose option
     # values are the Story's owner/repo targets: the only repository selection (worker: required).
     jira_repository_field: str | None = None
+    # The Jira multi-checkbox field (customfield_<number>) of the Story's task options ("Skip
+    # validation", "No new tests", "No new test files", "No test file changes"); unset = none.
+    jira_options_field: str | None = None
     jira_connect_timeout_seconds: float = Field(default=5.0, gt=0, le=60)
     jira_read_timeout_seconds: float = Field(default=20.0, gt=0, le=120)
     jira_max_retries: int = Field(default=3, ge=0, le=10)
@@ -312,6 +316,8 @@ class Settings(BaseSettings):
     github_pat_token_owner: str | None = None
     github_pr_create_enabled: bool = False
     code_change_delivery_enabled: bool = False
+    # The second key of the "Skip validation" task option: without it such a Story is BLOCKED.
+    allow_unvalidated_delivery: bool = False
     # A GitHub rate limit whose wait is at most this is waited out inline (once); a longer one
     # reschedules the job through the queue's retry path instead of holding a worker slot.
     github_rate_limit_inline_wait_seconds: float = Field(
@@ -766,6 +772,13 @@ class Settings(BaseSettings):
         ):
             msg = "JIRA_REPOSITORY_FIELD must be a Jira custom field id (customfield_<number>)"
             raise ValueError(msg)
+        if self.jira_options_field is not None:
+            if not JIRA_CUSTOM_FIELD_RE.fullmatch(self.jira_options_field):
+                msg = "JIRA_OPTIONS_FIELD must be a Jira custom field id (customfield_<number>)"
+                raise ValueError(msg)
+            if self.jira_options_field == self.jira_repository_field:
+                msg = "JIRA_OPTIONS_FIELD must differ from JIRA_REPOSITORY_FIELD"
+                raise ValueError(msg)
         if self.github_pr_create_enabled and not self.github_configured:
             msg = "GITHUB_PR_CREATE_ENABLED=true needs GITHUB_PAT_TOKENS or GITHUB_PAT_TOKEN"
             raise ValueError(msg)

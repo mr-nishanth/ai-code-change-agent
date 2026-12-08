@@ -6,6 +6,7 @@ requests are seeded with `request_item`, as intake will write them."""
 
 import asyncio
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -523,3 +524,40 @@ def test_the_pointer_cache_is_bounded() -> None:
         pointers.put("t", aid, aid)
     assert pointers.get("t", ids[0]) is None
     assert pointers.get("t", ids[2]) == ids[2]
+
+
+async def test_the_task_option_snapshot_is_recorded_once_and_old_items_read_none(
+    app_table: Table,
+) -> None:
+    """The attempt's task-option snapshot round-trips; a write that would replace or clear it is
+    refused by the store; an item written before the field existed reads as not recorded."""
+    from ai_code_change_agent.domain.changes.models import TaskOption
+
+    svc = service(app_table)
+    rid = await seed_request(app_table, repository_id=uuid.uuid4())
+    aid = (await svc.start_attempt(rid)).id
+    assert (await svc.get_attempt(aid)).task_options is None
+    recorded = await svc.record_task_options(aid, [TaskOption.NO_NEW_TESTS])
+    assert (await svc.get_attempt(aid)) == recorded
+    assert recorded.task_options == (TaskOption.NO_NEW_TESTS,)
+
+    current = await svc.get_attempt(aid)
+    for forged in ((), None, (TaskOption.SKIP_VALIDATION,)):
+        async with uow(app_table) as u:
+            with pytest.raises(ChangeConflictError, match="task_options_immutable"):
+                await u.store.update_attempt(
+                    replace(current, task_options=forged, row_version=current.row_version + 1),
+                    expected_version=current.row_version,
+                )
+    assert (await svc.get_attempt(aid)).task_options == (TaskOption.NO_NEW_TESTS,)
+
+    empty_rid = await seed_request(app_table, repository_id=uuid.uuid4())
+    empty = await svc.start_attempt(empty_rid)
+    assert (await svc.record_task_options(empty.id, ())).task_options == ()
+    assert (await svc.get_attempt(empty.id)).task_options == ()
+
+    item = await app_table.get(keys.attempt(rid, aid), consistent=True)
+    assert item is not None
+    item.pop("task_options")
+    await app_table.put(item)
+    assert (await svc.get_attempt(aid)).task_options is None

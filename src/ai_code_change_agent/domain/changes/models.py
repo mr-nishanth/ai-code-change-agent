@@ -15,6 +15,7 @@ Safety guarantees kept from the previous platform:
 
 import re
 import uuid
+from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -40,6 +41,16 @@ REASON_MAX = 500
 _UNSAFE = r"\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2028\u2029\u2066-\u2069\ufeff"
 REASON = re.compile(rf"[^{_UNSAFE}]{{1,{REASON_MAX}}}")
 S = AttemptStatus
+
+
+class TaskOption(StrEnum):
+    """A Story's task option (the Jira options field, JIRA_OPTIONS_FIELD), as snapshotted on the
+    attempt. Declaration order is the snapshot's canonical order."""
+
+    SKIP_VALIDATION = "skip_validation"
+    NO_NEW_TESTS = "no_new_tests"
+    NO_NEW_TEST_FILES = "no_new_test_files"
+    NO_TEST_FILE_CHANGES = "no_test_file_changes"
 
 
 class ApprovalGate(StrEnum):
@@ -161,6 +172,10 @@ class CodeChangeAttempt:
     pr_url: str | None = None
     pr_branch: str | None = None
     pr_head_sha: str | None = None
+    # The Story's task options, snapshotted once before the first agent run (additive; None = not
+    # recorded yet, also on older items; () = recorded, no option). Every later job reads this,
+    # never Jira again; a new attempt (revision, retry) records its own.
+    task_options: tuple[TaskOption, ...] | None = None
 
     @property
     def is_revision(self) -> bool:
@@ -255,6 +270,22 @@ class CodeChangeAttempt:
             tool_call_count=self.tool_call_count + tool_calls,
             row_version=self.row_version + 1,
         )
+
+    def record_task_options(self, options: Iterable[TaskOption]) -> "CodeChangeAttempt":
+        """Snapshot the Story's task options, once. Recording the same set again is idempotent;
+        a different set (a Jira edit after the snapshot) is refused."""
+        if self.terminal:
+            raise InvalidTransitionError("attempt_immutable")
+        chosen = set()
+        for option in options:
+            try:
+                chosen.add(TaskOption(option))
+            except ValueError:
+                raise ChangeValidationError("task_option_invalid") from None
+        snapshot = tuple(o for o in TaskOption if o in chosen)
+        if self.task_options is not None and self.task_options != snapshot:
+            raise ChangeValidationError("task_options_already_recorded")
+        return replace(self, task_options=snapshot, row_version=self.row_version + 1)
 
     def record_delivery(
         self, *, pr_number: int, pr_url: str, branch: str, head_sha: str

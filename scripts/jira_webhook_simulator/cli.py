@@ -74,6 +74,8 @@ def fetch_issue(
     fields = [*BASE_FIELDS]
     if settings.jira_repository_field:
         fields.append(settings.jira_repository_field)
+    if settings.jira_options_field:
+        fields.append(settings.jira_options_field)
     config = JiraClientConfig(
         base_url=base_url,
         connect_timeout_seconds=settings.jira_connect_timeout_seconds,

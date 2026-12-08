@@ -11,6 +11,8 @@ Items (DYNAMODB-DATA-MODEL.md 4, one item collection per Story, `PK = REQ#<rid>`
 - `REQ#<rid>/ATT#<aid>`: an attempt (`row_version`; GSI2 `LIST#ATTEMPT`). Every update conditions on
   the version seen, on the stored attempt not being terminal and on the base commit being unset or
   unchanged (this replaces the `attempt_guard` trigger).
+  The task-option snapshot (`task_options`, a list) is written once: an update that would replace
+  or clear it is refused.
 - `ATTEMPT#<aid>/PTR`: immutable pointer to the request id, cached for the process lifetime (C4).
 - `REQ#<rid>/ACTIVE#<repo>`: exists while a non-terminal attempt exists for that repository
   (replaces the partial unique index): created with the attempt, deleted in the transaction that
@@ -43,6 +45,7 @@ from ai_code_change_agent.domain.changes.models import (
     ApprovalGate,
     CodeChangeAttempt,
     CodeChangeRequest,
+    TaskOption,
 )
 from ai_code_change_agent.domain.changes.states import TERMINAL, AttemptStatus
 from ai_code_change_agent.domain.repositories.target import RepositoryTarget
@@ -82,6 +85,17 @@ _OPTIONAL_ATTEMPT_FIELDS = (
 _OPTIONAL_INT_ATTEMPT_FIELDS = ("revision_number", "pr_number")
 # Additive counters: absent on items written before them, read as 0.
 _COUNTER_ATTEMPT_FIELDS = ("model_call_count", "tool_call_count")
+# Additive, recorded once: the Story's task options (a list of TaskOption values; absent = None).
+TASK_OPTIONS = "task_options"
+
+
+def _task_options(item: Item) -> tuple[TaskOption, ...] | None:
+    if TASK_OPTIONS not in item:
+        return None
+    value = item[TASK_OPTIONS]
+    if not isinstance(value, list):
+        raise CorruptItemError(TASK_OPTIONS)
+    return tuple(decode_enum(TaskOption, v, TASK_OPTIONS) for v in value)
 
 
 def _str(item: Item, name: str) -> str:
@@ -191,6 +205,7 @@ def _attempt(item: Item) -> CodeChangeAttempt:
         pr_url=_opt_str(item, "pr_url"),
         pr_branch=_opt_str(item, "pr_branch"),
         pr_head_sha=_opt_str(item, "pr_head_sha"),
+        task_options=_task_options(item),
         row_version=decode_int(item.get(VERSION), VERSION),
         target=_target(item),
     )
@@ -264,6 +279,10 @@ def _write_attempt_fields(item: Item, attempt: CodeChangeAttempt) -> None:
             item.pop(name, None)
         else:
             item[name] = value
+    if attempt.task_options is None:
+        item.pop(TASK_OPTIONS, None)
+    else:
+        item[TASK_OPTIONS] = [option.value for option in attempt.task_options]
 
 
 def _attempt_refused(seen: int) -> Failure:
@@ -425,6 +444,8 @@ class DynamoChangeStore:
             and attempt.base_commit_sha != current.base_commit_sha
         ):
             raise ChangeConflictError("baseline_immutable")
+        if current.task_options is not None and attempt.task_options != current.task_options:
+            raise ChangeConflictError("task_options_immutable")
         _write_attempt_fields(item, attempt)
         item["updated_at"] = self._now()
         values: dict[str, Any] = {f":terminal{i}": v for i, v in enumerate(_TERMINAL_VALUES)}
@@ -433,10 +454,15 @@ class DynamoChangeStore:
         else:
             baseline = "attribute_not_exists(base_commit_sha) OR base_commit_sha = :base"
             values[":base"] = attempt.base_commit_sha
+        if attempt.task_options is None:
+            snapshot = f"attribute_not_exists({TASK_OPTIONS})"
+        else:  # recorded once: unset before, or exactly this list
+            snapshot = f"attribute_not_exists({TASK_OPTIONS}) OR {TASK_OPTIONS} = :options"
+            values[":options"] = [option.value for option in attempt.task_options]
         terminal = ", ".join(f":terminal{i}" for i in range(len(_TERMINAL_VALUES)))
         self._u.replace(
             item,
-            condition=f"NOT (#status IN ({terminal})) AND ({baseline})",
+            condition=f"NOT (#status IN ({terminal})) AND ({baseline}) AND ({snapshot})",
             names={"#status": "status"},
             values=values,
             on_failed=_attempt_refused(current.row_version),

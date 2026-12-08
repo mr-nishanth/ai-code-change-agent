@@ -40,6 +40,7 @@ from ai_code_change_agent.application.costs.usage import UsageTracker
 from ai_code_change_agent.application.git_providers.baseline import BaselineReaders
 from ai_code_change_agent.application.git_providers.delivery import DeliveryPublishers
 from ai_code_change_agent.application.jira.reports import DurableJiraReporter
+from ai_code_change_agent.application.jira.task_options import TASK_OPTIONS_FIELD
 from ai_code_change_agent.application.jobs.queue import Job, JobLeaseReader, JobQueue
 from ai_code_change_agent.application.jobs.worker import Worker
 from ai_code_change_agent.application.multirepo.coordinator import Coordinator
@@ -197,6 +198,8 @@ def build_jira_reader(settings: Settings) -> JiraCloudIssueReader | None:
     field_map = (
         {"repository": settings.jira_repository_field} if settings.jira_repository_field else {}
     )
+    if settings.jira_options_field:
+        field_map[TASK_OPTIONS_FIELD] = settings.jira_options_field
     return JiraCloudIssueReader(
         client,
         field_map=field_map,

@@ -1,0 +1,150 @@
+"""The Story's test-file task options as one deterministic, static rule (no model, no command).
+
+- "No test file changes": no create, modify or delete (a rename is a delete plus a create) of a
+  test file: `test_*.py`, `*_test.py`, `conftest.py` or any file under a `tests/` or
+  `test/` directory.
+- "No new test files": no test file that did not exist at baseline.
+- "No new tests": no test function, class or method name that did not exist in that file at
+  baseline (ast; a new test file's tests count; an unparsable test file is a violation). Updating
+  an existing test's body stays allowed.
+
+`changeset_violations` judges the real changeset; `plan_violations` judges a plan's paths (the
+file-level options only: a plan has no content). Pure functions: the caller turns violations into
+a FAILED (repairable) check or a refused plan.
+"""
+
+import ast
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import PurePosixPath
+
+from ai_code_change_agent.application.jira.task_options import LABELS, TaskOptions
+from ai_code_change_agent.application.workspaces.models import ChangeOp, FileChange
+from ai_code_change_agent.domain.changes.models import TaskOption
+
+TEST_FILE_CHANGED = "test_file_changed"
+TEST_FILE_ADDED = "test_file_added"
+TEST_ADDED = "test_added"
+TEST_FILE_UNPARSABLE = "test_file_unparsable"
+_TEST_DIRS = frozenset({"tests", "test"})
+_MAX_NAMES = 10
+
+
+@dataclass(frozen=True)
+class TaskOptionViolation:
+    option: TaskOption
+    path: str
+    reason: str  # TEST_FILE_CHANGED | TEST_FILE_ADDED | TEST_ADDED | TEST_FILE_UNPARSABLE
+    detail: str = ""  # the operation, or the new test names (sorted, at most 10)
+
+    def line(self) -> str:
+        suffix = f": {self.detail}" if self.detail else ""
+        return f"{LABELS[self.option]}: {self.path} ({self.reason}{suffix})"
+
+
+def is_test_path(path: str) -> bool:
+    """A test file by name (`test_*.py`, `*_test.py`, `conftest.py`) or by place (under a
+    `tests/` or `test/` directory); compared case-insensitively."""
+    parts = [p.casefold() for p in PurePosixPath(path).parts]
+    if not parts:
+        return False
+    name = parts[-1]
+    if name == "conftest.py" or (
+        name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py"))
+    ):
+        return True
+    return any(part in _TEST_DIRS for part in parts[:-1])
+
+
+def plan_violations(
+    options: TaskOptions, planned: Iterable[tuple[str, str]]
+) -> tuple[TaskOptionViolation, ...]:
+    """The file-level options against a plan's (path, operation) pairs; operation is
+    `create`, `modify` or `delete`. "No new tests" needs content and is judged on the
+    changeset only."""
+    found: list[TaskOptionViolation] = []
+    for path, operation in planned:
+        if not is_test_path(path):
+            continue
+        if options.no_test_file_changes:
+            found.append(
+                TaskOptionViolation(
+                    TaskOption.NO_TEST_FILE_CHANGES, path, TEST_FILE_CHANGED, operation
+                )
+            )
+        if options.no_new_test_files and operation == ChangeOp.CREATE.value:
+            found.append(
+                TaskOptionViolation(TaskOption.NO_NEW_TEST_FILES, path, TEST_FILE_ADDED, operation)
+            )
+    return tuple(found)
+
+
+def changeset_violations(
+    options: TaskOptions, changes: Sequence[FileChange], baseline: Mapping[str, bytes]
+) -> tuple[TaskOptionViolation, ...]:
+    """The test-file options against the real changeset. `baseline` maps each path that
+    existed at the baseline commit to its content there (a changed path missing from it is a new
+    file)."""
+    found: list[TaskOptionViolation] = []
+    for change in changes:
+        if not is_test_path(change.path):
+            continue
+        new_file = change.op is not ChangeOp.DELETE and change.path not in baseline
+        if options.no_test_file_changes:
+            found.append(
+                TaskOptionViolation(
+                    TaskOption.NO_TEST_FILE_CHANGES, change.path, TEST_FILE_CHANGED, change.op.value
+                )
+            )
+        if options.no_new_test_files and new_file:
+            found.append(
+                TaskOptionViolation(
+                    TaskOption.NO_NEW_TEST_FILES, change.path, TEST_FILE_ADDED, change.op.value
+                )
+            )
+        if options.no_new_tests and change.op is not ChangeOp.DELETE:
+            violation = _new_tests(change, baseline.get(change.path))
+            if violation is not None:
+                found.append(violation)
+    return tuple(found)
+
+
+def _new_tests(change: FileChange, before: bytes | None) -> TaskOptionViolation | None:
+    if not change.path.endswith(".py"):
+        return None  # data, fixtures and configuration under tests/ hold no test definitions
+    names = _test_names(change.content or b"")
+    if names is None:
+        return TaskOptionViolation(TaskOption.NO_NEW_TESTS, change.path, TEST_FILE_UNPARSABLE)
+    existing = _test_names(before) if before is not None else None
+    added = sorted(names - (existing or set()))
+    if not added:
+        return None
+    return TaskOptionViolation(
+        TaskOption.NO_NEW_TESTS, change.path, TEST_ADDED, ", ".join(added[:_MAX_NAMES])
+    )
+
+
+def _test_names(source: bytes) -> set[str] | None:
+    """Qualified names of the test definitions pytest or unittest could collect: `test*`
+    functions, `Test*` classes and `test*` methods of any class, also under module-level
+    `if`/`try`/`with` blocks. Function bodies are not searched. None when unparsable."""
+    try:
+        tree = ast.parse(source.decode("utf-8"))
+    except (SyntaxError, UnicodeDecodeError, ValueError):
+        return None
+    names: set[str] = set()
+
+    def visit(node: ast.AST, prefix: str) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef):
+                if child.name.startswith("test"):
+                    names.add(prefix + child.name)
+            elif isinstance(child, ast.ClassDef):
+                if child.name.startswith("Test"):
+                    names.add(prefix + child.name)
+                visit(child, f"{prefix}{child.name}.")
+            elif isinstance(child, ast.stmt):
+                visit(child, prefix)
+
+    visit(tree, "")
+    return names

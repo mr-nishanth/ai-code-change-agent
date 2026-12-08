@@ -8,7 +8,7 @@ jitter; DYNAMODB-DATA-MODEL.md 5.1); genuine conflicts are not retried.
 
 import asyncio
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import replace
 
 from ai_code_change_agent.application.changes.ports import AttemptListing, ChangeUnitOfWork
@@ -28,6 +28,7 @@ from ai_code_change_agent.domain.changes.models import (
     CodeChangeAttempt,
     CodeChangeRequest,
     RepairEvidence,
+    TaskOption,
 )
 from ai_code_change_agent.domain.changes.revisions import RevisionLink, newest_delivered
 from ai_code_change_agent.domain.changes.states import AttemptStatus
@@ -300,6 +301,14 @@ class CodeChangeService:
     ) -> CodeChangeAttempt:
         """Add one agent phase run's calls to the attempt's durable counters."""
         return await self._mutate(attempt_id, lambda a, _: a.record_usage(model_calls, tool_calls))
+
+    async def record_task_options(
+        self, attempt_id: uuid.UUID, options: Iterable[TaskOption]
+    ) -> CodeChangeAttempt:
+        """Snapshot the Story's task options on the attempt, once (see
+        CodeChangeAttempt.record_task_options); later jobs read `attempt.task_options`."""
+        chosen = tuple(options)
+        return await self._mutate(attempt_id, lambda a, _: a.record_task_options(chosen))
 
     async def record_delivery(
         self, attempt_id: uuid.UUID, *, pr_number: int, pr_url: str, branch: str, head_sha: str
