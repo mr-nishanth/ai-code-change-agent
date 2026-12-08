@@ -269,6 +269,19 @@ async def test_a_reservation_is_released_once_and_cannot_start_after(app_table: 
     assert await store.claim_slot(rid, 1, other) == other  # the number is free again
 
 
+async def test_a_released_reservation_reclaimed_by_its_revision_starts(app_table: Table) -> None:
+    store, rid = DynamoRevisionStore(app_table), uuid.uuid4()
+    rev = await record(app_table, rid)
+    await store.claim_slot(rid, 1, rev)
+    assert await store.release_slot(rid, rev, None)
+    assert await store.claim_slot(rid, 1, rev) == rev
+    assert await store.start_slot(rid, rev)
+    stored = await store.get(rid, rev)
+    assert stored is not None and stored.agent_started_at and stored.slot_released_at is None
+    assert (slot(app_table, rid, 1) or {})["state"] == "started"
+    assert not await store.release_slot(rid, rev, "x")  # started: consumed
+
+
 async def test_a_legacy_slot_without_state_is_never_released(app_table: Table) -> None:
     store, rid = DynamoRevisionStore(app_table), uuid.uuid4()
     rev = await record(app_table, rid)

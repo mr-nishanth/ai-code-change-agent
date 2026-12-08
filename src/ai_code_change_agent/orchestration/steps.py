@@ -548,6 +548,8 @@ _EXHAUSTED_ADVICE = (
 PR_HEAD_CHANGED = "pr_head_changed"  # a revision found the pull request moved (ADR-022)
 # a revision attempt that ended before any agent ran gave its reservation back (ADR-022)
 SLOT_UNUSED_LINE = "No revision slot was used."
+# a revision attempt without the comment/pull request re-check wired never runs or pushes
+REVISION_CHECK_UNAVAILABLE = "revision_check_unavailable"
 IMPLEMENTATION_BLOCKED = "implementation_blocked"  # the agent reported blocked and changed nothing
 DELIVERY_UNKNOWN = "delivery_outcome_unknown"  # a dead job left the attempt in DELIVERING
 FAILURE_REPORT_UNSAVED = "failure_report_unsaved"
@@ -962,14 +964,15 @@ class CodeChangeSteps:
         agent. Any other attempt: no-op."""
         if a.revision_id is None:
             return
-        if self._d.revision_check is not None:
-            try:
-                refused = await self._d.revision_check(a)
-            except JobFailedError as exc:
-                raise WorkflowPreconditionError(exc.code) from None
-            if refused:
-                _log.warning("revision_agent_refused", attempt_id=str(a.id), code=refused)
-                raise WorkflowPreconditionError(refused)
+        if self._d.revision_check is None:  # never run a revision unchecked: fail closed
+            raise WorkflowPreconditionError(REVISION_CHECK_UNAVAILABLE)
+        try:
+            refused = await self._d.revision_check(a)
+        except JobFailedError as exc:
+            raise WorkflowPreconditionError(exc.code) from None
+        if refused:
+            _log.warning("revision_agent_refused", attempt_id=str(a.id), code=refused)
+            raise WorkflowPreconditionError(refused)
         store = self._d.revisions
         if store is None or not await store.start_slot(a.request_id, a.revision_id):
             raise WorkflowPreconditionError("revision_reservation_lost")
@@ -1695,11 +1698,12 @@ class CodeChangeSteps:
             update = getattr(publisher, "update_existing_branch", None)
             if update is None or a.pr_number is None or a.pr_branch != manifest.branch:
                 return await self._fail(a.id, "publisher_unavailable")
-            if self._d.revision_check is not None:
-                refused = await self._d.revision_check(a)
-                if refused:
-                    _log.warning("revision_push_refused", attempt_id=str(a.id), code=refused)
-                    return await self._fail(a.id, refused)  # nothing written to GitHub
+            if self._d.revision_check is None:  # never push a revision unchecked: fail closed
+                return await self._fail(a.id, REVISION_CHECK_UNAVAILABLE)
+            refused = await self._d.revision_check(a)
+            if refused:
+                _log.warning("revision_push_refused", attempt_id=str(a.id), code=refused)
+                return await self._fail(a.id, refused)  # nothing written to GitHub
             receipt = await update(delivery, pr_number=a.pr_number)
         else:
             # The publisher re-checks the repository live before its first write and again right

@@ -19,8 +19,14 @@ from ai_code_change_agent.application.jira.errors import (
 )
 from ai_code_change_agent.application.jobs.queue import JobFailedError, JobRetryableError
 from ai_code_change_agent.domain.changes.errors import ActiveAttemptError, ChangeValidationError
-from ai_code_change_agent.domain.changes.revisions import Revision, RevisionStatus
+from ai_code_change_agent.domain.changes.revisions import (
+    Revision,
+    RevisionRejection,
+    RevisionStatus,
+)
 from ai_code_change_agent.domain.changes.states import AttemptStatus as S
+from ai_code_change_agent.domain.dependencies.policy import DependencyPolicyError
+from ai_code_change_agent.orchestration import steps as steps_module
 from tests.unit.orchestration.test_revision_flow import NEXT, Ctx, delivered
 
 R = RevisionStatus
@@ -290,10 +296,16 @@ async def test_concurrent_requests_never_exceed_the_budget(tmp_path: Path) -> No
     ctx = await delivered(tmp_path, max_revisions=1)
     first = ctx.store.add(ctx.request_id, comment_id="20001")
     second = ctx.store.add(ctx.request_id, comment_id="20002")
-    await asyncio.gather(
+    results = await asyncio.gather(
         ctx.handler(ctx.job(first)), ctx.handler(ctx.job(second)), return_exceptions=True
     )
-    assert len(used(ctx)) == 1 and len(ctx.publisher.updates) <= 1
+    assert list(results) == [None, None]
+    ended = [await ctx.stored(first), await ctx.stored(second)]
+    assert sorted(r.status for r in ended) == sorted([R.REVISION_DELIVERED, R.REVISION_REJECTED])
+    (refused,) = [r for r in ended if r.status is R.REVISION_REJECTED]
+    (winner,) = [r for r in ended if r.status is R.REVISION_DELIVERED]
+    assert refused.reason == "revision_already_running"
+    assert used(ctx) == [winner.id] and len(ctx.publisher.updates) == 1
 
 
 async def test_a_duplicate_job_of_a_refused_revision_changes_nothing(tmp_path: Path) -> None:
@@ -318,3 +330,220 @@ async def test_a_permanent_jira_error_before_the_claim_spends_no_slot(tmp_path: 
     with pytest.raises(JobFailedError):
         await ctx.handler(ctx.job(revision))
     assert used(ctx) == []
+
+
+# ----- fix wave: overlapping runs, failed releases, missing wiring, preparation failures --------
+
+
+async def test_a_released_reservation_reclaimed_by_its_revision_can_start(tmp_path: Path) -> None:
+    ctx = await delivered(tmp_path)
+    revision = ctx.store.add(ctx.request_id)
+    await ctx.store.claim_slot(ctx.request_id, 1, revision.id)
+    assert await ctx.store.release_slot(ctx.request_id, revision.id, None)
+    assert await ctx.store.claim_slot(ctx.request_id, 1, revision.id) == revision.id
+    assert await ctx.store.start_slot(ctx.request_id, revision.id)
+    stored = await ctx.stored(revision)
+    assert stored.agent_started_at and stored.slot_released_at is None
+    assert not await ctx.store.release_slot(ctx.request_id, revision.id, None)
+
+
+async def _overlapped(ctx: Ctx) -> Revision:
+    """Another run of the same job holds the reservation and moved the record to RUNNING."""
+    revision = ctx.store.add(ctx.request_id)
+    await ctx.store.claim_slot(ctx.request_id, 1, revision.id)
+    await ctx.store.transition(ctx.request_id, revision.id, R.REVISION_QUEUED, number=1)
+    await ctx.store.transition(ctx.request_id, revision.id, R.REVISION_RUNNING)
+    return revision
+
+
+async def test_a_move_conflict_with_a_live_run_keeps_its_reservation(tmp_path: Path) -> None:
+    ctx = await delivered(tmp_path)
+    stale = await _overlapped(ctx)
+    with pytest.raises(JobFailedError):
+        await ctx.handler._move(stale, R.REVISION_QUEUED, number=1)
+    assert used(ctx) == [stale.id] and ctx.store.releases == 0
+    assert (await ctx.stored(stale)).status is R.REVISION_RUNNING
+
+
+async def test_a_move_conflict_with_a_finished_record_releases_the_reservation(
+    tmp_path: Path,
+) -> None:
+    ctx = await delivered(tmp_path)
+    stale = ctx.store.add(ctx.request_id)
+    await ctx.store.claim_slot(ctx.request_id, 1, stale.id)
+    await ctx.store.transition(ctx.request_id, stale.id, R.REVISION_REJECTED, reason="x")
+    with pytest.raises(JobFailedError):
+        await ctx.handler._move(stale, R.REVISION_QUEUED, number=1)
+    assert used(ctx) == [] and (await ctx.stored(stale)).slot_released_at
+
+
+async def test_a_refusal_by_an_overlapping_run_never_touches_the_live_run(
+    tmp_path: Path,
+) -> None:
+    ctx = await delivered(tmp_path)
+    stale = await _overlapped(ctx)
+    reports = len(ctx.reporter.reports)
+    await ctx.handler._refuse(stale, RevisionRejection.ALREADY_RUNNING)
+    stored = await ctx.stored(stale)
+    assert stored.status is R.REVISION_RUNNING and stored.slot_released_at is None
+    assert used(ctx) == [stale.id] and ctx.store.releases == 0
+    assert len(ctx.reporter.reports) == reports
+
+
+async def test_a_refusal_of_a_finished_record_releases_nothing(tmp_path: Path) -> None:
+    ctx = await delivered(tmp_path)
+    done = await ctx.revise()
+    reports = len(ctx.reporter.reports)
+    await ctx.handler._refuse(done, RevisionRejection.JOB_DEAD)
+    assert (await ctx.stored(done)) == done and ctx.store.releases == 0
+    assert len(ctx.reporter.reports) == reports
+
+
+def _crash_naming_the_attempt(ctx: Ctx) -> None:
+    real = ctx.store.transition
+
+    async def crash(request_id: Any, revision_id: Any, target: Any, **fields: Any) -> Any:
+        if target is R.REVISION_RUNNING:
+            ctx.store.transition = real  # type: ignore[method-assign]
+            raise RuntimeError("worker died")
+        return await real(request_id, revision_id, target, **fields)
+
+    ctx.store.transition = crash  # type: ignore[method-assign]
+
+
+async def test_an_overlapping_run_adopts_the_attempt_the_other_run_started(
+    tmp_path: Path,
+) -> None:
+    ctx = await delivered(tmp_path)
+    _crash_naming_the_attempt(ctx)
+    revision = ctx.store.add(ctx.request_id)
+    with pytest.raises(RuntimeError):
+        await ctx.handler(ctx.job(revision))
+    # this run read the record before the attempt existed: it must adopt, never refuse itself
+    await ctx.handler._run(await ctx.stored(revision))
+    stored = await ctx.stored(revision)
+    assert stored.status is R.REVISION_DELIVERED and used(ctx) == [revision.id]
+    assert len(await ctx.attempts()) == 2 and len(ctx.publisher.updates) == 1
+
+
+async def test_an_attempt_started_by_the_other_run_meanwhile_is_adopted(tmp_path: Path) -> None:
+    ctx = await delivered(tmp_path)
+    real = CodeChangeService.start_attempt
+
+    async def start_attempt(self: CodeChangeService, *args: Any, **kw: Any) -> Any:
+        await real(self, *args, **kw)  # the other run won the race
+        raise ActiveAttemptError("revision_already_running")
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(CodeChangeService, "start_attempt", start_attempt)
+        revision = await ctx.revise()
+    assert revision.status is R.REVISION_DELIVERED and used(ctx) == [revision.id]
+    assert len(await ctx.attempts()) == 2 and len(ctx.publisher.updates) == 1
+
+
+def _failing_release(ctx: Ctx, calls: set[int]) -> list[int]:
+    """release_slot raises on the given 1-based calls."""
+    real, seen = ctx.store.release_slot, [0]
+
+    async def release(request_id: Any, revision_id: Any, reason: Any) -> bool:
+        seen[0] += 1
+        if seen[0] in calls:
+            raise RuntimeError("store down")
+        return await real(request_id, revision_id, reason)
+
+    ctx.store.release_slot = release  # type: ignore[method-assign]
+    return seen
+
+
+@pytest.mark.parametrize(("path", "calls"), [("cleanup", {1}), ("finish", {2, 3})])
+async def test_a_failed_release_leaves_the_record_open_and_a_rerun_ends_it(
+    tmp_path: Path, path: str, calls: set[int]
+) -> None:
+    ctx = await delivered(tmp_path)
+    before_start(ctx, _set(ctx.comments, edited=True))
+    _failing_release(ctx, calls)
+    revision = ctx.store.add(ctx.request_id)
+    with pytest.raises(Exception):  # noqa: B017 - the store outage surfaces
+        await ctx.handler(ctx.job(revision))
+    stored = await ctx.stored(revision)
+    # cleanup: nothing released yet; finish: cleanup released, the record's end failed
+    assert not stored.terminal and used(ctx) == ([revision.id] if path == "cleanup" else [])
+    ctx.handler._start = ctx.rig.runner.start
+    await ctx.handler(ctx.job(revision, attempts=2))
+    stored = await ctx.stored(revision)
+    assert stored.status is R.REVISION_FAILED and stored.reason == "revision_comment_edited"
+    assert stored.slot_released_at and used(ctx) == []
+    _, second = await ctx.attempts()
+    assert ctx.ids().count(f"revision-{revision.id}-result") == 1
+    text = next(t for _, t, rid in ctx.reporter.reports if rid == f"revision-{revision.id}-result")
+    assert "revision_comment_edited" in text and "No revision slot was used" in text
+    assert second.status is S.FAILED
+
+
+async def test_a_failed_attempt_whose_report_was_lost_is_reported_on_resume(
+    tmp_path: Path,
+) -> None:
+    ctx = await delivered(tmp_path)
+    before_start(ctx, _set(ctx.comments, edited=True))
+    real, failed = ctx.reporter.report, [False]
+
+    async def report(issue_key: str, text: str, *, report_id: str | None = None) -> str:
+        if not failed[0]:
+            failed[0] = True
+            raise RuntimeError("jira down")
+        return await real(issue_key, text, report_id=report_id)
+
+    ctx.reporter.report = report  # type: ignore[method-assign]
+    revision = ctx.store.add(ctx.request_id)
+    with pytest.raises(Exception):  # noqa: B017 - the report failure surfaces
+        await ctx.handler(ctx.job(revision))
+    ctx.handler._start = ctx.rig.runner.start
+    await ctx.handler(ctx.job(revision, attempts=2))
+    assert f"revision-{revision.id}-result" in ctx.ids()
+    assert (await ctx.stored(revision)).status is R.REVISION_FAILED
+
+
+async def test_no_revision_check_wired_fails_closed_before_the_agent(tmp_path: Path) -> None:
+    ctx = await delivered(tmp_path)
+    ctx.rig.deps.revision_check = None
+    plans = len(ctx.agent.stories)
+    revision = await ctx.revise()
+    _, second = await ctx.attempts()
+    assert second.status is S.FAILED and second.failure_code == "revision_check_unavailable"
+    assert len(ctx.agent.stories) == plans and ctx.publisher.updates == []
+    assert used(ctx) == [] and revision.slot_released_at and revision.agent_started_at is None
+
+
+async def test_no_revision_check_wired_fails_closed_before_the_push(tmp_path: Path) -> None:
+    ctx = await delivered(tmp_path)
+    real = ctx.agent.implement
+
+    async def implement(*args: Any, **kw: Any) -> Any:
+        result = await real(*args, **kw)
+        ctx.rig.deps.revision_check = None
+        return result
+
+    ctx.agent.implement = implement  # type: ignore[method-assign]
+    revision = await ctx.revise()
+    _, second = await ctx.attempts()
+    assert second.status is S.FAILED and second.failure_code == "revision_check_unavailable"
+    assert ctx.publisher.updates == [] and used(ctx) == [revision.id]
+
+
+async def test_a_preparation_failure_before_the_agent_spends_no_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx = await delivered(tmp_path)
+
+    def refuse(*args: Any, **kw: Any) -> Any:
+        raise DependencyPolicyError("dependency_request_invalid")
+
+    monkeypatch.setattr(steps_module, "discover_repository_dependencies", refuse)
+    plans = len(ctx.agent.stories)
+    revision = await ctx.revise()
+    _, second = await ctx.attempts()
+    assert second.terminal and second.failure_code == "dependency_request_invalid"
+    assert len(ctx.agent.stories) == plans
+    assert used(ctx) == [] and revision.slot_released_at and revision.agent_started_at is None
+    assert revision.status is R.REVISION_FAILED
+    assert "No revision slot was used" in ctx.reporter.reports[-1][1]

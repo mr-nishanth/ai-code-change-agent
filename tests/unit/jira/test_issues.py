@@ -222,6 +222,21 @@ async def test_get_comment_refuses_a_bad_id_and_maps_404_to_not_found() -> None:
         await reader.get_comment("TST-1", "20001")
 
 
+async def test_get_comment_expands_properties_and_flags_an_internal_service_desk_note() -> None:
+    """Jira Service Management: an internal note is restricted even without a visibility block."""
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        note = comment_payload("20001", "/acca revise x")
+        note["properties"] = [{"key": "sd.public.comment", "value": {"internal": True}}]
+        return json_response(note)
+
+    comment = await _reader(handler).get_comment("TST-1", "20001")
+    assert seen[0].url.params["expand"] == "properties"
+    assert comment.restricted is True
+
+
 async def test_get_comment_refuses_another_comment_in_the_answer() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return json_response(comment_payload("99", "other"))

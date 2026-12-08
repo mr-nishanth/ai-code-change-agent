@@ -9,7 +9,8 @@ Items, in the Story's change aggregate (`PK = REQ#<rid>`):
 - `REQ#<rid>/REVSLOT#<nnnn>`: revision number `nnnn` of the request, claimed once
   (`attribute_not_exists`) by the revision that runs as that number, with `state` "reserved".
   A slot is consumed only when the revision's agent actually starts: `start_slot` marks it
-  "started" and sets the record's `agent_started_at` in one transaction. Until then the
+  "started" and sets the record's `agent_started_at` (clearing a `slot_released_at` left by an
+  earlier release of a reservation this revision re-claimed) in one transaction. Until then the
   reservation is releasable: `release_slot` deletes it (still "reserved", still this revision's)
   and sets the record's `slot_released_at` in one transaction, conditional on the record having
   no `agent_started_at`, so a release and a start of the same slot never both succeed. A slot
@@ -221,11 +222,12 @@ class DynamoRevisionStore:
         tx = self._table.transaction()
         tx.update(
             keys.revision(request_id, revision_id),
-            update="SET agent_started_at = if_not_exists(agent_started_at, :now)",
-            condition=(
-                "attribute_exists(PK) AND attribute_not_exists(slot_released_at)"
-                f" AND NOT (#status IN ({terminal}))"
+            # a reservation released and then re-claimed by this revision starts normally
+            update=(
+                "SET agent_started_at = if_not_exists(agent_started_at, :now)"
+                " REMOVE slot_released_at"
             ),
+            condition=f"attribute_exists(PK) AND NOT (#status IN ({terminal}))",
             names={"#status": "status"},
             values={
                 ":now": encode_timestamp(self._clock.now()),

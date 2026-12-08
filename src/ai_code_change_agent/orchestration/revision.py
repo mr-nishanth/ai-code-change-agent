@@ -33,7 +33,11 @@ silently. Transient Jira/GitHub failures retry the
 job; when its attempts run out, `on_dead` refuses the revision (or ends its attempt) and reports.
 Every write is idempotent: a redelivered job resumes the revision's attempt, never starts a second
 one (an attempt started before the record named it is adopted, never refused as
-`revision_already_running`), and a terminal revision is never re-run."""
+`revision_already_running`), and a terminal revision is never re-run. Two runs of the same job can
+overlap (lease expiry): a run whose record moved on under it, or that finds the revision's own
+attempt, adopts that attempt or stops; it never releases or refuses the other run's reservation.
+Resuming an attempt that already ended undelivered re-runs the workflow's idempotent cleanup, so a
+release or a failure report a crashed run did not finish is not lost."""
 
 import contextlib
 import uuid
@@ -62,13 +66,16 @@ from ai_code_change_agent.domain.changes.errors import (
 )
 from ai_code_change_agent.domain.changes.models import CodeChangeAttempt
 from ai_code_change_agent.domain.changes.revisions import (
+    REVISION_TERMINAL,
     SILENT_REJECTIONS,
     Revision,
     RevisionLink,
     RevisionRejection,
     RevisionStatus,
     newest_delivered,
+    predecessors,
 )
+from ai_code_change_agent.domain.changes.states import AttemptStatus
 from ai_code_change_agent.domain.webhooks.revision_command import (
     MAX_FEEDBACK_CHARS,
     CommandError,
@@ -200,6 +207,8 @@ class ReviseHandler:
             raise _Refuse(Rj.MULTIREPO_UNSUPPORTED if attempts else Rj.REPOSITORY_NOT_ASSIGNED)
         feedback = await self._authoritative_feedback(revision)
         await self._sync_stale(attempts)
+        if await self._adopt_own(revision, attempts):
+            return  # another run of this job started this revision's attempt: resumed, not refused
         if any(not a.terminal for a in attempts):
             raise _Refuse(Rj.ALREADY_RUNNING)
         delivered = newest_delivered(attempts)
@@ -231,6 +240,11 @@ class ReviseHandler:
         try:
             attempt = await self._changes.start_attempt(revision.request_id, revision=link)
         except ActiveAttemptError:
+            # an overlapping run of this job may have started this revision's own attempt
+            if await self._adopt_own(
+                revision, await self._changes.list_attempts(revision.request_id)
+            ):
+                return
             raise _Refuse(Rj.ALREADY_RUNNING) from None
         except ChangeValidationError as exc:
             if str(exc) == Rj.PARENT_STALE.value:
@@ -248,7 +262,24 @@ class ReviseHandler:
         if not attempt.terminal:
             await self._start(attempt_id)  # resumes from its checkpoint after a crash
             attempt = await self._changes.get_attempt(attempt_id)
+        elif attempt.status is not AttemptStatus.COMPLETED and self._recovery is not None:
+            # an earlier run may have died in the workflow's cleanup: release the reservation and
+            # send the failure report now (idempotent: report id and release are once only)
+            await self._recovery.end_attempt(attempt_id)
+            attempt = await self._changes.get_attempt(attempt_id)
         await self._finish(attempt)
+
+    async def _adopt_own(self, revision: Revision, attempts: list[CodeChangeAttempt]) -> bool:
+        """This revision's own attempt (an overlapping run of the same job started it after this
+        run read the record): name it on the record and resume it. False when there is none."""
+        own = next((a for a in attempts if a.revision_id == revision.id), None)
+        if own is None:
+            return False
+        _log.warning("revision_attempt_adopted", revision_id=str(revision.id),
+                     attempt_id=str(own.id))  # fmt: skip
+        revision = await self._move(revision, RevisionStatus.REVISION_RUNNING, attempt_id=own.id)
+        await self._resume(revision, own.id)
+        return True
 
     async def _adopt(self, revision: Revision) -> Revision:
         """A run that crashed after `start_attempt` but before the record named the attempt left
@@ -381,8 +412,10 @@ class ReviseHandler:
                 revision.request_id, revision.id, status, **fields
             )
         except RevisionConflictError as exc:
-            # the record moved under this run: give back a reservation no agent used
-            await self._revisions.release_slot(revision.request_id, revision.id, None)
+            # the record moved under this run. Finished: give back a reservation no agent used.
+            # Still live: an overlapping run of this job owns it, so it is left alone.
+            if exc.current is not None and exc.current in REVISION_TERMINAL:
+                await self._revisions.release_slot(revision.request_id, revision.id, None)
             raise JobFailedError(f"revision_conflict:{exc.current}"[:64]) from None
 
     async def _refuse(
@@ -392,6 +425,15 @@ class ReviseHandler:
         status: RevisionStatus = RevisionStatus.REVISION_REJECTED,
         detail: str | None = None,
     ) -> None:
+        # an overlapping run of this job may have moved the record on (or ended it): then this
+        # refusal is moot, and the reservation is that run's, never released here
+        current = await self._revisions.get(revision.request_id, revision.id)
+        if (
+            current is None
+            or current.terminal
+            or (current.status is not status and current.status not in predecessors(status))
+        ):
+            return
         # the reservation (if this revision claimed one) goes back before the record ends
         await self._revisions.release_slot(revision.request_id, revision.id, reason.value)
         try:

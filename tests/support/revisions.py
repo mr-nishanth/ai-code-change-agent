@@ -94,8 +94,9 @@ class MemoryRevisionStore:
         if record is None or record.terminal or not own:
             return False
         self.started.add((request_id, own[0]))
-        if record.agent_started_at is None:
-            self.items[(request_id, revision_id)] = replace(record, agent_started_at="now")
+        self.items[(request_id, revision_id)] = replace(
+            record, agent_started_at=record.agent_started_at or "now", slot_released_at=None
+        )
         return True
 
     async def release_slot(

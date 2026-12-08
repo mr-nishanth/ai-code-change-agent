@@ -250,8 +250,33 @@ def map_comment(raw: object) -> JiraComment:
         body=to_rich_text(raw.get("body")),
         created_at=parse_timestamp(raw.get("created")),
         updated_at=parse_timestamp(raw.get("updated")),
-        restricted=bool(raw.get("visibility")),
+        restricted=bool(raw.get("visibility")) or _internal_note(raw),
     )
+
+
+_SD_PUBLIC_COMMENT = "sd.public.comment"
+
+
+def _internal_note(raw: dict[str, Any]) -> bool:
+    """Jira Service Management marks an internal (agent-only) note with the comment property
+    `sd.public.comment` = `{"internal": true}` (read with `expand=properties`), not with a
+    visibility block. Properties that cannot be read are treated as internal: never fail open."""
+    if "properties" not in raw or raw["properties"] is None:
+        return False
+    properties = raw["properties"]
+    if not isinstance(properties, list):
+        return True
+    for prop in properties:
+        if not isinstance(prop, dict) or not isinstance(prop.get("key"), str):
+            return True
+        if prop["key"] != _SD_PUBLIC_COMMENT:
+            continue
+        value = prop.get("value")
+        if not isinstance(value, dict) or not isinstance(value.get("internal"), bool):
+            return True
+        if value["internal"]:
+            return True
+    return False
 
 
 def comment_page_items(raw: dict[str, Any]) -> tuple[list[Any], int | None]:

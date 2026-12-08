@@ -96,11 +96,14 @@ class JiraCloudIssueReader:
 
     async def get_comment(self, issue_ref: str, comment_id: str) -> JiraComment:
         """One comment, authoritative (`GET /rest/api/3/issue/{key}/comment/{id}`, ADR-022): a
-        deleted comment or one the platform account may not see is 404 (JiraIssueNotFoundError)."""
+        deleted comment or one the platform account may not see is 404 (JiraIssueNotFoundError).
+        `expand=properties` so a Jira Service Management internal note reads as restricted."""
         if not _COMMENT_ID.fullmatch(comment_id):
             raise JiraInvalidIssueReferenceError()
         raw = await self._client.get_json(
-            self._path(issue_ref, f"/comment/{comment_id}"), operation="get_comment"
+            self._path(issue_ref, f"/comment/{comment_id}"),
+            params={"expand": "properties"},
+            operation="get_comment",
         )
         comment = map_comment(raw)
         if comment.id != comment_id:

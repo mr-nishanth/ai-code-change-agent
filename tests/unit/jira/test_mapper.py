@@ -155,6 +155,36 @@ def test_comment_mapping() -> None:
     assert comment.created_at is not None
 
 
+@pytest.mark.parametrize(
+    ("properties", "restricted"),
+    [
+        ([], False),
+        ([{"key": "sd.public.comment", "value": {"internal": False}}], False),
+        ([{"key": "other", "value": {"internal": True}}], False),
+        ([{"key": "sd.public.comment", "value": {"internal": True}}], True),
+        # malformed: fail closed
+        ({"key": "sd.public.comment"}, True),
+        ("sd.public.comment", True),
+        ([None], True),
+        ([{"value": {"internal": False}}], True),
+        ([{"key": "sd.public.comment"}], True),
+        ([{"key": "sd.public.comment", "value": "internal"}], True),
+        ([{"key": "sd.public.comment", "value": {}}], True),
+        ([{"key": "sd.public.comment", "value": {"internal": "false"}}], True),
+    ],
+)
+def test_an_internal_service_desk_note_is_restricted(properties: Any, restricted: bool) -> None:
+    comment = map_comment(comment_payload("7", "hi", properties=properties))
+    assert comment.restricted is restricted
+
+
+def test_a_comment_without_properties_is_public_unless_it_has_visibility() -> None:
+    assert map_comment(comment_payload("7", "hi")).restricted is False
+    assert map_comment(comment_payload("7", "hi", properties=None)).restricted is False
+    limited = comment_payload("7", "hi", visibility={"type": "group", "value": "x"})
+    assert map_comment(limited).restricted is True
+
+
 @pytest.mark.parametrize("raw", [{}, {"id": 5}, [], None])
 def test_comment_without_id_is_response_error(raw: Any) -> None:
     with pytest.raises(JiraResponseError):
