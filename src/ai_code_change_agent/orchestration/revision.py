@@ -15,17 +15,25 @@ trusts nothing from the webhook beyond the ids:
 3. it reads the pull request live with the owner's own credential: closed or merged is
    `revision_pr_closed`; a head that moved away from the recorded head is `pr_head_changed`
    (AWAITING_HUMAN_INTERVENTION, nothing is touched);
-4. it claims the next revision slot (AGENT_MAX_REVIEW_REVISIONS; reached: REVISION_LIMIT_REACHED),
-   stores the feedback on the record (REVISION_QUEUED), starts a NEW attempt linked to the
-   delivered one with the pull request's head as its baseline (`start_attempt(revision=...)`,
-   REVISION_RUNNING) and runs the normal workflow (plan, gates, implement, validation, final gate,
-   fast-forward delivery to the same branch, report).
+4. it reserves the next revision slot (its own reservation from an earlier run first; a stale
+   reservation of a finished revision is released first; AGENT_MAX_REVIEW_REVISIONS reached:
+   REVISION_LIMIT_REACHED), stores the feedback on the record (REVISION_QUEUED), starts a NEW
+   attempt linked to the delivered one with the pull request's head as its baseline
+   (`start_attempt(revision=...)`, REVISION_RUNNING) and runs the normal workflow (plan, gates,
+   implement, validation, final gate, fast-forward delivery to the same branch, report).
+
+A slot is consumed only when the agent actually starts: the steps re-run `precheck` (the comment,
+its author and text, the pull request) immediately before every agent run and only then mark the
+slot started (`RevisionStore.start_slot`). Until then the reservation is releasable: a refusal
+after the claim, a dead job, or an attempt that ended before any agent ran gives it back
+(`release_slot`) before the record's terminal transition.
 
 Refusals are reported once (`revision-<id>-rejected`); only the bot's own comment is recorded
 silently. Transient Jira/GitHub failures retry the
 job; when its attempts run out, `on_dead` refuses the revision (or ends its attempt) and reports.
 Every write is idempotent: a redelivered job resumes the revision's attempt, never starts a second
-one, and a terminal revision is never re-run."""
+one (an attempt started before the record named it is adopted, never refused as
+`revision_already_running`), and a terminal revision is never re-run."""
 
 import contextlib
 import uuid
@@ -67,7 +75,7 @@ from ai_code_change_agent.domain.webhooks.revision_command import (
     is_platform_report,
     parse_revise,
 )
-from ai_code_change_agent.orchestration.steps import revision_outcome
+from ai_code_change_agent.orchestration.steps import end_revision_record
 from ai_code_change_agent.orchestration.transient import GITHUB_TRANSIENT_CODES
 
 REVISE = "code_change.revise"
@@ -175,6 +183,7 @@ class ReviseHandler:
             raise JobFailedError("revision_not_found")
         if revision.terminal:
             return  # processed already: a processed comment is never re-run
+        revision = await self._adopt(revision)
         if revision.attempt_id is not None:
             await self._resume(revision, revision.attempt_id)
             return
@@ -241,14 +250,25 @@ class ReviseHandler:
             attempt = await self._changes.get_attempt(attempt_id)
         await self._finish(attempt)
 
+    async def _adopt(self, revision: Revision) -> Revision:
+        """A run that crashed after `start_attempt` but before the record named the attempt left
+        the revision's own attempt behind: name it on the record (REVISION_RUNNING) so it is
+        resumed or ended, never refused as another running attempt."""
+        if revision.attempt_id is not None:
+            return revision
+        attempts = await self._changes.list_attempts(revision.request_id)
+        own = next((a for a in attempts if a.revision_id == revision.id), None)
+        if own is None:
+            return revision
+        _log.warning("revision_attempt_adopted", revision_id=str(revision.id),
+                     attempt_id=str(own.id))  # fmt: skip
+        return await self._move(revision, RevisionStatus.REVISION_RUNNING, attempt_id=own.id)
+
     async def _finish(self, attempt: CodeChangeAttempt) -> None:
-        """Mirror a terminal revision attempt on its record (the steps do it too; idempotent)."""
-        if not attempt.terminal or attempt.revision_id is None:
-            return  # paused at a gate: the resume job's steps finish the record
+        """Mirror a terminal revision attempt on its record (the steps do it too; idempotent): an
+        undelivered one first gives back a reservation no agent used."""
         with contextlib.suppress(RevisionConflictError):  # already final
-            await self._revisions.transition(
-                attempt.request_id, attempt.revision_id, revision_outcome(attempt)
-            )
+            await end_revision_record(self._revisions, attempt)
 
     async def _sync_stale(self, attempts: list[CodeChangeAttempt]) -> None:
         for attempt in attempts:
@@ -281,11 +301,9 @@ class ReviseHandler:
         await self._authorise(revision, author)
         if comment.restricted:
             raise _Refuse(Rj.COMMENT_RESTRICTED)
-        if (
-            comment.updated_at is not None
-            and comment.created_at is not None
-            and comment.updated_at != comment.created_at
-        ):
+        if comment.created_at is None or comment.updated_at is None:
+            raise JobFailedError("jira_response_invalid")  # never fail open on malformed data
+        if comment.updated_at != comment.created_at:
             raise _Refuse(Rj.COMMENT_EDITED)  # never run text the signed event did not carry
         parsed = parse_revise(text, max_chars=MAX_FEEDBACK_CHARS)
         if isinstance(parsed, CommandError):
@@ -336,8 +354,18 @@ class ReviseHandler:
             raise _Refuse(Rj.PR_HEAD_CHANGED, RevisionStatus.AWAITING_HUMAN_INTERVENTION)
 
     async def _claim_slot(self, revision: Revision) -> int:
-        """The lowest free revision number of the request, claimed durably. A slot held by a
-        revision that has not finished means one is running; all slots used: the limit."""
+        """The revision's own reservation from an earlier run, else the lowest free revision
+        number of the request, claimed durably (state "reserved"). A reservation still held by a
+        finished revision whose agent never started is released first. A slot held by a revision
+        that has not finished means one is running; all slots used: the limit."""
+        owners = await self._revisions.slot_owners(revision.request_id)
+        for number, owner in sorted(owners.items()):
+            if owner == revision.id:
+                return number
+        for owner in sorted(set(owners.values())):
+            other = await self._revisions.get(revision.request_id, owner)
+            if other is not None and other.terminal and other.agent_started_at is None:
+                await self._revisions.release_slot(revision.request_id, owner, None)
         for number in range(1, self._max + 1):
             owner = await self._revisions.claim_slot(revision.request_id, number, revision.id)
             if owner == revision.id:
@@ -353,6 +381,8 @@ class ReviseHandler:
                 revision.request_id, revision.id, status, **fields
             )
         except RevisionConflictError as exc:
+            # the record moved under this run: give back a reservation no agent used
+            await self._revisions.release_slot(revision.request_id, revision.id, None)
             raise JobFailedError(f"revision_conflict:{exc.current}"[:64]) from None
 
     async def _refuse(
@@ -362,6 +392,8 @@ class ReviseHandler:
         status: RevisionStatus = RevisionStatus.REVISION_REJECTED,
         detail: str | None = None,
     ) -> None:
+        # the reservation (if this revision claimed one) goes back before the record ends
+        await self._revisions.release_slot(revision.request_id, revision.id, reason.value)
         try:
             await self._revisions.transition(
                 revision.request_id, revision.id, status, reason=reason.value
@@ -402,10 +434,11 @@ class ReviseHandler:
         )
 
     async def precheck(self, attempt: CodeChangeAttempt) -> str | None:
-        """Re-checked immediately before a revision attempt's push (steps `_publish`): the
-        comment (still there, same allowed author, not edited or restricted, still a valid
-        command) and the pull request (open, same branch, still at this attempt's baseline). A
-        gate may have held the attempt for days. Returns the refusal code, or None to push.
+        """Re-checked immediately before every agent run and before a revision attempt's push
+        (steps `_revision_agent_start`, `_publish`): the comment (still there, same allowed
+        author, not edited or restricted, still a valid command with the stored feedback) and
+        the pull request (open, same branch, still at this attempt's baseline). A
+        gate may have held the attempt for days. Returns the refusal code, or None to go on.
         Temporary Jira/GitHub failures raise JobRetryableError (the job is retried)."""
         if attempt.revision_id is None:
             return None
@@ -414,7 +447,9 @@ class ReviseHandler:
             return "revision_not_found"
         request = await self._changes.get_request(attempt.request_id)
         try:
-            await self._authoritative_feedback(revision)
+            feedback = await self._authoritative_feedback(revision)
+            if revision.feedback is not None and feedback != revision.feedback:
+                raise _Refuse(Rj.COMMENT_EDITED)  # the text the claim stored is not the comment's
             if request.target is None or not (
                 attempt.pr_number and attempt.pr_branch and attempt.base_commit_sha
             ):
@@ -438,6 +473,7 @@ class ReviseHandler:
         revision = await self._revisions.get(request_id, revision_id)
         if revision is None or revision.terminal:
             return
+        revision = await self._adopt(revision)
         if revision.attempt_id is not None:
             if self._recovery is not None:
                 await self._recovery.end_attempt(revision.attempt_id, job.last_error)

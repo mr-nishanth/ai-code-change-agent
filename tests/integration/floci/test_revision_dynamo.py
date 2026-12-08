@@ -210,6 +210,140 @@ async def test_one_revision_wins_a_slot_under_concurrency(app_table: Table) -> N
     assert await store.claim_slot(rid, 2, contenders[-1]) == contenders[-1]
 
 
+# ----- slot reservation: consumed only when the agent starts --------------------------------
+
+
+async def record(
+    table: Table, rid: uuid.UUID, status: R = R.REVISION_QUEUED, comment_id: str = "20001"
+) -> uuid.UUID:
+    """A revision record as the webhook writes it, then moved to `status` (no slot fields)."""
+    rev = revision_id_for("10001", comment_id)
+    await table.put(
+        {
+            **keys.revision(rid, rev).as_dict(), "entity": "revision", "id": str(rev),
+            "request_id": str(rid), "jira_issue_key": "TST-10001", "jira_comment_id": comment_id,
+            "author_account_id": "557058:aaaa", "payload_sha256": "0" * 64, "status": status.value,
+        }
+    )  # fmt: skip
+    return rev
+
+
+def slot(table: Table, rid: uuid.UUID, number: int) -> dict[str, Any] | None:
+    key = keys.revision_slot(rid, number)
+    found = [i for i in items(table) if (i["PK"], i["SK"]) == (key.pk, key.sk)]
+    return found[0] if found else None
+
+
+async def test_a_reserved_slot_is_started_once_and_then_never_released(app_table: Table) -> None:
+    store, rid = DynamoRevisionStore(app_table), uuid.uuid4()
+    rev = await record(app_table, rid)
+    assert await store.claim_slot(rid, 1, rev) == rev
+    assert (slot(app_table, rid, 1) or {})["state"] == "reserved"
+    assert await store.slot_owners(rid) == {1: rev}
+    assert await store.start_slot(rid, rev)
+    first = await store.get(rid, rev)
+    assert first is not None and first.agent_started_at and first.slot_released_at is None
+    assert await store.start_slot(rid, rev)  # idempotent: the first start time stays
+    again = await store.get(rid, rev)
+    assert again is not None and again.agent_started_at == first.agent_started_at
+    assert (slot(app_table, rid, 1) or {})["state"] == "started"
+    assert not await store.release_slot(rid, rev, "x")  # a started slot is consumed
+    assert await store.slot_owners(rid) == {1: rev}
+    stored = await store.get(rid, rev)
+    assert stored is not None and stored.slot_released_at is None and stored.reason is None
+
+
+async def test_a_reservation_is_released_once_and_cannot_start_after(app_table: Table) -> None:
+    store, rid = DynamoRevisionStore(app_table), uuid.uuid4()
+    rev = await record(app_table, rid)
+    await store.claim_slot(rid, 1, rev)
+    assert await store.release_slot(rid, rev, "revision_comment_edited")
+    assert await store.slot_owners(rid) == {} and slot(app_table, rid, 1) is None
+    released = await store.get(rid, rev)
+    assert released is not None and released.slot_released_at
+    assert released.reason == "revision_comment_edited" and released.agent_started_at is None
+    assert not await store.release_slot(rid, rev, "other")  # idempotent: nothing to release
+    assert (await store.get(rid, rev)) == released
+    assert not await store.start_slot(rid, rev)  # no own slot: the agent must not start
+    other = await record(app_table, rid, comment_id="20002")
+    assert await store.claim_slot(rid, 1, other) == other  # the number is free again
+
+
+async def test_a_legacy_slot_without_state_is_never_released(app_table: Table) -> None:
+    store, rid = DynamoRevisionStore(app_table), uuid.uuid4()
+    rev = await record(app_table, rid)
+    await app_table.put(
+        {**keys.revision_slot(rid, 1).as_dict(), "entity": "revision_slot",
+         "revision_id": str(rev), "number": 1, "created_at": "2026-01-01T00:00:00Z"}
+    )  # fmt: skip
+    assert await store.slot_owners(rid) == {1: rev}
+    assert not await store.release_slot(rid, rev, "x")
+    assert slot(app_table, rid, 1) is not None
+    assert await store.start_slot(rid, rev)  # it may still be marked started
+    assert (slot(app_table, rid, 1) or {})["state"] == "started"
+
+
+async def test_a_terminal_record_never_starts_its_slot(app_table: Table) -> None:
+    store, rid = DynamoRevisionStore(app_table), uuid.uuid4()
+    rev = await record(app_table, rid, R.REVISION_REJECTED)
+    await store.claim_slot(rid, 1, rev)
+    assert not await store.start_slot(rid, rev)
+    assert (slot(app_table, rid, 1) or {})["state"] == "reserved"
+    assert await store.release_slot(rid, rev, None)  # a stale reservation is reclaimable
+    stored = await store.get(rid, rev)
+    assert stored is not None and stored.reason is None and stored.slot_released_at
+
+
+async def test_a_concurrent_release_and_start_have_exactly_one_winner(app_table: Table) -> None:
+    store = DynamoRevisionStore(app_table)
+    for _ in range(5):
+        rid = uuid.uuid4()
+        rev = await record(app_table, rid)
+        await store.claim_slot(rid, 1, rev)
+        started, released = await asyncio.gather(
+            store.start_slot(rid, rev), store.release_slot(rid, rev, "x")
+        )
+        assert started != released
+        stored = await store.get(rid, rev)
+        assert stored is not None
+        if started:
+            assert stored.agent_started_at and stored.slot_released_at is None
+            assert (slot(app_table, rid, 1) or {})["state"] == "started"
+        else:
+            assert stored.slot_released_at and stored.agent_started_at is None
+            assert slot(app_table, rid, 1) is None
+
+
+async def test_concurrent_claims_of_a_released_number_have_one_owner(app_table: Table) -> None:
+    store, rid = DynamoRevisionStore(app_table), uuid.uuid4()
+    first = await record(app_table, rid)
+    await store.claim_slot(rid, 1, first)
+    assert await store.release_slot(rid, first, None)
+    contenders = [await record(app_table, rid, comment_id=f"2010{i}") for i in range(5)]
+    owners = await asyncio.gather(*(store.claim_slot(rid, 1, c) for c in contenders))
+    assert len(set(owners)) == 1 and owners[0] in contenders
+    assert await store.slot_owners(rid) == {1: owners[0]}
+
+
+async def test_the_slot_fields_are_durable_and_absent_ones_read_none(app_table: Table) -> None:
+    store, rid = DynamoRevisionStore(app_table), uuid.uuid4()
+    rev = await record(app_table, rid)
+    fresh = await store.get(rid, rev)
+    assert fresh is not None and (fresh.agent_started_at, fresh.slot_released_at) == (None, None)
+    await store.claim_slot(rid, 2, rev)
+    await store.start_slot(rid, rev)
+    (row,) = [
+        i
+        for i in items(app_table)
+        if i["PK"] == keys.request_pk(rid) and i["SK"] == keys.revision(rid, rev).sk
+    ]
+    assert isinstance(row["agent_started_at"], str) and "slot_released_at" not in row
+    moved = await store.transition(rid, rev, R.REVISION_RUNNING, attempt_id=uuid.uuid4())
+    assert moved.agent_started_at == row["agent_started_at"]  # status writes keep it
+    listed = {r.id: r for r in await store.list(rid)}
+    assert listed[rev].agent_started_at == row["agent_started_at"]
+
+
 # ----- the attempt's revision link and pull request pointer --------------------------------
 
 

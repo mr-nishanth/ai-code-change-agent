@@ -73,7 +73,11 @@ from ai_code_change_agent.application.jira.comment_lines import (
 )
 from ai_code_change_agent.application.jira.ports import JiraIssueReader
 from ai_code_change_agent.application.jira.story import story_of
-from ai_code_change_agent.application.jobs.queue import JobRetryableError, current_claim
+from ai_code_change_agent.application.jobs.queue import (
+    JobFailedError,
+    JobRetryableError,
+    current_claim,
+)
 from ai_code_change_agent.application.repositories.profile_reader import ProfileReader
 from ai_code_change_agent.application.revisions.ports import RevisionConflictError
 from ai_code_change_agent.application.workspaces.errors import (
@@ -542,6 +546,8 @@ _EXHAUSTED_ADVICE = (
     "should check the services it depends on (GitHub, Jira, the model provider, AWS). " + _NEW_STORY
 )
 PR_HEAD_CHANGED = "pr_head_changed"  # a revision found the pull request moved (ADR-022)
+# a revision attempt that ended before any agent ran gave its reservation back (ADR-022)
+SLOT_UNUSED_LINE = "No revision slot was used."
 IMPLEMENTATION_BLOCKED = "implementation_blocked"  # the agent reported blocked and changed nothing
 DELIVERY_UNKNOWN = "delivery_outcome_unknown"  # a dead job left the attempt in DELIVERING
 FAILURE_REPORT_UNSAVED = "failure_report_unsaved"
@@ -933,9 +939,40 @@ class CodeChangeSteps:
                          status=status.value, code=_code(exc))  # fmt: skip
 
     async def _revision_final(self, a: CodeChangeAttempt) -> None:
-        if a.revision_id is None or not a.terminal:
+        """End a terminal revision attempt's record (best effort, like `_revision_status`; the
+        revision handler re-syncs it). A reservation no agent used is released first; when the
+        release fails the record is left non-terminal, so a later sync releases and ends it."""
+        if a.revision_id is None or not a.terminal or self._d.revisions is None:
             return
-        await self._revision_status(a, revision_outcome(a))
+        try:
+            await end_revision_record(self._d.revisions, a)
+        except RevisionConflictError as exc:
+            current = exc.current.value if exc.current else None
+            _log.info("revision_status_unchanged", attempt_id=str(a.id),
+                      status=revision_outcome(a).value, current=current)  # fmt: skip
+        except Exception as exc:
+            _log.warning("revision_status_not_recorded", attempt_id=str(a.id),
+                         status=revision_outcome(a).value, code=_code(exc))  # fmt: skip
+
+    async def _revision_agent_start(self, a: CodeChangeAttempt) -> None:
+        """Immediately before every agent run of a revision attempt (ADR-022): re-check the
+        comment and the pull request (`revision_check`), then consume the revision's slot
+        (`start_slot`). A refusal ends the attempt with its code before any model call; a
+        temporary Jira/GitHub failure retries the job; a lost reservation never starts the
+        agent. Any other attempt: no-op."""
+        if a.revision_id is None:
+            return
+        if self._d.revision_check is not None:
+            try:
+                refused = await self._d.revision_check(a)
+            except JobFailedError as exc:
+                raise WorkflowPreconditionError(exc.code) from None
+            if refused:
+                _log.warning("revision_agent_refused", attempt_id=str(a.id), code=refused)
+                raise WorkflowPreconditionError(refused)
+        store = self._d.revisions
+        if store is None or not await store.start_slot(a.request_id, a.revision_id):
+            raise WorkflowPreconditionError("revision_reservation_lost")
 
     def _attachment_rejection_recorder(
         self, a: CodeChangeAttempt
@@ -1081,6 +1118,7 @@ class CodeChangeSteps:
                     run_story,
                     browser,
                 ):
+                    await self._revision_agent_start(a)
                     thread_id = await self._agent_thread(  # fresh per run
                         a.id, f"attempt:{a.id}:planning:{uuid.uuid4().hex[:8]}"
                     )
@@ -1283,6 +1321,7 @@ class CodeChangeSteps:
                     run_story,
                     browser,
                 ):
+                    await self._revision_agent_start(a)
                     thread_id = await self._agent_thread(  # a re-run starts clean
                         a.id,
                         f"attempt:{a.id}:implementation:{a.repair_count}:{uuid.uuid4().hex[:8]}",
@@ -1791,6 +1830,7 @@ class CodeChangeSteps:
         a = await self._attempt(attempt_id)
         if a.status in TERMINAL and a.status is not S.COMPLETED:
             try:
+                unused = await self._release_unused_slot(a)
                 if await self._report_pending(a):
                     request = await self._d.changes.get_request(a.request_id)
                     try:
@@ -1807,12 +1847,25 @@ class CodeChangeSteps:
                         text = _minimal_failure_text(
                             a, request.jira_issue_key, await self._pushed_branch_if_readable(a)
                         )
+                    if unused:
+                        text += "\n" + SLOT_UNUSED_LINE
                     await self._report_once(a, request.jira_issue_key, text)
             except Exception as exc:
                 _log.warning("jira_report_failed", attempt_id=str(a.id), code=_code(exc))
                 raise FailureReportError from exc
         await self._revision_final(a)
         _log.info("workflow_finished", attempt_id=str(attempt_id))
+
+    async def _release_unused_slot(self, a: CodeChangeAttempt) -> bool:
+        """A revision attempt that ended undelivered gives back a reservation no agent used,
+        before its record's terminal transition. True when its record shows the slot released
+        (now or by an earlier run). Errors propagate: the report is retried."""
+        store = self._d.revisions
+        if a.revision_id is None or store is None:
+            return False
+        await store.release_slot(a.request_id, a.revision_id, a.failure_code)
+        revision = await store.get(a.request_id, a.revision_id)
+        return revision is not None and revision.slot_released_at is not None
 
     async def _record_pointer(
         self,
@@ -2094,6 +2147,20 @@ def report_id_of(a: CodeChangeAttempt) -> str:
     if a.revision_id is not None:
         return f"revision-{a.revision_id}-result"
     return f"attempt-{a.id}"
+
+
+async def end_revision_record(revisions: Any, a: CodeChangeAttempt) -> None:
+    """Mirror a terminal revision attempt on its record, shared by the steps and the revision
+    handler (ADR-022). An undelivered attempt first releases its reservation (a no-op when the
+    agent started, the slot is legacy, or it was released already); the record becomes terminal
+    only after that succeeded. `reason` is the attempt's failure code. Raises what the store
+    raises (RevisionConflictError: the record is final already)."""
+    if a.revision_id is None or not a.terminal:
+        return  # paused at a gate: the resume job's steps finish the record
+    outcome = revision_outcome(a)
+    if outcome is not RevisionStatus.REVISION_DELIVERED:
+        await revisions.release_slot(a.request_id, a.revision_id, a.failure_code)
+    await revisions.transition(a.request_id, a.revision_id, outcome, reason=a.failure_code)
 
 
 def revision_outcome(a: CodeChangeAttempt) -> RevisionStatus:

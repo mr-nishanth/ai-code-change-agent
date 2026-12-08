@@ -119,7 +119,10 @@ def revision_id_for(jira_issue_id: str, comment_id: str) -> uuid.UUID:
 @dataclass(frozen=True)
 class Revision:
     """One revision record. `feedback` is the authoritative comment text the worker re-read from
-    Jira (untrusted data, bounded); None until then. `number` is its slot (1..max) once claimed."""
+    Jira (untrusted data, bounded); None until then. `number` is its slot (1..max) once claimed.
+    `agent_started_at` is set when its attempt's agent first started (the slot is then consumed);
+    `slot_released_at` when its reservation was given back before any agent ran. Records written
+    before these fields existed read None for both."""
 
     id: uuid.UUID
     request_id: uuid.UUID
@@ -133,6 +136,8 @@ class Revision:
     attempt_id: uuid.UUID | None = None
     parent_attempt_id: uuid.UUID | None = None
     reason: str | None = None
+    agent_started_at: str | None = None
+    slot_released_at: str | None = None
 
     @property
     def terminal(self) -> bool:

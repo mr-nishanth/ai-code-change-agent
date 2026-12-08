@@ -1,6 +1,7 @@
 """In-memory revision store and fakes for the same-PR revision flow (ADR-022, unit tests only).
 Same conditional semantics as persistence/dynamodb/revision_store.py."""
 
+import builtins
 import uuid
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -33,6 +34,8 @@ class MemoryRevisionStore:
         self.items: dict[tuple[uuid.UUID, uuid.UUID], Revision] = {}
         self.slots: dict[tuple[uuid.UUID, int], uuid.UUID] = {}
         self.history: list[tuple[uuid.UUID, RevisionStatus]] = []
+        self.started: set[tuple[uuid.UUID, int]] = set()
+        self.releases = 0
 
     def add(
         self,
@@ -79,6 +82,37 @@ class MemoryRevisionStore:
     ) -> uuid.UUID:
         return self.slots.setdefault((request_id, number), revision_id)
 
+    async def slot_owners(self, request_id: uuid.UUID) -> dict[int, uuid.UUID]:
+        return {n: owner for (rid, n), owner in self.slots.items() if rid == request_id}
+
+    def _own(self, request_id: uuid.UUID, revision_id: uuid.UUID) -> builtins.list[int]:
+        return [n for (rid, n), o in self.slots.items() if rid == request_id and o == revision_id]
+
+    async def start_slot(self, request_id: uuid.UUID, revision_id: uuid.UUID) -> bool:
+        record = self.items.get((request_id, revision_id))
+        own = self._own(request_id, revision_id)
+        if record is None or record.terminal or not own:
+            return False
+        self.started.add((request_id, own[0]))
+        if record.agent_started_at is None:
+            self.items[(request_id, revision_id)] = replace(record, agent_started_at="now")
+        return True
+
+    async def release_slot(
+        self, request_id: uuid.UUID, revision_id: uuid.UUID, reason: str | None
+    ) -> bool:
+        record = self.items.get((request_id, revision_id))
+        own = [n for n in self._own(request_id, revision_id) if (request_id, n) not in self.started]
+        if record is None or record.agent_started_at is not None or not own:
+            return False
+        for number in own:
+            del self.slots[(request_id, number)]
+        self.items[(request_id, revision_id)] = replace(
+            record, slot_released_at="now", reason=reason or record.reason
+        )
+        self.releases += 1
+        return True
+
 
 class FakeComments:
     """Jira's authoritative comment (`get_comment`), its issue (`get_issue`: reporter and assignee,
@@ -89,6 +123,7 @@ class FakeComments:
         self.author = author
         self.restricted = False
         self.edited = False  # Jira's updated != created
+        self.undated = False  # Jira answered without created/updated
         self.reporter: str | None = ALLOWED
         self.assignee: str | None = ASSIGNEE
         self.issue_type = "Story"
@@ -105,7 +140,7 @@ class FakeComments:
             author=JiraUser(account_id=self.author),
             body=JiraRichText(text=self.text),
             restricted=self.restricted,
-            created_at=POSTED,
+            created_at=None if self.undated else POSTED,
             updated_at=POSTED + timedelta(minutes=5) if self.edited else POSTED,
         )
 

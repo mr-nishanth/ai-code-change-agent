@@ -7,14 +7,26 @@ Items, in the Story's change aggregate (`PK = REQ#<rid>`):
   the set of statuses the target may start from (domain/changes/revisions.py), or the target itself
   (an idempotent repeat); a lost race is `RevisionConflictError` with the status found.
 - `REQ#<rid>/REVSLOT#<nnnn>`: revision number `nnnn` of the request, claimed once
-  (`attribute_not_exists`) by the revision that runs as that number. The slots are the durable
-  revision count (AGENT_MAX_REVIEW_REVISIONS): no comment wording resets them."""
+  (`attribute_not_exists`) by the revision that runs as that number, with `state` "reserved".
+  A slot is consumed only when the revision's agent actually starts: `start_slot` marks it
+  "started" and sets the record's `agent_started_at` in one transaction. Until then the
+  reservation is releasable: `release_slot` deletes it (still "reserved", still this revision's)
+  and sets the record's `slot_released_at` in one transaction, conditional on the record having
+  no `agent_started_at`, so a release and a start of the same slot never both succeed. A slot
+  written before slot states existed (no `state`) counts as consumed and is never released. The
+  slots are the durable revision count (AGENT_MAX_REVIEW_REVISIONS): no comment wording resets
+  them."""
 
 import uuid
 from typing import Any
 
 from ai_code_change_agent.application.revisions.ports import RevisionConflictError
-from ai_code_change_agent.domain.changes.revisions import Revision, RevisionStatus, predecessors
+from ai_code_change_agent.domain.changes.revisions import (
+    REVISION_TERMINAL,
+    Revision,
+    RevisionStatus,
+    predecessors,
+)
 from ai_code_change_agent.persistence.dynamodb import keys
 from ai_code_change_agent.persistence.dynamodb.clock import Clock, SystemClock
 from ai_code_change_agent.persistence.dynamodb.codec import (
@@ -28,6 +40,13 @@ from ai_code_change_agent.persistence.dynamodb.table import Table
 
 _FIELDS = frozenset({"number", "feedback", "attempt_id", "parent_attempt_id", "reason"})
 MAX_FEEDBACK_CHARS = 8000
+SLOT_RESERVED = "reserved"
+SLOT_STARTED = "started"
+_TERMINAL = sorted(s.value for s in REVISION_TERMINAL)
+
+
+class _SlotRefused(Exception):  # noqa: N818 - internal signal
+    pass
 
 
 class _SlotTaken(Exception):  # noqa: N818 - internal signal
@@ -86,6 +105,8 @@ def revision_from_item(item: Item) -> Revision:
             else None
         ),
         reason=_opt_str(item, "reason"),
+        agent_started_at=_opt_str(item, "agent_started_at"),
+        slot_released_at=_opt_str(item, "slot_released_at"),
     )
 
 
@@ -158,6 +179,7 @@ class DynamoRevisionStore:
                     "entity": "revision_slot",
                     "revision_id": str(revision_id),
                     "number": number,
+                    "state": SLOT_RESERVED,
                     "created_at": encode_timestamp(self._clock.now()),
                 },
                 condition="attribute_not_exists(PK)",
@@ -172,6 +194,90 @@ class DynamoRevisionStore:
                 return uuid.UUID(owner)
             return uuid.UUID(taken.owner)
         return revision_id
+
+    async def slot_owners(self, request_id: uuid.UUID) -> dict[int, uuid.UUID]:
+        rows = await self._table.query(
+            key_condition="PK = :pk AND begins_with(SK, :sk)",
+            values={":pk": keys.request_pk(request_id), ":sk": keys.SK_REVISION_SLOT},
+            consistent=True,
+        )
+        owners: dict[int, uuid.UUID] = {}
+        for row in rows:
+            owners[decode_int(row.get("number"), "number")] = decode_uuid(
+                row.get("revision_id"), "revision_id"
+            )
+        return owners
+
+    async def _own(self, request_id: uuid.UUID, revision_id: uuid.UUID) -> tuple[int, ...]:
+        owners = await self.slot_owners(request_id)
+        return tuple(sorted(n for n, owner in owners.items() if owner == revision_id))
+
+    async def start_slot(self, request_id: uuid.UUID, revision_id: uuid.UUID) -> bool:
+        own = await self._own(request_id, revision_id)
+        if not own:
+            return False
+        terminal = ", ".join(f":t{i}" for i in range(len(_TERMINAL)))
+        # the record first: it carries the decision (started xor released) both writes check
+        tx = self._table.transaction()
+        tx.update(
+            keys.revision(request_id, revision_id),
+            update="SET agent_started_at = if_not_exists(agent_started_at, :now)",
+            condition=(
+                "attribute_exists(PK) AND attribute_not_exists(slot_released_at)"
+                f" AND NOT (#status IN ({terminal}))"
+            ),
+            names={"#status": "status"},
+            values={
+                ":now": encode_timestamp(self._clock.now()),
+                **{f":t{i}": v for i, v in enumerate(_TERMINAL)},
+            },
+            on_failed=_SlotRefused(),
+        )
+        tx.update(
+            keys.revision_slot(request_id, own[0]),
+            update="SET #state = :started",
+            condition="attribute_exists(PK) AND revision_id = :me",
+            names={"#state": "state"},
+            values={":started": SLOT_STARTED, ":me": str(revision_id)},
+            on_failed=_SlotRefused(),
+        )
+        try:
+            await tx.commit()
+        except _SlotRefused:
+            return False
+        return True
+
+    async def release_slot(
+        self, request_id: uuid.UUID, revision_id: uuid.UUID, reason: str | None
+    ) -> bool:
+        released = False
+        for number in await self._own(request_id, revision_id):
+            sets = ["slot_released_at = :now"]
+            values: dict[str, Any] = {":now": encode_timestamp(self._clock.now())}
+            if reason:
+                sets.append("reason = :reason")
+                values[":reason"] = reason[:64]
+            tx = self._table.transaction()
+            tx.update(
+                keys.revision(request_id, revision_id),
+                update="SET " + ", ".join(sets),
+                condition="attribute_exists(PK) AND attribute_not_exists(agent_started_at)",
+                values=values,
+                on_failed=_SlotRefused(),
+            )
+            tx.delete(
+                keys.revision_slot(request_id, number),
+                condition="revision_id = :me AND #state = :reserved",
+                names={"#state": "state"},
+                values={":me": str(revision_id), ":reserved": SLOT_RESERVED},
+                on_failed=_SlotRefused(),
+            )
+            try:
+                await tx.commit()
+            except _SlotRefused:
+                continue
+            released = True
+        return released
 
 
 __all__ = ["DynamoRevisionStore", "revision_from_item"]
