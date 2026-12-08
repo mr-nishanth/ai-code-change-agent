@@ -11,7 +11,7 @@ Settings are defined in `src/ai_code_change_agent/core/config.py` (Pydantic Sett
 - **Repositories** come only from the Jira multi-select field `JIRA_REPOSITORY_FIELD` (required by the worker); the Story description never selects one.
 - **Empty is unset** for optional strings and secrets.
 - **Fail-fast rules:**
-  - a `GITHUB_PAT_TOKEN` or `GITHUB_PAT_TOKENS` value that is not a fine-grained token (`github_pat_...`; a classic `ghp_` token is refused), a malformed `GITHUB_PAT_TOKENS` (not a JSON object, an invalid owner, a repeated key exactly or case-insensitively, more than 50 owners, one token for two owners), `GITHUB_PAT_TOKEN` without `GITHUB_PAT_TOKEN_OWNER`, the same owner in `GITHUB_PAT_TOKENS` and `GITHUB_PAT_TOKEN_OWNER`, a `JIRA_REPOSITORY_FIELD` that is not `customfield_<number>` and partial Jira REST configuration are refused (messages never contain a token);
+  - a `GITHUB_PAT_TOKEN` or `GITHUB_PAT_TOKENS` value that is not a fine-grained token (`github_pat_...`; a classic `ghp_` token is refused), a malformed `GITHUB_PAT_TOKENS` (not a JSON object, an invalid owner, a repeated key exactly or case-insensitively, more than 50 owners, one token for two owners), `GITHUB_PAT_TOKEN` without `GITHUB_PAT_TOKEN_OWNER`, the same owner in `GITHUB_PAT_TOKENS` and `GITHUB_PAT_TOKEN_OWNER`, a `JIRA_REPOSITORY_FIELD` or `JIRA_OPTIONS_FIELD` that is not `customfield_<number>`, a `JIRA_OPTIONS_FIELD` equal to `JIRA_REPOSITORY_FIELD` and partial Jira REST configuration are refused (messages never contain a token);
   - the worker refuses to start without `JIRA_REPOSITORY_FIELD` or without any GitHub token (`GITHUB_PAT_TOKENS` or `GITHUB_PAT_TOKEN`; there is no GitHub App fallback);
   - `GITHUB_PR_CREATE_ENABLED` and `JIRA_REPORTING_ENABLED` require their credentials;
   - `JOB_HEARTBEAT_SECONDS` must be at most half of `JOB_LEASE_SECONDS`;
@@ -120,6 +120,7 @@ The Lambda builds its webhook service from these variables plus `APP_ENV`, `LOG_
 | `APPROVAL_TTL_SECONDS` | `86400` |  | worker, CLI | Lifetime of a sealed approval (60..604800). A later delivery of an expired seal fails closed. |
 | `APPROVAL_AUTHORIZED_ACTORS` | (empty) |  | worker, CLI | Comma-separated extra approver names besides `cli:<name>` and `policy:automatic`. Any other actor is rejected when a signing key is configured. |
 | `CODE_CHANGE_DELIVERY_ENABLED` | `false` |  | worker | Delivery switch 1 of 2: both this and GITHUB_PR_CREATE_ENABLED must be true to open a draft PR. |
+| `ALLOW_UNVALIDATED_DELIVERY` | `false` |  | worker | Second key of the "Skip validation" task option (`JIRA_OPTIONS_FIELD`). Off: such a Story is BLOCKED (`validation_opt_out_not_enabled`). On: no validation commands run, every static check still must pass, and delivery is a Draft PR marked NOT VALIDATED; checked again at every delivery step. |
 
 
 ## Worker: execution sandbox, artifacts and dependencies
@@ -203,6 +204,7 @@ unless the host provides one (docs/OPERATIONS-RUNBOOK.md, optional xfs project q
 | `JIRA_EMAIL` | - |  | worker, CLI | **Required**. Account email for the API token. |
 | `JIRA_API_TOKEN` | - | **yes** | worker, CLI | **Required**. Atlassian API token (read; it also writes the outcome comment when reporting is on). |
 | `JIRA_REPOSITORY_FIELD` | - |  | worker, CLI | **Required** by the worker and `make run-story`. Id of the Jira multi-select field (e.g. "Target Repositories", `customfield_10067`; must match `customfield_<number>`) whose option values are the Story's repositories, each exactly `owner/repo`. One value: single-repository run; several: multi-repository fan-out in selection order. Missing field, empty, wrong type, malformed or duplicate values refuse the Story with a fixed code. The description is never read for a repository; there is no default and no project-mapping fallback. |
+| `JIRA_OPTIONS_FIELD` | - |  | worker, CLI | Optional. Id of the Jira multi-checkbox field (`customfield_<number>`, must differ from `JIRA_REPOSITORY_FIELD`) of the Story's task options: "Skip validation", "No new tests", "No new test files", "No test file changes" (exact labels, case-insensitive). Unset, absent, null or empty = no options (unchanged behaviour). An unknown label or a value that is not a checkbox list BLOCKs the Story (`task_option_unrecognised`). The options are snapshotted on the attempt before the first agent run; later Jira edits do not change that attempt. The description is never read for an option. |
 | `JIRA_CONNECT_TIMEOUT_SECONDS` | `5` |  | worker | REST connect timeout. |
 | `JIRA_READ_TIMEOUT_SECONDS` | `20` |  | worker, CLI | REST read timeout (also the outcome-comment timeout). |
 | `JIRA_MAX_RETRIES` | `3` |  | worker | REST retries (0..10). |

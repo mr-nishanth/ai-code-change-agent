@@ -406,3 +406,16 @@ def test_review_revisions_have_one_bounded_setting() -> None:
     for bad in (0, 11):
         with pytest.raises(ValidationError):
             Settings(_env_file=None, agent_max_review_revisions=bad)
+
+
+def test_the_task_options_field_and_the_unvalidated_delivery_switch() -> None:
+    d = s()
+    assert d.jira_options_field is None and d.allow_unvalidated_delivery is False
+    assert s(jira_options_field="").jira_options_field is None  # empty is unset
+    on = s(jira_options_field="customfield_10099", allow_unvalidated_delivery=True)
+    assert on.jira_options_field == "customfield_10099" and on.allow_unvalidated_delivery
+    for bad in ("labels", "customfield_x", "summary", "customfield_1 "):
+        with pytest.raises(ValidationError, match="JIRA_OPTIONS_FIELD must be a Jira custom field"):
+            s(jira_options_field=bad)
+    with pytest.raises(ValidationError, match="JIRA_OPTIONS_FIELD must differ"):
+        s(jira_options_field="customfield_10067", jira_repository_field="customfield_10067")

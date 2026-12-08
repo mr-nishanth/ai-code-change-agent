@@ -330,3 +330,23 @@ async def test_a_failing_workspace_reaper_does_not_abort_worker_startup(
 
     await _worker_start(tmp_path, monkeypatch, reaper)  # starts and stops cleanly
     assert len(calls) == 1
+
+
+def test_the_jira_reader_fetches_the_task_options_field_when_configured() -> None:
+    from ai_code_change_agent.composition import build_jira_reader
+
+    jira = {
+        "jira_base_url": "https://x.atlassian.net",
+        "jira_email": "a@b.c",
+        "jira_api_token": "t",
+    }
+    plain = build_jira_reader(floci_settings(**jira, jira_repository_field="customfield_10067"))
+    assert plain is not None and plain.field_ids == ("customfield_10067",)
+    both = build_jira_reader(
+        floci_settings(
+            **jira,
+            jira_repository_field="customfield_10067",
+            jira_options_field="customfield_10099",
+        )
+    )
+    assert both is not None and both.field_ids == ("customfield_10067", "customfield_10099")

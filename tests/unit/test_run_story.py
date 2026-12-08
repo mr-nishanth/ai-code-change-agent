@@ -1129,3 +1129,19 @@ def test_an_unreadable_stored_state_still_prints_the_run_result(
     assert run_story.main(["--issue", "KAN-123"]) == 0
     report = (tmp_path / "var" / "run-story" / "KAN-123.md").read_text()
     assert "stored state could not be read (OSError)" in report
+
+
+async def test_preflight_reads_the_task_options_field_and_refuses_an_unknown_option() -> None:
+    raw = _raw()
+    raw["fields"]["customfield_10099"] = [{"value": "No new tests", "id": "1"}]
+    settings = _settings(jira_options_field="customfield_10099")
+    plan = await run_story.preflight(settings, _stores(github=_Github()), raw)
+    assert plan.task_options == ("No new tests",)
+    assert (
+        await run_story.preflight(_settings(), _stores(github=_Github()), raw)
+    ).task_options == ()
+    raw["fields"]["customfield_10099"] = [{"value": "Skip review", "id": "2"}]
+    github = _Github()
+    with pytest.raises(run_story.StopRun, match="task_option_unrecognised"):
+        await run_story.preflight(settings, _stores(github=github), raw)
+    assert github.calls == []

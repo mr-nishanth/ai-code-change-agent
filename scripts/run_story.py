@@ -63,6 +63,11 @@ from ai_code_change_agent.application.attachments.collector import (  # noqa: E4
     model_supports_attachments,
 )
 from ai_code_change_agent.application.jira.errors import JiraIntegrationError  # noqa: E402
+from ai_code_change_agent.application.jira.task_options import (  # noqa: E402
+    TASK_OPTIONS_FIELD,
+    TaskOptionError,
+    parse_task_options,
+)
 from ai_code_change_agent.application.multirepo.models import ParentStatus  # noqa: E402
 from ai_code_change_agent.application.multirepo.preflight import (  # noqa: E402
     preflight_repositories,
@@ -145,6 +150,7 @@ class Plan:
     attachments: tuple[str, ...] = ()  # preview lines: what the worker would send or skip
     # (owner/name, base branch) of every repository, in dependency order; empty for one repository
     repositories: tuple[tuple[str, str], ...] = ()
+    task_options: tuple[str, ...] = ()  # the Story's task-option labels (JIRA_OPTIONS_FIELD)
 
     @property
     def targets(self) -> tuple[tuple[str, str], ...]:
@@ -205,6 +211,8 @@ async def preflight(settings: Settings, stores: CliStores, raw: dict[str, Any]) 
     field_map = (
         {REPOSITORY_FIELD: settings.jira_repository_field} if settings.jira_repository_field else {}
     )
+    if settings.jira_options_field:
+        field_map[TASK_OPTIONS_FIELD] = settings.jira_options_field
     issue = map_issue(raw, field_map)
     guard = await stores.table.get(keys.issue_guard(issue.id))
     if guard is not None:
@@ -222,6 +230,15 @@ async def preflight(settings: Settings, stores: CliStores, raw: dict[str, Any]) 
             "JIRA_REPOSITORY_FIELD is not set: the Story's repositories come only from the Jira "
             "repository field (customfield_<number>, e.g. 'Target Repositories').",
         )
+    try:  # the worker BLOCKs such a Story before any agent run: refuse it here too
+        options = parse_task_options(issue)
+    except TaskOptionError as exc:
+        raise StopRun(
+            EXIT_REFUSED,
+            f"task options not understood: {exc.code}. Check only these options in the Jira "
+            "options field (JIRA_OPTIONS_FIELD): Skip validation, No new tests, "
+            "No new test files, No test file changes.",
+        ) from None
     try:
         references = field_references(issue, REPOSITORY_FIELD)
     except RepositorySelectionError as exc:
@@ -274,7 +291,12 @@ async def preflight(settings: Settings, stores: CliStores, raw: dict[str, Any]) 
     )
     if plan.remaining_usd <= 0:
         raise StopRun(EXIT_REFUSED, f"campaign {plan.campaign} budget is exhausted")
-    return replace(plan, attachments=attachment_preview(settings, issue), repositories=repositories)
+    return replace(
+        plan,
+        attachments=attachment_preview(settings, issue),
+        repositories=repositories,
+        task_options=options.labels,
+    )
 
 
 async def resolve_declared(
@@ -371,6 +393,7 @@ def summary(plan: Plan) -> list[str]:
         f"Jira report:  {yes[plan.jira_report_enabled]}",
         "Webhook:      local Floci HTTP API only (no ngrok, no public URL)",
         *(f"Attachment:   {line}" for line in plan.attachments),
+        *([f"Options:      {', '.join(plan.task_options)}"] if plan.task_options else []),
     ]
 
 

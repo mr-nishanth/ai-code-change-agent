@@ -1,0 +1,174 @@
+"""The deterministic test-file rule of the Story's task options, on a real changeset."""
+
+import pytest
+
+from ai_code_change_agent.application.jira.task_options import NO_OPTIONS, TaskOptions
+from ai_code_change_agent.application.workspaces.models import ChangeOp, FileChange
+from ai_code_change_agent.domain.changes.models import TaskOption
+from ai_code_change_agent.validation.task_options_rules import (
+    TaskOptionViolation,
+    changeset_violations,
+    is_test_path,
+    plan_violations,
+)
+
+NO_CHANGES = TaskOptions(frozenset({TaskOption.NO_TEST_FILE_CHANGES}))
+NO_FILES = TaskOptions(frozenset({TaskOption.NO_NEW_TEST_FILES}))
+NO_TESTS = TaskOptions(frozenset({TaskOption.NO_NEW_TESTS}))
+SKIP = TaskOptions(frozenset({TaskOption.SKIP_VALIDATION}))
+
+BASE_TEST = (
+    b"def test_one():\n    assert 1\n\n\nclass TestShop:\n    def test_a(self):\n        pass\n"
+)
+
+
+def change(path: str, op: ChangeOp, content: bytes | None = None) -> FileChange:
+    return FileChange(path, op, content if op is not ChangeOp.DELETE else None)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "test_x.py",
+        "pkg/test_shop.py",
+        "pkg/shop_test.py",
+        "conftest.py",
+        "src/pkg/conftest.py",
+        "tests/helpers.py",
+        "tests/data/fixture.json",
+        "app/test/util.py",
+        "Tests/thing.py",
+    ],
+)
+def test_test_paths(path: str) -> None:
+    assert is_test_path(path)
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["src/shop.py", "testing/shop.py", "src/contest.py", "latest/x.py", "docs/tests.md", "test.py"],
+)
+def test_non_test_paths(path: str) -> None:
+    assert not is_test_path(path)
+
+
+def test_no_options_and_skip_validation_alone_never_restrict_test_files() -> None:
+    changes = [change("tests/test_new.py", ChangeOp.CREATE, b"def test_x():\n    pass\n")]
+    assert changeset_violations(NO_OPTIONS, changes, {}) == ()
+    assert changeset_violations(SKIP, changes, {}) == ()
+    assert plan_violations(NO_OPTIONS, [("tests/test_new.py", "create")]) == ()
+
+
+@pytest.mark.parametrize("op", [ChangeOp.CREATE, ChangeOp.MODIFY, ChangeOp.DELETE])
+def test_no_test_file_changes_refuses_any_test_file_change(op: ChangeOp) -> None:
+    path = "tests/test_shop.py"
+    baseline = {} if op is ChangeOp.CREATE else {path: BASE_TEST}
+    (violation,) = changeset_violations(
+        NO_CHANGES, [change(path, op, BASE_TEST + b"#\n")], baseline
+    )
+    assert violation == TaskOptionViolation(
+        TaskOption.NO_TEST_FILE_CHANGES, path, "test_file_changed", op.value
+    )
+    assert plan_violations(NO_CHANGES, [(path, op.value)]) == (violation,)
+
+
+def test_a_rename_into_or_out_of_a_test_path_is_a_test_file_change() -> None:
+    # a rename is a delete plus a create in the changeset
+    out = [change("tests/test_a.py", ChangeOp.DELETE), change("src/a.py", ChangeOp.CREATE, b"")]
+    into = [change("src/a.py", ChangeOp.DELETE), change("tests/test_a.py", ChangeOp.CREATE, b"")]
+    assert [v.path for v in changeset_violations(NO_CHANGES, out, {"tests/test_a.py": b""})] == [
+        "tests/test_a.py"
+    ]
+    assert [v.path for v in changeset_violations(NO_CHANGES, into, {"src/a.py": b""})] == [
+        "tests/test_a.py"
+    ]
+
+
+def test_no_test_file_changes_respected_keeps_source_changes() -> None:
+    changes = [change("src/shop.py", ChangeOp.MODIFY, b"x = 2\n")]
+    assert changeset_violations(NO_CHANGES, changes, {"src/shop.py": b"x = 1\n"}) == ()
+    assert plan_violations(NO_CHANGES, [("src/shop.py", "modify")]) == ()
+
+
+def test_no_new_test_files_refuses_only_a_new_test_file() -> None:
+    new = change("tests/test_new.py", ChangeOp.CREATE, b"def test_x():\n    pass\n")
+    edited = change("tests/test_shop.py", ChangeOp.MODIFY, BASE_TEST + b"\n\ndef test_two(): ...\n")
+    gone = change("tests/test_old.py", ChangeOp.DELETE)
+    baseline = {"tests/test_shop.py": BASE_TEST, "tests/test_old.py": BASE_TEST}
+    (violation,) = changeset_violations(NO_FILES, [new, edited, gone], baseline)
+    assert violation == TaskOptionViolation(
+        TaskOption.NO_NEW_TEST_FILES, "tests/test_new.py", "test_file_added", "create"
+    )
+    assert plan_violations(
+        NO_FILES, [("tests/test_new.py", "create"), ("tests/test_shop.py", "modify")]
+    ) == (violation,)
+    # a create of a path that existed at baseline is not a new file
+    assert changeset_violations(NO_FILES, [change("conftest.py", ChangeOp.CREATE, b"")],
+                                {"conftest.py": b""}) == ()  # fmt: skip
+
+
+def test_no_new_tests_refuses_a_new_test_name_in_an_existing_file() -> None:
+    path = "tests/test_shop.py"
+    added = BASE_TEST + b"\n\ndef test_two():\n    pass\n\n\nasync def test_three():\n    pass\n"
+    (violation,) = changeset_violations(NO_TESTS, [change(path, ChangeOp.MODIFY, added)],
+                                        {path: BASE_TEST})  # fmt: skip
+    assert (violation.option, violation.path, violation.reason) == (
+        TaskOption.NO_NEW_TESTS,
+        path,
+        "test_added",
+    )
+    assert violation.detail == "test_three, test_two"
+
+
+def test_no_new_tests_sees_new_methods_and_classes_and_new_files() -> None:
+    path = "tests/test_shop.py"
+    method = BASE_TEST + b"    def test_b(self):\n        pass\n"
+    klass = BASE_TEST + b"\n\nclass TestOther:\n    pass\n"
+    nested = BASE_TEST + b"\n\nclass Case(object):\n    def test_c(self):\n        pass\n"
+    guarded = BASE_TEST + b"\nif True:\n    def test_hidden():\n        pass\n"
+    for content, name in ((method, "TestShop.test_b"), (klass, "TestOther"),
+                          (nested, "Case.test_c"), (guarded, "test_hidden")):  # fmt: skip
+        (v,) = changeset_violations(NO_TESTS, [change(path, ChangeOp.MODIFY, content)],
+                                    {path: BASE_TEST})  # fmt: skip
+        assert v.detail == name
+    (v,) = changeset_violations(
+        NO_TESTS, [change("tests/test_new.py", ChangeOp.CREATE, BASE_TEST)], {}
+    )
+    assert v.detail == "TestShop, TestShop.test_a, test_one"
+
+
+def test_no_new_tests_allows_an_updated_body_a_removed_test_and_helpers() -> None:
+    path = "tests/test_shop.py"
+    body = BASE_TEST.replace(b"assert 1", b"assert 2 == 2")
+    removed = b"def test_one():\n    assert 1\n"
+    helper = BASE_TEST + b"\n\ndef helper():\n    def test_inner():\n        pass\n"
+    new_file = change("tests/helpers.py", ChangeOp.CREATE, b"def make():\n    return 1\n")
+    for content in (body, removed, helper):
+        assert changeset_violations(NO_TESTS, [change(path, ChangeOp.MODIFY, content)],
+                                    {path: BASE_TEST}) == ()  # fmt: skip
+    assert changeset_violations(NO_TESTS, [new_file, change(path, ChangeOp.DELETE)],
+                                {path: BASE_TEST}) == ()  # fmt: skip
+    # a new test name in a non-test file is not a test (not collected)
+    assert changeset_violations(NO_TESTS, [change("src/db.py", ChangeOp.CREATE,
+                                b"def test_connection():\n    pass\n")], {}) == ()  # fmt: skip
+    # the plan check has no content: no new tests is judged on the changeset only
+    assert plan_violations(NO_TESTS, [("tests/test_new.py", "create")]) == ()
+
+
+def test_an_unparsable_test_file_is_a_violation_under_no_new_tests() -> None:
+    path = "tests/test_shop.py"
+    for content in (b"def test_x(:\n", b"\xff\xfe def"):
+        (v,) = changeset_violations(NO_TESTS, [change(path, ChangeOp.MODIFY, content)],
+                                    {path: BASE_TEST})  # fmt: skip
+        assert (v.reason, v.option) == ("test_file_unparsable", TaskOption.NO_NEW_TESTS)
+
+
+def test_options_combine_and_each_violation_is_reported_once_per_option() -> None:
+    both = TaskOptions(frozenset({TaskOption.NO_NEW_TEST_FILES, TaskOption.NO_NEW_TESTS}))
+    new = change("tests/test_new.py", ChangeOp.CREATE, b"def test_x():\n    pass\n")
+    found = changeset_violations(both, [new], {})
+    assert [(v.option, v.reason) for v in found] == [
+        (TaskOption.NO_NEW_TEST_FILES, "test_file_added"),
+        (TaskOption.NO_NEW_TESTS, "test_added"),
+    ]
+    assert found[0].line() == "No new test files: tests/test_new.py (test_file_added: create)"

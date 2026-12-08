@@ -215,3 +215,23 @@ def test_summary_is_printed_without_terminal_control_characters(
     out = capsys.readouterr().out
     assert "\x1b" not in out and "\r" not in out
     assert max(len(line) for line in out.splitlines()) < 300
+
+
+def test_fetch_issue_also_reads_the_task_options_field() -> None:
+    seen: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json=_issue())
+
+    cli.fetch_issue(
+        _settings(
+            jira_repository_field="customfield_10050", jira_options_field="customfield_10099"
+        ),
+        "KAN-35",
+        transport=httpx.MockTransport(answer),
+    )
+    (request,) = seen
+    assert {"customfield_10050", "customfield_10099"} <= set(
+        request.url.params["fields"].split(",")
+    )
