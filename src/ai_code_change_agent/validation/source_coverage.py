@@ -73,6 +73,7 @@ MAX_TREE_FILES = 5000  # work-tree .py files read (more: the tree is incomplete)
 MAX_FILE_BYTES = 256 * 1024
 MAX_TREE_BYTES = 64 * 1024 * 1024  # total read (more: the tree is incomplete)
 MAX_VISITED = 10_000  # files the import walk follows
+MAX_MODULE_PARTS = 64  # a longer dotted name is not followed
 IMPORT_ROOTS = ("", "src", "lib")  # under the repository root and under each ancestor directory
 
 
@@ -226,6 +227,8 @@ def _module(base: str, dotted: str) -> set[str]:
     module itself (as a file or a package)."""
     names = [n for n in dotted.split(".") if n]
     found: set[str] = set()
+    if len(names) > MAX_MODULE_PARTS:  # hostile input: one path per prefix is quadratic
+        return found
     for i in range(1, len(names) + 1):
         found.add(_join(base, *names[:i], "__init__.py"))
     if names:

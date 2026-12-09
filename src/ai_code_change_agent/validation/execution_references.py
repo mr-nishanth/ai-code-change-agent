@@ -4,9 +4,10 @@ loader or a framework's string setting is not followed.
 
 Any file: `importlib.import_module("a.b")` and `__import__("a.b")`, which are imports.
 Test-side files only (they act as evidence only when a test runs them):
-`pytest.importorskip`, `runpy.run_module`/`run_path`, `spec_from_file_location` of a file the
-same file executes, and a subprocess of this interpreter (`-m module` or a script path) whose
-failure is looked at (`check=True`, `check_call`, `check_output` or a used result).
+`runpy.run_module`/`run_path`, `spec_from_file_location` of a file the same file executes, and
+a subprocess of this interpreter (`-m module` or a script path) whose failure fails the test
+(`check=True`, `check_call`, `check_output`, `check_returncode()` or `assert ... == 0` on its
+return code). Not `pytest.importorskip`: its skip hides a module that does not load.
 """
 
 import ast
@@ -16,6 +17,7 @@ from dataclasses import dataclass, field
 _ALWAYS_CHECKED = frozenset({"subprocess.check_call", "subprocess.check_output"})
 _SUBPROCESS = _ALWAYS_CHECKED | {"subprocess.run", "subprocess.call"}
 _INTERPRETERS = frozenset({"python", "python3"})
+_NOT_PASSING = frozenset({"skip", "skipif", "xfail", "skipIf", "skipUnless", "expectedFailure"})
 
 
 @dataclass
@@ -50,7 +52,8 @@ def _may_not_pass(node: ast.AST) -> bool:
         return False
     for mark in node.decorator_list:
         target = mark.func if isinstance(mark, ast.Call) else mark
-        if isinstance(target, ast.Attribute) and target.attr in ("skip", "skipif", "xfail"):
+        name = target.attr if isinstance(target, ast.Attribute) else getattr(target, "id", "")
+        if name in _NOT_PASSING:
             return True
     return False
 
@@ -113,21 +116,62 @@ def _argument(call: ast.Call, position: int, keyword: str) -> ast.expr | None:
 def _result_used(parent: ast.AST | None, read: set[str]) -> bool:
     if isinstance(parent, ast.Expr):
         return False
-    if isinstance(parent, ast.Assign):
-        names = [t.id for t in parent.targets if isinstance(t, ast.Name)]
-        return len(names) != len(parent.targets) or any(n in read for n in names)
+    if isinstance(parent, ast.Assign | ast.AnnAssign):
+        targets = parent.targets if isinstance(parent, ast.Assign) else [parent.target]
+        names = [t.id for t in targets if isinstance(t, ast.Name)]
+        return len(names) != len(targets) or any(n in read for n in names)
     return True
 
 
-def _subprocess(
-    call: ast.Call, name: str, used: bool, aliases: dict[str, str], found: References
-) -> None:
-    checked = name in _ALWAYS_CHECKED or any(
-        k.arg == "check" and isinstance(k.value, ast.Constant) and k.value.value is True
-        for k in call.keywords
+def _asserted_success(call: ast.Call, name: str, parents: dict[int, ast.AST]) -> bool:
+    """The same function (or the module) asserts this call's return code is zero:
+    `assert call(...) == 0`, `assert result.returncode == 0` or `result.check_returncode()`."""
+    scope: ast.AST = call
+    while id(scope) in parents and not isinstance(scope, ast.FunctionDef | ast.AsyncFunctionDef):
+        scope = parents[id(scope)]
+    holder = parents.get(id(call))
+    bound = (
+        {t.id for t in holder.targets if isinstance(t, ast.Name)}
+        if isinstance(holder, ast.Assign)
+        else set()
     )
+    subjects: list[ast.expr] = []
+    for node in ast.walk(scope):
+        if isinstance(node, ast.Assert):
+            test = node.test
+            if not (isinstance(test, ast.Compare) and isinstance(test.ops[0], ast.Eq)):
+                continue
+            zero = test.comparators[0]
+            if not (len(test.ops) == 1 and isinstance(zero, ast.Constant) and zero.value == 0):
+                continue
+            if name == "subprocess.call":
+                subjects.append(test.left)
+            elif isinstance(test.left, ast.Attribute) and test.left.attr == "returncode":
+                subjects.append(test.left.value)
+        elif (
+            name == "subprocess.run"
+            and isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "check_returncode"
+        ):
+            subjects.append(node.func.value)
+    return any(s is call or (isinstance(s, ast.Name) and s.id in bound) for s in subjects)
+
+
+def _checked(call: ast.Call, name: str, parents: dict[int, ast.AST]) -> bool:
+    return (
+        name in _ALWAYS_CHECKED
+        or any(
+            k.arg == "check" and isinstance(k.value, ast.Constant) and k.value.value is True
+            for k in call.keywords
+        )
+        or _asserted_success(call, name, parents)
+    )
+
+
+def _subprocess(call: ast.Call, aliases: dict[str, str], found: References) -> None:
     command = _argument(call, 0, "args")
-    if not (checked or used) or not isinstance(command, ast.List | ast.Tuple):
+    if not isinstance(command, ast.List | ast.Tuple):
         return
     words = command.elts
     if len(words) < 2:
@@ -152,20 +196,20 @@ def references(tree: ast.AST, *, runs: bool, used_only: bool = False) -> Referen
     read = {n.id for n, _ in nodes if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
     executes_spec = any(isinstance(n, ast.Attribute) and n.attr == "exec_module" for n, _ in nodes)
     skipped = {id(n) for d, _ in nodes if _may_not_pass(d) for n in ast.walk(d)}
+    parents = {id(n): p for n, p in nodes if p is not None}
     found = References()
     for node, parent in nodes:
         if not isinstance(node, ast.Call) or id(node) in skipped:
             continue
         name = _dotted(node.func, aliases)
         used = _result_used(parent, read)
-        loads = name in ("importlib.import_module", "__import__")
-        if loads or (runs and name == "pytest.importorskip"):
-            module = _module_name(_argument(node, 0, "name" if loads else "modname"))
+        if name in ("importlib.import_module", "__import__"):
+            module = _module_name(_argument(node, 0, "name"))
             if module is None:
-                found.computed |= loads
+                found.computed = True
             elif used or not used_only:
                 found.modules.add(module)
-        elif not runs:
+        elif not runs or (used_only and not used):
             continue
         elif name == "runpy.run_module":
             module = _module_name(_argument(node, 0, "mod_name"))
@@ -179,6 +223,6 @@ def references(tree: ast.AST, *, runs: bool, used_only: bool = False) -> Referen
             script = _script_path(_argument(node, 1, "location"))
             if script:
                 found.files.add(script)
-        elif name in _SUBPROCESS:
-            _subprocess(node, name, used, aliases, found)
+        elif name in _SUBPROCESS and _checked(node, name, parents):
+            _subprocess(node, aliases, found)
     return found

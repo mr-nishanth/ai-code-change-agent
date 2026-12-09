@@ -54,7 +54,6 @@ def run(body: str) -> str:
         ('import importlib\nm = importlib.import_module("app.migrations.0002_fill")\n', MIGRATION),
         ('from importlib import import_module as load\nm = load("app.plugin")\n', "app/plugin.py"),
         ('m = __import__("app.plugin")\n', "app/plugin.py"),
-        ('import pytest\nm = pytest.importorskip("app.plugin")\n', "app/plugin.py"),
         ('import runpy\nrunpy.run_module("app.tool")\n', "app/tool/__main__.py"),
         ('import runpy\nrunpy.run_path("scripts/report.py")\n', "scripts/report.py"),
         (
@@ -73,8 +72,13 @@ def run(body: str) -> str:
             ),
             "app/cli.py",
         ),
+        (run('assert subprocess.call([sys.executable, "-m", "app.cli"]) == 0'), "app/cli.py"),
         (
-            run('assert subprocess.call([sys.executable, "-m", "app.cli"]) == 0'),
+            run('assert subprocess.run([sys.executable, "-m", "app.cli"]).returncode == 0'),
+            "app/cli.py",
+        ),
+        (
+            run('r = subprocess.run([sys.executable, "-m", "app.cli"])\n    r.check_returncode()'),
             "app/cli.py",
         ),
     ],
@@ -121,6 +125,21 @@ def test_a_literal_dynamic_reference_links_the_module(source: str, changed: str)
             'if TYPE_CHECKING:\n    m = importlib.import_module("app.plugin")\n',
             "app/plugin.py",
         ),
+        # a skip hides a module that does not load
+        ('import pytest\nm = pytest.importorskip("app.plugin")\n', "app/plugin.py"),
+        # a result that is looked at but not for success
+        (run('assert subprocess.run([sys.executable, "-m", "app.cli"])'), "app/cli.py"),
+        (
+            run(
+                'r = subprocess.run([sys.executable, "-m", "app.cli"])\n    assert r.returncode != 0'
+            ),
+            "app/cli.py",
+        ),
+        (
+            run('r = subprocess.run([sys.executable, "-m", "app.cli"])')
+            + "\ndef test_b(r):\n    assert r.returncode == 0\n",
+            "app/cli.py",
+        ),
         # nothing refers to it
         ("", "scripts/report.py"),
     ],
@@ -148,7 +167,7 @@ def test_application_code_launching_a_process_is_not_test_evidence() -> None:
 def test_a_test_helper_that_runs_the_command_counts() -> None:
     helper = (
         "import subprocess\nimport sys\n\ndef cli(*args):\n"
-        '    return subprocess.run([sys.executable, "-m", "app.cli", *args])\n'
+        '    return subprocess.run([sys.executable, "-m", "app.cli", *args], check=True)\n'
     )
     record = check(
         "from tests.helpers import cli\n", "app/cli.py", extra={"tests/helpers.py": helper}
@@ -194,11 +213,46 @@ def test_project_configuration_needs_no_test_import() -> None:
     assert record.status is P
 
 
-@pytest.mark.parametrize("mark", ["skip", "skipif(True, reason='x')", "xfail"])
+@pytest.mark.parametrize(
+    "mark",
+    [
+        "pytest.mark.skip",
+        "pytest.mark.skipif(True, reason='x')",
+        "pytest.mark.xfail",
+        "unittest.skipIf(True, 'x')",
+        "unittest.skipUnless(False, 'x')",
+        "unittest.expectedFailure",
+    ],
+)
 def test_a_launch_inside_a_test_that_cannot_pass_is_not_evidence(mark: str) -> None:
     source = (
         "import pytest\nimport subprocess\nimport sys\n\n"
-        f"@pytest.mark.{mark}\ndef test_run():\n"
+        f"@{mark}\ndef test_run():\n"
         '    subprocess.check_call([sys.executable, "-m", "app.cli"])\n'
     )
     assert check(source, "app/cli.py").status is B
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        'import runpy\nrunpy.run_path("scripts/report.py")\n',
+        run('subprocess.check_call([sys.executable, "scripts/report.py"])'),
+        'import importlib\nm: object = importlib.import_module("scripts.report")\n',
+    ],
+)
+def test_a_written_test_file_must_look_at_what_it_runs(source: str) -> None:
+    assert check(source, "scripts/report.py", test_changed=True).status is B
+
+
+def test_a_written_test_that_asserts_the_output_links_the_script() -> None:
+    source = run('assert subprocess.check_output([sys.executable, "scripts/report.py"])')
+    assert check(source, "scripts/report.py", test_changed=True).status is P
+
+
+def test_a_very_long_dotted_name_is_not_followed() -> None:
+    name = ".".join(["a"] * 5000)
+    assert source_coverage.import_targets(TEST, f"import {name}\n".encode()) == set()
+    load = f'import importlib\nm = importlib.import_module("{name}")\n'.encode()
+    targets = source_coverage.import_targets(TEST, load) or set()
+    assert not any(t.startswith("a/") for t in targets)

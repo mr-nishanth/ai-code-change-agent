@@ -223,29 +223,65 @@ def _count(values: ast.expr) -> int | None:
     return None
 
 
+def _bindings_by_name(tree: ast.Module) -> dict[str, list[ast.stmt]]:
+    """Name -> every module- or class-level statement that assigns or extends it."""
+    found: dict[str, list[ast.stmt]] = {}
+    stack: list[ast.AST] = [tree]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, ast.Assign | ast.AnnAssign | ast.AugAssign):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    found.setdefault(target.id, []).append(node)
+        elif not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            stack.extend(c for c in ast.iter_child_nodes(node) if isinstance(c, ast.stmt))
+    return found
+
+
+def _single_value(node: ast.expr, names: Mapping[str, list[ast.stmt]]) -> ast.expr:
+    """A name assigned exactly once, plainly, stands for its value."""
+    if isinstance(node, ast.Name):
+        statements = names.get(node.id, [])
+        if len(statements) == 1:
+            statement = statements[0]
+            if isinstance(statement, ast.Assign | ast.AnnAssign) and statement.value:
+                return statement.value
+    return node
+
+
+def _shown(value: ast.expr, names: Mapping[str, list[ast.stmt]]) -> str:
+    """The expression and, transitively, every statement binding a name it reads."""
+    parts = [ast.dump(value)]
+    seen: set[str] = set()
+    queue: list[ast.AST] = [value]
+    while queue:
+        for node in ast.walk(queue.pop()):
+            if isinstance(node, ast.Name) and node.id not in seen:
+                seen.add(node.id)
+                for statement in names.get(node.id, []):
+                    parts.append(ast.dump(statement))
+                    queue.append(statement)
+    return "".join(parts)
+
+
 def _case_sets(tree: ast.Module) -> dict[str, Cases]:
     """Qualified name -> the parametrized cases declared for it by a decorator or a
-    `pytestmark`; a module-level literal named as the values is read through."""
-    literals = {
-        target.id: node.value
-        for node in tree.body
-        if isinstance(node, ast.Assign) and _count(node.value) is not None
-        for target in node.targets
-        if isinstance(target, ast.Name)
-    }
+    `pytestmark`; names assigned in the same file (values or mark aliases) are read through."""
+    names = _bindings_by_name(tree)
     found: dict[str, Cases] = {}
 
     def add(key: str, marks: Iterable[ast.expr]) -> None:
-        values = [v for v in map(_argvalues, marks) if v is not None]
+        resolved_marks = (_single_value(m, names) for m in marks)
+        values = [v for v in map(_argvalues, resolved_marks) if v is not None]
         if not values:
             return
         total: int | None = 1
         shown = []
         for value in values:
-            resolved = literals.get(value.id, value) if isinstance(value, ast.Name) else value
-            size = _count(resolved)
+            size = _count(_single_value(value, names))
             total = None if total is None or size is None else total * size
-            shown.append(ast.dump(resolved))
+            shown.append(_shown(value, names))
         found[key] = (total, tuple(shown))
 
     def visit(node: ast.AST, prefix: str) -> None:
@@ -276,7 +312,7 @@ def _added_cases(before: ast.Module, after: ast.Module) -> list[str]:
         old, new = _case_sets(before), _case_sets(after)
         existing = _collect(before)
         new_names = _collect(after) - existing
-    except (RecursionError, MemoryError):
+    except (RecursionError, MemoryError, ValueError):  # ValueError: an int too long to print
         return ["cases"]
     added = []
     for name, (count, shown) in new.items():

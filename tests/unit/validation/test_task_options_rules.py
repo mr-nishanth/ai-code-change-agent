@@ -331,3 +331,37 @@ def test_no_new_tests_allows_changed_or_removed_cases(old: bytes, new: bytes) ->
 def test_unchanged_uncountable_cases_are_not_new() -> None:
     before = _CASES.replace(b'"y", DATA)', b'"y", build())')
     assert _cases(before, before.replace(b"assert y", b"assert y > 0")) == []
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ('m = pytest.mark.parametrize("x", [1])\n@m\ndef test_a(x): pass\n', "[1]|[1, 2]"),
+        (
+            'C: list[int] = [1]\n@pytest.mark.parametrize("x", C)\ndef test_a(x): pass\n',
+            "[1]|[1, 2]",
+        ),
+        (
+            'B = [1]\nC = B + []\n@pytest.mark.parametrize("x", C)\ndef test_a(x): pass\n',
+            "B + []|B + [2]",
+        ),
+        (
+            'B = [1]\n@pytest.mark.parametrize("x", B)\ndef test_a(x): pass\n',
+            "B = [1]\n|B = [1]\nB += [2]\n",
+        ),
+        (
+            'class TestA:\n    C = [1]\n    @pytest.mark.parametrize("x", C)\n'
+            "    def test_a(self, x): pass\n",
+            "[1]|[1, 2]",
+        ),
+    ],
+)
+def test_no_new_tests_sees_cases_added_through_a_name(before: str, after: str) -> None:
+    old, new = after.split("|")
+    detail = _cases(before.encode(), before.replace(old, new).encode())
+    assert len(detail) == 1 and detail[0].endswith("test_a[cases]")
+
+
+def test_an_unprintable_case_value_is_a_violation_not_a_crash() -> None:
+    huge = "@pytest.mark.parametrize('x', [0x" + "f" * 5000 + "])\ndef test_a(x): pass\n"
+    assert _cases(b"def test_a(x): pass\n", huge.encode()) == ["cases"]
