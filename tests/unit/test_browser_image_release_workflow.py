@@ -21,9 +21,11 @@ def _steps(job: str) -> list[dict[str, Any]]:
     return list(JOBS[job]["steps"])
 
 
-def test_it_is_manual_only() -> None:
-    # The temporary push trigger (it started the first release run, GitHub run 48285797080) is gone.
-    assert set(TRIGGERS) == {"workflow_dispatch"}
+def test_it_runs_by_hand_and_on_pushes_to_the_one_release_branch_only() -> None:
+    # TEMPORARY push trigger: the file is not on the default branch, so it cannot be dispatched.
+    # Remove it (and this test's push half) after the first release run.
+    assert set(TRIGGERS) == {"workflow_dispatch", "push"}
+    assert TRIGGERS["push"] == {"branches": ["feat/browser-runtime-identity"]}  # nothing else
 
 
 def test_no_permission_by_default_and_publishing_only_in_the_publish_job() -> None:
