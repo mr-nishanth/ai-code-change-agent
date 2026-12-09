@@ -18,11 +18,10 @@ STEPS: list[dict[str, Any]] = JOB["steps"]
 TRIGGERS = WORKFLOW[True]  # YAML 1.1 reads the key `on` as a boolean
 
 
-def test_it_runs_by_hand_and_on_pushes_to_the_one_acceptance_branch_only() -> None:
-    # TEMPORARY push trigger: a workflow_dispatch workflow is not runnable until its file is on
-    # the default branch. Remove it (and this test's push half) after the acceptance run.
-    assert set(TRIGGERS) == {"workflow_dispatch", "push"}
-    assert TRIGGERS["push"] == {"branches": ["ci/linux-sandbox-acceptance"]}  # nothing else
+def test_it_is_manual_only() -> None:
+    # The temporary push trigger (used for the first acceptance run, GitHub run 48275464662) is
+    # gone: nothing starts this workflow except a person.
+    assert set(TRIGGERS) == {"workflow_dispatch"}
 
 
 def test_it_grants_the_token_read_access_to_the_contents_and_nothing_else() -> None:

@@ -6,18 +6,12 @@
 # Desktop, not rootless, engine kernel == host kernel), whether the image id matches the pin, and
 # whether every selected test passed with none skipped. Nothing here loosens that.
 #
-# Manual, plus the temporary branch-restricted push trigger below. No secrets, no repository writes, no deployment. A green run is evidence for the
+# Manual only. No secrets, no repository writes, no deployment. A green run is evidence for the
 # security review; it is not a merge or release approval.
 name: linux-sandbox-acceptance
 
 on:
   workflow_dispatch:
-  # TEMPORARY: a workflow_dispatch workflow cannot be started until its file is on the default
-  # branch, so the acceptance run is triggered by a push to this one branch. Remove this push
-  # trigger once acceptance is recorded (the workflow then stays manual-only).
-  push:
-    branches:
-      - ci/linux-sandbox-acceptance
 
 permissions:
   contents: read
