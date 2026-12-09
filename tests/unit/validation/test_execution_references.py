@@ -295,3 +295,26 @@ def test_many_unchecked_launches_are_scanned_once() -> None:
     started = time.monotonic()
     source_coverage.import_targets(TEST, source, runs=True)
     assert time.monotonic() - started < 5
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        'r = subprocess.run([sys.executable, "-m", "app.cli"])\n'
+        "    with pytest.raises(AssertionError):\n        assert r.returncode == 0",
+        'r = subprocess.run([sys.executable, "-m", "app.cli"])\n'
+        "    try:\n        assert r.returncode == 0\n"
+        "    except AssertionError:\n        pass",
+        'r = subprocess.run([sys.executable, "-m", "app.cli"])\n'
+        "    with contextlib.suppress(Exception):\n        r.check_returncode()",
+        "with expect(subprocess.CalledProcessError):\n"
+        '        subprocess.run([sys.executable, "-m", "app.cli"], check=True)',
+        'with quiet(Exception):\n        subprocess.check_call([sys.executable, "-m", "app.cli"])',
+    ],
+)
+def test_a_hidden_assertion_or_an_aliased_block_is_not_evidence(body: str) -> None:
+    source = (
+        "import contextlib, subprocess, sys\nimport pytest\n"
+        "from contextlib import suppress as quiet\nfrom pytest import raises as expect\n"
+    )
+    assert check(source + run(body), "app/cli.py").status is B

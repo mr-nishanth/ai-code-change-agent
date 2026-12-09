@@ -61,7 +61,7 @@ def _may_not_pass(node: ast.AST) -> bool:
 _EXPECTS_FAILURE = frozenset({"raises", "assertRaises", "assertRaisesRegex", "suppress"})
 
 
-def _hides_failure(node: ast.AST) -> list[ast.stmt]:
+def _hides_failure(node: ast.AST, aliases: dict[str, str]) -> list[ast.stmt]:
     """The statements under `node` whose failure would not fail the test: the body of a
     `pytest.raises`/`suppress` block or of a `try` that has an `except`."""
     if isinstance(node, ast.Try | ast.TryStar):
@@ -70,17 +70,18 @@ def _hides_failure(node: ast.AST) -> list[ast.stmt]:
         for item in node.items:
             if isinstance(item.context_expr, ast.Call):
                 func = item.context_expr.func
-                name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
-                if name in _EXPECTS_FAILURE:
+                # an import alias by what it names; self.assertRaises by its attribute
+                full = _dotted(func, aliases) or getattr(func, "attr", getattr(func, "id", ""))
+                if full.rsplit(".", 1)[-1] in _EXPECTS_FAILURE:
                     return node.body
     return []
 
 
-def _ignored(nodes: list[tuple[ast.AST, ast.AST | None]]) -> set[int]:
+def _ignored(nodes: list[tuple[ast.AST, ast.AST | None]], aliases: dict[str, str]) -> set[int]:
     """Nodes that are no evidence: skipped definitions and code whose failure is hidden."""
     found: set[int] = set()
     for node, _ in nodes:
-        stack: list[ast.AST] = [node] if _may_not_pass(node) else [*_hides_failure(node)]
+        stack: list[ast.AST] = [node] if _may_not_pass(node) else [*_hides_failure(node, aliases)]
         while stack:
             inner = stack.pop()
             if id(inner) not in found:
@@ -157,10 +158,12 @@ def _result_used(parent: ast.AST | None, read: set[str]) -> bool:
 Subjects = tuple[set[int], set[str]]  # asserted nodes (by id) and asserted names
 
 
-def _success_subjects(scope: ast.AST, name: str) -> Subjects:
+def _success_subjects(scope: ast.AST, name: str, ignored: set[int]) -> Subjects:
     """What `scope` asserts a zero return code of, for subprocess.run or subprocess.call."""
     subjects: list[ast.expr] = []
     for node in ast.walk(scope):
+        if id(node) in ignored:
+            continue
         if isinstance(node, ast.Assert):
             test = node.test
             if not (isinstance(test, ast.Compare) and len(test.ops) == 1):
@@ -189,6 +192,7 @@ def _checked(
     name: str,
     parents: dict[int, ast.AST],
     seen: dict[tuple[int, str], Subjects],
+    ignored: set[int],
 ) -> bool:
     """A failure of this call fails the test: `check_call`, `check_output`, `check=True`, or
     the same function (or the module) asserts its return code is zero."""
@@ -202,7 +206,7 @@ def _checked(
         scope = parents[id(scope)]
     key = (id(scope), name)
     if key not in seen:  # one walk per scope, whatever the number of calls in it
-        seen[key] = _success_subjects(scope, name)
+        seen[key] = _success_subjects(scope, name, ignored)
     nodes, names = seen[key]
     holder = parents.get(id(call))
     targets = holder.targets if isinstance(holder, ast.Assign) else []
@@ -235,7 +239,7 @@ def references(tree: ast.AST, *, runs: bool, used_only: bool = False) -> Referen
     aliases = _aliases(nodes)
     read = {n.id for n, _ in nodes if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
     executes_spec = any(isinstance(n, ast.Attribute) and n.attr == "exec_module" for n, _ in nodes)
-    ignored = _ignored(nodes)
+    ignored = _ignored(nodes, aliases)
     seen: dict[tuple[int, str], Subjects] = {}
     parents = {id(n): p for n, p in nodes if p is not None}
     found = References()
@@ -264,6 +268,6 @@ def references(tree: ast.AST, *, runs: bool, used_only: bool = False) -> Referen
             script = _script_path(_argument(node, 1, "location"))
             if script:
                 found.files.add(script)
-        elif name in _SUBPROCESS and _checked(node, name, parents, seen):
+        elif name in _SUBPROCESS and _checked(node, name, parents, seen, ignored):
             _subprocess(node, aliases, found)
     return found
