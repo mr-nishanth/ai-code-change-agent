@@ -513,7 +513,9 @@ class BrowserSession:
 
     def _log_runner_stderr(self, code: str) -> None:
         if self._duplex is not None:
-            _log.error("browser_runner_failed", code=code, stderr=self._duplex.stderr_tail())
+            # the runner's stderr can echo page text or URLs: only its size is logged
+            tail = self._duplex.stderr_tail()
+            _log.error("browser_runner_failed", code=code, stderr_bytes=len(tail.encode()))
 
     async def _read_message(self) -> dict[str, Any]:
         assert self._duplex is not None  # noqa: S101 - set before any read

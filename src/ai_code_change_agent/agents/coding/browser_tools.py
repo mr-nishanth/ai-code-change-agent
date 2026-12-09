@@ -85,6 +85,9 @@ def allowed_origins(urls: Sequence[str]) -> frozenset[tuple[str, str, int]]:
     return frozenset(out)
 
 
+_REASON = re.compile(r"[a-z][a-z_]{0,39}")
+
+
 def build_browser_tools(
     port: BrowserPort,
     *,
@@ -158,8 +161,10 @@ def build_browser_tools(
                 result = await (invoke() if invoke else port.call(cmd, **args))
             except BrowserToolError as exc:
                 log(tool, exc.code, call=calls)
-                detail = (
-                    f" ({one_line(exc.message, 200)})" if exc.code == "destination_denied" else ""
+                detail = (  # a policy reason code only: never text a page or a proxy could shape
+                    f" ({exc.message})"
+                    if exc.code == "destination_denied" and _REASON.fullmatch(exc.message)
+                    else ""
                 )
                 if cmd != "scroll":
                     await refresh()

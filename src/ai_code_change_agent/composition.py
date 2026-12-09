@@ -237,10 +237,7 @@ def build_browser_provider(
     ips = frozenset(h for h in extra_hosts if parse_ip(h) is not None) | own_ips
     ports = (own_ports - {80, 443}) | settings.browser_deny_ports  # never all web browsing
     jira_host = urlsplit(settings.jira_base_url).hostname if settings.jira_base_url else None
-    if settings.langsmith_tracing and not (
-        settings.langsmith_hide_inputs and settings.langsmith_hide_outputs
-    ):  # tool outputs carry page snapshots and screenshots
-        _log.warning("browser_page_content_reaches_langsmith_traces")
+    require_trace_privacy(settings)
     if (
         settings.browser_credentials_file is not None
         and settings.langsmith_tracing
@@ -274,6 +271,24 @@ def build_browser_provider(
         screenshot_max_bytes=settings.browser_screenshot_max_bytes,
         max_screenshots=settings.browser_max_screenshots_per_attempt,
     )
+
+
+def require_trace_privacy(settings: Settings) -> None:
+    """Browser tool outputs (page snapshots, screenshots, typed text, URLs) must not go to a
+    third-party trace service in staging/production: tracing a browser there needs both LangSmith
+    hide flags. Development only warns. The flags hide ALL inputs and outputs of the traces:
+    there is no selective redaction."""
+    if not settings.browser_enabled or not settings.langsmith_tracing:
+        return
+    if settings.langsmith_hide_inputs and settings.langsmith_hide_outputs:
+        return
+    if settings.app_env in ("staging", "production"):
+        msg = (
+            "LANGSMITH_TRACING with BROWSER_ENABLED in staging/production needs "
+            "LANGSMITH_HIDE_INPUTS and LANGSMITH_HIDE_OUTPUTS: page content must not reach traces"
+        )
+        raise ConfigurationError(msg)
+    _log.warning("browser_page_content_reaches_langsmith_traces")
 
 
 def _browser_policy(
@@ -490,7 +505,7 @@ def _release_manifest() -> ReleaseManifest:
     try:
         return load_release_manifest()
     except ManifestError as exc:
-        raise ConfigurationError(f"{exc.code}: {exc}") from None
+        raise ConfigurationError(f"execution_image_{exc.code}: {exc}") from None
 
 
 def _require_release_identity(

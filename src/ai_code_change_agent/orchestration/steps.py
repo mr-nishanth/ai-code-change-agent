@@ -186,6 +186,20 @@ S = AttemptStatus
 _log = get_logger("workflow")
 
 
+async def tear_down(sandboxes: Any, runtime: Any, handle: Any, sandbox: Any) -> None:
+    """Stop the sandbox and destroy the workspace, shielded: a second cancellation (a worker
+    shutdown) must not abandon a running container. The workspace goes even if the stop fails."""
+
+    async def steps() -> None:
+        try:
+            if sandbox is not None:
+                await sandboxes.stop(sandbox)
+        finally:
+            await runtime.destroy(handle)
+
+    await asyncio.shield(asyncio.ensure_future(steps()))
+
+
 class SandboxStarter(Protocol):
     async def start(
         self, handle: WorkspaceHandle, work: Path, *, writable: bool, toolchain: str = "python"
@@ -1088,9 +1102,7 @@ class CodeChangeSteps:
             async with self._d.runtime.watch(handle, sandbox) as monitor:
                 yield handle, sandbox, monitor
         finally:
-            if sandbox is not None:
-                await self._d.sandboxes.stop(sandbox)
-            await self._d.runtime.destroy(handle)
+            await tear_down(self._d.sandboxes, self._d.runtime, handle, sandbox)
 
     async def _latest_optional(
         self, a: CodeChangeAttempt, kind: ArtifactKind
