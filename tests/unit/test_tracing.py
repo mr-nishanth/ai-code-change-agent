@@ -70,3 +70,13 @@ def test_every_other_way_the_sdk_can_turn_tracing_on_is_removed_from_the_environ
     }  # fmt: skip
     assert configure_tracing(s(), env) is False
     assert env == {"LANGSMITH_TRACING": "false"}  # nothing else can send a trace elsewhere
+
+
+def test_both_prefixes_of_every_tracing_name_are_removed() -> None:
+    env = {
+        "LANGCHAIN_RUNS_ENDPOINTS": "x", "LANGCHAIN_OTEL_ENABLED": "true", "LANGCHAIN_OTEL_ONLY": "1",
+        "LANGSMITH_TRACING_MODE": "x", "LANGCHAIN_TRACING_MODE": "x", "LANGCHAIN_WORKSPACE_ID": "w",
+        "LANGCHAIN_HIDE_INPUTS": "false", "LANGCHAIN_HIDE_OUTPUTS": "false",
+    }  # fmt: skip
+    assert configure_tracing(s(), env) is False
+    assert env == {"LANGSMITH_TRACING": "false"}
