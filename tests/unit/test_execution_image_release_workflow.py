@@ -61,7 +61,7 @@ def test_the_token_goes_through_stdin_and_the_environment_never_an_argument() ->
 def test_the_registry_login_is_gone_before_any_test_runs() -> None:
     steps = _steps("verify")
     pull = next(s for s in steps if "docker pull" in s.get("run", ""))
-    assert pull["run"].index("docker logout") > pull["run"].index("docker pull")
+    assert pull["run"].rindex("docker logout") > pull["run"].index("docker pull")
     names = [s.get("name", "") for s in steps]
     assert names.index(pull["name"]) < next(i for i, n in enumerate(names) if "acceptance" in n)
 
@@ -79,6 +79,20 @@ def test_the_tested_artifact_is_pulled_by_an_immutable_digest() -> None:
     assert 'docker pull "$REFERENCE"' in verify
     assert "@sha256:[0-9a-f]{64}" in verify  # a tag is refused before the pull
     assert "WORKSPACE_IMAGE=$REFERENCE" in verify
+
+
+def test_the_registry_login_is_removed_even_when_a_command_fails() -> None:
+    for job in JOBS:
+        run = "\n".join(s.get("run", "") for s in _steps(job))
+        if "docker login" in run:
+            assert "trap 'docker logout ghcr.io' EXIT" in run
+
+
+def test_the_pushed_image_is_the_built_one_and_the_digest_is_cross_checked() -> None:
+    publish = "\n".join(s.get("run", "") for s in _steps("publish"))
+    assert 'docker tag "$built_id"' in publish  # the id that was built and checked, not a name
+    assert "digest: " in publish and '"$refs" != "$repository@$pushed"' in publish
+    assert JOBS["publish"]["env"]["BUILDX_NO_DEFAULT_ATTESTATIONS"] == "1"  # no index
 
 
 def test_exactly_one_published_digest_is_required() -> None:

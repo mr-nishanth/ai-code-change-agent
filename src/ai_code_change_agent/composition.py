@@ -14,6 +14,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -398,7 +399,10 @@ def _release_enforced(settings: Settings) -> bool:
     return settings.app_env in ("staging", "production")
 
 
+@lru_cache(maxsize=1)
 def _release_manifest() -> ReleaseManifest:
+    """Read once per process: what start verified is what every later container uses, even if the
+    file on disk changes afterwards (a new manifest needs a restart)."""
     try:
         return load_release_manifest()
     except ManifestError as exc:

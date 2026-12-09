@@ -31,6 +31,8 @@ jobs:
     permissions:
       contents: read
       packages: write # the only job that can publish
+    env:
+      BUILDX_NO_DEFAULT_ATTESTATIONS: "1" # a single-platform manifest, not an index with attestations
     outputs:
       reference: ${{ steps.publish.outputs.reference }}
     steps:
@@ -51,13 +53,20 @@ jobs:
           repository="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/acca-execution-python"
           local_tag=ai-code-change-agent/execution-python:0.3.0
           printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker tag "$local_tag" "$repository:sha-$GITHUB_SHA" # a readable name only, never the identity
-          docker push "$repository:sha-$GITHUB_SHA"
-          docker logout ghcr.io
+          trap 'docker logout ghcr.io' EXIT # the credential goes even when a later command fails
+          # tag by the id that was just built and checked: what is pushed is exactly that image
+          built_id="$(docker image inspect --format '{{.Id}}' "$local_tag")"
+          docker tag "$built_id" "$repository:sha-$GITHUB_SHA" # a readable name only, never the identity
+          docker push "$repository:sha-$GITHUB_SHA" | tee push.log
+          pushed="$(sed -n 's/^.*digest: \(sha256:[0-9a-f]\{64\}\) size:.*$/\1/p' push.log | tail -n 1)"
           refs="$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$local_tag" \
             | grep -E "^$repository@sha256:[0-9a-f]{64}$" || true)"
           if [ "$(printf '%s\n' "$refs" | grep -c .)" != 1 ]; then
             echo "expected exactly one published digest for $repository, got: $refs" >&2
+            exit 1
+          fi
+          if [ "$refs" != "$repository@$pushed" ]; then
+            echo "the registry digest reported by the push ($pushed) is not the local one ($refs)" >&2
             exit 1
           fi
           echo "reference=$refs" >> "$GITHUB_OUTPUT"
@@ -93,6 +102,7 @@ jobs:
             exit 1
           fi
           printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
           docker pull "$REFERENCE"
           docker logout ghcr.io # no registry credential remains while the tests run
           id="$(docker image inspect --format '{{.Id}}' "$REFERENCE")"

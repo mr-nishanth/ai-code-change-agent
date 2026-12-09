@@ -36,6 +36,11 @@ MANIFEST = ReleaseManifest.model_validate(
 )
 
 
+@pytest.fixture(autouse=True)
+def _fresh_manifest_cache() -> None:
+    composition._release_manifest.cache_clear()
+
+
 def _prod(image: str = REF, env: str = "production", **kw: Any) -> Settings:
     s = Settings(_env_file=None, workspace_root="/var/acca-test", workspace_image=image, **kw)
     return s.model_copy(update={"app_env": env})
@@ -180,6 +185,16 @@ def test_every_production_container_runs_by_the_manifest_image_id(
 ) -> None:
     _manifest(monkeypatch)
     assert execution_adapters(_prod())["python"].image == IMAGE_ID  # not the movable reference
+
+
+def test_a_manifest_edited_after_start_does_not_change_what_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _manifest(monkeypatch)
+    _start(_prod(), Probe())  # verified at start
+    other = MANIFEST.model_copy(update={"image_id": OTHER})
+    _manifest(monkeypatch, other)  # the file changes on disk afterwards
+    assert execution_adapters(_prod())["python"].image == IMAGE_ID  # still what was verified
 
 
 def test_production_adapters_are_not_built_without_the_manifest(
