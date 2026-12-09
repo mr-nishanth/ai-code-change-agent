@@ -102,6 +102,12 @@ These are OS-level guarantees and stronger than tool-level rules. Real-Docker te
 |---|---|
 | Recorded here: **toolchain-specific execution sits behind one `ExecutionAdapter` record per family; Python is the only adapter.** The record holds the image, a `ContainerToolchain` (environment, launcher argv), a `DependencyToolchain` (discover, merge, bundle) and a `ValidationToolchain` (before change, run checks, coverage); composition builds one `{"python": ...}` mapping and derives every part from it. No registry, factory, plugin loader or class hierarchy. The engine and steps keep the workspace, static and security rules, rebuild proof, decision, eligibility, repair routing and Jira wording. A profile without exactly one toolchain with an adapter is `BLOCKED` `unsupported_toolchain` when validation is required (nothing executes); an unknown family has no image or host fallback (the sandbox start now raises instead of using the default image). Python behaviour is unchanged (characterization tests pin the built-in profile id, launcher argv, container and sandbox env/argv and the image map). Cost if wrong: inline the Python implementations back into the runtime, sandbox, steps and engine. | `execution_adapters.py`, `composition.py`, `execution/docker/{toolchain,python_toolchain,runtime,sandbox}.py`, `application/dependencies/{toolchain,python}.py`, `validation/{adapter,python_checks,engine,classification}.py`, `orchestration/steps.py`; LLD 7.8 |
 
+## Execution sandbox acceptance (2026-12-09)
+
+| Decision | As implemented |
+|---|---|
+| Recorded here: **the execution image can be pinned by id or digest and is then verified and run by id; every container that runs repository-influenced or build tooling has cpu, open-file and file-size limits; Linux acceptance is a recorded run on a genuine Linux Docker Engine, never inferred.** `WORKSPACE_IMAGE_ID` / a digest `WORKSPACE_IMAGE` are checked at worker start (no pull, no fallback) and `REQUIRE_PINNED_EXECUTION_IMAGE` makes the pin mandatory. The resolver, installer and CA reader gain `--cpus`, `nofile` and `fsize`; the egress proxy gains cpus, swap and `nofile`. Not changed: the execution adapter records, Jira validation policy, the opt-out, evidence, the browser runtime. Details: LLD 7.8.1. |
+
 ## Persistence on DynamoDB, SQS and S3 (2026-11-27)
 
 | Decision | As implemented |
