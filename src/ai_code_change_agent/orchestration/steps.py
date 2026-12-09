@@ -9,7 +9,7 @@ import asyncio
 import hashlib
 import re
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -52,6 +52,11 @@ from ai_code_change_agent.application.delivery.pull_request import (
     not_validated_line,
 )
 from ai_code_change_agent.application.dependencies.ports import DependencyBundle, DependencyPreparer
+from ai_code_change_agent.application.dependencies.python import (
+    PythonDependencyToolchain,
+    inventory_summary,
+)
+from ai_code_change_agent.application.dependencies.toolchain import DependencyToolchain
 from ai_code_change_agent.application.errors import (
     ArtifactIntegrityError,
     WorkflowPreconditionError,
@@ -128,10 +133,6 @@ from ai_code_change_agent.domain.dependencies.inventory import (
 from ai_code_change_agent.domain.dependencies.manifests import (
     CategorizedDependencies,
     ManifestDiscoveryResult,
-    discover_repository_dependencies,
-    inventory_repository_tree,
-    merge_dependency_requests,
-    safe_policy_detail,
 )
 from ai_code_change_agent.domain.dependencies.policy import (
     DependencyFailureCode,
@@ -329,21 +330,7 @@ def _discovery_summary(found: ManifestDiscoveryResult) -> dict[str, Any]:
     return {
         "source_kind": found.source_kind,
         "provisioned": len(found.provisioned),
-        **_inventory_summary(found.inventory, found.warnings),
-    }
-
-
-def _inventory_summary(
-    inventory: RepositoryInventory, warnings: Sequence[str] = ()
-) -> dict[str, Any]:
-    return {
-        "manifests": len(inventory.manifests),
-        "lockfiles": len(inventory.lockfiles),
-        "python_declarations": len(inventory.python_declarations),
-        "test_configs": len(inventory.test_configs),
-        "excluded": len(inventory.excluded),
-        "warnings": sorted({*warnings, *(n.code for n in inventory.warnings)}),
-        "conflicts": sorted({n.code for n in inventory.conflicts}),
+        **inventory_summary(found.inventory, found.warnings),
     }
 
 
@@ -664,6 +651,9 @@ class StepDependencies:
     toolchains: frozenset[str] = frozenset({"python"})  # families with an execution image
     max_changed_file_bytes: int = 1024 * 1024
     dependencies: DependencyPreparer | None = None
+    # toolchain family -> dependency handling (composition derives it from its adapter mapping);
+    # None: the Python toolchain over `dependencies`, max_dependency_packages and the index URL
+    dependency_toolchains: Mapping[str, DependencyToolchain] | None = None
     approval_mode: str = "manual"  # composition passes WORKFLOW_APPROVAL_MODE (default automatic)
     # Staging/production with delivery on: FINAL ignores policy:automatic. Plan gate unchanged.
     manual_final_approval: bool = False
@@ -1163,23 +1153,8 @@ class CodeChangeSteps:
                 return await self._block(attempt_id, refused)
             async with self._workspace(a, writable=False) as (handle, sandbox, monitor):
                 baseline_tree = self._d.runtime.tree_path(handle, "baseline")
-                try:
-                    discovered = await asyncio.to_thread(
-                        discover_repository_dependencies,
-                        baseline_tree,
-                        max_packages=self._d.max_dependency_packages,
-                        expected_index_url=self._d.dependency_index_url,
-                    )
-                except DependencyPolicyError as exc:
-                    # what the repository holds, so the refusal can be understood (never raises)
-                    inventory = await asyncio.to_thread(inventory_repository_tree, baseline_tree)
-                    _log.warning(
-                        "repository_dependencies_refused",
-                        code=exc.code,
-                        detail=safe_policy_detail(exc),
-                        **_inventory_summary(inventory),
-                    )
-                    raise
+                toolchain = await self._dependency_toolchain(a)
+                discovered = await toolchain.discover(baseline_tree)
                 _log.info("repository_dependencies_discovered", **_discovery_summary(discovered))
                 if discovered.provisioned:
                     story = replace(
@@ -1288,9 +1263,7 @@ class CodeChangeSteps:
         profile = (await self._d.profiles.get(a.profile_version_id)).profile
         reasons: list[str] = []
         try:
-            merge_dependency_requests(
-                discovered, plan.dependencies, max_packages=self._d.max_dependency_packages
-            )
+            self._toolchain_of(profile).merge(discovered, plan.dependencies)
         except DependencyPolicyError as exc:
             reasons.append(exc.code)
         if len(plan.changes) > profile.limits.max_files_changed:
@@ -1353,16 +1326,29 @@ class CodeChangeSteps:
         return reasons
 
     async def _bundle(
-        self, plan: ImplementationPlan, discovered: ManifestDiscoveryResult
+        self, a: CodeChangeAttempt, plan: ImplementationPlan, discovered: ManifestDiscoveryResult
     ) -> DependencyBundle | None:
-        requests = merge_dependency_requests(
-            discovered, plan.dependencies, max_packages=self._d.max_dependency_packages
-        )
-        if not requests:
-            return None
-        if self._d.dependencies is None:
-            raise DependencyPolicyError(DependencyFailureCode.PREPARATION_UNAVAILABLE)
-        return await self._d.dependencies.prepare(requests)
+        toolchain = await self._dependency_toolchain(a)
+        return await toolchain.bundle(toolchain.merge(discovered, plan.dependencies))
+
+    async def _dependency_toolchain(self, a: CodeChangeAttempt) -> DependencyToolchain:
+        return self._toolchain_of((await self._d.profiles.get(a.profile_version_id)).profile)
+
+    def _toolchain_of(self, profile: RepositoryProfile) -> DependencyToolchain:
+        """The dependency toolchain of the profile's toolchain (prepare BLOCKED any other)."""
+        toolchains = self._d.dependency_toolchains
+        if toolchains is None:
+            toolchains = {
+                "python": PythonDependencyToolchain(
+                    max_packages=self._d.max_dependency_packages,
+                    index_url=self._d.dependency_index_url,
+                    preparer=self._d.dependencies,
+                )
+            }
+        found = toolchains.get(profile.toolchains[0]) if profile.toolchains else None
+        if found is None:  # never another toolchain's dependency handling
+            raise WorkflowPreconditionError(NO_EXECUTION_IMAGE)
+        return found
 
     async def implement(self, attempt_id: uuid.UUID, feedback: str | None) -> StepResult:
         a = await self._attempt(attempt_id)
@@ -1378,7 +1364,7 @@ class CodeChangeSteps:
             )
             discovered = await self._discovered(a)
             story = await self._story(a)
-            bundle = await self._bundle(plan, discovered)
+            bundle = await self._bundle(a, plan, discovered)
             if bundle is not None:
                 await store_model(
                     self._d.artifacts,
@@ -1481,7 +1467,7 @@ class CodeChangeSteps:
             commit = a.base_commit_sha
             options = TaskOptions.of_snapshot(a.task_options)  # never Jira again
             discovered = await self._discovered(a)
-            bundle = await self._bundle(plan, discovered)  # the same verified bundle (cache hit)
+            bundle = await self._bundle(a, plan, discovered)  # the same verified bundle (cache hit)
             if bundle is not None:  # validation must use exactly what the agent worked with
                 lock_ref, lock_sha = await self._latest(a, ArtifactKind.DEPENDENCY_LOCK)
                 used = await load_verified(

@@ -1,15 +1,16 @@
-"""The independent Python validation engine (not an AI agent).
+"""The independent validation engine (not an AI agent); Python is its only toolchain adapter.
 
 Input: the pinned baseline, the changeset the platform extracted from the implementation
 sandbox, the approved plan and the published repository profile. It never trusts the agent's
 report. It rebuilds a FRESH workspace from the baseline, applies the changeset, proves the
 rebuilt tree is exactly baseline + changes, runs the profile's validation commands in a new
-network-less container, and decides PR eligibility. The fresh workspace is always destroyed.
+network-less container through the profile toolchain's adapter (validation/adapter.py), and
+decides PR eligibility. The fresh workspace is always destroyed.
 """
 
 import asyncio
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 
 from ai_code_change_agent.agents.coding.schemas import ImplementationPlan
@@ -26,7 +27,12 @@ from ai_code_change_agent.application.workspaces.models import (
 from ai_code_change_agent.application.workspaces.ports import BaselineSource, WorkspaceRuntime
 from ai_code_change_agent.domain.repositories.command_policy import CommandPolicy
 from ai_code_change_agent.domain.repositories.profile import RepositoryProfile
-from ai_code_change_agent.validation import rules, source_coverage, task_options_rules
+from ai_code_change_agent.validation import rules, task_options_rules
+from ai_code_change_agent.validation.adapter import (
+    ChecksBlocked,
+    ChecksContext,
+    ValidationToolchain,
+)
 from ai_code_change_agent.validation.classification import ReasonCode, error_code
 from ai_code_change_agent.validation.decision import commands_check, decide, required_tests
 from ai_code_change_agent.validation.git_inspector import changeset_sha256, expected_manifest
@@ -40,16 +46,8 @@ from ai_code_change_agent.validation.schemas import (
     ValidationReport,
 )
 from ai_code_change_agent.validation.security_scanner import secrets
-from ai_code_change_agent.validation.test_evidence import (
-    BaselineTests,
-    ChangeFocus,
-    pytest_plugin_modules,
-    touches_test_config,
-)
 
 BaselineFactory = Callable[[], Awaitable[BaselineSource]]
-MAX_CONFTESTS_READ = 200  # baseline conftest.py files read for pytest_plugins (more: dynamic)
-MAX_CONFTEST_BYTES = 256 * 1024
 
 # Workspace error codes that only the changeset can cause, when raised while applying it
 # (DockerWorkspaceRuntime.apply_changes and execution/fs.py): an unsafe, protected, duplicate,
@@ -87,12 +85,13 @@ class ValidationInput:
 @dataclass(frozen=True)
 class _Run:
     """One fresh rebuild: its integrity check, the commands it ran (none when `executed` is
-    False), the baseline text of the modified .py files and the test-file option check."""
+    False), the baseline text of the modified .py files, the toolchain's coverage evidence and
+    the test-file option check."""
 
     rebuild: CheckRecord
     commands: list[CommandRecord]
     baseline_text: dict[str, bytes]
-    coverage: source_coverage.Evidence | None
+    coverage: object | None
     options: CheckRecord | None = None
     executed: bool = False
 
@@ -143,17 +142,63 @@ def _options_check(data: ValidationInput, baseline_text: dict[str, bytes]) -> Ch
     )
 
 
-def _unsupported(changes: tuple[FileChange, ...]) -> list[CheckRecord]:
-    """When nothing ran to judge the Python linkage, the source-coverage check is still recorded
+async def _unsupported(
+    adapter: ValidationToolchain | None, changes: tuple[FileChange, ...]
+) -> list[CheckRecord]:
+    """When nothing ran to judge the source linkage, the source-coverage check is still recorded
     if the change has a technology the platform cannot validate (BLOCKED, never repaired)."""
-    check = source_coverage.evaluate(changes, None)
+    if adapter is None:
+        return []
+    check = await adapter.coverage(changes, None)
     return [check] if check.status is CheckStatus.BLOCKED else []
 
 
+def _no_adapter(data: ValidationInput) -> list[CheckRecord]:
+    """Validation is required but the profile does not name exactly one toolchain with a
+    registered adapter: nothing executes (no workspace either), never a pass."""
+    reason = ReasonCode.UNSUPPORTED_TOOLCHAIN.value
+    kinds: tuple[CheckKind, ...] = (
+        CheckKind.REBUILD_INTEGRITY,
+        CheckKind.TEST_EVIDENCE_INTEGRITY,
+        CheckKind.REQUIRED_TESTS,
+        CheckKind.SOURCE_COVERAGE,
+    )
+    if data.task_options.forbids_new_tests:
+        kinds = (CheckKind.TASK_OPTIONS, *kinds)
+    toolchains = ", ".join(data.profile.toolchains) or "none"
+    blocked = CheckRecord(
+        kind=CheckKind.COMMANDS,
+        status=CheckStatus.BLOCKED,
+        detail=f"no validation adapter for the profile's toolchains ({toolchains})",
+        reason_code=reason,
+    )
+    return [blocked, *_skipped(reason, *kinds)]
+
+
+def _default_toolchains() -> dict[str, ValidationToolchain]:
+    from ai_code_change_agent.validation.python_checks import PYTHON_CHECKS
+
+    return {"python": PYTHON_CHECKS}
+
+
 class ValidationEngine:
-    def __init__(self, runtime: WorkspaceRuntime, policy: CommandPolicy | None = None) -> None:
+    def __init__(
+        self,
+        runtime: WorkspaceRuntime,
+        policy: CommandPolicy | None = None,
+        toolchains: Mapping[str, ValidationToolchain] | None = None,
+    ) -> None:
         self._runtime = runtime
         self._policy = policy or CommandPolicy()
+        # toolchain family -> validation adapter (composition passes its one mapping)
+        self._toolchains = dict(toolchains) if toolchains is not None else _default_toolchains()
+
+    def _adapter(self, profile: RepositoryProfile) -> ValidationToolchain | None:
+        """The adapter of the profile's single toolchain; None unless the profile names exactly
+        one toolchain and it has a registered adapter."""
+        if len(profile.toolchains) != 1:
+            return None
+        return self._toolchains.get(profile.toolchains[0])
 
     async def validate(self, data: ValidationInput) -> ValidationReport:
         changes = data.changes
@@ -168,15 +213,18 @@ class ValidationEngine:
         ]
         commands: list[CommandRecord] = []
         static_ok = all(c.status is CheckStatus.PASSED for c in checks)
-        if static_ok:
-            run = await self._fresh_run(data)
+        adapter = self._adapter(data.profile)
+        if static_ok and adapter is None and not data.task_options.skip_validation:
+            checks += _no_adapter(data)
+        elif static_ok:
+            run = await self._fresh_run(data, adapter)
             commands = run.commands
             checks.append(run.rebuild)
             if run.options is not None:
                 checks.append(run.options)
             checks.append(rules.test_evidence_tamper(changes, run.baseline_text))
             if run.rebuild.status is not CheckStatus.PASSED:
-                checks += _unsupported(changes)
+                checks += await _unsupported(adapter, changes)
             elif not run.executed:
                 # a test-file option the change violates is a static failure: nothing executes;
                 # else the Story opted out of validation: no command runs, never a pass
@@ -186,15 +234,12 @@ class ValidationEngine:
                 )
                 checks += _skipped(reason.value, *_NOT_RUN)
             else:
+                assert adapter is not None  # noqa: S101 - executed only through an adapter
                 tests = required_tests(commands)
                 checks += [tests, commands_check(commands, data.validation_policy)]
-                # the Python linkage is judged only on tests that passed (else not evaluated)
+                # the source linkage is judged only on tests that passed (else not evaluated)
                 passed = tests.status is CheckStatus.PASSED
-                checks.append(
-                    await asyncio.to_thread(  # the import walk: off the loop, heartbeats go on
-                        source_coverage.evaluate, changes, run.coverage if passed else None
-                    )
-                )
+                checks.append(await adapter.coverage(changes, run.coverage if passed else None))
         else:  # nothing is executed for a changeset that already fails a static rule
             kinds: tuple[CheckKind, ...] = (
                 CheckKind.REBUILD_INTEGRITY,
@@ -239,10 +284,11 @@ class ValidationEngine:
                     continue
         return texts
 
-    async def _fresh_run(self, data: ValidationInput) -> _Run:
-        """Rebuild baseline + changes in a fresh workspace and run the profile's commands, unless
-        a test-file option is violated (a static failure) or the Story opted out of validation
-        (then the rebuild is still proven, nothing executes)."""
+    async def _fresh_run(self, data: ValidationInput, adapter: ValidationToolchain | None) -> _Run:
+        """Rebuild baseline + changes in a fresh workspace and run the profile's commands through
+        the toolchain's adapter, unless a test-file option is violated (a static failure) or the
+        Story opted out of validation (then the rebuild is still proven, nothing executes and no
+        adapter is called)."""
         handle: WorkspaceHandle | None = None
         applying = False
         baseline_text: dict[str, bytes] = {}
@@ -263,20 +309,17 @@ class ValidationEngine:
                 options is not None and options.status is CheckStatus.FAILED
             ):
                 return await self._rebuild_only(handle, data, baseline, baseline_text, options)
-            from ai_code_change_agent.validation.test_runner import BaselineCollectionError
-
-            touched = await self._config_touched(handle, data, baseline, baseline_text)
+            assert adapter is not None  # noqa: S101 - validate() blocks a missing adapter
+            ctx = ChecksContext(self._runtime, handle, data, baseline, baseline_text, self._policy)
             try:
-                tests = await self._baseline_tests(handle, data, baseline, touched)
-            except BaselineCollectionError as exc:
-                # F10: never a silent fallback to the weaker rule; BLOCKED, retryable
-                failed = ReasonCode.BASELINE_COLLECTION_FAILED.value
+                before = await adapter.before_change(ctx)
+            except ChecksBlocked as exc:
                 return _Run(
                     CheckRecord(
                         kind=CheckKind.REBUILD_INTEGRITY,
                         status=CheckStatus.BLOCKED,
-                        detail=str(exc),
-                        reason_code=failed,
+                        detail=exc.detail,
+                        reason_code=exc.reason_code,
                     ),
                     [],
                     baseline_text,
@@ -289,29 +332,12 @@ class ValidationEngine:
             rebuilt, differs = await self._rebuilt(handle, data, baseline)
             if differs is not None:
                 return _Run(differs, [], baseline_text, None, options)
-            # read before any command runs, so nothing a command writes can link a module
-            tree = await self._python_tree(handle, rebuilt, data.changes)
-            passed_files: set[str] = set()
-            collected_files: set[str] = set()
-            from ai_code_change_agent.validation.test_runner import run_commands
-
-            commands = await run_commands(
-                self._runtime,
-                handle,
-                data.profile,
-                self._policy,
-                changes=data.changes,
-                baseline_paths=baseline.paths,
-                baseline_tests=tests,
-                config_touched=touched,
-                passed_test_files=passed_files,
-                collected_test_files=collected_files,
-            )
+            checked = await adapter.run_checks(ctx, rebuilt, before)
             return _Run(
                 CheckRecord(kind=CheckKind.REBUILD_INTEGRITY, status=CheckStatus.PASSED),
-                commands,
+                list(checked.commands),
                 baseline_text,
-                source_coverage.Evidence(tree, frozenset(passed_files), frozenset(collected_files)),
+                checked.evidence,
                 options,
                 executed=True,
             )
@@ -384,87 +410,6 @@ class ValidationEngine:
         _, differs = await self._rebuilt(handle, data, baseline)
         passed = CheckRecord(kind=CheckKind.REBUILD_INTEGRITY, status=CheckStatus.PASSED)
         return _Run(differs or passed, [], baseline_text, None, options)
-
-    async def _python_tree(
-        self, handle: WorkspaceHandle, rebuilt: TreeManifest, changes: tuple[FileChange, ...]
-    ) -> source_coverage.Tree:
-        """The work tree's .py files for the source-coverage check (only when the change has a
-        Python source file to judge); a file that cannot be read, or more files or total bytes
-        than are read, leave the tree incomplete (its imports are not followed)."""
-        if not source_coverage.needs_tree(changes):
-            return source_coverage.Tree({}, complete=True)
-        paths = sorted(p for p in rebuilt.paths if source_coverage.is_python(p))
-        complete = len(paths) <= source_coverage.MAX_TREE_FILES
-        files: dict[str, bytes] = {}
-        total = 0
-        for path in paths[: source_coverage.MAX_TREE_FILES]:
-            try:
-                content = await self._runtime.read_file(
-                    handle, path, tree="work", max_bytes=source_coverage.MAX_FILE_BYTES
-                )
-            except WorkspaceError:
-                complete = False
-                continue
-            total += len(content)
-            if total > source_coverage.MAX_TREE_BYTES:
-                complete = False
-                break
-            files[path] = content
-        return source_coverage.Tree(files, complete)
-
-    async def _config_touched(
-        self,
-        handle: WorkspaceHandle,
-        data: ValidationInput,
-        baseline: TreeManifest,
-        baseline_text: dict[str, bytes],
-    ) -> bool:
-        """Can the change alter what pytest selects (F5, review 6 N1)? A configuration file, a
-        hook or plugin list it adds to any module, or a module that a baseline conftest loads
-        through pytest_plugins (read from the syntax tree; an unreadable, unparsable or dynamic
-        list, or more conftests than are read, makes every .py change count)."""
-        conftests = sorted(p for p in baseline.paths if p.rsplit("/", 1)[-1] == "conftest.py")
-        modules: set[str] = set()
-        dynamic = len(conftests) > MAX_CONFTESTS_READ
-        for path in conftests[:MAX_CONFTESTS_READ]:
-            try:
-                text = await self._runtime.read_file(
-                    handle, path, tree="baseline", max_bytes=MAX_CONFTEST_BYTES
-                )
-            except WorkspaceError:
-                dynamic = True
-                continue
-            names, unknown = pytest_plugin_modules(text)
-            modules |= names
-            dynamic = dynamic or unknown
-        return touches_test_config(
-            data.changes, baseline_text, frozenset(modules), plugins_dynamic=dynamic
-        )
-
-    async def _baseline_tests(
-        self,
-        handle: WorkspaceHandle,
-        data: ValidationInput,
-        baseline: TreeManifest,
-        config_touched: bool,
-    ) -> dict[str, BaselineTests] | None:
-        """R4/F4/F5: when the change modifies or deletes existing test files, or touches pytest
-        configuration, every test command runs a platform collect-only on the BASELINE tree (the
-        change is not applied yet, so it cannot influence it), listing those files' node hashes,
-        per-file counts and the deselected count; the work tree is rebuilt from the baseline
-        afterwards. None when nothing needs a baseline. A collection that could not complete
-        raises BaselineCollectionError."""
-        existing = [p for p in ChangeFocus.of(data.changes).existing if p in baseline.paths]
-        if not existing and not config_touched:
-            return None
-        from ai_code_change_agent.validation.test_runner import collect_baseline_tests
-
-        try:
-            return await collect_baseline_tests(
-                self._runtime, handle, data.profile, self._policy, existing
-            )
-        finally:
-            await self._runtime.reset_work(handle)  # whatever the collection wrote is gone
 
     @staticmethod
     def _acceptance(

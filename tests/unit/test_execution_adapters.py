@@ -1,0 +1,400 @@
+"""Execution adapter contract (docs/architecture/LLD.md, "Execution adapters").
+
+The engine and the steps choose the adapter from the profile's toolchain; an adapter supplies only
+toolchain-specific parts. Workspace lifecycle, static and security rules, the rebuild proof, the
+decision and delivery eligibility stay in the engine and steps."""
+
+import dataclasses
+import uuid
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from ai_code_change_agent.application.dependencies.ports import DependencyBundle
+from ai_code_change_agent.application.dependencies.python import PythonDependencyToolchain
+from ai_code_change_agent.application.jira.task_options import TaskOptions
+from ai_code_change_agent.application.workspaces.errors import WorkspaceRuntimeError
+from ai_code_change_agent.application.workspaces.models import ApprovedCommand, FileChange
+from ai_code_change_agent.composition import (
+    build_sandbox_manager,
+    build_workspace_runtime,
+    execution_adapters,
+    execution_images,
+    validation_engine,
+)
+from ai_code_change_agent.core.config import Settings
+from ai_code_change_agent.domain.changes.models import ApprovalDecision, ApprovalGate, TaskOption
+from ai_code_change_agent.domain.changes.states import AttemptStatus
+from ai_code_change_agent.domain.dependencies.manifests import ManifestDiscoveryResult
+from ai_code_change_agent.domain.repositories.command_policy import CommandKind
+from ai_code_change_agent.domain.repositories.profile import RepositoryProfile
+from ai_code_change_agent.execution.docker.python_toolchain import PYTHON_CONTAINER
+from ai_code_change_agent.execution.docker.sandbox import SandboxLimits, SandboxManager
+from ai_code_change_agent.execution_adapters import ExecutionAdapter
+from ai_code_change_agent.validation.adapter import ChecksBlocked, ChecksContext, ChecksRun
+from ai_code_change_agent.validation.decision import blocking_reason
+from ai_code_change_agent.validation.eligibility import (
+    EVIDENCE_MISMATCH,
+    EVIDENCE_MISSING,
+    delivery_refusals,
+)
+from ai_code_change_agent.validation.engine import ValidationEngine, ValidationInput
+from ai_code_change_agent.validation.python_checks import PythonChecks
+from ai_code_change_agent.validation.schemas import (
+    CheckKind,
+    CheckRecord,
+    CheckStatus,
+    CommandRecord,
+    Decision,
+    ValidationReport,
+)
+from tests.support.changes import python_profile
+from tests.support.workflow import make_rig
+from tests.unit.execution.fakes import FILES, FakeRunner, ListBaseline, created, make_runtime, spec
+from tests.unit.validation.test_engine_evidence import APP, data
+
+P, B = CheckStatus.PASSED, CheckStatus.BLOCKED
+SKIP = TaskOptions(frozenset({TaskOption.SKIP_VALIDATION}))
+UNSUPPORTED = "unsupported_toolchain"
+
+
+def profile(*toolchains: str) -> RepositoryProfile:
+    doc = python_profile(toolchains=list(toolchains))
+    return RepositoryProfile.model_validate({**doc, "commands": doc["commands"][:1]})
+
+
+def passed_test(evidence: Any = None) -> CommandRecord:
+    return CommandRecord(
+        command_id="test",
+        kind="test",
+        status="PASSED",
+        exit_code=0,
+        duration_ms=1,
+        outcome=P,
+        repair_eligible=False,
+        evidence=evidence,
+    )
+
+
+class FakeChecks:
+    """A second toolchain's validation adapter: scripted, records every call."""
+
+    def __init__(
+        self,
+        commands: tuple[CommandRecord, ...] = (),
+        *,
+        raises: BaseException | None = None,
+        blocked: ChecksBlocked | None = None,
+    ) -> None:
+        self.commands = commands
+        self.raises = raises
+        self.blocked = blocked
+        self.calls: list[tuple[str, Any]] = []
+
+    async def before_change(self, ctx: ChecksContext) -> object:
+        self.calls.append(("before_change", ctx.data.attempt_id))
+        if self.blocked is not None:
+            raise self.blocked
+        return "baseline-facts"
+
+    async def run_checks(self, ctx: ChecksContext, rebuilt: Any, before: object) -> ChecksRun:
+        self.calls.append(("run_checks", before))
+        if self.raises is not None:
+            raise self.raises
+        return ChecksRun(self.commands, "evidence")  # type: ignore[arg-type]  # a tuple
+
+    async def coverage(
+        self, changes: tuple[FileChange, ...], evidence: object | None
+    ) -> CheckRecord:
+        self.calls.append(("coverage", evidence))
+        return CheckRecord(kind=CheckKind.SOURCE_COVERAGE, status=P)
+
+    def executed(self) -> list[str]:
+        return [name for name, _ in self.calls if name in {"before_change", "run_checks"}]
+
+
+class Counting:
+    """Counts workspace creation and destruction around a real runtime."""
+
+    def __init__(self, runtime: Any) -> None:
+        self.runtime = runtime
+        self.created = 0
+        self.destroyed = 0
+        real_create, real_destroy = runtime.create, runtime.destroy
+
+        async def create(*a: Any, **k: Any) -> Any:
+            self.created += 1
+            return await real_create(*a, **k)
+
+        async def destroy(*a: Any, **k: Any) -> Any:
+            self.destroyed += 1
+            return await real_destroy(*a, **k)
+
+        runtime.create, runtime.destroy = create, destroy
+
+
+async def engine_run(
+    tmp_path: Path, toolchains: dict[str, Any] | None, d: ValidationInput
+) -> tuple[ValidationReport, Counting, FakeRunner]:
+    runtime, fake = make_runtime(tmp_path)
+    counting = Counting(runtime)
+    report = await ValidationEngine(runtime, toolchains=toolchains).validate(d)
+    return report, counting, fake
+
+
+def check(report: ValidationReport, kind: CheckKind) -> CheckRecord:
+    return next(c for c in report.checks if c.kind is kind)
+
+
+# ----- adapter choice --------------------------------------------------------------------
+
+
+async def test_the_profile_toolchain_chooses_the_adapter(tmp_path: Path) -> None:
+    python, fake = FakeChecks((passed_test(),)), FakeChecks((passed_test(),))
+    d = data((APP,), profile("fake"))
+    report, _, _ = await engine_run(tmp_path, {"python": python, "fake": fake}, d)
+    assert python.calls == [] and fake.executed() == ["before_change", "run_checks"]
+    assert fake.calls[0] == ("before_change", d.attempt_id)
+    assert fake.calls[1] == ("run_checks", "baseline-facts")  # what before_change returned
+    assert fake.calls[2] == ("coverage", "evidence")  # what run_checks returned
+    assert report.decision is Decision.PASSED
+
+
+@pytest.mark.parametrize("toolchains", [("node",), (), ("python", "fake")])
+async def test_an_unsupported_toolchain_is_blocked_and_nothing_executes(
+    tmp_path: Path, toolchains: tuple[str, ...]
+) -> None:
+    python, fake = FakeChecks((passed_test(),)), FakeChecks((passed_test(),))
+    d = data((APP,), profile(*toolchains))
+    report, counting, runner = await engine_run(tmp_path, {"python": python, "fake": fake}, d)
+    assert report.decision is Decision.BLOCKED and not report.passed
+    assert blocking_reason(report.checks) == UNSUPPORTED
+    blocked = check(report, CheckKind.COMMANDS)
+    assert blocked.status is B and blocked.mandatory and blocked.reason_code == UNSUPPORTED
+    assert not [c for c in report.checks if c.status is P and c.kind is not CheckKind.SECRETS
+                and c.kind in (CheckKind.REBUILD_INTEGRITY, CheckKind.REQUIRED_TESTS,
+                               CheckKind.SOURCE_COVERAGE, CheckKind.TEST_EVIDENCE_INTEGRITY)]  # fmt: skip
+    assert python.calls == [] and fake.calls == [] and report.commands == []
+    assert counting.created == 0 and runner.runs() == []
+
+
+async def test_the_default_engine_runs_only_python(tmp_path: Path) -> None:
+    report, counting, runner = await engine_run(tmp_path, None, data((APP,), profile("fake")))
+    assert blocking_reason(report.checks) == UNSUPPORTED
+    assert counting.created == 0 and runner.runs() == []
+
+
+# ----- what the engine keeps -------------------------------------------------------------
+
+
+async def test_required_validation_calls_the_adapter_and_the_engine_decides(
+    tmp_path: Path,
+) -> None:
+    failed = CommandRecord(
+        command_id="test", kind="test", status="FAILED", exit_code=1, duration_ms=1,
+        outcome=CheckStatus.FAILED, reason_code="tests_failed", repair_eligible=True,
+    )  # fmt: skip
+    fake = FakeChecks((failed,))
+    report, counting, _ = await engine_run(tmp_path, {"fake": fake}, data((APP,), profile("fake")))
+    assert fake.executed() == ["before_change", "run_checks"]
+    assert report.commands == [failed]  # the adapter's records, as a list
+    assert check(report, CheckKind.REQUIRED_TESTS).status is CheckStatus.FAILED
+    assert report.decision is Decision.FAILED
+    assert check(report, CheckKind.REBUILD_INTEGRITY).status is P  # the engine's rebuild proof
+    assert counting.created == counting.destroyed == 1
+
+
+async def test_an_adapter_with_no_test_command_is_never_deliverable(tmp_path: Path) -> None:
+    d = data((APP,), profile("fake"))
+    report, _, _ = await engine_run(tmp_path, {"fake": FakeChecks(())}, d)
+    tests = check(report, CheckKind.REQUIRED_TESTS)
+    assert tests.status is B and tests.reason_code == "profile_defines_no_test_command"
+    assert report.decision is Decision.BLOCKED
+    assert delivery_refusals(
+        report, attempt_id=d.attempt_id, changes=d.changes, base_commit_sha=d.base_commit_sha
+    )
+
+
+async def test_a_passed_test_without_verified_evidence_is_never_deliverable(
+    tmp_path: Path,
+) -> None:
+    d = data((APP,), profile("fake"))
+    report, _, _ = await engine_run(tmp_path, {"fake": FakeChecks((passed_test(),))}, d)
+    refusals = delivery_refusals(
+        report,
+        attempt_id=d.attempt_id,
+        changes=d.changes,
+        base_commit_sha=d.base_commit_sha,
+        profile=d.profile,
+    )
+    assert EVIDENCE_MISSING in refusals
+
+
+async def test_a_blocked_baseline_step_runs_nothing_more(tmp_path: Path) -> None:
+    fake = FakeChecks((passed_test(),), blocked=ChecksBlocked("baseline_collection_failed", "x"))
+    report, counting, _ = await engine_run(tmp_path, {"fake": fake}, data((APP,), profile("fake")))
+    rebuild = check(report, CheckKind.REBUILD_INTEGRITY)
+    assert rebuild.status is B and rebuild.reason_code == "baseline_collection_failed"
+    assert rebuild.detail == "x" and fake.executed() == ["before_change"]
+    assert report.decision is Decision.BLOCKED and counting.destroyed == 1
+
+
+async def test_an_adapter_exception_destroys_the_workspace_and_yields_no_report(
+    tmp_path: Path,
+) -> None:
+    fake = FakeChecks(raises=RuntimeError("adapter bug"))
+    runtime, _ = make_runtime(tmp_path)
+    counting = Counting(runtime)
+    engine = ValidationEngine(runtime, toolchains={"fake": fake})
+    with pytest.raises(RuntimeError, match="adapter bug"):
+        await engine.validate(data((APP,), profile("fake")))
+    assert counting.created == counting.destroyed == 1
+
+
+async def test_skip_validation_calls_no_executing_adapter_method(tmp_path: Path) -> None:
+    fake = FakeChecks((passed_test(),))
+    d = dataclasses.replace(data((APP,), profile("fake")), task_options=SKIP)
+    report, _, runner = await engine_run(tmp_path, {"fake": fake}, d)
+    assert fake.executed() == [] and runner.runs() == []
+    assert report.decision is Decision.NOT_VALIDATED and not report.passed
+    refusals = delivery_refusals(
+        report,
+        attempt_id=d.attempt_id,
+        changes=d.changes,
+        base_commit_sha=d.base_commit_sha,
+        task_options=SKIP,
+        allow_unvalidated=True,
+    )
+    assert refusals == []  # only the explicit opt-out branch, with the operator's key
+
+
+async def test_the_python_adapter_keeps_the_attempt_identity(tmp_path: Path) -> None:
+    d = data((APP,))
+    report, _, _ = await engine_run(tmp_path, None, d)
+    assert report.decision is Decision.PASSED and report.attempt_id == str(d.attempt_id)
+    tests = [c for c in report.commands if c.kind == "test"]
+    assert tests and all(
+        c.evidence and c.evidence.binding.attempt_id == str(d.attempt_id) for c in tests
+    )
+
+    def refusals(attempt_id: uuid.UUID) -> list[str]:
+        return delivery_refusals(
+            report,
+            attempt_id=attempt_id,
+            changes=d.changes,
+            base_commit_sha=d.base_commit_sha,
+            profile=d.profile,
+        )
+
+    assert refusals(d.attempt_id) == []
+    assert EVIDENCE_MISMATCH in refusals(uuid.uuid4())  # evidence of another attempt
+
+
+# ----- containers: no image, no fallback -------------------------------------------------
+
+
+async def test_the_sandbox_never_falls_back_to_the_python_image(tmp_path: Path) -> None:
+    _, _, handle = await created(tmp_path)
+    runner = FakeRunner()
+    manager = SandboxManager(image="img:1", limits=SandboxLimits(), runner=runner, uid=1, gid=1)
+    with pytest.raises(WorkspaceRuntimeError, match="no_image_for_toolchain"):
+        await manager.start(handle, tmp_path, writable=False, toolchain="fake")
+    images_only = SandboxManager(
+        image="img:1", images={"fake": "fake:1"}, limits=SandboxLimits(), runner=runner,
+        uid=1, gid=1, containers={},
+    )  # fmt: skip
+    with pytest.raises(WorkspaceRuntimeError, match="no_image_for_toolchain"):
+        await images_only.start(handle, tmp_path, writable=False, toolchain="fake")
+    assert runner.calls == []
+
+
+async def test_a_command_without_a_container_toolchain_is_blocked(tmp_path: Path) -> None:
+    runtime, runner = make_runtime(tmp_path, containers={})
+    handle = await runtime.create(spec(), ListBaseline(FILES))
+    command = ApprovedCommand("test", "python", CommandKind.TEST, ("pytest", "-q"), ".", 60)
+    result = await runtime.run_command(handle, command)
+    assert result.status.value == "BLOCKED" and result.reason == "no_image_for_toolchain"
+    assert runner.runs() == []
+
+
+# ----- composition -----------------------------------------------------------------------
+
+
+def _settings(tmp_path: Path) -> Settings:
+    return Settings(_env_file=None, workspace_root=str(tmp_path / "ws"), workspace_image="img:1")
+
+
+def test_one_mapping_provides_every_part(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    preparer = object()
+    adapters = execution_adapters(settings, preparer=preparer)  # type: ignore[arg-type]
+    assert list(adapters) == ["python"]
+    python = adapters["python"]
+    assert isinstance(python, ExecutionAdapter) and python.toolchain == "python"
+    assert python.image == "img:1" and python.container is PYTHON_CONTAINER
+    assert isinstance(python.checks, PythonChecks)
+    assert isinstance(python.dependencies, PythonDependencyToolchain)
+    assert python.dependencies.preparer is preparer
+    assert python.dependencies.max_packages == settings.dependency_max_packages
+    assert python.dependencies.index_url == settings.dependency_index_url
+    assert execution_images(settings) == {"python": "img:1"}
+    runtime = build_workspace_runtime(settings)
+    assert runtime._images == {"python": "img:1"}
+    assert runtime._container_toolchains == {"python": PYTHON_CONTAINER}
+    manager = build_sandbox_manager(settings)
+    assert manager._images == {"python": "img:1"}
+    assert manager._containers == {"python": PYTHON_CONTAINER}
+    engine = validation_engine(runtime, adapters)
+    assert engine._toolchains == {"python": python.checks}
+
+
+# ----- the steps and LangGraph, unchanged, drive a second adapter ------------------------
+
+
+class FakeDependencies:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, Any]] = []
+
+    async def discover(self, baseline_tree: Path) -> ManifestDiscoveryResult:
+        self.calls.append(("discover", baseline_tree.name))
+        return ManifestDiscoveryResult()
+
+    def merge(self, discovered: ManifestDiscoveryResult, plan: Any) -> tuple[Any, ...]:
+        self.calls.append(("merge", tuple(plan)))
+        return ()
+
+    async def bundle(self, requests: tuple[Any, ...]) -> DependencyBundle | None:
+        self.calls.append(("bundle", requests))
+        return None
+
+
+async def test_a_second_adapter_runs_through_the_unchanged_workflow(tmp_path: Path) -> None:
+    rig = await make_rig(tmp_path, profile=python_profile(toolchains=["fake"]))
+    deps, checks = FakeDependencies(), FakeChecks((passed_test(),))
+    rig.deps.toolchains = frozenset({"fake"})
+    rig.deps.dependency_toolchains = {"fake": deps}
+    rig.deps.engine = ValidationEngine(rig.deps.runtime, toolchains={"fake": checks})  # type: ignore[arg-type]
+    seen: list[str] = []
+    start = rig.sandboxes.start
+
+    async def recording(handle: Any, work: Path, *, writable: bool, toolchain: str = "") -> Any:
+        seen.append(toolchain)
+        return await start(handle, work, writable=writable, toolchain=toolchain)
+
+    rig.sandboxes.start = recording  # type: ignore[method-assign]
+    await rig.runner.start(rig.attempt_id)
+    att = await rig.deps.changes.get_attempt(rig.attempt_id)
+    assert att.status is AttemptStatus.AWAITING_PLAN_APPROVAL
+    assert att.plan_sha256 is not None
+    await rig.deps.changes.decide(
+        att.id, ApprovalGate.PLAN, att.plan_sha256, ApprovalDecision.APPROVED, "cli:op"
+    )
+    await rig.runner.resume(rig.attempt_id)
+    att = await rig.deps.changes.get_attempt(rig.attempt_id)
+    assert [name for name, _ in deps.calls][:1] == ["discover"] and ("bundle", ()) in deps.calls
+    assert ("merge", ()) in deps.calls
+    assert checks.executed() == ["before_change", "run_checks"]
+    assert seen == ["fake", "fake"]  # the sandbox is started for the profile's toolchain
+    # a PASSED test without verified platform evidence never reaches delivery
+    assert att.status is not AttemptStatus.COMPLETED and rig.publisher.requests == []

@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 
 from ai_code_change_agent.application.changes.service import CodeChangeService
+from ai_code_change_agent.application.dependencies import python as python_dependencies
 from ai_code_change_agent.application.jira.errors import (
     JiraAuthenticationError,
     JiraIssueNotFoundError,
@@ -26,7 +27,6 @@ from ai_code_change_agent.domain.changes.revisions import (
 )
 from ai_code_change_agent.domain.changes.states import AttemptStatus as S
 from ai_code_change_agent.domain.dependencies.policy import DependencyPolicyError
-from ai_code_change_agent.orchestration import steps as steps_module
 from tests.unit.orchestration.test_revision_flow import NEXT, Ctx, delivered
 
 R = RevisionStatus
@@ -538,7 +538,7 @@ async def test_a_preparation_failure_before_the_agent_spends_no_slot(
     def refuse(*args: Any, **kw: Any) -> Any:
         raise DependencyPolicyError("dependency_request_invalid")
 
-    monkeypatch.setattr(steps_module, "discover_repository_dependencies", refuse)
+    monkeypatch.setattr(python_dependencies, "discover_repository_dependencies", refuse)
     plans = len(ctx.agent.stories)
     revision = await ctx.revise()
     _, second = await ctx.attempts()

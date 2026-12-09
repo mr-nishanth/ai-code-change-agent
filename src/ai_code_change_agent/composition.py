@@ -9,7 +9,7 @@ import asyncio
 import contextlib
 import sys
 import uuid
-from collections.abc import AsyncIterator, Callable, Coroutine
+from collections.abc import AsyncIterator, Callable, Coroutine, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -37,6 +37,7 @@ from ai_code_change_agent.application.costs.pricing import PriceTable
 from ai_code_change_agent.application.costs.report import CostQuery, totals
 from ai_code_change_agent.application.costs.service import CostReporter
 from ai_code_change_agent.application.costs.usage import UsageTracker
+from ai_code_change_agent.application.dependencies.ports import DependencyPreparer
 from ai_code_change_agent.application.git_providers.baseline import BaselineReaders
 from ai_code_change_agent.application.git_providers.delivery import DeliveryPublishers
 from ai_code_change_agent.application.jira.reports import DurableJiraReporter
@@ -84,6 +85,7 @@ from ai_code_change_agent.execution.docker.runtime import (
 )
 from ai_code_change_agent.execution.docker.sandbox import SandboxLimits, SandboxManager
 from ai_code_change_agent.execution.s3_artifacts import S3ArtifactStore
+from ai_code_change_agent.execution_adapters import ExecutionAdapter, python_adapter
 from ai_code_change_agent.ingress.intake import app_table as app_table
 from ai_code_change_agent.ingress.intake import build_webhook_service as build_webhook_service
 from ai_code_change_agent.integrations.aws import AwsClients
@@ -383,11 +385,12 @@ def _image(settings: Settings) -> str:
 
 
 def build_workspace_runtime(settings: Settings) -> DockerWorkspaceRuntime:
-    images = execution_images(settings)  # fails fast without WORKSPACE_ROOT/WORKSPACE_IMAGE
+    adapters = execution_adapters(settings)  # fails fast without WORKSPACE_ROOT/WORKSPACE_IMAGE
     assert settings.workspace_root is not None  # noqa: S101
     return DockerWorkspaceRuntime(
         root=Path(settings.workspace_root),
-        images=images,
+        images={family: a.image for family, a in adapters.items()},
+        containers={family: a.container for family, a in adapters.items()},
         policy=CommandPolicy(),
         limits=ContainerLimits(
             memory_mb=settings.workspace_memory_limit_mb,
@@ -511,16 +514,33 @@ def build_reference_tools(
     return tools
 
 
+def execution_adapters(
+    settings: Settings, preparer: DependencyPreparer | None = None
+) -> dict[str, ExecutionAdapter]:
+    """The one toolchain family -> execution adapter mapping every execution part is derived
+    from. Repository execution is Python only, so the single entry uses WORKSPACE_IMAGE; a profile
+    declaring another toolchain is BLOCKED before any work."""
+    return {
+        "python": python_adapter(
+            image=_image(settings),
+            max_packages=settings.dependency_max_packages,
+            index_url=settings.dependency_index_url,
+            preparer=preparer,
+        )
+    }
+
+
 def execution_images(settings: Settings) -> dict[str, str]:
-    """Toolchain family -> execution image. Repository execution is Python only, so the single
-    entry is WORKSPACE_IMAGE; a profile declaring another toolchain is BLOCKED before any work."""
-    return {"python": _image(settings)}
+    """Toolchain family -> execution image (from `execution_adapters`)."""
+    return {family: a.image for family, a in execution_adapters(settings).items()}
 
 
 def build_sandbox_manager(settings: Settings) -> SandboxManager:
+    adapters = execution_adapters(settings)
     return SandboxManager(
         image=_image(settings),
-        images=execution_images(settings),
+        images={family: a.image for family, a in adapters.items()},
+        containers={family: a.container for family, a in adapters.items()},
         limits=SandboxLimits(
             cpus=settings.workspace_cpu_limit,
             memory_mb=settings.workspace_memory_limit_mb,
@@ -727,6 +747,7 @@ async def worker_app(settings: Settings, aws: AwsClients | None = None) -> Async
         revisions = DynamoRevisionStore(app_table(settings, clients))
         preparer = build_dependency_preparer(settings)
         await _reap_dependency_orphans(preparer)
+        adapters = execution_adapters(settings, preparer)  # every execution part derives from it
         reap_workspaces = build_workspace_reaper(settings, runtime, queue, changes)
         await reap_workspaces()  # start-up pass; then every maintenance round (periodic below)
         browser = build_browser_provider(settings, artifacts)
@@ -757,7 +778,7 @@ async def worker_app(settings: Settings, aws: AwsClients | None = None) -> Async
                 build_reference_tools(settings, usage),
                 usage.handlers,
             ),
-            engine=_engine(runtime),
+            engine=validation_engine(runtime, adapters),
             artifacts=artifacts,
             jira=jira,
             publishers=build_delivery_publishers(settings, auth, github_policy),
@@ -766,12 +787,13 @@ async def worker_app(settings: Settings, aws: AwsClients | None = None) -> Async
             pr_create_enabled=settings.github_pr_create_enabled,
             max_repairs=settings.max_repair_attempts,
             dependencies=preparer,
+            dependency_toolchains={family: a.dependencies for family, a in adapters.items()},
             approval_mode=settings.workflow_approval_mode,
             manual_final_approval=settings.manual_final_approval_required(),
             max_dependency_packages=settings.dependency_max_packages,
             dependency_index_url=settings.dependency_index_url,
             multirepo=coordinator,
-            toolchains=frozenset(execution_images(settings)),
+            toolchains=frozenset(adapters),
             attachments=build_attachment_collector(settings, jira, artifacts),
             browser=browser,
             revisions=revisions,
@@ -910,7 +932,9 @@ def build_coordinator(
     )
 
 
-def _engine(runtime: DockerWorkspaceRuntime) -> Any:
+def validation_engine(
+    runtime: DockerWorkspaceRuntime, adapters: Mapping[str, ExecutionAdapter]
+) -> Any:
     from ai_code_change_agent.validation.engine import ValidationEngine
 
-    return ValidationEngine(runtime)
+    return ValidationEngine(runtime, toolchains={f: a.checks for f, a in adapters.items()})

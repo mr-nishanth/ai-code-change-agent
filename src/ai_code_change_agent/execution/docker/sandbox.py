@@ -44,7 +44,8 @@ from ai_code_change_agent.core.logging import get_logger
 from ai_code_change_agent.execution import fs
 from ai_code_change_agent.execution.docker.dependency_mount import dependency_args
 from ai_code_change_agent.execution.docker.process import ENV_PASSTHROUGH, ProcessRunner
-from ai_code_change_agent.execution.docker.pytest_env import pytest_env
+from ai_code_change_agent.execution.docker.python_toolchain import PYTHON_CONTAINER
+from ai_code_change_agent.execution.docker.toolchain import ContainerToolchain
 from ai_code_change_agent.execution.docker.workspace_monitor import (
     LimitBreach,
     WorkspaceQuota,
@@ -58,13 +59,6 @@ MOUNT_POINT = "/workspace"
 _TMP = re.compile(r"/tmp/[A-Za-z0-9._-]{1,128}")  # noqa: S108
 _NAME = re.compile(r"aica-sbx-[0-9a-f]{8}-[0-9a-f]{12}")
 _IMAGE = re.compile(r"[a-z0-9][a-z0-9._/-]{0,200}(:[A-Za-z0-9._-]{1,128})?(@sha256:[0-9a-f]{64})?")
-FIXED_ENV = {
-    "HOME": "/tmp",  # noqa: S108 - a path inside the container
-    "PYTHONDONTWRITEBYTECODE": "1",
-    "PIP_NO_INDEX": "1",  # no network anyway; make the intent explicit to package tools
-    "MYPY_CACHE_DIR": "/tmp/.mypy_cache",  # noqa: S108
-    "RUFF_CACHE_DIR": "/tmp/.ruff_cache",  # noqa: S108
-}
 
 
 @dataclass(frozen=True)
@@ -120,9 +114,10 @@ def sandbox_run_argv(
     uid: int,
     gid: int,
     root_label: str | None = None,
+    toolchain: ContainerToolchain = PYTHON_CONTAINER,
 ) -> list[str]:
     """The only way a sandbox container is started. Fixed hardening; nothing comes from a
-    repository, a Story or a model."""
+    repository, a Story or a model. The toolchain supplies only the environment."""
     if not _NAME.fullmatch(name) or not _IMAGE.fullmatch(image):
         raise e.WorkspaceRuntimeError("sandbox_identity_invalid")
     if uid == 0:
@@ -176,8 +171,7 @@ def sandbox_run_argv(
         "--workdir",
         MOUNT_POINT,
     ]
-    # The same pytest variables as validation, from the tree and bundle as they are at start.
-    env = {**FIXED_ENV, **pytest_env(work, handle.dependency_dir)}
+    env = toolchain.sandbox_env(work, handle.dependency_dir)
     for key, value in env.items():
         argv += ["--env", f"{key}={value}"]
     # --init: PID 1 reaps orphaned `docker exec` grandchildren so they cannot fill --pids-limit.
@@ -460,10 +454,15 @@ class SandboxManager:
         gid: int | None = None,
         images: Mapping[str, str] | None = None,  # toolchain family -> execution image
         root_label: str | None = None,  # aica.root label of the workspace root (orphan reaping)
+        containers: Mapping[str, ContainerToolchain] | None = None,  # family -> environment
     ) -> None:
         self._root_label = root_label
-        self._image = image
-        self._images = dict(images or {})
+        # `image` is the Python image when no map is given; a family missing from the map never
+        # starts (no fallback to another toolchain's image or environment)
+        self._images = dict(images) if images is not None else {"python": image}
+        self._containers = dict(
+            containers if containers is not None else {"python": PYTHON_CONTAINER}
+        )
         self._limits = limits
         self._runner = runner
         self._docker = docker
@@ -473,11 +472,15 @@ class SandboxManager:
     async def start(
         self, handle: WorkspaceHandle, work: Path, *, writable: bool, toolchain: str = "python"
     ) -> DockerSandbox:
+        image = self._images.get(toolchain)
+        container = self._containers.get(toolchain)
+        if image is None or container is None:
+            raise e.WorkspaceRuntimeError("no_image_for_toolchain")
         name = f"aica-sbx-{str(handle.attempt_id)[:8]}-{uuid.uuid4().hex[:12]}"
         argv = sandbox_run_argv(
             docker=self._docker,
             name=name,
-            image=self._images.get(toolchain, self._image),
+            image=image,
             work=work,
             handle=handle,
             writable=writable,
@@ -485,6 +488,7 @@ class SandboxManager:
             uid=self._uid,
             gid=self._gid,
             root_label=self._root_label,
+            toolchain=container,
         )
         try:
             result = await self._runner.run(argv, deadline=60, max_output=65_536)

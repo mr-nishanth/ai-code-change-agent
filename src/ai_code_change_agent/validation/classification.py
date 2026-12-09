@@ -71,6 +71,8 @@ class ReasonCode(StrEnum):
     VALIDATION_OPTED_OUT = "validation_opted_out"
     TASK_OPTION_VIOLATED = "task_option_violated"
     REBUILT_TREE_DIFFERS = "rebuilt_tree_differs"
+    # validation required, but the profile does not name exactly one toolchain with an adapter
+    UNSUPPORTED_TOOLCHAIN = "unsupported_toolchain"
     NO_CHECKS_RECORDED = "no_checks_recorded"
 
 

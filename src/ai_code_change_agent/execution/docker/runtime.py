@@ -30,7 +30,6 @@ from ai_code_change_agent.application.workspaces import errors as e
 from ai_code_change_agent.application.workspaces.models import (
     CAPTURE_TAIL_BYTES,
     LAUNCHER_PATH,
-    LAUNCHER_PYTHON,
     TEST_RESULT_PROTOCOL,
     TEST_RESULT_PROTOCOL_LABEL,
     ApprovedCommand,
@@ -72,8 +71,9 @@ from ai_code_change_agent.execution.docker.process import (
     StdinProcessRunner,
     SubprocessRunner,
 )
-from ai_code_change_agent.execution.docker.pytest_env import BASE_ADDOPTS, pytest_env
+from ai_code_change_agent.execution.docker.python_toolchain import PYTHON_CONTAINER
 from ai_code_change_agent.execution.docker.resolver_network import OWNER_HOST as _OWNER_HOST
+from ai_code_change_agent.execution.docker.toolchain import ContainerToolchain
 from ai_code_change_agent.execution.docker.workspace_monitor import (
     ARBITER,
     LimitBreach,
@@ -92,52 +92,13 @@ _IMAGE = re.compile(
 )
 _DOCKER_FAILURE_CODES = frozenset({125, 126})  # docker itself, or "cannot execute"
 _COMMAND_NOT_FOUND = 127  # executable missing from the image: an environment gap, not a code defect
-# Fixed by the platform, never by a repository or a model. Tool caches go to the container's
-# tmpfs so they neither count against the workspace quota nor appear as changed files.
-_CONTAINER_TMP = "/tmp"  # noqa: S108 - a path inside the container
-_FIXED_ENV = {
-    "HOME": _CONTAINER_TMP,
-    "PYTHONDONTWRITEBYTECODE": "1",
-    "MYPY_CACHE_DIR": f"{_CONTAINER_TMP}/.mypy_cache",
-    "RUFF_CACHE_DIR": f"{_CONTAINER_TMP}/.ruff_cache",
-    "PYTEST_ADDOPTS": BASE_ADDOPTS,
-}
-
-
-def _runs_pytest(argv: Sequence[str]) -> bool:
-    """True for `pytest` / `py.test` and `python -m pytest`. Other commands are left alone."""
-    if not argv:
-        return False
-    head = PurePosixPath(argv[0]).name
-    if head in {"pytest", "py.test"}:
-        return True
-    return len(argv) >= 3 and head.startswith("python") and argv[1] == "-m" and argv[2] == "pytest"
-
-
-def _launcher_argv(argv: Sequence[str]) -> list[str] | None:
-    """A pytest command run through the image's result launcher with the same pytest arguments
-    ("-P -s": the workspace is not on sys.path while pytest and the plugin load); None when the
-    command is not pytest."""
-    if not _runs_pytest(argv):
-        return None
-    start = 1 if PurePosixPath(argv[0]).name in {"pytest", "py.test"} else 3
-    return [LAUNCHER_PYTHON, "-P", "-s", LAUNCHER_PATH, *argv[start:]]
+# toolchain family -> container toolchain (its environment and launcher argv; nothing else)
+DEFAULT_CONTAINERS: Mapping[str, ContainerToolchain] = {"python": PYTHON_CONTAINER}
 
 
 def _stale_image(result_stderr: bytes, exit_code: int | None) -> bool:
     """The interpreter could not open the launcher: an execution image older than the capture."""
     return exit_code == 2 and f"can't open file '{LAUNCHER_PATH}'".encode() in result_stderr
-
-
-def _container_env(
-    argv: Sequence[str], env: Mapping[str, str], work: Path, dependency_dir: str | None
-) -> dict[str, str]:
-    merged = {**_FIXED_ENV, **env}
-    if _runs_pytest(argv):
-        # After the profile env, so a command cannot turn plugin autoload back on or choose
-        # which plugins load.
-        merged.update(pytest_env(work, dependency_dir))
-    return merged
 
 
 Clock = Callable[[], datetime]
@@ -239,6 +200,7 @@ class DockerWorkspaceRuntime:
         gid: int | None = None,
         clock: Clock = lambda: datetime.now(UTC),
         dependency_root: Path | None = None,
+        containers: Mapping[str, ContainerToolchain] | None = None,
     ) -> None:
         self._dependency_root = dependency_root.resolve() if dependency_root else None
         self._uid = os.getuid() if uid is None else uid
@@ -255,6 +217,8 @@ class DockerWorkspaceRuntime:
         if not _SAFE_MOUNT_PATH.fullmatch(str(self._root)):
             raise e.WorkspaceRuntimeError("workspace_root_characters_unsupported")
         self._images = dict(images)
+        # a family with an image but no container toolchain is never run (no default, no host)
+        self._container_toolchains = dict(DEFAULT_CONTAINERS if containers is None else containers)
         self._policy = policy
         self._limits = limits or ContainerLimits()
         self._runner = runner or SubprocessRunner()
@@ -975,9 +939,10 @@ class DockerWorkspaceRuntime:
         if findings or command.network_requested:
             return self._blocked(command.command_id, "command_rejected_by_policy")
         image = self._images.get(command.family)
-        if image is None:
+        container = self._container_toolchains.get(command.family)
+        if image is None or container is None:
             return self._blocked(command.command_id, "no_image_for_toolchain")
-        if capture is not None and _launcher_argv(command.argv) is None:
+        if capture is not None and container.capture_argv(command.argv) is None:
             return self._blocked(command.command_id, "test_result_unsupported_runner")
         return await self._execute(
             handle,
@@ -988,6 +953,7 @@ class DockerWorkspaceRuntime:
             deadline_seconds=command.timeout_seconds,
             env=command.env,
             capture=capture,
+            toolchain=command.family,
         )
 
     @staticmethod
@@ -1005,15 +971,19 @@ class DockerWorkspaceRuntime:
         deadline_seconds: float,
         env: Mapping[str, str],
         capture: ResultCapture | None = None,
+        toolchain: str = "python",
     ) -> CommandResult:
         """Run one container. Internal: callers outside this class go through `run_command`
         (only the Docker security tests call this directly, to probe the sandbox itself)."""
         work = self._tree(handle, "work")
         if not _IMAGE.fullmatch(image):
             raise e.WorkspaceRuntimeError("image_name_invalid")
+        container = self._container(toolchain)
         name = f"aica-{str(handle.attempt_id)[:8]}-{uuid.uuid4().hex[:10]}"
-        run_argv = _launcher_argv(argv) if capture is not None else None
-        cli = self._docker_run_argv(handle, name, image, work, argv, cwd, env, run_argv=run_argv)
+        run_argv = container.capture_argv(argv) if capture is not None else None
+        cli = self._docker_run_argv(
+            handle, name, image, work, argv, cwd, env, run_argv=run_argv, toolchain=toolchain
+        )
         stdin = None
         if capture is not None:
             request = {
@@ -1112,6 +1082,7 @@ class DockerWorkspaceRuntime:
         env: Mapping[str, str],
         *,
         run_argv: Sequence[str] | None = None,
+        toolchain: str = "python",
     ) -> list[str]:
         """The hardened `docker run` command line. `run_argv` (result capture) replaces the
         command; the environment is still derived from the approved `argv`, and the only other
@@ -1165,11 +1136,18 @@ class DockerWorkspaceRuntime:
             "--workdir",
             workdir,
         ]
-        for key, value in _container_env(argv, env, work, handle.dependency_dir).items():
+        container = self._container(toolchain)
+        for key, value in container.command_env(argv, env, work, handle.dependency_dir).items():
             cli += ["--env", f"{key}={value}"]
         if run_argv is not None:
             cli.append("--interactive")
         return [*cli, image, *(run_argv if run_argv is not None else argv)]
+
+    def _container(self, toolchain: str) -> ContainerToolchain:
+        container = self._container_toolchains.get(toolchain)
+        if container is None:  # never another toolchain's environment
+            raise e.WorkspaceRuntimeError("no_image_for_toolchain")
+        return container
 
     # ----- container housekeeping ---------------------------------------------------------
     async def _docker_call(self, *args: str, deadline: float = 30) -> tuple[int | None, bytes]:
