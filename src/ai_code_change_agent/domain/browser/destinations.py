@@ -25,7 +25,7 @@ from __future__ import annotations
 import ipaddress
 import re
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from urllib.parse import urlsplit
 
 IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
@@ -50,6 +50,12 @@ _METADATA_NETWORKS: tuple[IPNetwork, ...] = tuple(
         "100.100.100.200/32",  # Alibaba Cloud metadata
         "192.0.0.192/32",  # legacy Oracle Cloud metadata
     )
+)
+# An explicit list: `is_private` is not the same on every supported Python and includes ranges
+# (documentation, benchmarking) that are not "internal sites".
+_PRIVATE: tuple[IPNetwork, ...] = tuple(
+    ipaddress.ip_network(n)
+    for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7")
 )
 _NAT64 = ipaddress.ip_network("64:ff9b::/96")
 _SIIT = ipaddress.ip_network("::ffff:0:0:0/96")  # IPv4-translated: ::ffff:0:a.b.c.d
@@ -98,6 +104,10 @@ class DestinationPolicy:
     deny_hosts: frozenset[str] = frozenset()
     deny_networks: tuple[IPNetwork, ...] = ()
     deny_ips: frozenset[str] = frozenset()  # canonical addresses, e.g. the Docker host gateway
+    # Private ranges are refused (staging/production default) except inside `allow_networks`.
+    # Only `_address_code`'s hard denies come first: an allowed range never unblocks them.
+    deny_private: bool = False
+    allow_networks: tuple[IPNetwork, ...] = ()
     # Test seam only: a test server on the test host's loopback. Never set in production code.
     allow_loopback: bool = False
 
@@ -115,7 +125,19 @@ class DestinationPolicy:
             deny_networks=self.deny_networks
             + tuple(ipaddress.ip_network(n, strict=False) for n in networks),
             deny_ips=self.deny_ips | frozenset(canonical_host(i) for i in ips),
+            deny_private=self.deny_private,
+            allow_networks=self.allow_networks,
             allow_loopback=self.allow_loopback,
+        )
+
+    def with_private_denied(self, allow: Iterable[str] = ()) -> DestinationPolicy:
+        """Refuse private addresses (RFC 1918, CGNAT, IPv6 unique-local, whatever form carries
+        them) except the explicitly allowed networks."""
+        return replace(
+            self,
+            deny_private=True,
+            allow_networks=self.allow_networks
+            + tuple(ipaddress.ip_network(n, strict=False) for n in allow),
         )
 
     def check_name(self, host: str) -> str | None:
@@ -160,6 +182,12 @@ class DestinationPolicy:
             return "metadata_address"
         if any(ip in net for net in self.deny_networks):
             return "denied_network"
+        if (
+            self.deny_private
+            and any(ip in net for net in _PRIVATE)
+            and not any(ip in net for net in self.allow_networks)
+        ):
+            return "private_address"
         return None
 
     def check(self, host: str, port: int, addresses: Sequence[str]) -> str | None:

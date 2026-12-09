@@ -451,6 +451,10 @@ class Settings(BaseSettings):
     browser_deny_hosts: Annotated[frozenset[str], NoDecode] = frozenset()  # additions only
     browser_deny_ports: Annotated[frozenset[int], NoDecode] = frozenset()  # additions only
     browser_deny_cidrs: Annotated[frozenset[str], NoDecode] = frozenset()  # additions only
+    # Private destinations (RFC 1918, CGNAT, unique-local): unset = refused in staging and
+    # production, allowed in development and test; BROWSER_ALLOW_CIDRS are the exceptions.
+    browser_private_networks: Literal["allow", "deny"] | None = None
+    browser_allow_cidrs: Annotated[frozenset[str], NoDecode] = frozenset()
     # Host-bound website credentials (a local 0600 JSON file); unset: the agent cannot log in.
     browser_credentials_file: Path | None = None
     browser_screenshot_enabled: bool = True
@@ -553,6 +557,7 @@ class Settings(BaseSettings):
         "browser_deny_hosts",
         "browser_deny_ports",
         "browser_deny_cidrs",
+        "browser_allow_cidrs",
         mode="before",
     )
     @classmethod
@@ -637,6 +642,21 @@ class Settings(BaseSettings):
         except ValueError:
             msg = "BROWSER_DENY_CIDRS entries must be IP networks such as 10.5.0.0/16"
             raise ValueError(msg) from None
+
+    @field_validator("browser_allow_cidrs")
+    @classmethod
+    def _browser_allow_cidrs(cls, value: frozenset[str]) -> frozenset[str]:
+        try:
+            return frozenset(str(ipaddress.ip_network(v, strict=False)) for v in value)
+        except ValueError:
+            msg = "BROWSER_ALLOW_CIDRS entries must be IP networks such as 10.5.0.0/16"
+            raise ValueError(msg) from None
+
+    @property
+    def browser_denies_private_networks(self) -> bool:
+        if self.browser_private_networks is not None:
+            return self.browser_private_networks == "deny"
+        return self.app_env in ("staging", "production")
 
     @field_validator("browser_deny_ports")
     @classmethod

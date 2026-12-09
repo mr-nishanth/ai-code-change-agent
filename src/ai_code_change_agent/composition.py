@@ -259,21 +259,32 @@ def build_browser_provider(
         runner=SubprocessRunner(),
         image=_browser_image(settings),
         limits=BrowserLimits(lifetime_seconds=settings.browser_session_timeout_seconds),
-        policy=DestinationPolicy().with_additions(
-            ports=ports, hosts=names, ips=ips, networks=settings.browser_deny_cidrs
-        ),
+        policy=_browser_policy(settings, ports, names, ips),
         ignore_hosts=frozenset({canonical_host(jira_host)}) if jira_host else frozenset(),
         ignore_https_errors=settings.browser_ignore_https_errors,
         deny_hosts=tuple(sorted(names)),
         deny_ports=tuple(sorted(ports)),
         deny_ips=tuple(sorted(ips)),
         deny_cidrs=tuple(sorted(settings.browser_deny_cidrs)),
+        deny_private=settings.browser_denies_private_networks,
+        allow_cidrs=tuple(sorted(settings.browser_allow_cidrs)),
         credentials=credentials,
         artifacts=artifacts,
         screenshots_enabled=settings.browser_screenshot_enabled,
         screenshot_max_bytes=settings.browser_screenshot_max_bytes,
         max_screenshots=settings.browser_max_screenshots_per_attempt,
     )
+
+
+def _browser_policy(
+    settings: Settings, ports: frozenset[int], names: frozenset[str], ips: frozenset[str]
+) -> DestinationPolicy:
+    policy = DestinationPolicy().with_additions(
+        ports=ports, hosts=names, ips=ips, networks=settings.browser_deny_cidrs
+    )
+    if settings.browser_denies_private_networks:
+        policy = policy.with_private_denied(settings.browser_allow_cidrs)
+    return policy
 
 
 def _browser_image(settings: Settings) -> str:

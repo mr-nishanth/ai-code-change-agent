@@ -584,6 +584,34 @@ def _ports(values: Sequence[str]) -> list[int]:
     return ports
 
 
+def _policy_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser()
+    p.add_argument("--deny-port", action="append", default=[])
+    p.add_argument("--deny-host", action="append", default=[])
+    p.add_argument("--deny-cidr", action="append", default=[])
+    p.add_argument("--deny-ip", action="append", default=[])
+    p.add_argument("--deny-private", action="store_true")
+    p.add_argument("--allow-cidr", action="append", default=[])
+    return p
+
+
+def parse_policy_args(argv: list[str]) -> destinations.DestinationPolicy:
+    """The destination policy the command line describes (exits on a malformed network)."""
+    a = _policy_parser().parse_args(argv)
+    return _policy(a)
+
+
+def _policy(a: argparse.Namespace) -> destinations.DestinationPolicy:
+    try:
+        policy = destinations.DestinationPolicy().with_additions(
+            ports=_ports(a.deny_port), hosts=a.deny_host, networks=a.deny_cidr, ips=a.deny_ip
+        )
+        allowed = policy.with_private_denied(a.allow_cidr)  # validated even when not used
+        return allowed if a.deny_private else policy
+    except ValueError:
+        raise SystemExit("a network argument is not a valid CIDR") from None
+
+
 async def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--port", type=int, default=3128)
@@ -592,18 +620,15 @@ async def main(argv: list[str] | None = None) -> None:
     p.add_argument("--connect-timeout", type=float, default=10.0)
     p.add_argument("--max-bytes", type=int, default=200 * 1024 * 1024)
     p.add_argument("--max-connections", type=int, default=64)
+    p.add_argument("--deny-private", action="store_true")
+    p.add_argument("--allow-cidr", action="append", default=[])
     p.add_argument("--deny-port", action="append", default=[])
     p.add_argument("--deny-host", action="append", default=[])
     p.add_argument("--deny-cidr", action="append", default=[])
     p.add_argument("--deny-ip", action="append", default=[])
     p.add_argument("--no-detect-gateway", action="store_true")
     a = p.parse_args(argv)
-    policy = destinations.DestinationPolicy().with_additions(
-        ports=_ports(a.deny_port),
-        hosts=a.deny_host,
-        networks=a.deny_cidr,
-        ips=a.deny_ip,
-    )
+    policy = _policy(a)
     hosts = None if a.no_detect_gateway else HostAddresses()
     proxy = BrowserProxy(
         policy,

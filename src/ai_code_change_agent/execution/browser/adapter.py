@@ -226,6 +226,8 @@ class DockerBrowserProvider:
         deny_ports: tuple[int, ...] = (),
         deny_ips: tuple[str, ...] = (),
         deny_cidrs: tuple[str, ...] = (),
+        deny_private: bool = False,
+        allow_cidrs: tuple[str, ...] = (),
         credentials: CredentialStore | None = None,
         artifacts: ScopedArtifacts | None = None,
         screenshots_enabled: bool = True,
@@ -236,6 +238,7 @@ class DockerBrowserProvider:
         self._ignore_https_errors = ignore_https_errors
         self._deny_hosts, self._deny_ports = deny_hosts, deny_ports
         self._deny_ips, self._deny_cidrs = deny_ips, deny_cidrs
+        self._deny_private, self._allow_cidrs = deny_private, allow_cidrs
         self._credentials, self._artifacts = credentials, artifacts
         self._screenshots_enabled = screenshots_enabled
         self._screenshot_max_bytes, self._max_screenshots = screenshot_max_bytes, max_screenshots
@@ -259,6 +262,8 @@ class DockerBrowserProvider:
             deny_ports=self._deny_ports,
             deny_ips=self._deny_ips,
             deny_cidrs=self._deny_cidrs,
+            deny_private=self._deny_private,
+            allow_cidrs=self._allow_cidrs,
         ) as session:
             sink = None
             if evidence is not None and self._artifacts is not None and self._screenshots_enabled:
