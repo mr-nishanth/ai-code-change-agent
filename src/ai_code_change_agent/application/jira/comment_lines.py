@@ -179,6 +179,10 @@ BLOCKED_HINTS: dict[str, str] = {
     "profile_defines_no_test_command": "the repository profile defines no test command",
     "static_checks_failed": "the commands did not run because a static check failed",
     "rebuilt_tree_differs": "the rebuilt workspace does not match the validated change",
+    "unsupported_toolchain": (
+        "the repository profile does not name exactly one toolchain the platform can validate "
+        "(only Python); nothing was executed"
+    ),
     "no_checks_recorded": "validation recorded no checks",
     **WORKSPACE_LIMIT_HINTS,
 }
