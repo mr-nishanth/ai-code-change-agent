@@ -73,6 +73,8 @@ class ReasonCode(StrEnum):
     REBUILT_TREE_DIFFERS = "rebuilt_tree_differs"
     # validation required, but the profile does not name exactly one toolchain with an adapter
     UNSUPPORTED_TOOLCHAIN = "unsupported_toolchain"
+    # an adapter returned a source-coverage record of another kind, or not mandatory
+    COVERAGE_RECORD_INVALID = "coverage_record_invalid"
     NO_CHECKS_RECORDED = "no_checks_recorded"
 
 

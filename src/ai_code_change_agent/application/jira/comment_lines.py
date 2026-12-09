@@ -183,6 +183,10 @@ BLOCKED_HINTS: dict[str, str] = {
         "the repository profile does not name exactly one toolchain the platform can validate "
         "(only Python); nothing was executed"
     ),
+    "coverage_record_invalid": (
+        "the toolchain's validation returned an invalid source-coverage result; an operator "
+        "must check the validation adapter"
+    ),
     "no_checks_recorded": "validation recorded no checks",
     **WORKSPACE_LIMIT_HINTS,
 }

@@ -13,6 +13,7 @@ import pytest
 
 from ai_code_change_agent.application.dependencies.ports import DependencyBundle
 from ai_code_change_agent.application.dependencies.python import PythonDependencyToolchain
+from ai_code_change_agent.application.jira.comment_lines import NO_EXECUTION_IMAGE
 from ai_code_change_agent.application.jira.task_options import TaskOptions
 from ai_code_change_agent.application.workspaces.errors import WorkspaceRuntimeError
 from ai_code_change_agent.application.workspaces.models import ApprovedCommand, FileChange
@@ -29,9 +30,12 @@ from ai_code_change_agent.domain.changes.states import AttemptStatus
 from ai_code_change_agent.domain.dependencies.manifests import ManifestDiscoveryResult
 from ai_code_change_agent.domain.repositories.command_policy import CommandKind
 from ai_code_change_agent.domain.repositories.profile import RepositoryProfile
+from ai_code_change_agent.domain.repositories.templates import builtin_profile_document
+from ai_code_change_agent.domain.repositories.toolchains import single_toolchain
 from ai_code_change_agent.execution.docker.python_toolchain import PYTHON_CONTAINER
 from ai_code_change_agent.execution.docker.sandbox import SandboxLimits, SandboxManager
 from ai_code_change_agent.execution_adapters import ExecutionAdapter
+from ai_code_change_agent.orchestration.steps import dependency_preparation
 from ai_code_change_agent.validation.adapter import ChecksBlocked, ChecksContext, ChecksRun
 from ai_code_change_agent.validation.decision import blocking_reason
 from ai_code_change_agent.validation.eligibility import (
@@ -86,10 +90,14 @@ class FakeChecks:
         *,
         raises: BaseException | None = None,
         blocked: ChecksBlocked | None = None,
+        coverage_record: CheckRecord | None = None,
     ) -> None:
         self.commands = commands
         self.raises = raises
         self.blocked = blocked
+        self.coverage_record = coverage_record or CheckRecord(
+            kind=CheckKind.SOURCE_COVERAGE, status=P
+        )
         self.calls: list[tuple[str, Any]] = []
 
     async def before_change(self, ctx: ChecksContext) -> object:
@@ -108,7 +116,7 @@ class FakeChecks:
         self, changes: tuple[FileChange, ...], evidence: object | None
     ) -> CheckRecord:
         self.calls.append(("coverage", evidence))
-        return CheckRecord(kind=CheckKind.SOURCE_COVERAGE, status=P)
+        return self.coverage_record
 
     def executed(self) -> list[str]:
         return [name for name, _ in self.calls if name in {"before_change", "run_checks"}]
@@ -147,12 +155,25 @@ def check(report: ValidationReport, kind: CheckKind) -> CheckRecord:
     return next(c for c in report.checks if c.kind is kind)
 
 
+async def bound_tests(tmp_path: Path, d: ValidationInput) -> tuple[CommandRecord, ...]:
+    """Test records with verified platform evidence bound to `d`'s attempt and changeset (a real
+    run of the Python adapter on the same input)."""
+    (tmp_path / "python-run").mkdir()
+    runtime, _ = make_runtime(tmp_path / "python-run")
+    python = dataclasses.replace(d, profile=profile("python"))
+    report = await ValidationEngine(runtime).validate(python)
+    tests = tuple(c for c in report.commands if c.kind == "test")
+    assert tests and all(c.evidence is not None and c.evidence.verified for c in tests)
+    return tests
+
+
 # ----- adapter choice --------------------------------------------------------------------
 
 
 async def test_the_profile_toolchain_chooses_the_adapter(tmp_path: Path) -> None:
-    python, fake = FakeChecks((passed_test(),)), FakeChecks((passed_test(),))
     d = data((APP,), profile("fake"))
+    tests = await bound_tests(tmp_path, d)
+    python, fake = FakeChecks(tests), FakeChecks(tests)
     report, _, _ = await engine_run(tmp_path, {"python": python, "fake": fake}, d)
     assert python.calls == [] and fake.executed() == ["before_change", "run_checks"]
     assert fake.calls[0] == ("before_change", d.attempt_id)
@@ -221,6 +242,9 @@ async def test_a_passed_test_without_verified_evidence_is_never_deliverable(
 ) -> None:
     d = data((APP,), profile("fake"))
     report, _, _ = await engine_run(tmp_path, {"fake": FakeChecks((passed_test(),))}, d)
+    tests = check(report, CheckKind.REQUIRED_TESTS)
+    assert tests.status is B and tests.reason_code == EVIDENCE_MISSING
+    assert report.decision is Decision.BLOCKED
     refusals = delivery_refusals(
         report,
         attempt_id=d.attempt_id,
@@ -229,6 +253,77 @@ async def test_a_passed_test_without_verified_evidence_is_never_deliverable(
         profile=d.profile,
     )
     assert EVIDENCE_MISSING in refusals
+
+
+async def test_unverified_or_foreign_evidence_blocks_required_tests(tmp_path: Path) -> None:
+    d = data((APP,), profile("fake"))
+    (good, *_) = await bound_tests(tmp_path, d)
+    assert good.evidence is not None
+    unverified = good.model_copy(
+        update={"evidence": good.evidence.model_copy(update={"verification": "rejected"})}
+    )
+    other = dataclasses.replace(d, attempt_id=uuid.uuid4())  # same change, another attempt
+    for i, (records, run) in enumerate(((good, d), (unverified, d), (good, other))):
+        root = tmp_path / f"run{i}"
+        root.mkdir()
+        report, _, _ = await engine_run(root, {"fake": FakeChecks((records,))}, run)
+        tests = check(report, CheckKind.REQUIRED_TESTS)
+        if i == 0:  # verified and bound to this attempt: the engine's verdict stands
+            assert tests.status is P and report.decision is Decision.PASSED
+        else:
+            assert tests.status is B and tests.reason_code == EVIDENCE_MISSING, i
+            assert report.decision is Decision.BLOCKED
+
+
+@pytest.mark.parametrize(
+    "record",
+    [CheckRecord(kind=CheckKind.COMMANDS, status=P),
+     CheckRecord(kind=CheckKind.SOURCE_COVERAGE, status=P, mandatory=False)],
+    ids=["wrong-kind", "not-mandatory"],
+)  # fmt: skip
+async def test_an_invalid_coverage_record_becomes_a_mandatory_block(
+    tmp_path: Path, record: CheckRecord
+) -> None:
+    d = data((APP,), profile("fake"))
+    tests = await bound_tests(tmp_path, d)
+    report, _, _ = await engine_run(
+        tmp_path, {"fake": FakeChecks(tests, coverage_record=record)}, d
+    )
+    coverage = [c for c in report.checks if c.kind is CheckKind.SOURCE_COVERAGE]
+    assert coverage == [
+        CheckRecord(
+            kind=CheckKind.SOURCE_COVERAGE,
+            status=B,
+            detail="the toolchain returned an invalid source-coverage record",
+            reason_code="coverage_record_invalid",
+        )
+    ]
+    assert report.decision is Decision.BLOCKED
+    # the other call site: a rebuild that did not pass
+    blocked = FakeChecks(
+        blocked=ChecksBlocked("baseline_collection_failed", "x"), coverage_record=record
+    )
+    root = tmp_path / "blocked"
+    root.mkdir()
+    report, _, _ = await engine_run(root, {"fake": blocked}, d)
+    coverage = [c for c in report.checks if c.kind is CheckKind.SOURCE_COVERAGE]
+    assert [(c.status, c.mandatory, c.reason_code) for c in coverage] == [
+        (B, True, "coverage_record_invalid")
+    ]
+
+
+def test_one_rule_selects_the_toolchain() -> None:
+    registered = frozenset({"python", "fake"})
+    assert single_toolchain(profile("python"), registered) == "python"
+    assert single_toolchain(profile("fake"), registered) == "fake"
+    for toolchains in ((), ("node",), ("python", "fake"), ("python", "python")):
+        assert single_toolchain(profile(*toolchains), registered) is None, toolchains
+    # prepare blocks every one of them with today's code; the built-in profile still passes
+    assert dependency_preparation(profile("python", "fake"), registered) == NO_EXECUTION_IMAGE
+    assert dependency_preparation(profile(), registered) == NO_EXECUTION_IMAGE
+    assert dependency_preparation(profile("python"), frozenset({"python"})) is None
+    builtin = RepositoryProfile.model_validate(builtin_profile_document())
+    assert dependency_preparation(builtin, frozenset({"python"})) is None
 
 
 async def test_a_blocked_baseline_step_runs_nothing_more(tmp_path: Path) -> None:

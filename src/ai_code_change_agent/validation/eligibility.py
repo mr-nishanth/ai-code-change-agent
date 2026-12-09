@@ -218,6 +218,25 @@ def _options_differ(report: ValidationReport, options: TaskOptions) -> bool:
     return sorted(report.task_options) != sorted(o.value for o in options.codes)
 
 
+def evidence_unverified(command: CommandRecord) -> bool:
+    """The test command has no platform evidence, or evidence the platform did not verify."""
+    return command.evidence is None or not command.evidence.verified
+
+
+def evidence_unbound(
+    command: CommandRecord, *, attempt_id: uuid.UUID | str, changeset_sha256: str
+) -> bool:
+    """The test command's evidence is bound to another attempt, changeset or command, or claims
+    verification without an execution id (False without evidence: see `evidence_unverified`)."""
+    ev = command.evidence
+    return ev is not None and (
+        ev.binding.attempt_id != str(attempt_id)
+        or ev.binding.changeset_sha256 != changeset_sha256
+        or ev.binding.command_id != command.command_id
+        or (ev.verified and not ev.binding.execution_id)
+    )
+
+
 def delivery_refusals(
     report: ValidationReport,
     *,
@@ -250,7 +269,7 @@ def delivery_refusals(
     found: list[str] = []
     legacy = report.evidence_version < REPORT_EVIDENCE_VERSION
     tests = [c for c in report.commands if c.kind == "test" and c.required]
-    if legacy or any(c.evidence is None or not c.evidence.verified for c in tests):
+    if legacy or any(evidence_unverified(c) for c in tests):
         found.append(EVIDENCE_MISSING)
     if report.decision is not Decision.PASSED:
         found.append(VALIDATION_NOT_PASSED)
@@ -262,13 +281,7 @@ def delivery_refusals(
     if len(jobs) > 1 or (job_id is not None and jobs and jobs != {job_id}):
         mismatch = True
     for c in tests:
-        ev = c.evidence
-        if ev is not None and (
-            ev.binding.attempt_id != str(attempt_id)
-            or ev.binding.changeset_sha256 != report.changeset_sha256
-            or ev.binding.command_id != c.command_id
-            or (ev.verified and not ev.binding.execution_id)
-        ):
+        if evidence_unbound(c, attempt_id=attempt_id, changeset_sha256=report.changeset_sha256):
             mismatch = True
     if profile is not None and _profile_mismatch(tests, profile):
         mismatch = True

@@ -141,6 +141,7 @@ from ai_code_change_agent.domain.dependencies.policy import (
 )
 from ai_code_change_agent.domain.repositories.command_policy import CommandKind
 from ai_code_change_agent.domain.repositories.profile import RepositoryProfile
+from ai_code_change_agent.domain.repositories.toolchains import single_toolchain
 from ai_code_change_agent.domain.webhooks.models import PersistenceError
 from ai_code_change_agent.orchestration.browser import browser_for_phase, with_browser_targets
 from ai_code_change_agent.orchestration.langgraph.ports import (
@@ -678,7 +679,7 @@ class StepDependencies:
 def dependency_preparation(profile: RepositoryProfile, toolchains: frozenset[str]) -> str | None:
     """None when the sandbox can run this repository offline; otherwise the BLOCKED reason.
     Network access is never enabled to work around it."""
-    if any(t not in toolchains for t in profile.toolchains) or not profile.toolchains:
+    if single_toolchain(profile, toolchains) is None:  # exactly one, with an execution adapter
         return NO_EXECUTION_IMAGE
     if any(c.network != "none" or c.kind is CommandKind.INSTALL for c in profile.commands):
         return "dependency_preparation_requires_network"
@@ -1071,7 +1072,9 @@ class CodeChangeSteps:
         profile = (await self._d.profiles.get(a.profile_version_id)).profile
         if not profile.toolchains:  # never a silent default execution image
             raise WorkflowPreconditionError("profile_toolchain_missing")
-        toolchain = profile.toolchains[0]
+        toolchain = single_toolchain(profile, self._d.toolchains)
+        if toolchain is None:  # prepare blocked it; never another toolchain's image
+            raise WorkflowPreconditionError(NO_EXECUTION_IMAGE)
         sandbox = None
         try:
             sandbox = await self._d.sandboxes.start(
@@ -1345,7 +1348,8 @@ class CodeChangeSteps:
                     preparer=self._d.dependencies,
                 )
             }
-        found = toolchains.get(profile.toolchains[0]) if profile.toolchains else None
+        family = single_toolchain(profile, toolchains)
+        found = toolchains.get(family) if family is not None else None
         if found is None:  # never another toolchain's dependency handling
             raise WorkflowPreconditionError(NO_EXECUTION_IMAGE)
         return found

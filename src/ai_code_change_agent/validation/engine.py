@@ -34,7 +34,17 @@ from ai_code_change_agent.validation.adapter import (
     ValidationToolchain,
 )
 from ai_code_change_agent.validation.classification import ReasonCode, error_code
-from ai_code_change_agent.validation.decision import commands_check, decide, required_tests
+from ai_code_change_agent.validation.decision import (
+    command_outcome,
+    commands_check,
+    decide,
+    required_tests,
+)
+from ai_code_change_agent.validation.eligibility import (
+    EVIDENCE_MISSING,
+    evidence_unbound,
+    evidence_unverified,
+)
 from ai_code_change_agent.validation.git_inspector import changeset_sha256, expected_manifest
 from ai_code_change_agent.validation.schemas import (
     REPORT_EVIDENCE_VERSION,
@@ -149,8 +159,51 @@ async def _unsupported(
     if the change has a technology the platform cannot validate (BLOCKED, never repaired)."""
     if adapter is None:
         return []
-    check = await adapter.coverage(changes, None)
+    check = _coverage_record(await adapter.coverage(changes, None))
     return [check] if check.status is CheckStatus.BLOCKED else []
+
+
+def _coverage_record(check: CheckRecord) -> CheckRecord:
+    """The adapter's source-coverage record, or a mandatory BLOCKED one in its place when it is
+    of another kind or not mandatory (an adapter can never drop or rename the check)."""
+    if check.kind is CheckKind.SOURCE_COVERAGE and check.mandatory is True:
+        return check
+    return CheckRecord(
+        kind=CheckKind.SOURCE_COVERAGE,
+        status=CheckStatus.BLOCKED,
+        detail="the toolchain returned an invalid source-coverage record",
+        reason_code=ReasonCode.COVERAGE_RECORD_INVALID.value,
+    )
+
+
+def _evidence_bound(
+    tests: CheckRecord, commands: list[CommandRecord], data: "ValidationInput"
+) -> CheckRecord:
+    """A PASSED required-tests check stays PASSED only when every PASSED required test command
+    carries verified platform evidence bound to this attempt and changeset (the eligibility
+    rule); otherwise it is BLOCKED validation_evidence_missing, whichever adapter ran it."""
+    if tests.status is not CheckStatus.PASSED:
+        return tests
+    digest = changeset_sha256(data.changes)
+    unbound = [
+        c.command_id
+        for c in commands
+        if c.kind == "test"
+        and c.required
+        and command_outcome(c) is CheckStatus.PASSED
+        and (
+            evidence_unverified(c)
+            or evidence_unbound(c, attempt_id=data.attempt_id, changeset_sha256=digest)
+        )
+    ]
+    if not unbound:
+        return tests
+    return CheckRecord(
+        kind=CheckKind.REQUIRED_TESTS,
+        status=CheckStatus.BLOCKED,
+        detail=f"no verified evidence bound to this attempt: {', '.join(unbound)}",
+        reason_code=EVIDENCE_MISSING,
+    )
 
 
 def _no_adapter(data: ValidationInput) -> list[CheckRecord]:
@@ -235,11 +288,12 @@ class ValidationEngine:
                 checks += _skipped(reason.value, *_NOT_RUN)
             else:
                 assert adapter is not None  # noqa: S101 - executed only through an adapter
-                tests = required_tests(commands)
+                tests = _evidence_bound(required_tests(commands), commands, data)
                 checks += [tests, commands_check(commands, data.validation_policy)]
                 # the source linkage is judged only on tests that passed (else not evaluated)
                 passed = tests.status is CheckStatus.PASSED
-                checks.append(await adapter.coverage(changes, run.coverage if passed else None))
+                coverage = await adapter.coverage(changes, run.coverage if passed else None)
+                checks.append(_coverage_record(coverage))
         else:  # nothing is executed for a changeset that already fails a static rule
             kinds: tuple[CheckKind, ...] = (
                 CheckKind.REBUILD_INTEGRITY,
