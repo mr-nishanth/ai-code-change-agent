@@ -16,10 +16,13 @@ import argparse
 import json
 import os
 import platform
+import re
 import subprocess
 import sys
 import tempfile
+import urllib.parse
 import xml.etree.ElementTree as ET
+from collections.abc import Mapping
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -47,6 +50,49 @@ def _options(info: dict[str, object]) -> list[str]:
     return [str(o) for o in raw] if isinstance(raw, list) else []
 
 
+def redact(value: str) -> str:
+    """Drop any user:password@ from an endpoint before it reaches the evidence file."""
+    parts = urllib.parse.urlsplit(value)
+    if "@" not in parts.netloc:
+        return value
+    return urllib.parse.urlunsplit(parts._replace(netloc=parts.netloc.rsplit("@", 1)[1]))
+
+
+def genuineness_reasons(
+    *, info: dict[str, object], system: str, release: str, host_env: str, endpoint: str
+) -> list[str]:
+    """Why this is NOT a genuine Linux Docker Engine; an empty list means it is."""
+    options = _options(info)
+    reasons = []
+    if system != "Linux":
+        reasons.append(f"this host is {system}")
+    if "docker desktop" in str(info.get("OperatingSystem", "")).lower():
+        reasons.append("the engine is Docker Desktop (a VM)")
+    if not (host_env or endpoint).startswith("unix://"):
+        reasons.append("the engine is not on a local unix socket")
+    if any("rootless" in o for o in options):
+        reasons.append("rootless Docker has another threat model and needs its own acceptance")
+    if info.get("KernelVersion") != release:
+        reasons.append("the engine's kernel is not the host's kernel (a VM such as Colima or Lima)")
+    if info.get("OSType") != "linux":
+        reasons.append("the engine is not a Linux engine")
+    return reasons
+
+
+PIN = re.compile(r"sha256:[0-9a-f]{64}")
+
+
+def image_identity(resolved: str, pinned: str | None) -> str:
+    """Is the image the tag resolves to exactly the pinned id? Only 'verified' counts."""
+    if not PIN.fullmatch(resolved):
+        return "unresolved"
+    if not pinned:
+        return "no_pin"
+    if not PIN.fullmatch(pinned):
+        return "invalid_pin"
+    return "verified" if resolved == pinned else "mismatch"
+
+
 def fingerprint() -> dict[str, object]:
     info: dict[str, object] = {}
     raw = _docker("info", "--format", "{{json .}}")
@@ -56,22 +102,15 @@ def fingerprint() -> dict[str, object]:
     context = _docker("context", "show")
     endpoint = _docker("context", "inspect", "--format", "{{.Endpoints.docker.Host}}", context)
     options = _options(info)
-    desktop = "docker desktop" in str(info.get("OperatingSystem", "")).lower()
-    local_socket = (host or endpoint).startswith("unix://")
-    rootless = any("rootless" in o for o in options)
-    reasons = []
-    if platform.system() != "Linux":
-        reasons.append(f"this host is {platform.system()}")
-    if desktop:
-        reasons.append("the engine is Docker Desktop (a VM)")
-    if not local_socket:
-        reasons.append(f"the engine is not on a local unix socket ({host or endpoint})")
-    if rootless:
-        reasons.append("rootless Docker has another threat model and needs its own acceptance")
-    if info.get("KernelVersion") != platform.release():
-        reasons.append("the engine's kernel is not the host's kernel (a VM such as Colima or Lima)")
-    if info.get("OSType") != "linux":
-        reasons.append("the engine is not a Linux engine")
+    reasons = genuineness_reasons(
+        info=info, system=platform.system(), release=platform.release(),
+        host_env=host, endpoint=endpoint,
+    )  # fmt: skip
+    resolved = _docker(
+        "image", "inspect", "--format", "{{.Id}}",
+        os.environ.get("WORKSPACE_IMAGE", "ai-code-change-agent/execution-python:0.3.0"),
+    )  # fmt: skip
+    pinned = os.environ.get("WORKSPACE_IMAGE_ID", "")
     return {
         "host_system": platform.system(), "host_kernel": platform.release(),
         "host_machine": platform.machine(),
@@ -81,15 +120,14 @@ def fingerprint() -> dict[str, object]:
         "docker_security_options": options,
         "docker_cgroup_version": info.get("CgroupVersion"),
         "docker_cgroup_driver": info.get("CgroupDriver"),
-        "docker_context": context, "docker_endpoint": endpoint, "docker_host_env": host or None,
-        "rootless": rootless,
+        "docker_context": context, "docker_endpoint": redact(endpoint),
+        "docker_host_env": redact(host) or None,
+        "rootless": any("rootless" in o for o in options),
         "apparmor_active": any("apparmor" in o for o in options),
         "selinux_active": any("selinux" in o for o in options),
         "seccomp_builtin": any("seccomp" in o for o in options),
-        "execution_image_id": _docker(
-            "image", "inspect", "--format", "{{.Id}}",
-            os.environ.get("WORKSPACE_IMAGE", "ai-code-change-agent/execution-python:0.3.0"),
-        ),
+        "execution_image_id": resolved, "pinned_image_id": pinned or None,
+        "image_identity": image_identity(resolved, pinned),
         "genuine_linux_docker_engine": not reasons, "not_genuine_because": reasons,
     }  # fmt: skip
 
@@ -101,19 +139,8 @@ def _counts(junit: Path) -> dict[str, int]:
     return {k: int(attrs.get(k, 0)) for k in ("tests", "failures", "errors", "skipped")}
 
 
-def main(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--require-linux", action="store_true")
-    parser.add_argument("--evidence", default=str(ROOT / "var" / "linux-sandbox-evidence.json"))
-    args = parser.parse_args(argv)
-    env_report = fingerprint()
-    print(json.dumps(env_report, indent=2, sort_keys=True))
-    if args.require_linux and not env_report["genuine_linux_docker_engine"]:
-        print("REFUSED: not a genuine Linux Docker Engine (see the fingerprint)", file=sys.stderr)
-        return 2
-    evidence = Path(args.evidence)
-    evidence.parent.mkdir(parents=True, exist_ok=True)
-    evidence.unlink(missing_ok=True)
+def run_tests(evidence: Path) -> tuple[int, dict[str, int]]:
+    """Run the selected tests; returns pytest's exit code and the junit counts."""
     with tempfile.TemporaryDirectory() as tmp:
         junit = Path(tmp) / "junit.xml"
         done = subprocess.run(  # noqa: S603 - fixed argv, no shell
@@ -121,8 +148,15 @@ def main(argv: list[str]) -> int:
              f"--junitxml={junit}"],
             cwd=ROOT, env={**os.environ, "ACCA_ACCEPTANCE_EVIDENCE": str(evidence)}, check=False,
         )  # fmt: skip
-        counts = _counts(junit) if junit.exists() else {}
-    effective = json.loads(evidence.read_text()) if evidence.exists() else {}
+        return done.returncode, (_counts(junit) if junit.exists() else {})
+
+
+def verdict(
+    env_report: Mapping[str, object],
+    counts: Mapping[str, int],
+    effective: Mapping[str, object],
+    code: int,
+) -> dict[str, object]:
     all_passed = bool(
         counts
         and "sandbox" in effective  # the sandbox test that records the effective controls ran
@@ -130,21 +164,55 @@ def main(argv: list[str]) -> int:
         and counts["skipped"] == 0
         and counts["failures"] == 0
         and counts["errors"] == 0
-        and done.returncode == 0
+        and code == 0
     )
-    result = {
+    return {
         "environment": env_report, "effective_sandbox_controls": effective,
-        "pytest_exit_code": done.returncode, "pytest_counts": counts,
+        "pytest_exit_code": code, "pytest_counts": counts,
         "all_selected_tests_passed_none_skipped": all_passed,
         "counts_as_linux_acceptance": bool(
-            env_report["genuine_linux_docker_engine"] and all_passed
+            env_report["genuine_linux_docker_engine"]
+            and env_report["image_identity"] == "verified"
+            and all_passed
         ),
     }  # fmt: skip
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--require-linux", action="store_true")
+    parser.add_argument("--evidence", default=str(ROOT / "var" / "linux-sandbox-evidence.json"))
+    args = parser.parse_args(argv)
+    env_report = fingerprint()
+    print(json.dumps(env_report, indent=2, sort_keys=True))
+    evidence = Path(args.evidence)
+    evidence.parent.mkdir(parents=True, exist_ok=True)
+    evidence.unlink(missing_ok=True)  # a stale file must never pass for this run
+    refused = list(env_report["not_genuine_because"])  # type: ignore[call-overload]
+    if env_report["image_identity"] != "verified":
+        refused.append(f"image identity is not verified ({env_report['image_identity']})")
+    if args.require_linux and refused:
+        evidence.write_text(
+            json.dumps(
+                {
+                    "environment": env_report,
+                    "refused": refused,
+                    "counts_as_linux_acceptance": False,
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        print("REFUSED: " + "; ".join(refused), file=sys.stderr)
+        return 2
+    code, counts = run_tests(evidence)
+    effective = json.loads(evidence.read_text()) if evidence.exists() else {}
+    result = verdict(env_report, counts, effective, code)
     evidence.write_text(json.dumps(result, indent=2, sort_keys=True))
     print(f"evidence: {evidence}")
     print(f"counts: {counts}")
     print(f"counts_as_linux_acceptance: {result['counts_as_linux_acceptance']}")
-    return 0 if all_passed else (done.returncode or 1)
+    return 0 if result["all_selected_tests_passed_none_skipped"] else (code or 1)
 
 
 if __name__ == "__main__":
