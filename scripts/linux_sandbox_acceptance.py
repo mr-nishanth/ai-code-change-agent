@@ -38,6 +38,7 @@ class Profile(NamedTuple):
     pin_env: str  # the variable holding its pinned id
     default_image: str
     record: str  # the evidence key the tests write their effective controls under
+    record_has_image: bool = False  # the record names the image it observed: it must be the pin
 
 
 PROFILES = {
@@ -64,6 +65,7 @@ PROFILES = {
         "BROWSER_IMAGE_ID",
         "ai-code-change-agent/browser:0.2.0",
         "browser",
+        True,
     ),
 }
 PROFILE = PROFILES["python"]
@@ -243,6 +245,16 @@ def run_tests(evidence: Path) -> tuple[int, dict[str, int], tuple[str, ...]]:
         return done.returncode, *read_junit(junit)
 
 
+def _record_matches_pin(effective: Mapping[str, object], env_report: Mapping[str, object]) -> bool:
+    """A record that names the image it inspected counts only when that is the pinned image."""
+    if not PROFILE.record_has_image:
+        return True
+    record = effective.get(PROFILE.record)
+    seen = record.get("image_id") if isinstance(record, dict) else None
+    pinned = env_report.get("pinned_image_id")
+    return bool(seen) and seen == pinned
+
+
 def verdict(
     env_report: Mapping[str, object],
     counts: Mapping[str, int],
@@ -258,6 +270,7 @@ def verdict(
         counts
         and not missing  # every selected file produced a result (none deselected away)
         and PROFILE.record in effective  # the test that records the effective controls ran
+        and _record_matches_pin(effective, env_report)
         and counts["tests"] > 0
         and counts["skipped"] == 0
         and counts["failures"] == 0

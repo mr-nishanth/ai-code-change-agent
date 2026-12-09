@@ -15,7 +15,7 @@ POLICY = DestinationPolicy()
     [
         "0.0.0.1", "0.255.255.255",  # "this network"
         "224.0.0.1", "239.255.255.250",  # multicast
-        "240.0.0.1", "255.255.255.255",  # reserved and broadcast
+        "255.255.255.255",  # limited broadcast
         "ff02::1", "ff05::2",  # IPv6 multicast
         "64:ff9b:1::a9fe:a9fe",  # local-use NAT64 carrying 169.254.169.254
         "64:ff9b:1::1",
@@ -30,7 +30,7 @@ def test_non_routable_and_translated_addresses_are_refused(address: str) -> None
 
 
 @pytest.mark.parametrize(
-    "address", ["10.1.2.3", "172.16.0.9", "192.168.1.5", "100.64.0.1", "93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946", "fd12:3456::1"]
+    "address", ["10.1.2.3", "240.0.0.1", "172.16.0.9", "192.168.1.5", "100.64.0.1", "93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946", "fd12:3456::1"]
 )  # fmt: skip
 def test_private_and_public_addresses_stay_allowed(address: str) -> None:
     assert POLICY.check_address(address) is None

@@ -67,21 +67,30 @@ def _browser_runtime(image_id: str, run: Any) -> tuple[str, str]:
             f"the image carries Playwright {label or 'unknown'}, this checkout {PLAYWRIGHT_VERSION}"
         )
         raise CandidateError(msg)
-    done = run(
+    try:
+        done = _run_chrome(image_id, run)
+    except (OSError, subprocess.TimeoutExpired):
+        msg = "the browser build of the image could not be read"
+        raise CandidateError(msg) from None
+    version = (done.stdout or b"").decode(errors="replace").strip()
+    if done.returncode != 0 or not _CHROME_VERSION.fullmatch(version):
+        msg = "the browser build of the image could not be read"
+        raise CandidateError(msg)
+    return label, version
+
+
+def _run_chrome(image_id: str, run: Any) -> Any:
+    return run(
         [
             "docker", "run", "--rm", "--pull", "never", "--network", "none", "--read-only",
-            "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--entrypoint", "sh",
+            "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "64",
+            "--memory", "256m", "--user", "1001", "--entrypoint", "sh",
             image_id, "-c", _CHROME_SCRIPT,
         ],
         capture_output=True,
         timeout=60,
         check=False,
     )  # fmt: skip
-    version = (done.stdout or b"").decode(errors="replace").strip()
-    if done.returncode != 0 or not _CHROME_VERSION.fullmatch(version):
-        msg = "the browser build of the image could not be read"
-        raise CandidateError(msg)
-    return label, version
 
 
 def build_candidate(

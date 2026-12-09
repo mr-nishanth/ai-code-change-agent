@@ -390,7 +390,7 @@ def _python_profile_again() -> object:
     harness.use_profile("python")  # a profile switch never leaks into another test
 
 
-BROWSER = {"browser": {"CapEff": "0000000000000000"}}
+BROWSER = {"browser": {"CapEff": "0000000000000000", "image_id": ID}}
 
 
 def test_the_browser_profile_selects_its_own_tests_image_and_pin(
@@ -424,6 +424,25 @@ def test_a_browser_run_counts_only_with_the_browser_record() -> None:
         env_report(), PASS, BROWSER, 0, files_run=harness.TESTS, image_identity_after="verified"
     )
     assert ok["counts_as_linux_acceptance"] is True and ok["profile"] == "browser"
+
+
+def test_a_browser_record_for_another_image_does_not_count() -> None:
+    harness.use_profile("browser")
+    other = {"browser": {"image_id": "sha256:" + "d" * 64}}
+    pinned = env_report(pinned_image_id=ID)
+    no_id = harness.verdict(
+        pinned, PASS, {"browser": {}}, 0, files_run=harness.TESTS, image_identity_after="verified"
+    )
+    wrong = harness.verdict(
+        pinned, PASS, other, 0, files_run=harness.TESTS, image_identity_after="verified"
+    )
+    right = harness.verdict(
+        pinned, PASS, {"browser": {"image_id": ID}}, 0,
+        files_run=harness.TESTS, image_identity_after="verified",
+    )  # fmt: skip
+    assert no_id["counts_as_linux_acceptance"] is False
+    assert wrong["counts_as_linux_acceptance"] is False
+    assert right["counts_as_linux_acceptance"] is True
 
 
 def test_the_python_profile_still_needs_the_sandbox_record() -> None:

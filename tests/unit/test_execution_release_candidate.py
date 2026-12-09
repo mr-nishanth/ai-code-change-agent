@@ -132,9 +132,23 @@ def test_the_browser_version_is_read_with_the_same_hardening_as_a_session() -> N
 
     cand.build_candidate(BROWSER_REF, ENV, run=spy, profile="browser")
     run = next(c for c in seen if "run" in c[:2])
-    for flag in ("--network", "none", "--read-only", "--cap-drop", "ALL", "--pull", "never"):
+    for flag in ("--network", "none", "--read-only", "--cap-drop", "ALL", "--pull", "never",
+                 "--pids-limit", "--memory", "--user"):  # fmt: skip
         assert flag in run
     assert IMAGE_ID in run  # by the image id that was just verified, never a name
+
+
+def test_a_hanging_browser_version_read_is_refused() -> None:
+    inner = browser_docker()
+
+    def hangs(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[bytes]:
+        if "run" in cmd[:2]:
+            raise subprocess.TimeoutExpired(cmd, 60)
+        done: subprocess.CompletedProcess[bytes] = inner(cmd, **kw)
+        return done
+
+    with pytest.raises(cand.CandidateError):
+        cand.build_candidate(BROWSER_REF, ENV, run=hangs, profile="browser")
 
 
 @pytest.mark.parametrize("label", [None, "1.63.0", "latest"])

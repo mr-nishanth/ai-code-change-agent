@@ -60,7 +60,7 @@ _NON_ROUTABLE: tuple[IPNetwork, ...] = tuple(
     for n in (
         "0.0.0.0/8",  # "this network"
         "224.0.0.0/4",  # multicast
-        "240.0.0.0/4",  # reserved, including 255.255.255.255
+        "255.255.255.255/32",  # limited broadcast (240/4 is allowed: internal clusters use it)
         "ff00::/8",  # IPv6 multicast
         "64:ff9b:1::/48",  # local-use NAT64 (RFC 8215): embeds any IPv4 address
         "2001::/32",  # Teredo: embeds an obfuscated IPv4 address
