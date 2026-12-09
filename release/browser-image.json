@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "profile": "browser",
+  "repository": "ghcr.io/mr-nishanth/acca-browser",
+  "digest": "sha256:df863109cfbf0b5c6c5aff6080303be5c9cda687fb720d6381beedb255948be3",
+  "platform": "linux/amd64",
+  "image_id": "sha256:304a214861774e7e068dd53dbda86a8634b5cc2281e58a66c3b7ace06582cd19",
+  "source_commit": "abdb50125ed54d6c38395fbd5580bd1f85146107",
+  "build_run": "https://github.com/mr-nishanth/ai-code-change-agent/actions/runs/48299345856",
+  "playwright_version": "1.64.1",
+  "browser_version": "Google Chrome for Testing 156.0.8078.4"
+}
