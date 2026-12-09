@@ -71,7 +71,7 @@ jobs:
           ACCA_IMAGE_PIN_SOURCE: built-in-this-run
         run: |
           mkdir -p var
-          uv run python scripts/linux_sandbox_acceptance.py --require-linux \
+          uv run --frozen python scripts/linux_sandbox_acceptance.py --require-linux \
             --evidence var/linux-sandbox-evidence.json 2>&1 | tee var/linux-sandbox-output.log
 
       - name: Keep the evidence

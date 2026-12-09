@@ -83,7 +83,9 @@ def test_the_pin_must_equal_the_image_the_tag_resolves_to() -> None:
 
 
 def test_a_clean_run_on_a_genuine_engine_counts_as_acceptance() -> None:
-    v = harness.verdict(env_report(), PASS, SANDBOX, 0)
+    v = harness.verdict(
+        env_report(), PASS, SANDBOX, 0, files_run=harness.TESTS, image_identity_after="verified"
+    )
     assert v["counts_as_linux_acceptance"] is True
     assert v["all_selected_tests_passed_none_skipped"] is True
 
@@ -101,7 +103,9 @@ def test_a_clean_run_on_a_genuine_engine_counts_as_acceptance() -> None:
 def test_a_passing_run_does_not_count_without_a_genuine_engine_and_a_verified_pin(
     report: Mapping[str, object],
 ) -> None:
-    v = harness.verdict(report, PASS, SANDBOX, 0)
+    v = harness.verdict(
+        report, PASS, SANDBOX, 0, files_run=harness.TESTS, image_identity_after="verified"
+    )
     assert v["all_selected_tests_passed_none_skipped"] is True
     assert v["counts_as_linux_acceptance"] is False
 
@@ -121,7 +125,10 @@ def test_a_passing_run_does_not_count_without_a_genuine_engine_and_a_verified_pi
 def test_a_missing_empty_skipped_failed_or_unrecorded_run_never_counts(
     counts: dict[str, int], effective: Mapping[str, object], code: int
 ) -> None:
-    v = harness.verdict(env_report(), counts, effective, code)
+    v = harness.verdict(
+        env_report(), counts, effective, code,
+        files_run=harness.TESTS, image_identity_after="verified",
+    )  # fmt: skip
     assert v["all_selected_tests_passed_none_skipped"] is False
     assert v["counts_as_linux_acceptance"] is False
 
@@ -225,7 +232,14 @@ def test_the_evidence_holds_no_environment_values_and_no_credentials_in_endpoint
 
 
 def test_a_selected_test_file_that_ran_nothing_does_not_count() -> None:
-    v = harness.verdict(env_report(), PASS, SANDBOX, 0, files_run=harness.TESTS[:-1])
+    v = harness.verdict(
+        env_report(),
+        PASS,
+        SANDBOX,
+        0,
+        files_run=harness.TESTS[:-1],
+        image_identity_after="verified",
+    )
     assert v["counts_as_linux_acceptance"] is False
     assert v["selected_files_without_results"] == [harness.TESTS[-1]]
 
@@ -311,3 +325,57 @@ def test_provenance_records_the_run_and_the_pin_source_and_nothing_else(
         "GITHUB_SHA": "abc", "GITHUB_RUN_ID": "7", "ImageVersion": "20260101.1",
         "ACCA_IMAGE_PIN_SOURCE": "built-in-this-run",
     }  # fmt: skip
+
+
+def test_verdict_has_no_permissive_defaults() -> None:
+    with pytest.raises(TypeError):
+        harness.verdict(env_report(), PASS, SANDBOX, 0)  # type: ignore[call-arg]
+
+
+def test_junit_counts_add_up_over_every_testsuite(tmp_path: Path) -> None:
+    junit = tmp_path / "junit.xml"
+    junit.write_text(
+        "<testsuites>"
+        '<testsuite tests="3" failures="0" errors="0" skipped="0"/>'
+        '<testsuite tests="2" failures="1" errors="0" skipped="1"/>'
+        "</testsuites>"
+    )
+    assert harness.read_junit(junit)[0] == {"tests": 5, "failures": 1, "errors": 0, "skipped": 1}
+
+
+def test_pytest_is_started_without_options_taken_from_the_environment(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("PYTEST_ADDOPTS", "-k nothing --deselect tests/x.py::t")
+    monkeypatch.setenv("PYTEST_PLUGINS", "evil")
+    monkeypatch.setenv("WORKSPACE_IMAGE_ID", ID)
+    seen: dict[str, object] = {}
+
+    class Done:
+        returncode = 0
+
+    def fake(argv: list[str], **kw: object) -> Done:
+        seen.update(kw)
+        return Done()
+
+    monkeypatch.setattr("subprocess.run", fake)
+    harness.run_tests(tmp_path / "e.json")
+    env = seen["env"]
+    assert isinstance(env, dict)
+    assert "PYTEST_ADDOPTS" not in env and "PYTEST_PLUGINS" not in env
+    assert env["WORKSPACE_IMAGE_ID"] == ID  # the pin still reaches the tests
+
+
+def test_the_engine_runtime_and_user_namespace_facts_are_recorded() -> None:
+    extra = harness.engine_facts(
+        {
+            "DefaultRuntime": "runc", "Runtimes": {"runc": {}, "io.containerd.runc.v2": {}},
+            "SecurityOptions": ["name=seccomp,profile=builtin", "name=userns"],
+            "Driver": "overlayfs",
+        }
+    )  # fmt: skip
+    assert extra["docker_default_runtime"] == "runc"
+    assert extra["docker_runtimes"] == ["io.containerd.runc.v2", "runc"]
+    assert extra["userns_remap_active"] is True
+    assert extra["docker_storage_driver"] == "overlayfs"
+    assert harness.engine_facts({})["userns_remap_active"] is False

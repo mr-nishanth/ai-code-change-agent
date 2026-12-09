@@ -113,6 +113,17 @@ def provenance(env: Mapping[str, str]) -> dict[str, str]:
     return {k: env[k] for k in PROVENANCE_KEYS if k in env}
 
 
+def engine_facts(info: Mapping[str, object]) -> dict[str, object]:
+    """Recorded, not required: the runtime and user-namespace facts of the engine."""
+    runtimes = info.get("Runtimes")
+    return {
+        "docker_default_runtime": info.get("DefaultRuntime"),
+        "docker_runtimes": sorted(runtimes) if isinstance(runtimes, dict) else [],
+        "docker_storage_driver": info.get("Driver"),
+        "userns_remap_active": any("userns" in o for o in _options(dict(info))),
+    }
+
+
 def fingerprint() -> dict[str, object]:
     info: dict[str, object] = {}
     raw = _docker("info", "--format", "{{json .}}")
@@ -145,6 +156,7 @@ def fingerprint() -> dict[str, object]:
         "seccomp_builtin": any("seccomp" in o for o in options),
         "execution_image_id": resolved, "pinned_image_id": pinned or None,
         "image_identity": image_identity(resolved, pinned),
+        **engine_facts(info),
         "provenance": provenance(os.environ),
         "genuine_linux_docker_engine": not reasons, "not_genuine_because": reasons,
     }  # fmt: skip
@@ -156,15 +168,24 @@ def read_junit(junit: Path) -> tuple[dict[str, int], tuple[str, ...]]:
         root = ET.parse(junit).getroot()  # noqa: S314 - written by our own pytest run
     except (ET.ParseError, OSError):
         return {}, ()
-    suite = root if root.tag == "testsuite" else root.find("testsuite")
-    attrs = suite.attrib if suite is not None else {}
-    counts = {k: int(attrs.get(k, 0)) for k in ("tests", "failures", "errors", "skipped")}
+    suites = [root] if root.tag == "testsuite" else list(root.iter("testsuite"))
+    counts = {
+        k: sum(int(s.attrib.get(k, 0)) for s in suites)
+        for k in ("tests", "failures", "errors", "skipped")
+    }
     names = {c.get("classname", "") for c in root.iter("testcase")}
     files = tuple(
         f for f in TESTS
         if any(n == d or n.startswith(d + ".") for n in names for d in [f[:-3].replace("/", ".")])
     )  # fmt: skip
     return counts, files
+
+
+def _pytest_env(evidence: Path) -> dict[str, str]:
+    """The environment of the test run: no option or plugin may come in through the environment
+    (PYTEST_ADDOPTS could deselect tests); everything else, including the pin, is kept."""
+    env = {k: v for k, v in os.environ.items() if k not in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS")}
+    return {**env, "ACCA_ACCEPTANCE_EVIDENCE": str(evidence)}
 
 
 def run_tests(evidence: Path) -> tuple[int, dict[str, int], tuple[str, ...]]:
@@ -174,7 +195,7 @@ def run_tests(evidence: Path) -> tuple[int, dict[str, int], tuple[str, ...]]:
         done = subprocess.run(  # noqa: S603 - fixed argv, no shell
             [sys.executable, "-m", "pytest", *TESTS, "-m", "docker", "-rs", "-q", "--no-cov",
              f"--junitxml={junit}"],
-            cwd=ROOT, env={**os.environ, "ACCA_ACCEPTANCE_EVIDENCE": str(evidence)}, check=False,
+            cwd=ROOT, env=_pytest_env(evidence), check=False,
         )  # fmt: skip
         return done.returncode, *read_junit(junit)
 
@@ -185,10 +206,10 @@ def verdict(
     effective: Mapping[str, object],
     code: int,
     *,
-    files_run: Collection[str] | None = None,
-    image_identity_after: str = "verified",
+    files_run: Collection[str],
+    image_identity_after: str,
 ) -> dict[str, object]:
-    seen = set(TESTS if files_run is None else files_run)
+    seen = set(files_run)
     missing = [f for f in TESTS if f not in seen]
     all_passed = bool(
         counts

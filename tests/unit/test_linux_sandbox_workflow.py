@@ -93,3 +93,8 @@ def test_it_uploads_the_evidence_even_when_the_run_fails_and_fails_when_it_is_mi
 )  # fmt: skip
 def test_it_touches_no_secret_deployment_or_repository_write_path(needle: str) -> None:
     assert needle not in TEXT
+
+
+def test_the_harness_runs_from_the_locked_environment() -> None:
+    step = next(s for s in STEPS if "linux_sandbox_acceptance.py" in s.get("run", ""))
+    assert "uv run --frozen python scripts/linux_sandbox_acceptance.py" in step["run"]
