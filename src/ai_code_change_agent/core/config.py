@@ -379,6 +379,12 @@ class Settings(BaseSettings):
     workspace_root: str | None = None
     artifact_root: str | None = None
     workspace_image: str | None = None  # the Python execution image (the only toolchain)
+    # Optional pin of that image: its full id (sha256:<64 hex>). The worker verifies the local image
+    # has this id before taking a job and every container then runs by the id, so a moved tag
+    # cannot change what runs. A `name@sha256:...` WORKSPACE_IMAGE is verified the same way.
+    workspace_image_id: str | None = None
+    # Refuse to start unless the execution image is pinned (an id or a digest reference).
+    require_pinned_execution_image: bool = False
     workspace_cpu_limit: float = Field(default=1.0, gt=0, le=16)
     workspace_memory_limit_mb: int = Field(default=2048, ge=128, le=65_536)
     workspace_pids_limit: int = Field(default=256, ge=16, le=4096)
@@ -724,6 +730,14 @@ class Settings(BaseSettings):
     def _image(cls, value: str | None) -> str | None:
         if value is not None and not _IMAGE.fullmatch(value):
             msg = "WORKSPACE_IMAGE must be a plain image reference"
+            raise ValueError(msg)
+        return value
+
+    @field_validator("workspace_image_id")
+    @classmethod
+    def _image_id(cls, value: str | None) -> str | None:
+        if value is not None and not re.fullmatch(r"sha256:[0-9a-f]{64}", value):
+            msg = "WORKSPACE_IMAGE_ID must be a full image id: sha256:<64 lowercase hex digits>"
             raise ValueError(msg)
         return value
 

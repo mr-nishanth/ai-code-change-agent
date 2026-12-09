@@ -73,6 +73,7 @@ from ai_code_change_agent.execution.browser import protocol as browser_protocol
 from ai_code_change_agent.execution.browser.adapter import DockerBrowserProvider
 from ai_code_change_agent.execution.browser.session import BrowserLimits, reap_orphans
 from ai_code_change_agent.execution.docker.dependencies import DockerDependencyPreparer
+from ai_code_change_agent.execution.docker.image_identity import image_identity_state
 from ai_code_change_agent.execution.docker.metadata_verifier import MetadataVerifier
 from ai_code_change_agent.execution.docker.process import SubprocessRunner
 from ai_code_change_agent.execution.docker.resolver_network import ResolverEgress, egress_hosts
@@ -381,7 +382,8 @@ def _image(settings: Settings) -> str:
     if settings.workspace_root is None or settings.workspace_image is None:
         msg = "WORKSPACE_ROOT and WORKSPACE_IMAGE are required for execution"
         raise ConfigurationError(msg)
-    return settings.workspace_image
+    # a pinned image id is what runs: immutable, unlike the tag it was verified under
+    return settings.workspace_image_id or settings.workspace_image
 
 
 def build_workspace_runtime(settings: Settings) -> DockerWorkspaceRuntime:
@@ -434,6 +436,7 @@ def build_dependency_preparer(settings: Settings) -> DockerDependencyPreparer:
         index_url=settings.dependency_index_url,
         runner=runner,
         corporate_ca_file=settings.corporate_ca_file,
+        cpus=settings.workspace_cpu_limit,
         egress=ResolverEgress(
             runner=runner,
             image=_image(settings),
@@ -644,23 +647,29 @@ def build_change_service(settings: Settings, aws: AwsClients) -> CodeChangeServi
     return open_change_service(settings, lambda: DynamoChangeUnitOfWork(table))
 
 
-def require_execution_image(settings: Settings, check: Callable[[str], str] | None = None) -> None:
+def require_execution_image(
+    settings: Settings,
+    check: Callable[[str], str] | None = None,
+    identity: Callable[[str, str | None], str] | None = None,
+) -> None:
     """Fail fast, before the worker takes a job, when WORKSPACE_IMAGE is not built locally or was
     built before the current test result protocol (its label). Nothing is pulled (the sandbox runs
     with --pull never); the remedy is the local build. A worker without WORKSPACE_ROOT or
     WORKSPACE_IMAGE is refused later by worker_app with its own message."""
     if settings.workspace_root is None or settings.workspace_image is None:
         return
-    state = (check or check_image_present)(settings.workspace_image)
+    _require_image_identity(settings, identity or image_identity_state)
+    image = _image(settings)  # the pinned id when configured: the image that will really run
+    state = (check or check_image_present)(image)
     if state == "missing":
         msg = (
-            f"execution image {settings.workspace_image} is not built on this machine "
+            f"execution image {image} is not built on this machine "
             f"(the sandbox never pulls images). {IMAGE_BUILD_HINT}"
         )
         raise ConfigurationError(msg)
     if state == "outdated":
         msg = (
-            f"execution image {settings.workspace_image} was built before the current test "
+            f"execution image {image} was built before the current test "
             f"result protocol ({TEST_RESULT_PROTOCOL}): validation would block every attempt. "
             f"Rebuild it from this checkout. {IMAGE_BUILD_HINT}"
         )
@@ -668,6 +677,35 @@ def require_execution_image(settings: Settings, check: Callable[[str], str] | No
     if state != "present":
         msg = "Docker is not reachable: start Docker Desktop (or the daemon), then retry"
         raise ConfigurationError(msg)
+
+
+def _require_image_identity(settings: Settings, verify: Callable[[str, str | None], str]) -> None:
+    """The pin (WORKSPACE_IMAGE_ID or a name@sha256 WORKSPACE_IMAGE) must hold; a mutable tag
+    alone is allowed only until REQUIRE_PINNED_EXECUTION_IMAGE is set. Never pulls, never falls back
+    to another image."""
+    assert settings.workspace_image is not None  # noqa: S101
+    state = verify(settings.workspace_image, settings.workspace_image_id)
+    if state == "verified":
+        return
+    if state == "unpinned":
+        if settings.require_pinned_execution_image:
+            msg = (
+                "REQUIRE_PINNED_EXECUTION_IMAGE is set but the execution image is a mutable tag: "
+                "set WORKSPACE_IMAGE_ID=sha256:<image id> (docker image inspect --format "
+                "'{{.Id}}' <image>) or a name@sha256:<digest> WORKSPACE_IMAGE"
+            )
+            raise ConfigurationError(msg)
+        _log.warning("execution_image_unpinned", image=settings.workspace_image)
+        return
+    if state == "docker_unavailable":
+        msg = "Docker is not reachable: start Docker Desktop (or the daemon), then retry"
+        raise ConfigurationError(msg)
+    msg = (
+        "the local execution image does not match the pin (WORKSPACE_IMAGE_ID / the "
+        f"WORKSPACE_IMAGE digest): it is {state}. Nothing is pulled and no other image is used. "
+        f"Rebuild or load the pinned image, or correct the pin. {IMAGE_BUILD_HINT}"
+    )
+    raise ConfigurationError(msg)
 
 
 def require_worker_environment(settings: Settings) -> None:
