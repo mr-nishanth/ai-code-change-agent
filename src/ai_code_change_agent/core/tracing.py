@@ -9,7 +9,20 @@ from collections.abc import MutableMapping
 
 from ai_code_change_agent.core.config import Settings
 
-_LEGACY = ("LANGCHAIN_PROJECT", "LANGCHAIN_SESSION", "LANGCHAIN_TRACING_V2", "LANGCHAIN_ENDPOINT")
+# Every other name the LangSmith SDK honours to turn tracing on or send it elsewhere (a name left in
+# the process environment could override the settings, including the browser hide flags).
+_LEGACY = (
+    "LANGCHAIN_PROJECT",
+    "LANGCHAIN_SESSION",
+    "LANGCHAIN_TRACING_V2",
+    "LANGCHAIN_TRACING",
+    "LANGCHAIN_ENDPOINT",
+    "LANGCHAIN_API_KEY",
+    "LANGSMITH_TRACING_V2",
+    "LANGSMITH_RUNS_ENDPOINTS",
+    "LANGSMITH_OTEL_ENABLED",
+    "LANGSMITH_OTEL_ONLY",
+)
 _MANAGED = (
     "LANGSMITH_TRACING",
     "LANGSMITH_API_KEY",

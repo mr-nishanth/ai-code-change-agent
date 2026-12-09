@@ -51,11 +51,18 @@ _METADATA_NETWORKS: tuple[IPNetwork, ...] = tuple(
         "192.0.0.192/32",  # legacy Oracle Cloud metadata
     )
 )
-# An explicit list: `is_private` is not the same on every supported Python and includes ranges
-# (documentation, benchmarking) that are not "internal sites".
-_PRIVATE: tuple[IPNetwork, ...] = tuple(
-    ipaddress.ip_network(n)
-    for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7")
+# Refused when private destinations are denied. An explicit list: `is_private` differs between
+# Python versions and includes ranges (documentation) that are not "internal sites". Beyond
+# RFC 1918, CGNAT and unique-local it holds benchmarking (198.18/15), IETF protocol (192.0.0.0/24)
+# and site-local (fec0::/10).
+_PRIVATE_RANGES = (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7",
+    "198.18.0.0/15", "192.0.0.0/24", "fec0::/10",
+)  # fmt: skip
+_PRIVATE: tuple[IPNetwork, ...] = tuple(ipaddress.ip_network(n) for n in _PRIVATE_RANGES)
+# What an operator may open with BROWSER_ALLOW_CIDRS: real internal ranges only.
+ALLOWABLE_PRIVATE: tuple[IPNetwork, ...] = tuple(
+    ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")
 )
 _NAT64 = ipaddress.ip_network("64:ff9b::/96")
 _SIIT = ipaddress.ip_network("::ffff:0:0:0/96")  # IPv4-translated: ::ffff:0:a.b.c.d

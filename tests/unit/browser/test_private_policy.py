@@ -116,3 +116,24 @@ def test_allowed_cidrs_are_parsed_and_validated() -> None:
         Settings(_env_file=None, browser_allow_cidrs="not-a-network")
     with pytest.raises(ValueError):
         Settings(_env_file=None, browser_private_networks="maybe")
+
+
+@pytest.mark.parametrize("address", ["198.18.0.1", "198.19.255.1", "192.0.0.5", "fec0::1"])
+def test_the_remaining_non_public_ranges_are_refused_too(address: str) -> None:
+    assert DestinationPolicy().with_private_denied().check_address(address) == "private_address"
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["0.0.0.0/0", "::/0", "10.0.0.0/8", "10.0.0.0/15", "8.8.8.0/24", "93.184.216.0/24", "fd00::/8", "169.254.0.0/16"],
+)  # fmt: skip
+def test_an_allowed_cidr_must_be_a_narrow_private_range(value: str) -> None:
+    with pytest.raises(ValueError, match="BROWSER_ALLOW_CIDRS"):
+        Settings(_env_file=None, browser_allow_cidrs=value)
+
+
+@pytest.mark.parametrize(
+    "value", ["10.5.0.0/16", "172.16.4.0/24", "192.168.1.7", "fd12:3456:789a::/48"]
+)
+def test_a_narrow_private_range_is_accepted(value: str) -> None:
+    assert Settings(_env_file=None, browser_allow_cidrs=value).browser_allow_cidrs

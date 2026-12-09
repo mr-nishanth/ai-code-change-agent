@@ -130,7 +130,11 @@ from ai_code_change_agent.orchestration.langgraph.checkpointer import dynamodb_c
 from ai_code_change_agent.orchestration.langgraph.graph import build_graph
 from ai_code_change_agent.orchestration.langgraph.runner import WorkflowRunner
 from ai_code_change_agent.orchestration.revision import REVISE, ReviseHandler
-from ai_code_change_agent.orchestration.steps import CodeChangeSteps, StepDependencies
+from ai_code_change_agent.orchestration.steps import (
+    CodeChangeSteps,
+    StepDependencies,
+    drain_teardowns,
+)
 from ai_code_change_agent.persistence.dynamodb import PersistenceError, RetryPolicy, Table
 from ai_code_change_agent.persistence.dynamodb.campaign_store import DynamoCampaignLedger
 from ai_code_change_agent.persistence.dynamodb.change_store import DynamoChangeUnitOfWork
@@ -299,6 +303,8 @@ def _browser_policy(
     )
     if settings.browser_denies_private_networks:
         policy = policy.with_private_denied(settings.browser_allow_cidrs)
+    elif settings.app_env in ("staging", "production"):  # a deliberate, reviewed choice
+        _log.warning("browser_private_networks_allowed", app_env=settings.app_env)
     return policy
 
 
@@ -1072,6 +1078,10 @@ async def worker_app(settings: Settings, aws: AwsClients | None = None) -> Async
         note_manual_final_approval(settings)
         yield WorkerApp(worker, runner, changes, costs)
     finally:
+        if not await drain_teardowns(
+            wait_seconds=30.0
+        ):  # a cancelled phase's cleanup, not abandoned
+            _log.warning("sandbox_teardown_unfinished_at_shutdown")
         await jira.aclose()
         if tracing:
             flush_traces()

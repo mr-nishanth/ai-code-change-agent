@@ -30,6 +30,7 @@ from ai_code_change_agent.core.errors import ConfigurationError
 from ai_code_change_agent.core.reference_hosts import DEFAULT_SOURCES_FILE, load_reference_sources
 from ai_code_change_agent.domain.attachments import SUPPORTED_TYPES as ATTACHMENT_SUPPORTED_TYPES
 from ai_code_change_agent.domain.browser.destinations import (
+    ALLOWABLE_PRIVATE,
     canonical_host,
     parse_ip,
     valid_host_name,
@@ -646,11 +647,22 @@ class Settings(BaseSettings):
     @field_validator("browser_allow_cidrs")
     @classmethod
     def _browser_allow_cidrs(cls, value: frozenset[str]) -> frozenset[str]:
+        msg = (
+            "BROWSER_ALLOW_CIDRS entries must be narrow private networks such as 10.5.0.0/16 "
+            "(inside RFC 1918 / unique-local, at least /16 for IPv4 and /48 for IPv6)"
+        )
         try:
-            return frozenset(str(ipaddress.ip_network(v, strict=False)) for v in value)
+            nets = [ipaddress.ip_network(v, strict=False) for v in value]
         except ValueError:
-            msg = "BROWSER_ALLOW_CIDRS entries must be IP networks such as 10.5.0.0/16"
             raise ValueError(msg) from None
+        for net in nets:
+            narrow = net.prefixlen >= (16 if net.version == 4 else 48)
+            if not narrow or not any(
+                net.version == p.version and net.subnet_of(p)  # type: ignore[arg-type]
+                for p in ALLOWABLE_PRIVATE
+            ):
+                raise ValueError(msg)
+        return frozenset(str(n) for n in nets)
 
     @property
     def browser_denies_private_networks(self) -> bool:

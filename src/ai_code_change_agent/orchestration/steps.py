@@ -197,7 +197,30 @@ async def tear_down(sandboxes: Any, runtime: Any, handle: Any, sandbox: Any) -> 
         finally:
             await runtime.destroy(handle)
 
-    await asyncio.shield(asyncio.ensure_future(steps()))
+    task = asyncio.ensure_future(steps())
+    _TEARDOWNS.add(task)  # a strong reference: a cancelled caller must not orphan it
+    task.add_done_callback(_teardown_done)
+    await asyncio.shield(task)
+
+
+_TEARDOWNS: set[asyncio.Future[None]] = set()
+
+
+def _teardown_done(task: asyncio.Future[None]) -> None:
+    _TEARDOWNS.discard(task)
+    if not task.cancelled() and task.exception() is not None:
+        _log.error("sandbox_teardown_failed", error=type(task.exception()).__name__)
+
+
+async def drain_teardowns(wait_seconds: float) -> bool:
+    """Wait for teardowns a cancellation cut off from their caller (the worker shutdown calls
+    this before the loop closes). False: some did not finish in time (the startup reapers
+    remove what is left)."""
+    pending = {t for t in _TEARDOWNS if not t.done()}
+    if not pending:
+        return True
+    _, still = await asyncio.wait(pending, timeout=wait_seconds)
+    return not still
 
 
 class SandboxStarter(Protocol):

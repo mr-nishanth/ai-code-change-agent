@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from ai_code_change_agent.orchestration.steps import tear_down
+from ai_code_change_agent.orchestration.steps import drain_teardowns, tear_down
 
 
 class Sandboxes:
@@ -68,3 +68,35 @@ async def test_a_second_cancellation_cannot_interrupt_the_teardown() -> None:
             break
         await asyncio.sleep(0.01)
     assert sandboxes.stopped == ["sb"] and runtime.destroyed == ["h"]
+
+
+async def test_a_teardown_cut_off_by_cancellation_can_be_awaited_before_the_loop_closes() -> None:
+    gate = asyncio.Event()
+    sandboxes, runtime = Sandboxes(gate), Runtime()
+    task = asyncio.create_task(tear_down(sandboxes, runtime, "h", "sb"))
+    await asyncio.sleep(0.01)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    waiting = asyncio.create_task(drain_teardowns(wait_seconds=5))
+    await asyncio.sleep(0.01)
+    assert not waiting.done()  # the shutdown waits for the running teardown
+    gate.set()
+    assert await waiting is True
+    assert runtime.destroyed == ["h"]
+
+
+async def test_draining_gives_up_after_the_timeout_and_reports_it() -> None:
+    gate = asyncio.Event()
+    task = asyncio.create_task(tear_down(Sandboxes(gate), Runtime(), "h", "sb"))
+    await asyncio.sleep(0.01)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert await drain_teardowns(wait_seconds=0.05) is False  # a hung stop cannot hang the shutdown
+    gate.set()
+    await drain_teardowns(wait_seconds=5)
+
+
+async def test_nothing_to_drain_is_immediate() -> None:
+    assert await drain_teardowns(wait_seconds=0.01) is True

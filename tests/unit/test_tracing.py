@@ -60,3 +60,13 @@ def test_incoherent_tracing_configuration_fails_fast(kw: dict[str, object]) -> N
 
 def test_the_api_key_is_never_rendered() -> None:
     assert "lsv2-secret" not in repr(s(langsmith_tracing=True, langsmith_api_key="lsv2-secret"))
+
+
+def test_every_other_way_the_sdk_can_turn_tracing_on_is_removed_from_the_environment() -> None:
+    env = {
+        "LANGSMITH_TRACING_V2": "true", "LANGCHAIN_TRACING": "true", "LANGCHAIN_API_KEY": "k",
+        "LANGSMITH_RUNS_ENDPOINTS": '[{"api_url": "https://elsewhere.example", "api_key": "k"}]',
+        "LANGSMITH_OTEL_ENABLED": "true", "LANGSMITH_OTEL_ONLY": "true",
+    }  # fmt: skip
+    assert configure_tracing(s(), env) is False
+    assert env == {"LANGSMITH_TRACING": "false"}  # nothing else can send a trace elsewhere
