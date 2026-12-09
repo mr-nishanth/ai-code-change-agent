@@ -203,6 +203,9 @@ async def test_only_the_workspace_and_tmpfs_are_writable_and_tmpfs_is_bounded(bo
     try:
         for target in ("/usr/x", "/etc/x", "/opt/x", "/proc/x", "/sys/x", "/home/x", "/var/x"):
             assert sb.execute(f"touch {target}").exit_code != 0, target
+        info = json.loads(_docker("inspect", sb.id).stdout)[0]
+        assert info["HostConfig"]["ReadonlyRootfs"] is True  # not merely unwritable by this uid
+        assert re.search(r" / \S+ ro[, ]", sb.execute("grep ' / ' /proc/mounts").output)
         assert sb.execute("touch /workspace/ok && test -f /workspace/ok").exit_code == 0
         assert sb.execute("touch /tmp/ok").exit_code == 0
         # tmpfs capacity: 3 files of 7 MB (each under fsize) cannot fit in 16 MB
@@ -290,6 +293,7 @@ async def test_exceeding_the_memory_limit_kills_the_command_not_the_host(box: Bo
             argv=["python", "-c", "x = bytearray(1024 * 1024 * 1024); print('allocated')"],
         )  # fmt: skip
         assert record.status is not CommandStatus.PASSED
+        assert record.exit_code == 137, record  # SIGKILL from the cgroup OOM killer, not a bug
         assert box.mine() == []  # a --rm container, gone
     finally:
         await box.runtime.destroy(h)
@@ -324,27 +328,57 @@ async def test_a_command_beyond_the_timeout_is_killed_and_leaves_nothing(tmp_pat
     work = b.runtime.tree_path(h)
     try:
         t0 = time.monotonic()
-        sb.execute("sh -c 'sleep 30; echo late > /workspace/late' & sleep 30")
-        assert time.monotonic() - t0 < 25
-        await asyncio.sleep(1)
+        # a foreground sleep beyond the timeout, and a background job that would write at 8 s
+        sb.execute("sh -c 'sleep 8; echo late > /workspace/late' & sleep 30")
+        assert time.monotonic() - t0 < 20
+        await asyncio.sleep(10)  # past the background job's own deadline
         assert sb.execute("echo alive").output.strip() == "alive"
-        assert not (work / "late").exists()
+        assert not (work / "late").exists(), "a background process survived the timeout"
     finally:
         await finish(b, h, sb)
         b.remove_all()
 
 
+async def test_no_worker_secret_reaches_the_sandbox_or_a_dependency_container(
+    box: Box, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secrets = {
+        "GITHUB_PAT_TOKEN": "ghp-secret-0001", "JIRA_API_TOKEN": "jira-secret-0002",
+        "AWS_SECRET_ACCESS_KEY": "aws-secret-0003", "ANTHROPIC_API_KEY": "key-secret-0004",
+    }  # fmt: skip
+    for key, value in secrets.items():
+        monkeypatch.setenv(key, value)
+    h, sb = await started(box)
+    try:
+        env_out = sb.execute("env").output
+        assert env_out.strip() and not any(v in env_out for v in secrets.values())
+        assert not any(k in env_out for k in secrets)
+    finally:
+        await finish(box, h, sb)
+    name = f"aica-resolver-env{os.getpid()}"
+    done = await asyncio.to_thread(
+        subprocess.run,
+        _dependency_argv(tmp_path, name, ["env"]),
+        capture_output=True, text=True, timeout=120, check=False,
+    )  # fmt: skip
+    assert done.returncode == 0 and "HOME=/tmp" in done.stdout
+    assert not any(v in done.stdout for v in secrets.values())
+    _docker("rm", "-f", name)
+
+
 # ---- dependency containers: the same kernel-level limits ---------------------------------------
 
 
-def _dependency_argv(tmp_path: Path, name: str, argv: list[str]) -> list[str]:
+def _dependency_argv(
+    tmp_path: Path, name: str, argv: list[str], fsize: int | None = None
+) -> list[str]:
     prep = DockerDependencyPreparer(
         root=tmp_path / "deps", image=IMAGE, index_url="https://pypi.org/simple",
         runner=SubprocessRunner(), egress=None,  # type: ignore[arg-type]
         verifier=None,  # type: ignore[arg-type]
         max_bytes=4 * MB, cpus=0.5,
     )  # fmt: skip
-    return prep._container(name, network="none", mounts=[], argv=argv)
+    return prep._container(name, network="none", mounts=[], argv=argv, fsize=fsize)
 
 
 def test_the_resolver_and_installer_containers_enforce_cpu_nofile_and_fsize(tmp_path: Path) -> None:
@@ -355,16 +389,19 @@ def test_the_resolver_and_installer_containers_enforce_cpu_nofile_and_fsize(tmp_
         "try:\n    open('/tmp/big', 'wb').write(b'0' * (8 * 1024 * 1024)); print('WROTE-8MB')\n"
         "except OSError as err:\n    print('EFBIG', err.errno)\n"
     )
-    for role in ("resolver", "installer"):
+    for role, factor in (("resolver", 1), ("installer", 4)):  # the installed tree may be 4x
         name = f"aica-{role}-accept{os.getpid()}"
-        argv = _dependency_argv(tmp_path, name, ["python", "-I", "-c", probe])
+        argv = _dependency_argv(
+            tmp_path, name, ["python", "-I", "-c", probe], fsize=factor * 4 * MB
+        )
         done = subprocess.run(  # noqa: S603 - argv built by the production code, run for real
             argv, capture_output=True, text=True, timeout=120, check=False
         )
         assert done.returncode == 0, done.stderr
-        assert f"FSIZE ({4 * MB}, {4 * MB})" in done.stdout, done.stdout
+        assert f"FSIZE ({factor * 4 * MB}, {factor * 4 * MB})" in done.stdout, done.stdout
         assert "NOFILE (1024, 1024)" in done.stdout
-        assert "WROTE-8MB" not in done.stdout and "EFBIG" in done.stdout
+        wrote = "WROTE-8MB" in done.stdout  # 8 MB fits only under the installer's 16 MB cap
+        assert wrote == (factor == 4) and ("EFBIG" in done.stdout) == (factor == 1), done.stdout
         _docker("rm", "-f", name)
 
 

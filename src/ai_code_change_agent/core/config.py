@@ -79,6 +79,7 @@ _EMPTY_IS_UNSET = (
     "workspace_root",
     "artifact_root",
     "workspace_image",
+    "workspace_image_id",
     "aws_endpoint_url",
     "bedrock_endpoint_url",
     "approval_signing_key",

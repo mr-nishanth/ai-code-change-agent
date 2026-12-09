@@ -688,9 +688,11 @@ def _require_image_identity(settings: Settings, verify: Callable[[str, str | Non
     if state == "verified":
         return
     if state == "unpinned":
-        if settings.require_pinned_execution_image:
+        # staging and production never trust a movable tag
+        if settings.require_pinned_execution_image or settings.app_env in ("staging", "production"):
             msg = (
-                "REQUIRE_PINNED_EXECUTION_IMAGE is set but the execution image is a mutable tag: "
+                "the execution image must be pinned (REQUIRE_PINNED_EXECUTION_IMAGE, or APP_ENV "
+                "staging/production) but it is a mutable tag: "
                 "set WORKSPACE_IMAGE_ID=sha256:<image id> (docker image inspect --format "
                 "'{{.Id}}' <image>) or a name@sha256:<digest> WORKSPACE_IMAGE"
             )

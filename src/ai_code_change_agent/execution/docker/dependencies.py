@@ -460,7 +460,9 @@ class DockerDependencyPreparer:
         mounts: list[str],
         argv: list[str],
         env: tuple[str, ...] = (),
+        fsize: int | None = None,
     ) -> list[str]:
+        fsize = self._max_bytes if fsize is None else fsize
         cli = [
             self._docker, "run", "--rm", "--pull", "never", "--name", name,
             "--label", "aica.managed=true", "--label", f"aica.role={name.split('-')[1]}",
@@ -469,10 +471,10 @@ class DockerDependencyPreparer:
             "--network", network,
             "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
             "--pids-limit", "256", "--memory", "1024m", "--memory-swap", "1024m",
-            # cpu and open files as in the execution containers; no single file may exceed the
-            # whole bundle cap, which is also the bound on what a wheel download can write
-            "--cpus", str(self._cpus), "--ulimit", "nofile=1024:1024",
-            "--ulimit", f"fsize={self._max_bytes}:{self._max_bytes}",
+            # cpu and open files as in the execution containers; fsize defaults to the bundle cap
+            # (the bound on what a wheel download can write); the installer gets the installed cap
+            "--cpus", str(self._cpus), "--ulimit", "nofile=1024:1024", "--ulimit", "core=0:0",
+            "--ulimit", f"fsize={fsize}:{fsize}",
             "--user", f"{self._uid}:{self._gid}",
             "--tmpfs", "/tmp:rw,nosuid,nodev,size=512m",  # noqa: S108 - inside the container
             "--env", "HOME=/tmp", "--env", "PIP_NO_CACHE_DIR=1",
@@ -482,7 +484,8 @@ class DockerDependencyPreparer:
             cli += ["--env", item]
         for mount in mounts:
             cli += ["--mount", mount]
-        return [*cli, self._image, *argv]
+        # the id read when the bundle key was made: a tag that moves later cannot change the image
+        return [*cli, self._image_id or self._image, *argv]
 
     async def _remove_container(self, name: str) -> None:
         with contextlib.suppress(OSError):
@@ -603,6 +606,7 @@ class DockerDependencyPreparer:
                 "--require-hashes", "--no-deps", "--no-compile", "--target", "/site",
                 "-r", "/deps/requirements.lock",
             ],
+            fsize=self._max_bytes * 4,  # wheels expand: the installed tree may be 4x the cap
         )  # fmt: skip
         await self._run(argv, DependencyFailureCode.INSTALL_FAILED, name=name)
 

@@ -83,6 +83,31 @@ def test_missing_and_unreachable_are_distinct_and_never_verified() -> None:
     assert image_identity_state(TAG, ID, run=broken) == "docker_unavailable"
 
 
+def test_a_null_repo_digest_list_is_an_empty_list_not_a_mismatch_for_an_id_pin() -> None:
+    class Null(Docker):
+        def __call__(self, cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[bytes]:
+            return subprocess.CompletedProcess(cmd, 0, f"{ID} null".encode(), b"")
+
+    assert image_identity_state(TAG, ID, run=Null()) == "verified"  # a locally built image
+    ref = f"registry.example/acca/exec@{DIGEST}"
+    assert image_identity_state(ref, None, run=Null()) == "mismatch"  # a digest needs a repo digest
+
+
+def test_the_docker_client_gets_no_secrets_from_the_worker_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GITHUB_PAT_TOKEN", "super-secret")
+    monkeypatch.setenv("DOCKER_HOST", "unix:///x.sock")
+    seen: dict[str, Any] = {}
+
+    def run(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[bytes]:
+        seen.update(kw)
+        return subprocess.CompletedProcess(cmd, 0, f"{ID} []".encode(), b"")
+
+    assert image_identity_state(TAG, ID, run=run) == "verified"
+    assert "GITHUB_PAT_TOKEN" not in seen["env"] and seen["env"]["DOCKER_HOST"] == "unix:///x.sock"
+
+
 def test_garbled_inspect_output_is_never_verified() -> None:
     class Garbled(Docker):
         def __call__(self, cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[bytes]:
@@ -129,6 +154,14 @@ def test_worker_start_checks_the_pinned_id_not_the_movable_tag() -> None:
 
     require_execution_image(_settings(workspace_image_id=ID), check, lambda _i, _p: "verified")
     assert seen == [ID]
+
+
+def test_staging_and_production_refuse_an_unpinned_tag_without_any_switch() -> None:
+    for env in ("staging", "production"):
+        s = _settings().model_copy(update={"app_env": env})  # the environment rules need real AWS
+        with pytest.raises(ConfigurationError, match="REQUIRE_PINNED_EXECUTION_IMAGE"):
+            require_execution_image(s, lambda _i: "present", _verdict("unpinned"))
+    require_execution_image(_settings(), lambda _i: "present", _verdict("unpinned"))  # development
 
 
 def test_the_strict_switch_refuses_an_unpinned_mutable_tag() -> None:
