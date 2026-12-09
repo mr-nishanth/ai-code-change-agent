@@ -276,9 +276,6 @@ def build_browser_provider(
     )
 
 
-PLAYWRIGHT_LABEL = "ai-code-change-agent.playwright-version"
-
-
 def _browser_image(settings: Settings) -> str:
     """Staging and production: the reviewed manifest's image id (immutable), never a name.
     Development: the explicit local image or the default tag."""
@@ -330,7 +327,9 @@ def require_browser_image(
             "used; load the approved image by digest, or fix the manifest through review."
         )
         raise ConfigurationError(msg)
-    found = (label_of or (lambda i: image_label(i, PLAYWRIGHT_LABEL)))(manifest.image_id)
+    found = (label_of or (lambda i: image_label(i, browser_protocol.PLAYWRIGHT_LABEL)))(
+        manifest.image_id
+    )
     expected = browser_protocol.PLAYWRIGHT_VERSION
     if not (found == manifest.playwright_version == expected):
         msg = (

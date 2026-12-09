@@ -18,8 +18,11 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from ai_code_change_agent.execution.browser.protocol import PLAYWRIGHT_LABEL, PLAYWRIGHT_VERSION
 from ai_code_change_agent.execution.docker.release_manifest import (
+    BrowserReleaseManifest,
     ReleaseManifest,
+    image_label,
     release_image_state,
 )
 
@@ -51,8 +54,41 @@ def _inspect(reference: str, run: Any) -> tuple[str, str, list[str]]:
     return image_id, platform, list(json.loads(digests or "[]"))
 
 
+_CHROME_SCRIPT = 'for c in /ms-playwright/chromium-*/chrome-linux*/chrome; do "$c" --version; done'
+_CHROME_VERSION = re.compile(r"^[\w .()+-]{1,120}$")
+
+
+def _browser_runtime(image_id: str, run: Any) -> tuple[str, str]:
+    """(Playwright version label, browser build) of the verified image: read with the same
+    hardening a session has (no network, read-only root, no capabilities), by the image id."""
+    label = image_label(image_id, PLAYWRIGHT_LABEL, run=run)
+    if label != PLAYWRIGHT_VERSION:
+        msg = (
+            f"the image carries Playwright {label or 'unknown'}, this checkout {PLAYWRIGHT_VERSION}"
+        )
+        raise CandidateError(msg)
+    done = run(
+        [
+            "docker", "run", "--rm", "--pull", "never", "--network", "none", "--read-only",
+            "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--entrypoint", "sh",
+            image_id, "-c", _CHROME_SCRIPT,
+        ],
+        capture_output=True,
+        timeout=60,
+        check=False,
+    )  # fmt: skip
+    version = (done.stdout or b"").decode(errors="replace").strip()
+    if done.returncode != 0 or not _CHROME_VERSION.fullmatch(version):
+        msg = "the browser build of the image could not be read"
+        raise CandidateError(msg)
+    return label, version
+
+
 def build_candidate(
-    reference: str, env: Mapping[str, str], run: Any = subprocess.run
+    reference: str,
+    env: Mapping[str, str],
+    run: Any = subprocess.run,
+    profile: str = "python",
 ) -> dict[str, Any]:
     match = _REFERENCE.fullmatch(reference)
     if match is None:
@@ -71,9 +107,9 @@ def build_candidate(
         )
         raise CandidateError(msg)
     server = env.get("GITHUB_SERVER_URL", "https://github.com")
-    data = {
+    data: dict[str, Any] = {
         "schema_version": 1,
-        "profile": "python",
+        "profile": profile,
         "repository": match["repository"],
         "digest": match["digest"],
         "platform": platform,
@@ -81,8 +117,12 @@ def build_candidate(
         "source_commit": commit,
         "build_run": f"{server}/{repo}/actions/runs/{run_id}",
     }
+    if profile == "browser":
+        data["playwright_version"], data["browser_version"] = _browser_runtime(image_id, run)
     try:
-        manifest = ReleaseManifest.model_validate(data)
+        manifest: ReleaseManifest | BrowserReleaseManifest = (
+            BrowserReleaseManifest if profile == "browser" else ReleaseManifest
+        ).model_validate(data)
     except ValueError:
         msg = "the image does not satisfy the manifest schema (platform, ids or build run)"
         raise CandidateError(msg) from None
@@ -99,11 +139,14 @@ def main(
     run: Any = subprocess.run,
 ) -> int:
     parser = argparse.ArgumentParser(prog="execution_release_candidate", description=__doc__)
+    parser.add_argument("--profile", choices=("python", "browser"), default="python")
     parser.add_argument("--reference", required=True, help="repository@sha256:<digest>")
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args(argv)
     try:
-        data = build_candidate(args.reference, os.environ if env is None else env, run)
+        data = build_candidate(
+            args.reference, os.environ if env is None else env, run, args.profile
+        )
     except CandidateError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

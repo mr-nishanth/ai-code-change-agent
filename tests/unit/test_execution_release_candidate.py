@@ -11,7 +11,10 @@ from typing import Any
 import pytest
 from scripts import execution_release_candidate as cand
 
-from ai_code_change_agent.execution.docker.release_manifest import ReleaseManifest
+from ai_code_change_agent.execution.docker.release_manifest import (
+    BrowserReleaseManifest,
+    ReleaseManifest,
+)
 
 DIGEST = "sha256:" + "ef" * 32
 IMAGE_ID = "sha256:" + "ab" * 32
@@ -89,3 +92,67 @@ def test_main_writes_the_manifest_and_reports_failure_with_a_nonzero_exit(
     assert cand.main(["--reference", f"{REPO}:latest", "--output", str(bad)], env=ENV) == 2
     assert not bad.exists()  # no partial manifest on failure
     assert "digest" in capsys.readouterr().err
+
+
+# ---- the browser profile ------------------------------------------------------------------------
+
+BROWSER_REPO = "ghcr.io/example-org/acca-browser"
+BROWSER_REF = f"{BROWSER_REPO}@{DIGEST}"
+CHROME = "Google Chrome for Testing 156.0.8078.4"
+
+
+def browser_docker(label: str | None = "1.64.1", chrome: str = CHROME, rc_run: int = 0) -> Any:
+    def run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[bytes]:
+        if "run" in cmd[:2]:
+            return subprocess.CompletedProcess(cmd, rc_run, b"" if rc_run else chrome.encode(), b"")
+        if "{{json .Config.Labels}}" in cmd:
+            labels = {} if label is None else {"ai-code-change-agent.playwright-version": label}
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(labels).encode(), b"")
+        body = f"{IMAGE_ID} linux/amd64 {json.dumps([BROWSER_REF])}".encode()
+        return subprocess.CompletedProcess(cmd, 0, body, b"")
+
+    return run
+
+
+def test_a_pulled_browser_image_becomes_the_browser_manifest() -> None:
+    data = cand.build_candidate(BROWSER_REF, ENV, run=browser_docker(), profile="browser")
+    manifest = BrowserReleaseManifest.model_validate(data)
+    assert manifest.reference == BROWSER_REF and manifest.image_id == IMAGE_ID
+    assert manifest.playwright_version == "1.64.1" and manifest.browser_version == CHROME
+
+
+def test_the_browser_version_is_read_with_the_same_hardening_as_a_session() -> None:
+    seen: list[list[str]] = []
+    inner = browser_docker()
+
+    def spy(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[bytes]:
+        seen.append(cmd)
+        done: subprocess.CompletedProcess[bytes] = inner(cmd, **kw)
+        return done
+
+    cand.build_candidate(BROWSER_REF, ENV, run=spy, profile="browser")
+    run = next(c for c in seen if "run" in c[:2])
+    for flag in ("--network", "none", "--read-only", "--cap-drop", "ALL", "--pull", "never"):
+        assert flag in run
+    assert IMAGE_ID in run  # by the image id that was just verified, never a name
+
+
+@pytest.mark.parametrize("label", [None, "1.63.0", "latest"])
+def test_a_browser_image_with_another_playwright_version_is_refused(label: str | None) -> None:
+    with pytest.raises(cand.CandidateError):
+        cand.build_candidate(BROWSER_REF, ENV, run=browser_docker(label=label), profile="browser")
+
+
+@pytest.mark.parametrize("chrome", ["", "not a version \n with newline", "x" * 500])
+def test_an_unreadable_browser_version_is_refused(chrome: str) -> None:
+    with pytest.raises(cand.CandidateError):
+        cand.build_candidate(BROWSER_REF, ENV, run=browser_docker(chrome=chrome), profile="browser")
+    with pytest.raises(cand.CandidateError):
+        cand.build_candidate(BROWSER_REF, ENV, run=browser_docker(rc_run=1), profile="browser")
+
+
+def test_main_selects_the_profile(tmp_path: Path) -> None:
+    out = tmp_path / "browser-image.json"
+    args = ["--profile", "browser", "--reference", BROWSER_REF, "--output", str(out)]
+    assert cand.main(args, env=ENV, run=browser_docker()) == 0
+    assert json.loads(out.read_text())["profile"] == "browser"

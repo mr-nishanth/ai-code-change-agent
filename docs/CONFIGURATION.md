@@ -183,7 +183,7 @@ unless the host provides one (docs/OPERATIONS-RUNBOOK.md, optional xfs project q
 | `REFERENCE_MAX_BYTES` | `1048576` |  | worker | Largest `fetch_reference` response (1 MiB). |
 | `REFERENCE_TIMEOUT_SECONDS` | `20` |  | worker | Time limit of one `fetch_reference` request. |
 | `BROWSER_ENABLED` | `false` |  | worker | Browser tools for Stories that name a website (S2138). Off: no browser is ever started. There is no list of permitted sites; the Story names the target. |
-| `BROWSER_IMAGE` | (built-in image) |  | worker | Browser image, a plain image reference; empty uses the image built from `docker/browser`. |
+| `BROWSER_IMAGE` | (built-in image) |  | worker | Browser image, a plain image reference; empty uses the image built from `docker/browser` in development. In staging and production (with `BROWSER_ENABLED`) it must be exactly the `repository@digest` in `release/browser-image.json`; unset or any other value stops the worker (`browser_image_not_approved`), and sessions run by the manifest's image id. |
 | `BROWSER_SESSION_TIMEOUT_SECONDS` | `1800` |  | worker | Longest life of one browser session (60..3600). |
 | `BROWSER_NAVIGATION_TIMEOUT_MS` | `20000` |  | worker | Page navigation timeout in milliseconds (1000..60000). |
 | `BROWSER_ACTION_TIMEOUT_MS` | `8000` |  | worker | Click, fill and select timeout in milliseconds (500..60000). |
