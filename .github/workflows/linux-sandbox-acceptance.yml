@@ -1,0 +1,83 @@
+# Linux sandbox acceptance on a native GitHub-hosted Ubuntu runner.
+#
+# Runs the existing harness (scripts/linux_sandbox_acceptance.py --require-linux) against the
+# execution image built here, and keeps the evidence file. The harness itself decides whether the
+# environment is a genuine Linux Docker Engine (this host is Linux, local unix socket, not Docker
+# Desktop, not rootless, engine kernel == host kernel), whether the image id matches the pin, and
+# whether every selected test passed with none skipped. Nothing here loosens that.
+#
+# Manual only. No secrets, no repository writes, no deployment. A green run is evidence for the
+# security review; it is not a merge or release approval.
+name: linux-sandbox-acceptance
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-sandbox-acceptance
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash # bash -e -o pipefail: a failing harness fails the step even through tee
+
+env:
+  WORKSPACE_IMAGE: ai-code-change-agent/execution-python:0.3.0
+
+jobs:
+  acceptance:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+
+      - name: Install the project (locked)
+        run: uv sync --frozen
+
+      - name: Host and Docker facts (diagnostics only)
+        run: |
+          uname -a
+          id
+          docker version
+          docker info
+
+      - name: Build the execution image (docker/execution, base digest and wheel hashes pinned)
+        run: |
+          python3 scripts/check_execution_image.py build
+          python3 scripts/check_execution_image.py check
+
+      - name: Pin the image by the id of what was just built
+        run: |
+          id="$(docker image inspect --format '{{.Id}}' "$WORKSPACE_IMAGE")"
+          if ! [[ "$id" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "unexpected image id: $id" >&2
+            exit 1
+          fi
+          echo "WORKSPACE_IMAGE_ID=$id" >> "$GITHUB_ENV"
+          echo "execution image id: $id"
+
+      - name: Linux sandbox acceptance (the existing harness)
+        run: |
+          mkdir -p var
+          uv run python scripts/linux_sandbox_acceptance.py --require-linux \
+            --evidence var/linux-sandbox-evidence.json 2>&1 | tee var/linux-sandbox-output.log
+
+      - name: Keep the evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-sandbox-acceptance-evidence
+          path: |
+            var/linux-sandbox-evidence.json
+            var/linux-sandbox-output.log
+          if-no-files-found: error
+          retention-days: 90
