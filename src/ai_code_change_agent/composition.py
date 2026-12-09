@@ -280,7 +280,9 @@ def _browser_image(settings: Settings) -> str:
     """Staging and production: the reviewed manifest's image id (immutable), never a name.
     Development: the explicit local image or the default tag."""
     if _release_enforced(settings):
-        return _browser_manifest().image_id
+        manifest = _browser_manifest()
+        _require_browser_reference(settings, manifest)  # also for a caller that skipped start
+        return manifest.image_id
     return settings.browser_image or browser_protocol.DEFAULT_IMAGE
 
 
@@ -291,6 +293,16 @@ def _browser_manifest() -> BrowserReleaseManifest:
         return load_browser_release_manifest()
     except ManifestError as exc:
         raise ConfigurationError(f"browser_image_{exc.code}: {exc}") from None
+
+
+def _require_browser_reference(settings: Settings, manifest: BrowserReleaseManifest) -> None:
+    if settings.browser_image != manifest.reference:
+        msg = (
+            "browser_image_not_approved: BROWSER_IMAGE must be exactly the reviewed release "
+            f"reference {manifest.reference}; a tag, an unset value or any other image is "
+            "refused in staging and production"
+        )
+        raise ConfigurationError(msg)
 
 
 def require_browser_image(
@@ -305,13 +317,7 @@ def require_browser_image(
     if not settings.browser_enabled or not _release_enforced(settings):
         return
     manifest = _browser_manifest()
-    if settings.browser_image != manifest.reference:
-        msg = (
-            "browser_image_not_approved: BROWSER_IMAGE must be exactly the reviewed release "
-            f"reference {manifest.reference}; a tag, an unset value or any other image is "
-            "refused in staging and production"
-        )
-        raise ConfigurationError(msg)
+    _require_browser_reference(settings, manifest)
     state = (state_of or release_image_state)(manifest)
     problems = {
         "mismatch": "browser_image_mismatch: the local image is not the approved artifact",
@@ -334,8 +340,8 @@ def require_browser_image(
     if not (found == manifest.playwright_version == expected):
         msg = (
             "browser_runtime_version_mismatch: the image carries Playwright "
-            f"{found or 'unknown'}, the manifest {manifest.playwright_version}, this checkout "
-            f"expects {expected}; they must be identical"
+            f"{found or 'unknown or unreadable'}, the manifest {manifest.playwright_version}, "
+            f"this checkout expects {expected}; they must be identical"
         )
         raise ConfigurationError(msg)
 

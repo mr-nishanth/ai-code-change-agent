@@ -237,6 +237,15 @@ def test_a_manifest_edited_after_start_does_not_change_what_runs(
     assert provider is not None and _image_of(provider) == IMAGE_ID
 
 
+@pytest.mark.parametrize("image", [None, "ai-code-change-agent/browser:0.2.0", f"{REPO}@{OTHER}"])
+def test_the_provider_itself_refuses_an_unapproved_image_in_production(
+    monkeypatch: pytest.MonkeyPatch, image: str | None
+) -> None:
+    _manifest(monkeypatch)  # a caller that skipped worker start still cannot build a provider
+    with pytest.raises(ConfigurationError, match="browser_image_not_approved"):
+        build_browser_provider(_settings(image=image), artifacts=None)
+
+
 def test_development_keeps_the_explicit_local_image() -> None:
     s = _settings("development", image="local/browser:dev")
     provider = build_browser_provider(s, artifacts=None)

@@ -104,18 +104,18 @@ def _load[M: _ImageManifest](target: Path, model: type[M]) -> M:
         text = target.read_text(encoding="utf-8")
     except FileNotFoundError:
         raise ManifestError(
-            "manifest_missing", f"the execution image release manifest {target.name} does not exist"
+            "manifest_missing", f"the release manifest {target.name} does not exist"
         ) from None
     except (OSError, UnicodeDecodeError):
         raise ManifestError(
-            "manifest_invalid", f"the execution image release manifest {target.name} is unreadable"
+            "manifest_invalid", f"the release manifest {target.name} is unreadable"
         ) from None
     try:
         loaded = json.loads(text, object_pairs_hook=_no_duplicates)
         return model.model_validate(loaded)
     except (ValueError, ValidationError):  # never echo the content or the validation detail
         raise ManifestError(
-            "manifest_invalid", f"the execution image release manifest {target.name} is invalid"
+            "manifest_invalid", f"the release manifest {target.name} is invalid"
         ) from None
 
 
