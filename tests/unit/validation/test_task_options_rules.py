@@ -183,6 +183,10 @@ def test_options_combine_and_each_violation_is_reported_once_per_option() -> Non
         "src/shop.spec.jsx",
         "src/Shop.Test.ts",
         "src/shop.spec.tsx",
+        "src/shop.test.mjs",
+        "src/shop.spec.cjs",
+        "src/shop.test.mts",
+        "src/shop.spec.cts",
     ],
 )
 def test_javascript_test_paths(path: str) -> None:
@@ -241,3 +245,30 @@ def test_a_parser_resource_error_is_a_violation(
         NO_TESTS, [change(path, ChangeOp.MODIFY, BASE_TEST)], {path: BASE_TEST}
     )
     assert v.reason == "test_file_unparsable"
+
+
+@pytest.mark.parametrize(
+    "added",
+    [
+        b"test_client = TestClient(app)\n",
+        b"test_data = [1]\n",
+        b"test_url: str = 'http://x'\n",
+        b"test_later: int\n",
+        b"test_a_name, other = make(), helper\n",
+        b"\n\nclass Config:\n    testing = True\n",
+    ],
+)
+def test_assigned_values_that_are_not_tests_are_allowed(added: bytes) -> None:
+    path = "tests/test_shop.py"
+    assert changeset_violations(
+        NO_TESTS, [change(path, ChangeOp.MODIFY, BASE_TEST + added)], {path: BASE_TEST}
+    ) == ()  # fmt: skip
+
+
+def test_an_attribute_alias_is_a_new_test() -> None:
+    path = "tests/test_shop.py"
+    added = b"test_alias = helpers.check\n"
+    (v,) = changeset_violations(
+        NO_TESTS, [change(path, ChangeOp.MODIFY, BASE_TEST + added)], {path: BASE_TEST}
+    )
+    assert v.detail == "test_alias"

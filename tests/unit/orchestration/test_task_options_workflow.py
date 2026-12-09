@@ -283,26 +283,25 @@ async def test_a_revision_snapshots_its_own_options(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("entry", "refused"),
+    "entry",
     [
-        ("tests/test_existing.py: cover the new greeting", True),
-        ("tests/test_existing.py::test_greet - extend it", True),
-        ("tests/test_existing.py", True),
-        ("tests/data/greetings.json::bye - expected value", True),
-        ("web/greeting.spec.ts: cover the greeting", True),
-        ("tests/test_existing.py: unchanged", False),
-        ("app/greeting.py: exercised by the existing tests", False),
+        "tests/test_existing.py: cover the new greeting",
+        "tests/test_existing.py::test_greet - already covers it",
+        "tests/test_existing.py",
+        "tests/test_existing.py: covers the greeting",
+        "web/greeting.spec.ts: covers the greeting",
     ],
 )
-async def test_the_plan_policy_also_reads_the_paths_of_planned_tests(
-    tmp_path: Path, entry: str, refused: bool
+async def test_covering_tests_listed_in_the_plan_do_not_violate_a_task_option(
+    tmp_path: Path, entry: str
 ) -> None:
+    # the planner is told to list existing covering tests in `tests`; the changeset check
+    # still enforces the option on what is really changed
     rig = await rig_with(tmp_path, "No test file changes")
     rig.agent.plan_result = ImplementationPlan.model_validate(
         workflow.PLAN.model_dump() | {"tests": [entry]}
     )
     await run(rig)
-    assert (len(rig.agent.stories) == 1) is refused  # refused: never implemented
+    assert rig.agent.stories  # the plan passed the policy and was implemented
     text = " ".join(t for _, t in rig.reporter.reports)
-    path = entry.split(":", 1)[0]
-    assert (f"plan_violates_task_option:{path}" in text) is refused
+    assert "plan_violates_task_option" not in text

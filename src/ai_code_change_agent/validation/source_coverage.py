@@ -99,8 +99,7 @@ def classify(path: str, collected: frozenset[str] = frozenset()) -> PathKind:
         return "unsupported"
     if name == "conftest.py":
         return "test"
-    directories = {part.casefold() for part in p.parts[:-1]}
-    if is_test_file(path) and (TEST_DIRECTORIES & directories or path in collected):
+    if is_test_file(path) and (_in_test_directory(path) or path in collected):
         return "test"
     if is_python(path):
         return "python"
@@ -286,9 +285,14 @@ def _beside(test_files: Iterable[str], name: str) -> set[str]:
     return found
 
 
+def _in_test_directory(path: str) -> bool:
+    return bool(TEST_DIRECTORIES & {part.casefold() for part in PurePosixPath(path).parts[:-1]})
+
+
 def _package_inits(test_files: Iterable[str]) -> set[str]:
-    """The packages pytest imports implicitly with a test file."""
-    return _beside(test_files, "__init__.py")
+    """The test packages' __init__.py files pytest imports implicitly with a test file. A
+    production package's __init__.py is covered only through a real import."""
+    return {p for p in _beside(test_files, "__init__.py") if _in_test_directory(p)}
 
 
 def reachable(

@@ -720,15 +720,18 @@ _NEW_TEST_FILE = re.compile(r"(?:[\w.-]+/)*(?:test_[\w.-]*|[\w.-]*_test)\.py")
 _TEST_MODULE = re.compile(r"(?:[\w.-]+/)*(?:test_[\w.-]*|[\w.-]*_test|conftest)\.py")
 
 
-def complete_plan_scope(plan: ImplementationPlan, existing: frozenset[str]) -> ImplementationPlan:
+def complete_plan_scope(
+    plan: ImplementationPlan, existing: frozenset[str], *, tests_frozen: bool = False
+) -> ImplementationPlan:
     """Deterministic plan consistency at plan acceptance: a file the plan itself says must change
     but leaves out of `changes` is added to them, so the approved scope matches the plan's own
     words (independent validation enforces `changes` and exact `tests` entries only). Sources:
     paths in `findings`, `todo` and `tests` items that say the file changes (a whole change verb
     and no negation). Only safe, unprotected paths; an existing file is modified (from `tests`
     only a test module or conftest.py), a new file only when `tests` names a test module; never a
-    deletion. The policy gate and validation
-    then treat the added entries like any other."""
+    deletion. tests_frozen ("No test file changes"): `tests` lists existing
+    coverage only, so it adds no existing test, whatever its wording. The policy gate and
+    validation then treat the added entries like any other."""
     planned = {c.path for c in plan.changes} | set(plan.tests)
     added: list[dict[str, str]] = []
 
@@ -762,13 +765,14 @@ def complete_plan_scope(plan: ImplementationPlan, existing: frozenset[str]) -> I
         lead = plan_test_path(item)
         if lead and lead != item.strip() and _TEST_MODULE.fullmatch(lead):
             if lead in existing:
-                add(lead, "modify", "tests")
+                if not tests_frozen:
+                    add(lead, "modify", "tests")
             elif _NEW_TEST_FILE.fullmatch(lead):
                 add(lead, "create", "tests")
     for item in filter(asks_change, plan.tests):
         for path in paths(item):
             if path in existing:
-                if _TEST_MODULE.fullmatch(path):
+                if _TEST_MODULE.fullmatch(path) and not tests_frozen:
                     add(path, "modify", "tests")
             elif _NEW_TEST_FILE.fullmatch(path):
                 add(path, "create", "tests")
@@ -1206,7 +1210,8 @@ class CodeChangeSteps:
                     raise breach.error()
                 if not plan.needs_clarification:
                     baseline = await self._d.runtime.manifest(handle, "baseline")
-                    plan = complete_plan_scope(plan, baseline.paths)
+                    frozen = TaskOption.NO_TEST_FILE_CHANGES in story.task_options
+                    plan = complete_plan_scope(plan, baseline.paths, tests_frozen=frozen)
             await store_model(
                 self._d.artifacts,
                 self._scope(a),
@@ -1301,14 +1306,9 @@ class CodeChangeSteps:
         if not any(c.kind is CommandKind.TEST for c in profile.commands):
             reasons.append("profile_defines_no_test_command")
         options = TaskOptions.of_snapshot(a.task_options)
-        planned = [(c.path, c.operation) for c in plan.changes]
-        planned += [  # plan.tests entries that name a file count as modifying it
-            (lead.split(":", 1)[0], "modify")
-            for entry in plan.tests
-            if (lead := plan_test_path(entry))
-        ]
-        violating = (v.path for v in plan_violations(options, planned))  # file-level options
-        reasons += [f"plan_violates_task_option:{p[:120]}" for p in dict.fromkeys(violating)]
+        planned = ((c.path, c.operation) for c in plan.changes)
+        for violation in plan_violations(options, planned):  # the file-level test options
+            reasons.append(f"plan_violates_task_option:{violation.path[:120]}")
         return reasons
 
     async def _final_policy(self, a: CodeChangeAttempt) -> list[str]:

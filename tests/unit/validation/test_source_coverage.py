@@ -598,3 +598,42 @@ async def test_the_import_walk_runs_off_the_event_loop(
     monkeypatch.setattr(source_coverage, "reachable", spy)
     await validate(tmp_path, (mod("app/greeting.py"),), passing("tests/test_greeting.py"))
     assert threads and threading.main_thread() not in threads
+
+
+async def test_a_re_export_through_a_production_package_init_is_covered(tmp_path: Path) -> None:
+    test = b"from app import hi\n\ndef test_hi():\n    assert hi()\n"
+    changes = (
+        mod("app/__init__.py", b"from .greeting import greet as hi\n"),
+        mod("app/greeting.py"),
+    )
+    report, _ = await validate(
+        tmp_path,
+        changes,
+        passing("app/tests/test_a.py"),
+        files={**FILES, "app/tests/test_a.py": test},
+    )
+    assert coverage(report).status is P
+
+
+def test_a_production_package_init_is_not_reached_implicitly() -> None:
+    tree = source_coverage.Tree(
+        {
+            "app/__init__.py": b"",
+            "app/tests/__init__.py": b"",
+            "app/tests/test_a.py": b"def test_a():\n    pass\n",
+        },
+        complete=True,
+    )
+    reached = source_coverage.reachable(tree, ["app/tests/test_a.py"])
+    assert "app/tests/__init__.py" in reached
+    assert "app/__init__.py" not in reached
+
+
+async def test_a_changed_production_init_nobody_imports_is_not_covered(tmp_path: Path) -> None:
+    report, _ = await validate(
+        tmp_path,
+        (mod("app/__init__.py"),),
+        passing("app/tests/test_a.py"),
+        files={**FILES, "app/tests/test_a.py": b"def test_a():\n    pass\n"},
+    )
+    assert coverage(report).reason_code == "source_change_unvalidated"
