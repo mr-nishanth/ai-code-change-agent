@@ -637,3 +637,34 @@ async def test_a_changed_production_init_nobody_imports_is_not_covered(tmp_path:
         files={**FILES, "app/tests/test_a.py": b"def test_a():\n    pass\n"},
     )
     assert coverage(report).reason_code == "source_change_unvalidated"
+
+
+# ----- literal launches as evidence, through the engine and the delivery guard ---------------
+
+CLI_FILES = {
+    **FILES,
+    "app/cli.py": b"def main():\n    return 0\n",
+    "tests/test_cli.py": (
+        b"import subprocess\nimport sys\n\ndef test_cli():\n"
+        b'    subprocess.run([sys.executable, "-m", "app.cli"], check=True)\n'
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("passed", "decision"),
+    [
+        ("tests/test_cli.py", Decision.PASSED),  # the launching test passed
+        ("tests/test_unrelated.py", Decision.BLOCKED),  # it exists but did not pass
+    ],
+)
+async def test_a_launched_module_is_delivered_only_with_the_launching_test_passed(
+    tmp_path: Path, passed: str, decision: Decision
+) -> None:
+    changes = (FileChange("app/cli.py", ChangeOp.MODIFY, CLI_FILES["app/cli.py"] + b"# c\n"),)
+    report, attempt = await validate(tmp_path, changes, passing(passed), files=CLI_FILES)
+    assert report.decision is decision, report.reasons
+    refused = delivery_refusals(
+        report, attempt_id=attempt, changes=changes, base_commit_sha="c" * 40
+    )
+    assert (refused == []) is (decision is Decision.PASSED)

@@ -3,10 +3,12 @@ exercised by the tests that passed (docs/architecture/LLD.md, "Source coverage")
 
 Pure: the engine hands it the change, the work tree's Python files (read after the change was
 applied and before any command ran) and the test files that had a PASSED test in the verified
-evidence of a required test command. Static import linkage only (ast, never executed): it is not
-proof of execution, and a test that reaches a module dynamically (importlib, a subprocess, a
-plugin entry point) is not seen, which can BLOCK a change that is in fact tested (fail closed);
-so are migrations, scripts, manage.py, docs/conf.py or setup.py that no test imports.
+evidence of a required test command. Static linkage only (ast, never executed): import statements
+and the literal loads and test-side launches of execution_references. It is not proof that the
+changed lines ran. A module reached only through a computed name, a framework's string setting (a
+Django URLconf or INSTALLED_APPS), a plugin entry point or a shell wrapper is not seen, which can
+BLOCK a change that is in fact tested (fail closed); so is a migration, script, manage.py,
+docs/conf.py or setup.py that no test imports or runs.
 
 - A test file (test_*.py, *_test.py under a test/tests directory, or one the run collected) or
   conftest.py is left to the existing test rules. In such a file that the change creates or
@@ -29,6 +31,7 @@ from typing import Literal
 
 from ai_code_change_agent.application.workspaces.models import ChangeOp, FileChange
 from ai_code_change_agent.validation.classification import ReasonCode, is_test_file
+from ai_code_change_agent.validation.execution_references import references, walk
 from ai_code_change_agent.validation.schemas import CheckKind, CheckRecord, CheckStatus
 
 PathKind = Literal["test", "python", "exempt", "unsupported"]
@@ -178,10 +181,31 @@ def evaluate(changes: Sequence[FileChange], evidence: Evidence | None) -> CheckR
     unvalidated += sorted(_still_imported(evidence.tree, deleted))
     if unvalidated:
         code = ReasonCode.SOURCE_CHANGE_UNVALIDATED.value
+        detail = f"no passing test imports: {_listed(unvalidated)}"
         return _record(
-            CheckStatus.BLOCKED, f"no passing test imports: {_listed(unvalidated)}", code
+            CheckStatus.BLOCKED, detail + _why(unvalidated, evidence.tree, reached), code
         )
     return _record(CheckStatus.PASSED, None)
+
+
+def _computed_import(tree: Tree, paths: Iterable[str]) -> bool:
+    for path in sorted(paths):
+        parsed = _parse(path, tree.files[path])
+        if parsed is not None and references(parsed, runs=False).computed:
+            return True
+    return False
+
+
+def _why(unvalidated: Sequence[str], tree: Tree, reached: set[str]) -> str:
+    """A short hint for the BLOCKED detail; it changes no decision."""
+    hints = []
+    if any("migrations" in PurePosixPath(p).parts[:-1] for p in unvalidated):
+        hints.append('a test can load a migration with importlib.import_module("...")')
+    if any(PurePosixPath(p).name == "setup.py" for p in unvalidated):
+        hints.append("no command here builds the package, so setup.py is not validated")
+    if _computed_import(tree, reached):
+        hints.append("computed dynamic import names are not followed")
+    return f" ({'; '.join(hints)})" if hints else ""
 
 
 # ----- static imports ----------------------------------------------------------------------
@@ -209,36 +233,28 @@ def _module(base: str, dotted: str) -> set[str]:
     return found
 
 
-def _type_checking(test: ast.expr) -> bool:
-    """`if TYPE_CHECKING:` / `if typing.TYPE_CHECKING:`: never true at run time."""
-    if isinstance(test, ast.Name):
-        return test.id == "TYPE_CHECKING"
-    return isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
-
-
 def _imports(tree: ast.AST) -> list[ast.Import | ast.ImportFrom]:
     """Every import statement, anywhere, except in the body of an `if TYPE_CHECKING:`."""
-    found: list[ast.Import | ast.ImportFrom] = []
-    stack: list[ast.AST] = [tree]
-    while stack:
-        node = stack.pop()
-        if isinstance(node, ast.Import | ast.ImportFrom):
-            found.append(node)
-            continue
-        if isinstance(node, ast.If) and _type_checking(node.test):
-            stack.extend(node.orelse)
-            continue
-        stack.extend(ast.iter_child_nodes(node))
-    return found
+    return [n for n, _ in walk(tree) if isinstance(n, ast.Import | ast.ImportFrom)]
 
 
-def import_targets(path: str, content: bytes, *, used_only: bool = False) -> set[str] | None:
-    """The repository paths an import in `path` can resolve to (whether or not they exist);
-    None when the file cannot be parsed (it is not followed). used_only: an import counts only
-    when the name it binds is read elsewhere in the file (a star import never counts)."""
+def _parse(path: str, content: bytes) -> ast.Module | None:
     try:
-        tree = ast.parse(content, filename=path)
+        return ast.parse(content, filename=path)
     except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
+
+
+def import_targets(
+    path: str, content: bytes, *, used_only: bool = False, runs: bool = False
+) -> set[str] | None:
+    """The repository paths an import (or a literal load, see execution_references) in `path` can
+    resolve to, whether or not they exist; None when the file cannot be parsed (it is not
+    followed). used_only: an import counts only when the name it binds is read elsewhere in the
+    file (a star import never counts). runs: a test-side file, whose runpy and subprocess calls
+    count too."""
+    tree = _parse(path, content)
+    if tree is None:
         return None
     used = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)} if used_only else set()
 
@@ -273,7 +289,20 @@ def import_targets(path: str, content: bytes, *, used_only: bool = False) -> set
             for alias in aliases:
                 if alias.name != "*":
                     targets |= _module(base, f"{module}.{alias.name}" if module else alias.name)
+    found = references(tree, runs=runs, used_only=used_only)
+    for module in found.modules:
+        for root in roots:
+            targets |= _module(root, module)
+    for script in found.files:
+        targets |= {_join(a, script) for a in ancestors}
     return targets
+
+
+def _test_side(path: str, test_files: frozenset[str] = frozenset()) -> bool:
+    """A file whose process launches are test evidence: a test, a conftest or a test helper."""
+    return (
+        path in test_files or PurePosixPath(path).name == "conftest.py" or _in_test_directory(path)
+    )
 
 
 def _beside(test_files: Iterable[str], name: str) -> set[str]:
@@ -301,6 +330,7 @@ def reachable(
     """Every work-tree file the passed test files import, transitively (bounded walk). In a
     `strict` file (a test file or conftest the change writes) only used imports count."""
     tests = sorted(test_files)
+    passed = frozenset(tests)
     implicit = _beside(tests, "conftest.py") | _package_inits(tests)
     queue: deque[str] = deque([*tests, *sorted(implicit)])
     seen: set[str] = set()
@@ -309,7 +339,9 @@ def reachable(
         if path in seen or path not in tree.files:
             continue
         seen.add(path)
-        targets = import_targets(path, tree.files[path], used_only=path in strict)
+        targets = import_targets(
+            path, tree.files[path], used_only=path in strict, runs=_test_side(path, passed)
+        )
         if targets:
             queue.extend(sorted(t for t in targets if t in tree.files and t not in seen))
     return seen
@@ -324,6 +356,6 @@ def _still_imported(tree: Tree, deleted: set[str]) -> set[str]:
         return set(deleted)
     dangling: set[str] = set()
     for path, content in tree.files.items():
-        targets = import_targets(path, content) or set()
+        targets = import_targets(path, content, runs=_test_side(path)) or set()
         dangling |= deleted & targets
     return dangling

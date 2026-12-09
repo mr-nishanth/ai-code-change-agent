@@ -272,3 +272,62 @@ def test_an_attribute_alias_is_a_new_test() -> None:
         NO_TESTS, [change(path, ChangeOp.MODIFY, BASE_TEST + added)], {path: BASE_TEST}
     )
     assert v.detail == "test_alias"
+
+
+_CASES = (
+    b'import pytest\n\nDATA = [1, 2]\n\n@pytest.mark.parametrize("x", [1, 2])\n'
+    b"def test_a(x):\n    assert x\n\n"
+    b'@pytest.mark.parametrize("y", DATA)\ndef test_b(y):\n    assert y\n'
+)
+
+
+def _cases(before: bytes, after: bytes) -> list[str]:
+    options = TaskOptions(frozenset({TaskOption.NO_NEW_TESTS}))
+    changed = [change("tests/test_a.py", ChangeOp.MODIFY, after)]
+    return [v.detail for v in changeset_violations(options, changed, {"tests/test_a.py": before})]
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "name"),
+    [
+        (b"[1, 2])\ndef test_a", b"[1, 2, 3])\ndef test_a", "test_a[cases]"),
+        (b"DATA = [1, 2]", b"DATA = [1, 2, 3]", "test_b[cases]"),
+        (b'"y", DATA)', b'"y", build())', "test_b[cases]"),
+        (
+            b"def test_b(y):",
+            b'@pytest.mark.parametrize("z", [1, 2])\ndef test_b(y, z):',
+            "test_b[cases]",
+        ),
+        (
+            b"DATA = [1, 2]\n",
+            b"DATA = [1, 2]\npytestmark = pytest.mark.parametrize('m', [1, 2])\n",
+            "pytestmark[cases]",
+        ),
+        (
+            b"DATA = [1, 2]\n",
+            b"DATA = [1, 2]\n@pytest.fixture(params=[1, 2])\ndef db(request):\n    return 1\n",
+            "db[cases]",
+        ),
+    ],
+)
+def test_no_new_tests_sees_added_parametrized_cases(old: bytes, new: bytes, name: str) -> None:
+    assert _cases(_CASES, _CASES.replace(old, new)) == [name]
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        (b"[1, 2])\ndef test_a", b"[3, 4])\ndef test_a"),  # changed values and ids
+        (b"[1, 2])\ndef test_a", b'[pytest.param(1, id="one"), 2])\ndef test_a'),
+        (b"[1, 2])\ndef test_a", b"[1])\ndef test_a"),  # a removed case
+        (b"DATA = [1, 2]", b"DATA = [1]"),
+        (b"    assert x\n", b"    assert x > 0\n"),
+    ],
+)
+def test_no_new_tests_allows_changed_or_removed_cases(old: bytes, new: bytes) -> None:
+    assert _cases(_CASES, _CASES.replace(old, new)) == []
+
+
+def test_unchanged_uncountable_cases_are_not_new() -> None:
+    before = _CASES.replace(b'"y", DATA)', b'"y", build())')
+    assert _cases(before, before.replace(b"assert y", b"assert y > 0")) == []

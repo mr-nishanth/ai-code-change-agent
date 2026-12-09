@@ -117,11 +117,15 @@ def changeset_violations(
 def _new_tests(change: FileChange, before: bytes | None) -> TaskOptionViolation | None:
     if not change.path.endswith(".py"):
         return None  # data, fixtures and configuration under tests/ hold no test definitions
-    names = _test_names(change.content or b"")
-    if names is None:
+    tree = _parse(change.content or b"")
+    names = None if tree is None else _test_names(tree)
+    if tree is None or names is None:
         return TaskOptionViolation(TaskOption.NO_NEW_TESTS, change.path, TEST_FILE_UNPARSABLE)
-    existing = _test_names(before) if before is not None else None
-    added = sorted(names - (existing or set()))
+    old = _parse(before) if before is not None else None
+    existing = (_test_names(old) or set()) if old is not None else set()
+    added = sorted(names - existing)
+    if old is not None:
+        added += _added_cases(old, tree)
     if not added:
         return None
     return TaskOptionViolation(
@@ -129,15 +133,22 @@ def _new_tests(change: FileChange, before: bytes | None) -> TaskOptionViolation 
     )
 
 
-def _test_names(source: bytes) -> set[str] | None:
+def _parse(source: bytes) -> ast.Module | None:
+    try:
+        return ast.parse(source.decode("utf-8"))
+    except (SyntaxError, UnicodeDecodeError, ValueError, RecursionError, MemoryError):
+        return None
+
+
+def _test_names(tree: ast.Module) -> set[str] | None:
     """Qualified names of the test definitions pytest or unittest could collect: `test*`
     functions, `Test*` classes and `test*` methods of any class, also under module-level
     `if`/`try`/`with` blocks, and module- or class-level assignments of a lambda, an alias (name
     or attribute) or a `type(...)` call to a `test*` or `Test*` name. Function bodies are not
-    searched. None when unparsable."""
+    searched. None when too deeply nested to walk."""
     try:
-        return _collect(ast.parse(source.decode("utf-8")))
-    except (SyntaxError, UnicodeDecodeError, ValueError, RecursionError, MemoryError):
+        return _collect(tree)
+    except (RecursionError, MemoryError):
         return None
 
 
@@ -182,3 +193,98 @@ def _collect(tree: ast.Module) -> set[str]:
 
     visit(tree, "")
     return names
+
+
+# ----- parametrized cases ------------------------------------------------------------------
+
+Cases = tuple[int | None, tuple[str, ...]]  # (how many, when countable; the expressions)
+
+
+def _argvalues(node: ast.expr) -> ast.expr | None:
+    """The values of a `...parametrize(names, values)` or `...fixture(params=values)` call."""
+    if not isinstance(node, ast.Call):
+        return None
+    func = node.func
+    name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+    keyword = {"parametrize": "argvalues", "fixture": "params"}.get(name)
+    if keyword is None:
+        return None
+    if name == "parametrize" and len(node.args) > 1:
+        return node.args[1]
+    return next((k.value for k in node.keywords if k.arg == keyword), None)
+
+
+def _count(values: ast.expr) -> int | None:
+    if isinstance(values, ast.Dict):
+        return None if None in values.keys else len(values.keys)
+    if isinstance(values, ast.List | ast.Tuple | ast.Set):
+        starred = any(isinstance(e, ast.Starred) for e in values.elts)
+        return None if starred else len(values.elts)
+    return None
+
+
+def _case_sets(tree: ast.Module) -> dict[str, Cases]:
+    """Qualified name -> the parametrized cases declared for it by a decorator or a
+    `pytestmark`; a module-level literal named as the values is read through."""
+    literals = {
+        target.id: node.value
+        for node in tree.body
+        if isinstance(node, ast.Assign) and _count(node.value) is not None
+        for target in node.targets
+        if isinstance(target, ast.Name)
+    }
+    found: dict[str, Cases] = {}
+
+    def add(key: str, marks: Iterable[ast.expr]) -> None:
+        values = [v for v in map(_argvalues, marks) if v is not None]
+        if not values:
+            return
+        total: int | None = 1
+        shown = []
+        for value in values:
+            resolved = literals.get(value.id, value) if isinstance(value, ast.Name) else value
+            size = _count(resolved)
+            total = None if total is None or size is None else total * size
+            shown.append(ast.dump(resolved))
+        found[key] = (total, tuple(shown))
+
+    def visit(node: ast.AST, prefix: str) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef):
+                add(prefix + child.name, child.decorator_list)
+            elif isinstance(child, ast.ClassDef):
+                add(prefix + child.name, child.decorator_list)
+                visit(child, f"{prefix}{child.name}.")
+            elif isinstance(child, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == "pytestmark" for t in child.targets
+            ):
+                value = child.value
+                marks = value.elts if isinstance(value, ast.List | ast.Tuple) else [value]
+                add(f"{prefix}pytestmark", marks)
+            elif isinstance(child, ast.stmt):
+                visit(child, prefix)
+
+    visit(tree, "")
+    return found
+
+
+def _added_cases(before: ast.Module, after: ast.Module) -> list[str]:
+    """Definitions that already existed and now declare more cases, or cases that cannot be
+    counted and are written differently. Changed values or ids and removed cases are allowed;
+    a new definition is reported by its name."""
+    try:
+        old, new = _case_sets(before), _case_sets(after)
+        existing = _collect(before)
+        new_names = _collect(after) - existing
+    except (RecursionError, MemoryError):
+        return ["cases"]
+    added = []
+    for name, (count, shown) in new.items():
+        if name in new_names:
+            continue
+        old_count, old_shown = old.get(name, (1, ()))
+        if shown == old_shown:
+            continue
+        if count is None or old_count is None or count > old_count:
+            added.append(f"{name}[cases]")
+    return sorted(added)
