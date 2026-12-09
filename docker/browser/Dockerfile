@@ -55,5 +55,6 @@ RUN --mount=type=secret,id=corporate_ca,required=false \
     rm -rf /var/lib/apt/lists/*
 
 USER pwuser
-LABEL org.opencontainers.image.title="ai-code-change-agent-browser" \
+LABEL ai-code-change-agent.playwright-version="1.64.1" \
+      org.opencontainers.image.title="ai-code-change-agent-browser" \
       org.opencontainers.image.description="Chromium + Playwright client for the restricted, disposable browser session"

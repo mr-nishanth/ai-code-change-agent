@@ -78,8 +78,11 @@ from ai_code_change_agent.execution.docker.image_identity import image_identity_
 from ai_code_change_agent.execution.docker.metadata_verifier import MetadataVerifier
 from ai_code_change_agent.execution.docker.process import SubprocessRunner
 from ai_code_change_agent.execution.docker.release_manifest import (
+    BrowserReleaseManifest,
     ManifestError,
     ReleaseManifest,
+    image_label,
+    load_browser_release_manifest,
     load_release_manifest,
     release_image_state,
 )
@@ -254,7 +257,7 @@ def build_browser_provider(
             raise ConfigurationError(msg) from None
     return DockerBrowserProvider(
         runner=SubprocessRunner(),
-        image=settings.browser_image or browser_protocol.DEFAULT_IMAGE,
+        image=_browser_image(settings),
         limits=BrowserLimits(lifetime_seconds=settings.browser_session_timeout_seconds),
         policy=DestinationPolicy().with_additions(
             ports=ports, hosts=names, ips=ips, networks=settings.browser_deny_cidrs
@@ -271,6 +274,71 @@ def build_browser_provider(
         screenshot_max_bytes=settings.browser_screenshot_max_bytes,
         max_screenshots=settings.browser_max_screenshots_per_attempt,
     )
+
+
+PLAYWRIGHT_LABEL = "ai-code-change-agent.playwright-version"
+
+
+def _browser_image(settings: Settings) -> str:
+    """Staging and production: the reviewed manifest's image id (immutable), never a name.
+    Development: the explicit local image or the default tag."""
+    if _release_enforced(settings):
+        return _browser_manifest().image_id
+    return settings.browser_image or browser_protocol.DEFAULT_IMAGE
+
+
+@lru_cache(maxsize=1)
+def _browser_manifest() -> BrowserReleaseManifest:
+    """Read once per process: what start verified is what every later session runs."""
+    try:
+        return load_browser_release_manifest()
+    except ManifestError as exc:
+        raise ConfigurationError(f"browser_image_{exc.code}: {exc}") from None
+
+
+def require_browser_image(
+    settings: Settings,
+    state_of: Callable[[BrowserReleaseManifest], str] | None = None,
+    label_of: Callable[[str], str | None] | None = None,
+) -> None:
+    """Staging and production start a browser only from the reviewed release manifest: exactly its
+    `repository@digest` as BROWSER_IMAGE (an unset one never falls back to the default tag), the
+    local image with its id, platform and repo digest, and the Playwright version the client in
+    this checkout speaks. Nothing is pulled; no other image is tried. Development is unchanged."""
+    if not settings.browser_enabled or not _release_enforced(settings):
+        return
+    manifest = _browser_manifest()
+    if settings.browser_image != manifest.reference:
+        msg = (
+            "browser_image_not_approved: BROWSER_IMAGE must be exactly the reviewed release "
+            f"reference {manifest.reference}; a tag, an unset value or any other image is "
+            "refused in staging and production"
+        )
+        raise ConfigurationError(msg)
+    state = (state_of or release_image_state)(manifest)
+    problems = {
+        "mismatch": "browser_image_mismatch: the local image is not the approved artifact",
+        "platform_mismatch": (
+            f"browser_image_platform_mismatch: the approved platform is {manifest.platform}"
+        ),
+        "missing": "browser_image_missing: the approved image is not on this machine",
+    }
+    if state != "verified":
+        msg = (
+            f"{problems.get(state, 'browser_image_unverifiable: Docker could not verify the image')}"
+            f" ({manifest.reference}). The browser never pulls and no other image is used; load "
+            "the approved image by digest, or fix the manifest through review."
+        )
+        raise ConfigurationError(msg)
+    found = (label_of or (lambda i: image_label(i, PLAYWRIGHT_LABEL)))(manifest.image_id)
+    expected = browser_protocol.PLAYWRIGHT_VERSION
+    if not (found == manifest.playwright_version == expected):
+        msg = (
+            "browser_runtime_version_mismatch: the image carries Playwright "
+            f"{found or 'unknown'}, the manifest {manifest.playwright_version}, this checkout "
+            f"expects {expected}; they must be identical"
+        )
+        raise ConfigurationError(msg)
 
 
 async def _reap_browser_orphans() -> None:
@@ -851,6 +919,7 @@ async def worker_app(settings: Settings, aws: AwsClients | None = None) -> Async
         adapters = execution_adapters(settings, preparer)  # every execution part derives from it
         reap_workspaces = build_workspace_reaper(settings, runtime, queue, changes)
         await reap_workspaces()  # start-up pass; then every maintenance round (periodic below)
+        require_browser_image(settings)  # before any browser container can be created
         browser = build_browser_provider(settings, artifacts)
         if browser is not None:
             await _reap_browser_orphans()

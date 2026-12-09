@@ -28,7 +28,9 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ai_code_change_agent.execution.docker.process import docker_client_env
 
-DEFAULT_MANIFEST = Path(__file__).resolve().parents[4] / "release" / "execution-image.json"
+_RELEASE_DIR = Path(__file__).resolve().parents[4] / "release"
+DEFAULT_MANIFEST = _RELEASE_DIR / "execution-image.json"
+DEFAULT_BROWSER_MANIFEST = _RELEASE_DIR / "browser-image.json"
 
 _SHA256 = r"sha256:[0-9a-f]{64}"
 _RUN = Callable[..., "subprocess.CompletedProcess[bytes]"]
@@ -46,11 +48,12 @@ class ManifestError(Exception):
         self.code = code
 
 
-class ReleaseManifest(BaseModel):
+class _ImageManifest(BaseModel):
+    """The fields every runtime profile shares: the artifact's identity, never more."""
+
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
     schema_version: Literal[1]
-    profile: Literal["python"]
     repository: str = Field(pattern=f"^{_REPOSITORY}$")
     digest: str = Field(pattern=f"^{_SHA256}$")
     platform: Literal["linux/amd64", "linux/arm64"]
@@ -61,6 +64,21 @@ class ReleaseManifest(BaseModel):
     @property
     def reference(self) -> str:
         return f"{self.repository}@{self.digest}"
+
+
+class ReleaseManifest(_ImageManifest):
+    """The Python execution image (release/execution-image.json)."""
+
+    profile: Literal["python"]
+
+
+class BrowserReleaseManifest(_ImageManifest):
+    """The browser runtime image (release/browser-image.json): the same identity plus the
+    Playwright client version it carries and the browser build it was verified with."""
+
+    profile: Literal["browser"]
+    playwright_version: str = Field(pattern=r"^\d+\.\d+\.\d+$")
+    browser_version: str = Field(min_length=1, max_length=120, pattern=r"^[\w .()+-]+$")
 
 
 def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -74,7 +92,14 @@ def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def load_release_manifest(path: Path | None = None) -> ReleaseManifest:
-    target = path or DEFAULT_MANIFEST
+    return _load(path or DEFAULT_MANIFEST, ReleaseManifest)
+
+
+def load_browser_release_manifest(path: Path | None = None) -> BrowserReleaseManifest:
+    return _load(path or DEFAULT_BROWSER_MANIFEST, BrowserReleaseManifest)
+
+
+def _load[M: _ImageManifest](target: Path, model: type[M]) -> M:
     try:
         text = target.read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -87,7 +112,7 @@ def load_release_manifest(path: Path | None = None) -> ReleaseManifest:
         ) from None
     try:
         loaded = json.loads(text, object_pairs_hook=_no_duplicates)
-        return ReleaseManifest.model_validate(loaded)
+        return model.model_validate(loaded)
     except (ValueError, ValidationError):  # never echo the content or the validation detail
         raise ManifestError(
             "manifest_invalid", f"the execution image release manifest {target.name} is invalid"
@@ -95,7 +120,7 @@ def load_release_manifest(path: Path | None = None) -> ReleaseManifest:
 
 
 def release_image_state(
-    manifest: ReleaseManifest, docker: str = "docker", run: _RUN = subprocess.run
+    manifest: _ImageManifest, docker: str = "docker", run: _RUN = subprocess.run
 ) -> str:
     """'verified', 'mismatch', 'platform_mismatch', 'missing' or 'docker_unavailable' for the
     local image with the manifest's id. Verified needs all of: that id, the platform, and the
@@ -133,10 +158,33 @@ def release_image_state(
     return "verified" if manifest.reference in digests else "mismatch"
 
 
+def image_label(
+    image_id: str, label: str, docker: str = "docker", run: _RUN = subprocess.run
+) -> str | None:
+    """One label of the local image with this id (None: absent, or docker could not say)."""
+    try:
+        done = run(
+            [docker, "image", "inspect", "--format", "{{json .Config.Labels}}", image_id],
+            capture_output=True,
+            timeout=30,
+            check=False,
+            env=docker_client_env(),
+        )
+        labels = json.loads(done.stdout or b"null") if done.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+    value = labels.get(label) if isinstance(labels, dict) else None
+    return value if isinstance(value, str) else None
+
+
 __all__ = [
+    "DEFAULT_BROWSER_MANIFEST",
     "DEFAULT_MANIFEST",
+    "BrowserReleaseManifest",
     "ManifestError",
     "ReleaseManifest",
+    "image_label",
+    "load_browser_release_manifest",
     "load_release_manifest",
     "release_image_state",
 ]
