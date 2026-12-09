@@ -232,6 +232,7 @@ class DockerDependencyPreparer:
         uid: int | None = None,
         gid: int | None = None,
         corporate_ca_file: Path | None = None,
+        cpus: float = 1.0,
     ) -> None:
         self._root = root
         # Optional developer CA (ACCA_CORPORATE_CA_FILE): trusted by the resolver container only.
@@ -244,6 +245,7 @@ class DockerDependencyPreparer:
         self._docker = docker
         self._max_packages = max_packages
         self._max_bytes = max_bytes
+        self._cpus = cpus
         self._timeout = timeout_seconds
         self._uid = os.getuid() if uid is None else uid
         self._gid = os.getgid() if gid is None else gid
@@ -467,6 +469,10 @@ class DockerDependencyPreparer:
             "--network", network,
             "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
             "--pids-limit", "256", "--memory", "1024m", "--memory-swap", "1024m",
+            # cpu and open files as in the execution containers; no single file may exceed the
+            # whole bundle cap, which is also the bound on what a wheel download can write
+            "--cpus", str(self._cpus), "--ulimit", "nofile=1024:1024",
+            "--ulimit", f"fsize={self._max_bytes}:{self._max_bytes}",
             "--user", f"{self._uid}:{self._gid}",
             "--tmpfs", "/tmp:rw,nosuid,nodev,size=512m",  # noqa: S108 - inside the container
             "--env", "HOME=/tmp", "--env", "PIP_NO_CACHE_DIR=1",
