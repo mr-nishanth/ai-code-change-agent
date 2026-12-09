@@ -13,11 +13,6 @@ name: browser-image-release
 
 on:
   workflow_dispatch:
-  # TEMPORARY: the workflow file is not on the default branch, so it cannot be dispatched. The
-  # first release run is started by a push to this one branch. Remove this trigger afterwards.
-  push:
-    branches:
-      - feat/browser-runtime-identity
 
 permissions: {}
 
