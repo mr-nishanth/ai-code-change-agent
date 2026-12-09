@@ -52,6 +52,7 @@ async def test_the_dependency_containers_run_by_the_image_id_they_were_keyed_und
     docker = FakeDocker()
     prep = preparer(tmp_path, docker)
     assert await prep.prepare(req("flask==3.1.0")) is not None
+    assert len(docker.calls) == 2  # the resolver and the installer
     for argv in docker.calls:  # a tag that moves after the id was read cannot change the image
         assert docker.image_id.decode().strip() in argv
         assert IMAGE not in argv

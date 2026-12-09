@@ -68,6 +68,8 @@ def fingerprint() -> dict[str, object]:
         reasons.append(f"the engine is not on a local unix socket ({host or endpoint})")
     if rootless:
         reasons.append("rootless Docker has another threat model and needs its own acceptance")
+    if info.get("KernelVersion") != platform.release():
+        reasons.append("the engine's kernel is not the host's kernel (a VM such as Colima or Lima)")
     if info.get("OSType") != "linux":
         reasons.append("the engine is not a Linux engine")
     return {
@@ -123,6 +125,7 @@ def main(argv: list[str]) -> int:
     effective = json.loads(evidence.read_text()) if evidence.exists() else {}
     all_passed = bool(
         counts
+        and "sandbox" in effective  # the sandbox test that records the effective controls ran
         and counts["tests"] > 0
         and counts["skipped"] == 0
         and counts["failures"] == 0

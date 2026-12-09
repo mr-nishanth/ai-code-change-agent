@@ -9,11 +9,12 @@ not verifiable is refused. Once verified, the containers run by the image id its
 from __future__ import annotations
 
 import json
-import os
 import re
 import subprocess
 from collections.abc import Callable
 from typing import Any
+
+from ai_code_change_agent.execution.docker.process import docker_client_env
 
 _ID = re.compile(r"sha256:[0-9a-f]{64}")
 _DIGEST_REF = re.compile(r"@(sha256:[0-9a-f]{64})$")
@@ -40,7 +41,7 @@ def image_identity_state(
             capture_output=True,
             timeout=30,
             check=False,
-            env=_docker_env(),
+            env=docker_client_env(),
         )
     except (OSError, subprocess.TimeoutExpired):
         return "docker_unavailable"
@@ -55,12 +56,6 @@ def image_identity_state(
     if digest_match is not None and not _has_digest(digests, image, digest_match.group(1)):
         return "mismatch"
     return "verified"
-
-
-def _docker_env() -> dict[str, str]:
-    """The docker client sees only what it needs to find its engine, never the worker's secrets."""
-    keep = ("PATH", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG")
-    return {k: v for k, v in os.environ.items() if k in keep}
 
 
 def _parse(stdout: bytes | None) -> tuple[str | None, list[str]]:

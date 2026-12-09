@@ -351,7 +351,8 @@ async def test_no_worker_secret_reaches_the_sandbox_or_a_dependency_container(
     h, sb = await started(box)
     try:
         env_out = sb.execute("env").output
-        assert env_out.strip() and not any(v in env_out for v in secrets.values())
+        assert "PATH=" in env_out, env_out  # the command ran and printed its environment
+        assert not any(v in env_out for v in secrets.values())
         assert not any(k in env_out for k in secrets)
     finally:
         await finish(box, h, sb)

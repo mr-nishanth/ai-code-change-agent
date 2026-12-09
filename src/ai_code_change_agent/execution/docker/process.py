@@ -11,6 +11,11 @@ from typing import Protocol
 ENV_PASSTHROUGH = ("PATH", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG")
 
 
+def docker_client_env() -> dict[str, str]:
+    """What a docker client process gets: enough to find its engine, never the worker's secrets."""
+    return {k: os.environ[k] for k in ENV_PASSTHROUGH if k in os.environ}
+
+
 @dataclass(frozen=True)
 class ProcessResult:
     exit_code: int | None

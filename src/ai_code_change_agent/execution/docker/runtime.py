@@ -70,6 +70,7 @@ from ai_code_change_agent.execution.docker.process import (
     ProcessRunner,
     StdinProcessRunner,
     SubprocessRunner,
+    docker_client_env,
 )
 from ai_code_change_agent.execution.docker.python_toolchain import PYTHON_CONTAINER
 from ai_code_change_agent.execution.docker.resolver_network import OWNER_HOST as _OWNER_HOST
@@ -1215,6 +1216,7 @@ def check_image_present(image: str, docker: str = "docker") -> str:
             capture_output=True,
             timeout=30,
             check=False,
+            env=docker_client_env(),
         )
     except (OSError, subprocess.TimeoutExpired):
         return "docker_unavailable"
