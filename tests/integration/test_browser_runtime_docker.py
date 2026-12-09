@@ -31,10 +31,17 @@ from ai_code_change_agent.execution.browser.session import (
 )
 from ai_code_change_agent.execution.docker.process import SubprocessRunner
 from ai_code_change_agent.execution.docker.resolver_network import OWNER_HOST, pid_alive
-from tests.support.browser_e2e import app, docker, left_over, ok, require_browser_runtime
+from tests.support.browser_e2e import (
+    IMAGE,
+    app,
+    docker,
+    left_over,
+    ok,
+    record_acceptance,
+    require_browser_runtime,
+)
 
 pytestmark = pytest.mark.docker
-IMAGE = protocol.DEFAULT_IMAGE
 RUNNER = SubprocessRunner()
 
 
@@ -55,7 +62,7 @@ def exec_in(session: BrowserSession, *argv: str) -> subprocess.CompletedProcess[
 
 
 async def test_the_browser_works_a_private_application_through_the_proxy_and_cleans_up() -> None:
-    async with app() as app_ip, BrowserSession.open(runner=RUNNER) as s:
+    async with app() as app_ip, BrowserSession.open(image=IMAGE, runner=RUNNER) as s:
         base = f"http://{app_ip}:8080"
         opened = await s.request("open", url=f"{base}/")
         assert opened["title"] == "ACCA test app" and opened["status"] == 200
@@ -98,7 +105,7 @@ async def test_the_browser_works_a_private_application_through_the_proxy_and_cle
 
 
 async def test_navigation_timeout_and_a_redirect_to_metadata_fail_cleanly() -> None:
-    async with app() as app_ip, BrowserSession.open(runner=RUNNER) as s:
+    async with app() as app_ip, BrowserSession.open(image=IMAGE, runner=RUNNER) as s:
         base = f"http://{app_ip}:8080"
         with pytest.raises(BrowserCommandError) as slow:
             await s.request("open", url=f"{base}/slow", timeout_ms=1000)
@@ -121,7 +128,7 @@ async def test_javascript_cannot_reach_infrastructure_or_loopback_around_the_pro
         "    def log_message(self,*a): pass\n"
         "http.server.HTTPServer(('127.0.0.1',8099),H).serve_forever()\n"
     )
-    async with app() as app_ip, BrowserSession.open(runner=RUNNER) as s:
+    async with app() as app_ip, BrowserSession.open(image=IMAGE, runner=RUNNER) as s:
         docker("exec", "-d", s.container, "python3", "-c", server)  # loopback listener INSIDE it
         for _ in range(50):
             if (
@@ -160,7 +167,7 @@ async def test_javascript_cannot_reach_infrastructure_or_loopback_around_the_pro
 
 
 async def test_popups_and_downloads_are_blocked_and_the_session_keeps_working() -> None:
-    async with app() as app_ip, BrowserSession.open(runner=RUNNER) as s:
+    async with app() as app_ip, BrowserSession.open(image=IMAGE, runner=RUNNER) as s:
         base = f"http://{app_ip}:8080"
         await s.request("open", url=f"{base}/popup")
         await s.request("click", role="button", name="Open popup")
@@ -178,7 +185,7 @@ async def test_popups_and_downloads_are_blocked_and_the_session_keeps_working() 
 
 
 async def test_the_proxy_refuses_both_gateways_floci_and_docker_ports() -> None:
-    async with app() as app_ip, BrowserSession.open(runner=RUNNER) as s:
+    async with app() as app_ip, BrowserSession.open(image=IMAGE, runner=RUNNER) as s:
         bridge_gw = docker(
             "network", "inspect", "bridge", "-f", "{{(index .IPAM.Config 0).Gateway}}"
         )
@@ -200,7 +207,7 @@ async def test_the_proxy_refuses_both_gateways_floci_and_docker_ports() -> None:
 
 
 async def test_there_is_no_direct_route_out_of_the_browser_container() -> None:
-    async with app() as app_ip, BrowserSession.open(runner=RUNNER) as s:
+    async with app() as app_ip, BrowserSession.open(image=IMAGE, runner=RUNNER) as s:
         bridge_gw = docker(
             "network", "inspect", "bridge", "-f", "{{(index .IPAM.Config 0).Gateway}}"
         )
@@ -231,7 +238,7 @@ async def test_there_is_no_direct_route_out_of_the_browser_container() -> None:
 
 
 async def test_container_hardening_is_actually_applied() -> None:
-    async with app() as app_ip, BrowserSession.open(runner=RUNNER) as s:
+    async with app() as app_ip, BrowserSession.open(image=IMAGE, runner=RUNNER) as s:
         await s.request("open", url=f"http://{app_ip}:8080/")
         host = json.loads(docker("inspect", s.container, "--format", "{{json .HostConfig}}"))
         assert host["ReadonlyRootfs"] is True and host["Privileged"] is False
@@ -295,6 +302,34 @@ async def test_container_hardening_is_actually_applied() -> None:
                 break
             await asyncio.sleep(0.2)
         assert filters and all(n >= 2 for n in filters), filters
+        if os.environ.get("ACCA_ACCEPTANCE_EVIDENCE"):
+            status = {
+                k: v.strip()
+                for k, v in (
+                    line.split(":", 1)
+                    for line in exec_in(s, "cat", "/proc/self/status").stdout.splitlines()
+                    if line.split(":", 1)[0] in ("CapBnd", "CapEff", "NoNewPrivs", "Seccomp")
+                )
+            }
+            record_acceptance(
+                "browser",
+                {
+                    **status,
+                    "uid": exec_in(s, "id", "-u").stdout.strip(),
+                    "image_id": docker("inspect", s.container, "--format", "{{.Image}}"),
+                    "readonly_rootfs": host["ReadonlyRootfs"],
+                    "privileged": host["Privileged"],
+                    "security_opt": [o.split("=")[0] for o in opts],
+                    "pids_limit": host["PidsLimit"],
+                    "memory": host["Memory"],
+                    "nano_cpus": host["NanoCpus"],
+                    "mounts_rw": [m["Destination"] for m in mounts if m["RW"]],
+                    "network_internal": docker(
+                        "network", "inspect", s.network, "--format", "{{.Internal}}"
+                    ),
+                    "renderer_seccomp_filters": filters,
+                },
+            )
 
 
 async def test_a_failed_start_leaves_nothing_behind() -> None:
@@ -322,7 +357,7 @@ async def test_a_failed_start_leaves_nothing_behind() -> None:
 
 async def test_cancelling_during_startup_still_cleans_up() -> None:
     async def run() -> None:
-        async with BrowserSession.open(runner=RUNNER):
+        async with BrowserSession.open(image=IMAGE, runner=RUNNER):
             await asyncio.sleep(60)
 
     task = asyncio.ensure_future(run())
@@ -371,7 +406,7 @@ async def test_a_browser_crash_is_reported_and_cleaned_up() -> None:
         "    if b'chrom' in c and b'--type=' not in c:\n"
         "        os.kill(int(p.split('/')[2]), signal.SIGKILL)\n"
     )
-    async with BrowserSession.open(runner=RUNNER) as s:
+    async with BrowserSession.open(image=IMAGE, runner=RUNNER) as s:
         assert await s.request("ping") == {}
         exec_in(s, "python3", "-c", kill)
         with pytest.raises(BrowserSessionError) as err:
@@ -385,7 +420,9 @@ async def test_a_browser_crash_is_reported_and_cleaned_up() -> None:
 async def test_a_request_timeout_breaks_the_session_and_cleans_up() -> None:
     async with (
         app() as app_ip,
-        BrowserSession.open(runner=RUNNER, limits=BrowserLimits(request_timeout_seconds=2.0)) as s,
+        BrowserSession.open(
+            image=IMAGE, runner=RUNNER, limits=BrowserLimits(request_timeout_seconds=2.0)
+        ) as s,
     ):
         with pytest.raises(BrowserSessionError):
             await s.request("open", url=f"http://{app_ip}:8080/slow")  # 6 s > 2 s
@@ -461,7 +498,7 @@ def connect_via_proxy(s: BrowserSession, host: str, port: int) -> str:
 
 
 async def test_the_browser_container_cannot_resolve_names_itself() -> None:
-    async with BrowserSession.open(runner=RUNNER) as s:
+    async with BrowserSession.open(image=IMAGE, runner=RUNNER) as s:
         probe = (
             "import socket\n"
             "try:\n"
@@ -481,7 +518,7 @@ async def test_every_docker_network_gateway_and_the_host_address_are_denied_by_t
             "import socket\ntry: print(socket.gethostbyname('host.docker.internal'))\n"
             "except OSError: print('')",
         ).strip()  # fmt: skip
-        async with BrowserSession.open(runner=RUNNER) as s:
+        async with BrowserSession.open(image=IMAGE, runner=RUNNER) as s:
             out = connect_via_proxy(s, extra_gw, 80)  # another network's gateway = the host
             assert "403" in out and "X-ACCA-Deny" in out, out
             if host_ip:  # Docker Desktop forwards this address to the machine's own localhost
@@ -492,7 +529,7 @@ async def test_every_docker_network_gateway_and_the_host_address_are_denied_by_t
 
 
 async def test_browsing_is_read_only_posts_puts_beacons_and_websockets_never_arrive() -> None:
-    async with app() as app_ip, BrowserSession.open(runner=RUNNER) as s:
+    async with app() as app_ip, BrowserSession.open(image=IMAGE, runner=RUNNER) as s:
         base = f"http://{app_ip}:8080"
         await s.request("open", url=f"{base}/write")
         for _ in range(40):  # the page sets its title once all attempts settled
@@ -524,7 +561,7 @@ async def _hits(s: BrowserSession, base: str) -> str:
 
 
 async def test_login_signs_in_with_exactly_one_post_and_then_browsing_is_read_only_again() -> None:
-    async with app() as app_ip, BrowserSession.open(runner=RUNNER) as s:
+    async with app() as app_ip, BrowserSession.open(image=IMAGE, runner=RUNNER) as s:
         base = f"http://{app_ip}:8080"
         await s.request("open", url=f"{base}/login")
         result = await _login(s, app_ip)
@@ -542,7 +579,7 @@ async def test_login_signs_in_with_exactly_one_post_and_then_browsing_is_read_on
 
 
 async def test_a_wrong_password_is_a_failed_login_and_leaves_no_typed_password_behind() -> None:
-    async with app() as app_ip, BrowserSession.open(runner=RUNNER) as s:
+    async with app() as app_ip, BrowserSession.open(image=IMAGE, runner=RUNNER) as s:
         base = f"http://{app_ip}:8080"
         await s.request("open", url=f"{base}/login")
         result = await _login(s, app_ip, password="not-the-password")
@@ -571,7 +608,7 @@ async def test_a_wrong_password_is_a_failed_login_and_leaves_no_typed_password_b
 async def test_login_refuses_wrong_hosts_insecure_pages_and_hostile_forms_before_typing(
     page: str, over: dict[str, object], code: str
 ) -> None:
-    async with app() as app_ip, BrowserSession.open(runner=RUNNER) as s:
+    async with app() as app_ip, BrowserSession.open(image=IMAGE, runner=RUNNER) as s:
         base = f"http://{app_ip}:8080"
         await s.request("open", url=f"{base}{page}")
         with pytest.raises(BrowserCommandError) as exc:
@@ -582,7 +619,7 @@ async def test_login_refuses_wrong_hosts_insecure_pages_and_hostile_forms_before
 
 
 async def test_a_login_that_works_through_a_script_fetch_is_not_allowed_to_post() -> None:
-    async with app() as app_ip, BrowserSession.open(runner=RUNNER) as s:
+    async with app() as app_ip, BrowserSession.open(image=IMAGE, runner=RUNNER) as s:
         base = f"http://{app_ip}:8080"
         await s.request("open", url=f"{base}/login-js")
         with pytest.raises(BrowserCommandError) as exc:  # no navigation: it times out, safely
@@ -592,7 +629,7 @@ async def test_a_login_that_works_through_a_script_fetch_is_not_allowed_to_post(
 
 
 async def test_page_script_cannot_ride_the_login_exception() -> None:
-    async with app() as app_ip, BrowserSession.open(runner=RUNNER) as s:
+    async with app() as app_ip, BrowserSession.open(image=IMAGE, runner=RUNNER) as s:
         base = f"http://{app_ip}:8080"
         await s.request("open", url=f"{base}/login-race")  # fires fetch POSTs every 40 ms
         await _login(s, app_ip)
@@ -601,7 +638,7 @@ async def test_page_script_cannot_ride_the_login_exception() -> None:
 
 
 async def test_credentials_never_come_back_in_any_output_even_when_the_page_echoes_them() -> None:
-    async with app() as app_ip, BrowserSession.open(runner=RUNNER) as s:
+    async with app() as app_ip, BrowserSession.open(image=IMAGE, runner=RUNNER) as s:
         base = f"http://{app_ip}:8080"
         await s.request("open", url=f"{base}/login-leaky")  # logs the typed password, sets title
         await _login(s, app_ip)
@@ -614,7 +651,7 @@ async def test_credentials_never_come_back_in_any_output_even_when_the_page_echo
 
 
 async def test_login_and_screenshot_do_not_leak_a_credential_in_the_image_or_the_session() -> None:
-    async with app() as app_ip, BrowserSession.open(runner=RUNNER) as s:
+    async with app() as app_ip, BrowserSession.open(image=IMAGE, runner=RUNNER) as s:
         base = f"http://{app_ip}:8080"
         await s.request("open", url=f"{base}/login")
         await _login(s, app_ip)
@@ -628,7 +665,7 @@ async def test_login_and_screenshot_do_not_leak_a_credential_in_the_image_or_the
 
 async def test_nothing_typed_during_login_can_leave_the_bound_origin() -> None:
     """A script that reads the password on input and tries to send it, or to navigate, elsewhere."""
-    async with app() as app_ip, BrowserSession.open(runner=RUNNER) as s:
+    async with app() as app_ip, BrowserSession.open(image=IMAGE, runner=RUNNER) as s:
         base = f"http://{app_ip}:8080"
         # the control: an ordinary page CAN send a GET to another port of the host
         await s.request("open", url=f"{base}/exfil")
@@ -648,7 +685,7 @@ async def test_nothing_typed_during_login_can_leave_the_bound_origin() -> None:
 
 @pytest.mark.parametrize("path", ["/logout", "/users/1/delete"])
 async def test_a_navigation_to_a_state_changing_path_never_reaches_the_server(path: str) -> None:
-    async with app() as app_ip, BrowserSession.open(runner=RUNNER) as s:
+    async with app() as app_ip, BrowserSession.open(image=IMAGE, runner=RUNNER) as s:
         base = f"http://{app_ip}:8080"
         with pytest.raises(BrowserCommandError):
             await s.request("open", url=f"{base}{path}")
@@ -664,7 +701,7 @@ async def test_a_navigation_to_a_state_changing_path_never_reaches_the_server(pa
 
 
 async def test_a_failed_login_discards_what_a_script_stored_while_it_saw_the_password() -> None:
-    async with app() as app_ip, BrowserSession.open(runner=RUNNER) as s:
+    async with app() as app_ip, BrowserSession.open(image=IMAGE, runner=RUNNER) as s:
         base = f"http://{app_ip}:8080"
         await s.request("open", url=f"{base}/login-store")
         assert (await s.request("info"))["title"] == "stored=null"
@@ -675,7 +712,7 @@ async def test_a_failed_login_discards_what_a_script_stored_while_it_saw_the_pas
 
 
 async def test_preconnect_and_dns_prefetch_hints_cannot_carry_the_password_out() -> None:
-    async with app() as app_ip, BrowserSession.open(runner=RUNNER) as s:
+    async with app() as app_ip, BrowserSession.open(image=IMAGE, runner=RUNNER) as s:
         await s.request("open", url=f"http://{app_ip}:8080/login-preconnect")
         await _login(s, app_ip)
         await asyncio.sleep(1.5)

@@ -42,7 +42,8 @@ from ai_code_change_agent.execution.browser.session import BrowserLimits, Browse
 from ai_code_change_agent.execution.docker.process import SubprocessRunner
 from tests.support.local_artifact_store import LocalFilesystemArtifactStore
 
-IMAGE = protocol.DEFAULT_IMAGE
+# BROWSER_IMAGE selects the image under test (the acceptance run sets it to the exact digest)
+IMAGE = os.environ.get("BROWSER_IMAGE") or protocol.DEFAULT_IMAGE
 APP_SCRIPT = Path(__file__).resolve().parent / "browser_app.py"
 APP_PORT = 8080
 OTHER_PORT = 8090  # the second origin of the test website (/to-other)
@@ -57,6 +58,14 @@ def docker(*args: str, check: bool = True) -> str:
     if check and done.returncode != 0:
         raise AssertionError(f"docker {' '.join(args[:3])}: {done.stderr.strip()[:300]}")
     return (done.stdout + done.stderr).strip()
+
+
+def record_acceptance(key: str, value: dict[str, Any]) -> None:
+    """Add one record to the acceptance harness's evidence file (ACCA_ACCEPTANCE_EVIDENCE)."""
+    path = Path(os.environ["ACCA_ACCEPTANCE_EVIDENCE"])
+    data = json.loads(path.read_text()) if path.exists() else {}
+    data[key] = value
+    path.write_text(json.dumps(data, indent=2, sort_keys=True))
 
 
 def ok(*args: str) -> bool:

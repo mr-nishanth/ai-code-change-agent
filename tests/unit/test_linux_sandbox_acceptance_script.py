@@ -379,3 +379,72 @@ def test_the_engine_runtime_and_user_namespace_facts_are_recorded() -> None:
     assert extra["userns_remap_active"] is True
     assert extra["docker_storage_driver"] == "overlayfs"
     assert harness.engine_facts({})["userns_remap_active"] is False
+
+
+# ---- the browser profile: the same decision, the browser's tests, image and evidence record ------
+
+
+@pytest.fixture(autouse=True)
+def _python_profile_again() -> object:
+    yield
+    harness.use_profile("python")  # a profile switch never leaks into another test
+
+
+BROWSER = {"browser": {"CapEff": "0000000000000000"}}
+
+
+def test_the_browser_profile_selects_its_own_tests_image_and_pin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness.use_profile("browser")
+    assert harness.TESTS == (
+        "tests/integration/test_browser_runtime_docker.py",
+        "tests/integration/test_browser_login_redirect_docker.py",
+    )
+    seen: list[tuple[str, ...]] = []
+
+    def fake_docker(*args: str) -> str:
+        seen.append(args)
+        return ID
+
+    monkeypatch.setattr(harness, "_docker", fake_docker)
+    monkeypatch.setenv("BROWSER_IMAGE", "ghcr.io/o/browser@sha256:" + "a" * 64)
+    monkeypatch.setenv("WORKSPACE_IMAGE", "not-this-one")
+    assert harness.resolve_image_id() == ID
+    assert seen[0][-1] == "ghcr.io/o/browser@sha256:" + "a" * 64
+
+
+def test_a_browser_run_counts_only_with_the_browser_record() -> None:
+    harness.use_profile("browser")
+    sandbox_only = harness.verdict(
+        env_report(), PASS, SANDBOX, 0, files_run=harness.TESTS, image_identity_after="verified"
+    )
+    assert sandbox_only["counts_as_linux_acceptance"] is False  # the python record is not it
+    ok = harness.verdict(
+        env_report(), PASS, BROWSER, 0, files_run=harness.TESTS, image_identity_after="verified"
+    )
+    assert ok["counts_as_linux_acceptance"] is True and ok["profile"] == "browser"
+
+
+def test_the_python_profile_still_needs_the_sandbox_record() -> None:
+    v = harness.verdict(
+        env_report(), PASS, BROWSER, 0, files_run=harness.TESTS, image_identity_after="verified"
+    )
+    assert v["counts_as_linux_acceptance"] is False and v["profile"] == "python"
+
+
+def test_a_browser_run_exits_zero_and_names_its_profile_in_the_evidence(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _hooks(monkeypatch, env_report(), PASS, BROWSER, files=harness.PROFILES["browser"].tests)
+    evidence = tmp_path / "e.json"
+    assert (
+        harness.main(["--require-linux", "--profile", "browser", "--evidence", str(evidence)]) == 0
+    )
+    written = json.loads(evidence.read_text())
+    assert written["counts_as_linux_acceptance"] is True and written["profile"] == "browser"
+
+
+def test_an_unknown_profile_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit):
+        harness.main(["--profile", "node", "--evidence", str(tmp_path / "e.json")])

@@ -324,10 +324,10 @@ def require_browser_image(
         "missing": "browser_image_missing: the approved image is not on this machine",
     }
     if state != "verified":
+        cause = problems.get(state, "browser_image_unverifiable: Docker could not verify the image")
         msg = (
-            f"{problems.get(state, 'browser_image_unverifiable: Docker could not verify the image')}"
-            f" ({manifest.reference}). The browser never pulls and no other image is used; load "
-            "the approved image by digest, or fix the manifest through review."
+            f"{cause} ({manifest.reference}). The browser never pulls and no other image is "
+            "used; load the approved image by digest, or fix the manifest through review."
         )
         raise ConfigurationError(msg)
     found = (label_of or (lambda i: image_label(i, PLAYWRIGHT_LABEL)))(manifest.image_id)

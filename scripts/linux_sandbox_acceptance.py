@@ -24,14 +24,57 @@ import urllib.parse
 import xml.etree.ElementTree as ET
 from collections.abc import Collection, Mapping
 from pathlib import Path
+from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parents[1]
-TESTS = (
-    "tests/integration/test_linux_sandbox_acceptance.py",
-    "tests/integration/test_resolver_network.py",
-    "tests/integration/test_workspace_limits_docker.py",
-    "tests/integration/test_docker_workspace.py",
-)
+
+
+class Profile(NamedTuple):
+    """What one acceptance run covers: the same genuine-Linux decision for another runtime image."""
+
+    name: str
+    tests: tuple[str, ...]
+    image_env: str  # the variable naming the image under test
+    pin_env: str  # the variable holding its pinned id
+    default_image: str
+    record: str  # the evidence key the tests write their effective controls under
+
+
+PROFILES = {
+    "python": Profile(
+        "python",
+        (
+            "tests/integration/test_linux_sandbox_acceptance.py",
+            "tests/integration/test_resolver_network.py",
+            "tests/integration/test_workspace_limits_docker.py",
+            "tests/integration/test_docker_workspace.py",
+        ),
+        "WORKSPACE_IMAGE",
+        "WORKSPACE_IMAGE_ID",
+        "ai-code-change-agent/execution-python:0.3.0",
+        "sandbox",
+    ),
+    "browser": Profile(
+        "browser",
+        (
+            "tests/integration/test_browser_runtime_docker.py",
+            "tests/integration/test_browser_login_redirect_docker.py",
+        ),
+        "BROWSER_IMAGE",
+        "BROWSER_IMAGE_ID",
+        "ai-code-change-agent/browser:0.2.0",
+        "browser",
+    ),
+}
+PROFILE = PROFILES["python"]
+TESTS = PROFILE.tests
+
+
+def use_profile(name: str) -> None:
+    """Select the profile for this process (main does it once, from --profile)."""
+    global PROFILE, TESTS
+    PROFILE = PROFILES[name]
+    TESTS = PROFILE.tests
 
 
 def _docker(*args: str) -> str:
@@ -97,7 +140,7 @@ def resolve_image_id() -> str:
     """The id the execution image tag resolves to right now (the tests run it by this tag)."""
     return _docker(
         "image", "inspect", "--format", "{{.Id}}",
-        os.environ.get("WORKSPACE_IMAGE", "ai-code-change-agent/execution-python:0.3.0"),
+        os.environ.get(PROFILE.image_env, PROFILE.default_image),
     )  # fmt: skip
 
 
@@ -138,7 +181,7 @@ def fingerprint() -> dict[str, object]:
         host_env=host, endpoint=endpoint,
     )  # fmt: skip
     resolved = resolve_image_id()
-    pinned = os.environ.get("WORKSPACE_IMAGE_ID", "")
+    pinned = os.environ.get(PROFILE.pin_env, "")
     return {
         "host_system": platform.system(), "host_kernel": platform.release(),
         "host_machine": platform.machine(),
@@ -214,7 +257,7 @@ def verdict(
     all_passed = bool(
         counts
         and not missing  # every selected file produced a result (none deselected away)
-        and "sandbox" in effective  # the sandbox test that records the effective controls ran
+        and PROFILE.record in effective  # the test that records the effective controls ran
         and counts["tests"] > 0
         and counts["skipped"] == 0
         and counts["failures"] == 0
@@ -222,6 +265,7 @@ def verdict(
         and code == 0
     )
     return {
+        "profile": PROFILE.name,
         "environment": env_report, "effective_sandbox_controls": effective,
         "pytest_exit_code": code, "pytest_counts": counts,
         "selected_files_without_results": missing,
@@ -243,8 +287,10 @@ def _write(evidence: Path, body: Mapping[str, object]) -> None:
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--require-linux", action="store_true")
+    parser.add_argument("--profile", choices=sorted(PROFILES), default="python")
     parser.add_argument("--evidence", default=str(ROOT / "var" / "linux-sandbox-evidence.json"))
     args = parser.parse_args(argv)
+    use_profile(args.profile)
     evidence = Path(args.evidence).resolve()  # the tests change directory
     evidence.parent.mkdir(parents=True, exist_ok=True)
     evidence.unlink(missing_ok=True)  # first: a stale file must never pass for this run

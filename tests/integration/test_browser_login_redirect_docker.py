@@ -19,6 +19,7 @@ from ai_code_change_agent.execution.browser.session import BrowserCommandError, 
 from ai_code_change_agent.execution.docker.process import SubprocessRunner
 from tests.support.browser_e2e import (
     APP_PORT,
+    IMAGE,
     OTHER_PORT,
     Site,
     docker,
@@ -50,7 +51,7 @@ def bodies(s: Site) -> list[str]:
 @asynccontextmanager
 async def website_and_browser() -> AsyncIterator[tuple[Site, BrowserSession, str]]:
     password = unique_password()
-    async with site(password) as s, BrowserSession.open(runner=RUNNER) as b:
+    async with site(password) as s, BrowserSession.open(image=IMAGE, runner=RUNNER) as b:
         yield s, b, password
     assert left_over(b) == []
 

@@ -52,6 +52,20 @@ _METADATA_NETWORKS: tuple[IPNetwork, ...] = tuple(
     )
 )
 _NAT64 = ipaddress.ip_network("64:ff9b::/96")
+_SIIT = ipaddress.ip_network("::ffff:0:0:0/96")  # IPv4-translated: ::ffff:0:a.b.c.d
+# Not web hosts at all (and a route to some of them reaches the metadata address): refused whatever
+# they resolve from. Private ranges are NOT here: internal sites are allowed on purpose.
+_NON_ROUTABLE: tuple[IPNetwork, ...] = tuple(
+    ipaddress.ip_network(n)
+    for n in (
+        "0.0.0.0/8",  # "this network"
+        "224.0.0.0/4",  # multicast
+        "240.0.0.0/4",  # reserved, including 255.255.255.255
+        "ff00::/8",  # IPv6 multicast
+        "64:ff9b:1::/48",  # local-use NAT64 (RFC 8215): embeds any IPv4 address
+        "2001::/32",  # Teredo: embeds an obfuscated IPv4 address
+    )
+)
 _DENY_HOST_NAMES = frozenset(
     {
         "metadata",
@@ -138,6 +152,8 @@ class DestinationPolicy:
             return "loopback_address"
         if ip.is_unspecified:
             return "unspecified_address"
+        if any(ip in net for net in _NON_ROUTABLE):
+            return "non_routable_address"
         if any(ip in net for net in _METADATA_NETWORKS):
             return "metadata_address"
         if ip.is_link_local:
@@ -166,7 +182,7 @@ def _embedded_ipv4(ip: IPAddress) -> list[ipaddress.IPv4Address]:
         found.append(ip.ipv4_mapped)
     if ip.sixtofour is not None:
         found.append(ip.sixtofour)
-    if ip in _NAT64:
+    if ip in _NAT64 or ip in _SIIT:
         found.append(ipaddress.IPv4Address(ip.packed[-4:]))
     if ip.packed[:12] == bytes(12) and int(ip) > 1:  # deprecated IPv4-compatible ::a.b.c.d
         found.append(ipaddress.IPv4Address(ip.packed[-4:]))
