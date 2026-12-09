@@ -103,6 +103,16 @@ _LEGACY_IPV4 = re.compile(r"(?i)[0-9a-fx]+(\.[0-9a-fx]+){0,3}")
 _HOST_LABEL = re.compile(r"(?i)[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?")
 
 
+# Every refusal code the policy can return: the only reason text the model ever sees.
+REFUSAL_CODES = frozenset(
+    {
+        "address_invalid", "denied_host_name", "denied_host", "denied_network", "denied_port",
+        "host_gateway_address", "loopback_address", "metadata_address", "non_routable_address",
+        "private_address", "unspecified_address",
+    }
+)  # fmt: skip
+
+
 @dataclass(frozen=True)
 class DestinationPolicy:
     """The hard-deny rules. Defaults are the platform's; the owner may only add to them."""

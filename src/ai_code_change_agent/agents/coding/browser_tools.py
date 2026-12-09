@@ -161,7 +161,7 @@ def build_browser_tools(
                 result = await (invoke() if invoke else port.call(cmd, **args))
             except BrowserToolError as exc:
                 log(tool, exc.code, call=calls)
-                detail = (  # a policy reason code only: never text a page or a proxy could shape
+                detail = (  # a policy code only (the adapter reduced it); never page or proxy text
                     f" ({exc.message})"
                     if exc.code == "destination_denied" and _REASON.fullmatch(exc.message)
                     else ""

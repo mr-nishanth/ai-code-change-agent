@@ -129,10 +129,10 @@ async def test_open_accepts_only_the_origin_the_story_named(url: str) -> None:
 
 
 async def test_a_page_the_proxy_refused_is_reported_with_its_reason_not_hidden() -> None:
-    err = BrowserToolError("destination_denied", "denied_address")
+    err = BrowserToolError("destination_denied", "metadata_address")
     tools, _ = make(FakePort({"open": err}))
     out = await run(tools, "browser_open", url=SITE)
-    assert out == "REFUSED: destination_denied (denied_address)"
+    assert out == "REFUSED: destination_denied (metadata_address)"
 
 
 async def test_snapshot_is_bounded_and_framed() -> None:

@@ -61,7 +61,15 @@ def test_runner_stderr_is_logged_as_a_size_never_as_text() -> None:
 
 
 async def test_a_denial_detail_is_only_ever_a_short_policy_code() -> None:
-    tools, _ = make(FakePort({"open": BrowserToolError("destination_denied", "private_address")}))
+    tools, _ = make(
+        FakePort(
+            {
+                "open": BrowserToolError(
+                    "destination_denied", "403 refused: private_address (host x)"
+                )
+            }
+        )
+    )
     assert await run(tools, "browser_open", url="http://intranet.corp:8080/") == (
         "REFUSED: destination_denied (private_address)"
     )

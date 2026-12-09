@@ -1,6 +1,7 @@
 """Worker-side adapter: BrowserSession -> the application's BrowserPort/BrowserProvider (S2138)."""
 
 import dataclasses
+import re
 import uuid
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Iterable
@@ -20,7 +21,7 @@ from ai_code_change_agent.application.browser.evidence import (
 )
 from ai_code_change_agent.application.browser.ports import BrowserPort, BrowserToolError
 from ai_code_change_agent.core.logging import get_logger
-from ai_code_change_agent.domain.browser.destinations import DestinationPolicy
+from ai_code_change_agent.domain.browser.destinations import REFUSAL_CODES, DestinationPolicy
 from ai_code_change_agent.domain.browser.targets import normalize_url
 from ai_code_change_agent.execution.browser import protocol
 from ai_code_change_agent.execution.browser.runner import secret_variants
@@ -125,6 +126,9 @@ class SessionPort:
             # once, so one that is part of another cannot leave the rest of it behind; every
             # encoded form too (percent, JSON, HTML), not only the value as typed
             text = protocol.redact(text, [v for s in _scrub for v in secret_variants(s)])
+            if exc.code == "destination_denied":  # only the policy's own code reaches the model
+                code = next((w for w in re.findall(r"[a-z_]+", text) if w in REFUSAL_CODES), "")
+                raise BrowserToolError(exc.code, code) from None
             raise BrowserToolError(exc.code, " ".join(text.split())[:_MAX_MESSAGE]) from None
         except BrowserSessionError as exc:
             raise BrowserToolError("browser_unavailable", exc.code) from None
