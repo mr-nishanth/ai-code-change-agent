@@ -192,6 +192,8 @@ unless the host provides one (docs/OPERATIONS-RUNBOOK.md, optional xfs project q
 | `BROWSER_DENY_HOSTS` | (none) |  | worker | Extra host names or IPs the browser may never reach, comma-separated; added to the built-in deny rules (metadata, loopback, link-local, Docker gateways, Floci, Docker daemon). |
 | `BROWSER_DENY_PORTS` | (none) |  | worker | Extra destination ports the browser may never reach, comma-separated; added to the built-in ones. |
 | `BROWSER_DENY_CIDRS` | (none) |  | worker | Extra IP networks (CIDR) the browser may never reach, comma-separated (for example a management subnet); added to the built-in rules. Names in `BROWSER_DENY_HOSTS` also deny their subdomains. |
+| `BROWSER_PRIVATE_NETWORKS` | unset |  | worker | `allow` or `deny`. Unset: private destinations (RFC 1918, CGNAT 100.64/10, IPv6 unique-local, in any mapped or translated form) are **refused in staging and production** and allowed in development and test. Hard denies (metadata, loopback, Docker host and gateways, daemon ports, owner `BROWSER_DENY_*`) always apply first. Setting `allow` in production is a deliberate, reviewed choice. |
+| `BROWSER_ALLOW_CIDRS` | (none) |  | worker | Private networks (CIDR, comma-separated) the browser may reach when private destinations are refused, for example `10.5.0.0/16` for one internal site range. It opens only those private ranges, never a hard deny, and never lists public websites. |
 | `BROWSER_CREDENTIALS_FILE` | (none) |  | worker | Local JSON file of host-bound website credentials: mode `0600`, a regular file (one hard link) owned by you in a directory only you can use, usernames and passwords of at least 3 characters (for example `.secrets/browser-credentials.json`, git-ignored; shape in `config/browser-credentials.example.json`). Each reference names a username, a password and the host names it may be used on; the agent only sees reference names for the Story's own hosts. Unset: no login. An untrustworthy file stops the worker at start-up. |
 | `BROWSER_SCREENSHOT_ENABLED` | `true` |  | worker | `browser_screenshot` returns the page as an image the model can see and saves it as a `browser_screenshot` artifact with a `browser_evidence` record. |
 | `BROWSER_SCREENSHOT_MAX_BYTES` | `3750000` |  | worker | Largest screenshot (10000..3750000, the model input limit of one image); larger or malformed ones are refused. |
@@ -283,7 +285,7 @@ The worker exports exactly these variables at start-up (`core/tracing.py`), remo
 | `LANGSMITH_AGENT_ID` | - |  | worker | Agent-based workspace destination (with LANGSMITH_AGENT_ENVIRONMENT). |
 | `LANGSMITH_AGENT_ENVIRONMENT` | `local` |  | worker | local, development, staging, production. |
 | `LANGSMITH_PROJECT` | (APP_NAME) |  | worker | Project-based workspace destination; never together with LANGSMITH_AGENT_ID. |
-| `LANGSMITH_HIDE_INPUTS` | `false` |  | worker | Keep run inputs (Story and repository content) out of LangSmith. |
+| `LANGSMITH_HIDE_INPUTS` | `false` |  | worker | Keep run inputs (Story and repository content) out of LangSmith. With `BROWSER_ENABLED` and `LANGSMITH_TRACING` in staging/production both hide flags are required (the worker refuses to start otherwise): browser snapshots, screenshots, typed text and URLs are tool outputs. |
 | `LANGSMITH_HIDE_OUTPUTS` | `false` |  | worker | Keep run outputs out of LangSmith. |
 
 
