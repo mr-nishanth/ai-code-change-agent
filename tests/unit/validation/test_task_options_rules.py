@@ -1,5 +1,7 @@
 """The deterministic test-file rule of the Story's task options, on a real changeset."""
 
+import time
+
 import pytest
 
 from ai_code_change_agent.application.jira.task_options import NO_OPTIONS, TaskOptions
@@ -365,3 +367,14 @@ def test_no_new_tests_sees_cases_added_through_a_name(before: str, after: str) -
 def test_an_unprintable_case_value_is_a_violation_not_a_crash() -> None:
     huge = "@pytest.mark.parametrize('x', [0x" + "f" * 5000 + "])\ndef test_a(x): pass\n"
     assert _cases(b"def test_a(x): pass\n", huge.encode()) == ["cases"]
+
+
+def test_a_long_chain_of_names_stays_fast() -> None:
+    chain = "".join(f"a{i} = " for i in range(3000)) + "[a0]\n"
+    marks = "".join(
+        f"@pytest.mark.parametrize('x', a0)\ndef test_{i}(x): pass\n" for i in range(200)
+    )
+    source = (chain + marks).encode()
+    started = time.monotonic()
+    assert _cases(source, source + b"\n") == []
+    assert time.monotonic() - started < 5

@@ -14,6 +14,7 @@ a FAILED (repairable) check or a refused plan.
 """
 
 import ast
+import hashlib
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -250,18 +251,38 @@ def _single_value(node: ast.expr, names: Mapping[str, list[ast.stmt]]) -> ast.ex
     return node
 
 
-def _shown(value: ast.expr, names: Mapping[str, list[ast.stmt]]) -> str:
-    """The expression and, transitively, every statement binding a name it reads."""
-    parts = [ast.dump(value)]
-    seen: set[str] = set()
+MAX_FOLLOWED = 100  # names one value is traced through; more cannot be compared
+
+
+def _shown(
+    value: ast.expr,
+    names: Mapping[str, list[ast.stmt]],
+    cache: dict[int, tuple[str, frozenset[str]]],
+) -> str:
+    """The expression and, transitively, every statement binding a name it reads. Each node
+    is dumped once (`cache`), so hostile chains stay cheap."""
+    parts: list[str] = []
+    followed: set[str] = set()
+    done: set[int] = set()
     queue: list[ast.AST] = [value]
     while queue:
-        for node in ast.walk(queue.pop()):
-            if isinstance(node, ast.Name) and node.id not in seen:
-                seen.add(node.id)
-                for statement in names.get(node.id, []):
-                    parts.append(ast.dump(statement))
-                    queue.append(statement)
+        node = queue.pop()
+        if id(node) in done:
+            continue
+        done.add(id(node))
+        if id(node) not in cache:
+            digest = hashlib.sha256(ast.dump(node).encode()).hexdigest()
+            used = frozenset(n.id for n in ast.walk(node) if isinstance(n, ast.Name))
+            cache[id(node)] = (digest, used)
+        digest, used = cache[id(node)]
+        parts.append(digest)
+        # a chained assignment's own targets are names it holds, not names its value reads
+        targets = getattr(node, "targets", ())
+        for name in sorted(used - followed - {t.id for t in targets if isinstance(t, ast.Name)}):
+            followed.add(name)
+            if len(followed) > MAX_FOLLOWED:
+                raise ValueError("too many names to compare")
+            queue.extend(names.get(name, []))
     return "".join(parts)
 
 
@@ -270,6 +291,7 @@ def _case_sets(tree: ast.Module) -> dict[str, Cases]:
     `pytestmark`; names assigned in the same file (values or mark aliases) are read through."""
     names = _bindings_by_name(tree)
     found: dict[str, Cases] = {}
+    cache: dict[int, tuple[str, frozenset[str]]] = {}
 
     def add(key: str, marks: Iterable[ast.expr]) -> None:
         resolved_marks = (_single_value(m, names) for m in marks)
@@ -281,7 +303,7 @@ def _case_sets(tree: ast.Module) -> dict[str, Cases]:
         for value in values:
             size = _count(_single_value(value, names))
             total = None if total is None or size is None else total * size
-            shown.append(_shown(value, names))
+            shown.append(_shown(value, names, cache))
         found[key] = (total, tuple(shown))
 
     def visit(node: ast.AST, prefix: str) -> None:
@@ -312,7 +334,7 @@ def _added_cases(before: ast.Module, after: ast.Module) -> list[str]:
         old, new = _case_sets(before), _case_sets(after)
         existing = _collect(before)
         new_names = _collect(after) - existing
-    except (RecursionError, MemoryError, ValueError):  # ValueError: an int too long to print
+    except (RecursionError, MemoryError, ValueError):  # ValueError: unprintable int, too many names
         return ["cases"]
     added = []
     for name, (count, shown) in new.items():

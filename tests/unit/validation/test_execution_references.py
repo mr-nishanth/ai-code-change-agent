@@ -1,6 +1,8 @@
 """Literal dynamic references the source-coverage check follows (importlib, runpy, a subprocess
 of this interpreter, a script loaded from a path), and the look-alikes it must not follow."""
 
+import time
+
 import pytest
 
 from ai_code_change_agent.application.workspaces.models import ChangeOp, FileChange
@@ -256,3 +258,40 @@ def test_a_very_long_dotted_name_is_not_followed() -> None:
     load = f'import importlib\nm = importlib.import_module("{name}")\n'.encode()
     targets = source_coverage.import_targets(TEST, load) or set()
     assert not any(t.startswith("a/") for t in targets)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "with pytest.raises(subprocess.CalledProcessError):\n"
+        '        subprocess.run([sys.executable, "-m", "app.cli"], check=True)',
+        "with pytest.raises(AssertionError):\n"
+        '        assert subprocess.call([sys.executable, "-m", "app.cli"]) == 0',
+        "with contextlib.suppress(Exception):\n"
+        '        subprocess.check_call([sys.executable, "-m", "app.cli"])',
+        'with self.assertRaises(Exception):\n        runpy.run_module("app.cli")',
+        "try:\n"
+        '        m = importlib.import_module("app.cli")\n'
+        "    except ImportError:\n        pass",
+    ],
+)
+def test_a_load_whose_failure_is_expected_or_swallowed_is_not_evidence(body: str) -> None:
+    source = "import contextlib, importlib, runpy, subprocess, sys\nimport pytest\n" + run(body)
+    assert check(source, "app/cli.py").status is B
+
+
+def test_a_try_with_only_finally_still_counts() -> None:
+    body = (
+        "try:\n"
+        '        subprocess.check_call([sys.executable, "-m", "app.cli"])\n'
+        "    finally:\n        pass"
+    )
+    assert check(run(body), "app/cli.py").status is P
+
+
+def test_many_unchecked_launches_are_scanned_once() -> None:
+    line = 'r = subprocess.run([sys.executable, "-m", "app.cli"])\n'
+    source = ("import subprocess, sys\n" + line * 4000).encode()
+    started = time.monotonic()
+    source_coverage.import_targets(TEST, source, runs=True)
+    assert time.monotonic() - started < 5

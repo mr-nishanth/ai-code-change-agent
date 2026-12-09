@@ -58,6 +58,37 @@ def _may_not_pass(node: ast.AST) -> bool:
     return False
 
 
+_EXPECTS_FAILURE = frozenset({"raises", "assertRaises", "assertRaisesRegex", "suppress"})
+
+
+def _hides_failure(node: ast.AST) -> list[ast.stmt]:
+    """The statements under `node` whose failure would not fail the test: the body of a
+    `pytest.raises`/`suppress` block or of a `try` that has an `except`."""
+    if isinstance(node, ast.Try | ast.TryStar):
+        return node.body if node.handlers else []
+    if isinstance(node, ast.With | ast.AsyncWith):
+        for item in node.items:
+            if isinstance(item.context_expr, ast.Call):
+                func = item.context_expr.func
+                name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+                if name in _EXPECTS_FAILURE:
+                    return node.body
+    return []
+
+
+def _ignored(nodes: list[tuple[ast.AST, ast.AST | None]]) -> set[int]:
+    """Nodes that are no evidence: skipped definitions and code whose failure is hidden."""
+    found: set[int] = set()
+    for node, _ in nodes:
+        stack: list[ast.AST] = [node] if _may_not_pass(node) else [*_hides_failure(node)]
+        while stack:
+            inner = stack.pop()
+            if id(inner) not in found:
+                found.add(id(inner))
+                stack.extend(ast.iter_child_nodes(inner))
+    return found
+
+
 def _aliases(nodes: list[tuple[ast.AST, ast.AST | None]]) -> dict[str, str]:
     """Local name -> the dotted name an import statement binds it to."""
     found: dict[str, str] = {}
@@ -123,26 +154,21 @@ def _result_used(parent: ast.AST | None, read: set[str]) -> bool:
     return True
 
 
-def _asserted_success(call: ast.Call, name: str, parents: dict[int, ast.AST]) -> bool:
-    """The same function (or the module) asserts this call's return code is zero:
-    `assert call(...) == 0`, `assert result.returncode == 0` or `result.check_returncode()`."""
-    scope: ast.AST = call
-    while id(scope) in parents and not isinstance(scope, ast.FunctionDef | ast.AsyncFunctionDef):
-        scope = parents[id(scope)]
-    holder = parents.get(id(call))
-    bound = (
-        {t.id for t in holder.targets if isinstance(t, ast.Name)}
-        if isinstance(holder, ast.Assign)
-        else set()
-    )
+Subjects = tuple[set[int], set[str]]  # asserted nodes (by id) and asserted names
+
+
+def _success_subjects(scope: ast.AST, name: str) -> Subjects:
+    """What `scope` asserts a zero return code of, for subprocess.run or subprocess.call."""
     subjects: list[ast.expr] = []
     for node in ast.walk(scope):
         if isinstance(node, ast.Assert):
             test = node.test
-            if not (isinstance(test, ast.Compare) and isinstance(test.ops[0], ast.Eq)):
+            if not (isinstance(test, ast.Compare) and len(test.ops) == 1):
                 continue
             zero = test.comparators[0]
-            if not (len(test.ops) == 1 and isinstance(zero, ast.Constant) and zero.value == 0):
+            if not (isinstance(test.ops[0], ast.Eq) and isinstance(zero, ast.Constant)):
+                continue
+            if zero.value != 0:
                 continue
             if name == "subprocess.call":
                 subjects.append(test.left)
@@ -155,18 +181,32 @@ def _asserted_success(call: ast.Call, name: str, parents: dict[int, ast.AST]) ->
             and node.func.attr == "check_returncode"
         ):
             subjects.append(node.func.value)
-    return any(s is call or (isinstance(s, ast.Name) and s.id in bound) for s in subjects)
+    return {id(s) for s in subjects}, {s.id for s in subjects if isinstance(s, ast.Name)}
 
 
-def _checked(call: ast.Call, name: str, parents: dict[int, ast.AST]) -> bool:
-    return (
-        name in _ALWAYS_CHECKED
-        or any(
-            k.arg == "check" and isinstance(k.value, ast.Constant) and k.value.value is True
-            for k in call.keywords
-        )
-        or _asserted_success(call, name, parents)
-    )
+def _checked(
+    call: ast.Call,
+    name: str,
+    parents: dict[int, ast.AST],
+    seen: dict[tuple[int, str], Subjects],
+) -> bool:
+    """A failure of this call fails the test: `check_call`, `check_output`, `check=True`, or
+    the same function (or the module) asserts its return code is zero."""
+    if name in _ALWAYS_CHECKED or any(
+        k.arg == "check" and isinstance(k.value, ast.Constant) and k.value.value is True
+        for k in call.keywords
+    ):
+        return True
+    scope: ast.AST = call
+    while id(scope) in parents and not isinstance(scope, ast.FunctionDef | ast.AsyncFunctionDef):
+        scope = parents[id(scope)]
+    key = (id(scope), name)
+    if key not in seen:  # one walk per scope, whatever the number of calls in it
+        seen[key] = _success_subjects(scope, name)
+    nodes, names = seen[key]
+    holder = parents.get(id(call))
+    targets = holder.targets if isinstance(holder, ast.Assign) else []
+    return id(call) in nodes or any(isinstance(t, ast.Name) and t.id in names for t in targets)
 
 
 def _subprocess(call: ast.Call, aliases: dict[str, str], found: References) -> None:
@@ -195,11 +235,12 @@ def references(tree: ast.AST, *, runs: bool, used_only: bool = False) -> Referen
     aliases = _aliases(nodes)
     read = {n.id for n, _ in nodes if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
     executes_spec = any(isinstance(n, ast.Attribute) and n.attr == "exec_module" for n, _ in nodes)
-    skipped = {id(n) for d, _ in nodes if _may_not_pass(d) for n in ast.walk(d)}
+    ignored = _ignored(nodes)
+    seen: dict[tuple[int, str], Subjects] = {}
     parents = {id(n): p for n, p in nodes if p is not None}
     found = References()
     for node, parent in nodes:
-        if not isinstance(node, ast.Call) or id(node) in skipped:
+        if not isinstance(node, ast.Call) or id(node) in ignored:
             continue
         name = _dotted(node.func, aliases)
         used = _result_used(parent, read)
@@ -223,6 +264,6 @@ def references(tree: ast.AST, *, runs: bool, used_only: bool = False) -> Referen
             script = _script_path(_argument(node, 1, "location"))
             if script:
                 found.files.add(script)
-        elif name in _SUBPROCESS and _checked(node, name, parents):
+        elif name in _SUBPROCESS and _checked(node, name, parents, seen):
             _subprocess(node, aliases, found)
     return found
