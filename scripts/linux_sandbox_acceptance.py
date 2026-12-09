@@ -22,7 +22,7 @@ import sys
 import tempfile
 import urllib.parse
 import xml.etree.ElementTree as ET
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -93,6 +93,26 @@ def image_identity(resolved: str, pinned: str | None) -> str:
     return "verified" if resolved == pinned else "mismatch"
 
 
+def resolve_image_id() -> str:
+    """The id the execution image tag resolves to right now (the tests run it by this tag)."""
+    return _docker(
+        "image", "inspect", "--format", "{{.Id}}",
+        os.environ.get("WORKSPACE_IMAGE", "ai-code-change-agent/execution-python:0.3.0"),
+    )  # fmt: skip
+
+
+PROVENANCE_KEYS = (
+    "GITHUB_REPOSITORY", "GITHUB_SHA", "GITHUB_REF", "GITHUB_WORKFLOW", "GITHUB_RUN_ID",
+    "GITHUB_RUN_ATTEMPT", "RUNNER_OS", "RUNNER_ARCH", "ImageOS", "ImageVersion",
+    "ACCA_IMAGE_PIN_SOURCE",
+)  # fmt: skip
+
+
+def provenance(env: Mapping[str, str]) -> dict[str, str]:
+    """The run identity worth recording; an allowlist, so no other variable can leak."""
+    return {k: env[k] for k in PROVENANCE_KEYS if k in env}
+
+
 def fingerprint() -> dict[str, object]:
     info: dict[str, object] = {}
     raw = _docker("info", "--format", "{{json .}}")
@@ -106,10 +126,7 @@ def fingerprint() -> dict[str, object]:
         info=info, system=platform.system(), release=platform.release(),
         host_env=host, endpoint=endpoint,
     )  # fmt: skip
-    resolved = _docker(
-        "image", "inspect", "--format", "{{.Id}}",
-        os.environ.get("WORKSPACE_IMAGE", "ai-code-change-agent/execution-python:0.3.0"),
-    )  # fmt: skip
+    resolved = resolve_image_id()
     pinned = os.environ.get("WORKSPACE_IMAGE_ID", "")
     return {
         "host_system": platform.system(), "host_kernel": platform.release(),
@@ -128,19 +145,30 @@ def fingerprint() -> dict[str, object]:
         "seccomp_builtin": any("seccomp" in o for o in options),
         "execution_image_id": resolved, "pinned_image_id": pinned or None,
         "image_identity": image_identity(resolved, pinned),
+        "provenance": provenance(os.environ),
         "genuine_linux_docker_engine": not reasons, "not_genuine_because": reasons,
     }  # fmt: skip
 
 
-def _counts(junit: Path) -> dict[str, int]:
-    root = ET.parse(junit).getroot()  # noqa: S314 - written by our own pytest run
+def read_junit(junit: Path) -> tuple[dict[str, int], tuple[str, ...]]:
+    """Counts and the test files that produced a result; an unreadable file is an empty result."""
+    try:
+        root = ET.parse(junit).getroot()  # noqa: S314 - written by our own pytest run
+    except (ET.ParseError, OSError):
+        return {}, ()
     suite = root if root.tag == "testsuite" else root.find("testsuite")
     attrs = suite.attrib if suite is not None else {}
-    return {k: int(attrs.get(k, 0)) for k in ("tests", "failures", "errors", "skipped")}
+    counts = {k: int(attrs.get(k, 0)) for k in ("tests", "failures", "errors", "skipped")}
+    names = {c.get("classname", "") for c in root.iter("testcase")}
+    files = tuple(
+        f for f in TESTS
+        if any(n == d or n.startswith(d + ".") for n in names for d in [f[:-3].replace("/", ".")])
+    )  # fmt: skip
+    return counts, files
 
 
-def run_tests(evidence: Path) -> tuple[int, dict[str, int]]:
-    """Run the selected tests; returns pytest's exit code and the junit counts."""
+def run_tests(evidence: Path) -> tuple[int, dict[str, int], tuple[str, ...]]:
+    """Run the selected tests; returns pytest's exit code, the junit counts and files seen."""
     with tempfile.TemporaryDirectory() as tmp:
         junit = Path(tmp) / "junit.xml"
         done = subprocess.run(  # noqa: S603 - fixed argv, no shell
@@ -148,7 +176,7 @@ def run_tests(evidence: Path) -> tuple[int, dict[str, int]]:
              f"--junitxml={junit}"],
             cwd=ROOT, env={**os.environ, "ACCA_ACCEPTANCE_EVIDENCE": str(evidence)}, check=False,
         )  # fmt: skip
-        return done.returncode, (_counts(junit) if junit.exists() else {})
+        return done.returncode, *read_junit(junit)
 
 
 def verdict(
@@ -156,9 +184,15 @@ def verdict(
     counts: Mapping[str, int],
     effective: Mapping[str, object],
     code: int,
+    *,
+    files_run: Collection[str] | None = None,
+    image_identity_after: str = "verified",
 ) -> dict[str, object]:
+    seen = set(TESTS if files_run is None else files_run)
+    missing = [f for f in TESTS if f not in seen]
     all_passed = bool(
         counts
+        and not missing  # every selected file produced a result (none deselected away)
         and "sandbox" in effective  # the sandbox test that records the effective controls ran
         and counts["tests"] > 0
         and counts["skipped"] == 0
@@ -169,13 +203,20 @@ def verdict(
     return {
         "environment": env_report, "effective_sandbox_controls": effective,
         "pytest_exit_code": code, "pytest_counts": counts,
+        "selected_files_without_results": missing,
+        "image_identity_after_tests": image_identity_after,
         "all_selected_tests_passed_none_skipped": all_passed,
         "counts_as_linux_acceptance": bool(
             env_report["genuine_linux_docker_engine"]
             and env_report["image_identity"] == "verified"
+            and image_identity_after == "verified"
             and all_passed
         ),
     }  # fmt: skip
+
+
+def _write(evidence: Path, body: Mapping[str, object]) -> None:
+    evidence.write_text(json.dumps(body, indent=2, sort_keys=True))
 
 
 def main(argv: list[str]) -> int:
@@ -183,35 +224,42 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--require-linux", action="store_true")
     parser.add_argument("--evidence", default=str(ROOT / "var" / "linux-sandbox-evidence.json"))
     args = parser.parse_args(argv)
-    env_report = fingerprint()
-    print(json.dumps(env_report, indent=2, sort_keys=True))
-    evidence = Path(args.evidence)
+    evidence = Path(args.evidence).resolve()  # the tests change directory
     evidence.parent.mkdir(parents=True, exist_ok=True)
-    evidence.unlink(missing_ok=True)  # a stale file must never pass for this run
+    evidence.unlink(missing_ok=True)  # first: a stale file must never pass for this run
+    try:
+        env_report = fingerprint()
+    except Exception as err:
+        _write(evidence, {"counts_as_linux_acceptance": False, "error": f"fingerprint: {err}"})
+        print(f"REFUSED: cannot fingerprint the engine: {err}", file=sys.stderr)
+        return 2
+    print(json.dumps(env_report, indent=2, sort_keys=True))
     refused = list(env_report["not_genuine_because"])  # type: ignore[call-overload]
     if env_report["image_identity"] != "verified":
         refused.append(f"image identity is not verified ({env_report['image_identity']})")
     if args.require_linux and refused:
-        evidence.write_text(
-            json.dumps(
-                {
-                    "environment": env_report,
-                    "refused": refused,
-                    "counts_as_linux_acceptance": False,
-                },
-                indent=2,
-                sort_keys=True,
-            )
+        _write(
+            evidence,
+            {"environment": env_report, "refused": refused, "counts_as_linux_acceptance": False},
         )
         print("REFUSED: " + "; ".join(refused), file=sys.stderr)
         return 2
-    code, counts = run_tests(evidence)
-    effective = json.loads(evidence.read_text()) if evidence.exists() else {}
-    result = verdict(env_report, counts, effective, code)
-    evidence.write_text(json.dumps(result, indent=2, sort_keys=True))
+    code, counts, files = run_tests(evidence)
+    try:
+        effective = json.loads(evidence.read_text()) if evidence.exists() else {}
+    except ValueError:
+        effective = {}
+    after = image_identity(resolve_image_id(), str(env_report.get("pinned_image_id") or ""))
+    result = verdict(
+        env_report, counts, effective, code, files_run=files, image_identity_after=after
+    )
+    _write(evidence, result)
     print(f"evidence: {evidence}")
     print(f"counts: {counts}")
     print(f"counts_as_linux_acceptance: {result['counts_as_linux_acceptance']}")
+    accepted = result["counts_as_linux_acceptance"]
+    if args.require_linux and not accepted:
+        return code or 1  # tests passed but the run does not count: still a failure
     return 0 if result["all_selected_tests_passed_none_skipped"] else (code or 1)
 
 

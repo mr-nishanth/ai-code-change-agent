@@ -66,6 +66,9 @@ jobs:
           echo "execution image id: $id"
 
       - name: Linux sandbox acceptance (the existing harness)
+        env:
+          # recorded in the evidence: the pin is the id of the image built in this very run
+          ACCA_IMAGE_PIN_SOURCE: built-in-this-run
         run: |
           mkdir -p var
           uv run python scripts/linux_sandbox_acceptance.py --require-linux \

@@ -39,6 +39,7 @@ def env_report(**over: object) -> dict[str, object]:
         "genuine_linux_docker_engine": True,
         "not_genuine_because": [],
         "image_identity": "verified",
+        "pinned_image_id": ID,
     }
     return base | over
 
@@ -128,18 +129,21 @@ def test_a_missing_empty_skipped_failed_or_unrecorded_run_never_counts(
 def _hooks(
     monkeypatch: pytest.MonkeyPatch,
     report: Mapping[str, object],
-    counts: dict[str, int],
+    counts: Mapping[str, int],
     effective: Mapping[str, object] | None,
     code: int = 0,
+    files: tuple[str, ...] = harness.TESTS,
+    after: str = ID,
 ) -> list[str]:
     ran: list[str] = []
     monkeypatch.setattr(harness, "fingerprint", lambda: report)
+    monkeypatch.setattr(harness, "resolve_image_id", lambda: after)
 
-    def run_tests(evidence: Path) -> tuple[int, dict[str, int]]:
+    def run_tests(evidence: Path) -> tuple[int, dict[str, int], tuple[str, ...]]:
         ran.append("tests")
         if effective is not None:
             evidence.write_text(json.dumps(effective))
-        return code, counts
+        return code, dict(counts), files
 
     monkeypatch.setattr(harness, "run_tests", run_tests)
     return ran
@@ -218,3 +222,92 @@ def test_the_evidence_holds_no_environment_values_and_no_credentials_in_endpoint
     evidence = tmp_path / "e.json"
     harness.main(["--evidence", str(evidence)])
     assert secret not in evidence.read_text()
+
+
+def test_a_selected_test_file_that_ran_nothing_does_not_count() -> None:
+    v = harness.verdict(env_report(), PASS, SANDBOX, 0, files_run=harness.TESTS[:-1])
+    assert v["counts_as_linux_acceptance"] is False
+    assert v["selected_files_without_results"] == [harness.TESTS[-1]]
+
+
+def test_the_image_must_still_be_the_pinned_one_after_the_tests(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _hooks(monkeypatch, env_report(pinned_image_id=ID), PASS, SANDBOX, after="sha256:" + "c" * 64)
+    evidence = tmp_path / "e.json"
+    assert harness.main(["--require-linux", "--evidence", str(evidence)]) != 0
+    written = json.loads(evidence.read_text())
+    assert written["counts_as_linux_acceptance"] is False
+    assert written["image_identity_after_tests"] == "mismatch"
+
+
+def test_a_relative_evidence_path_is_made_absolute_because_the_tests_change_directory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seen: list[Path] = []
+    _hooks(monkeypatch, env_report(), PASS, SANDBOX)
+    inner = harness.run_tests
+
+    def spy(evidence: Path) -> tuple[int, dict[str, int], tuple[str, ...]]:
+        seen.append(evidence)
+        return inner(evidence)
+
+    monkeypatch.setattr(harness, "run_tests", spy)
+    monkeypatch.chdir(tmp_path)
+    assert harness.main(["--evidence", "var/e.json"]) == 0
+    assert seen[0].is_absolute()
+
+
+def test_a_crash_before_the_run_leaves_no_stale_passing_record(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    evidence = tmp_path / "e.json"
+    evidence.write_text(json.dumps({"counts_as_linux_acceptance": True}))
+
+    def boom() -> dict[str, object]:
+        raise RuntimeError("docker info was not json")
+
+    monkeypatch.setattr(harness, "fingerprint", boom)
+    assert harness.main(["--require-linux", "--evidence", str(evidence)]) != 0
+    written = json.loads(evidence.read_text())
+    assert written["counts_as_linux_acceptance"] is False
+    assert "docker info was not json" in written["error"]
+
+
+def test_a_malformed_junit_file_is_a_failed_run_not_a_traceback(tmp_path: Path) -> None:
+    bad = tmp_path / "junit.xml"
+    bad.write_text("<testsuite")
+    assert harness.read_junit(bad) == ({}, ())
+
+
+def test_junit_reports_the_counts_and_the_files_that_produced_results(tmp_path: Path) -> None:
+    junit = tmp_path / "junit.xml"
+    junit.write_text(
+        '<testsuites><testsuite tests="2" failures="0" errors="0" skipped="0">'
+        '<testcase classname="tests.integration.test_docker_workspace" name="a"/>'
+        '<testcase classname="tests.integration.test_linux_sandbox_acceptance" name="b"/>'
+        "</testsuite></testsuites>"
+    )
+    counts, files = harness.read_junit(junit)
+    assert counts["tests"] == 2
+    assert set(files) == {
+        "tests/integration/test_docker_workspace.py",
+        "tests/integration/test_linux_sandbox_acceptance.py",
+    }
+
+
+def test_provenance_records_the_run_and_the_pin_source_and_nothing_else(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_TOPSECRETTOKEN123")
+    p = harness.provenance(
+        {
+            "GITHUB_SHA": "abc", "GITHUB_RUN_ID": "7", "ImageVersion": "20260101.1",
+            "ACCA_IMAGE_PIN_SOURCE": "built-in-this-run", "GITHUB_TOKEN": "ghp_TOPSECRETTOKEN123",
+            "HOME": "/home/runner",
+        }
+    )  # fmt: skip
+    assert p == {
+        "GITHUB_SHA": "abc", "GITHUB_RUN_ID": "7", "ImageVersion": "20260101.1",
+        "ACCA_IMAGE_PIN_SOURCE": "built-in-this-run",
+    }  # fmt: skip

@@ -52,6 +52,11 @@ def test_it_runs_the_existing_harness_and_requires_linux() -> None:
     assert harness[0].count("pytest") == 0  # no custom command bypasses the harness
 
 
+def test_the_evidence_says_the_pin_was_built_in_this_run() -> None:
+    step = next(s for s in STEPS if "linux_sandbox_acceptance.py" in s.get("run", ""))
+    assert step["env"] == {"ACCA_IMAGE_PIN_SOURCE": "built-in-this-run"}
+
+
 def test_the_harness_exit_code_is_the_step_exit_code() -> None:
     assert (
         WORKFLOW["defaults"]["run"]["shell"] == "bash"
