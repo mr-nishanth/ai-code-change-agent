@@ -432,7 +432,8 @@ async def test_a_pinned_image_id_is_verified_and_the_container_runs_by_that_id(
     image_id = _docker("image", "inspect", "--format", "{{.Id}}", IMAGE).stdout.strip()
     assert image_identity_state(IMAGE, image_id) == "verified"
     assert image_identity_state(IMAGE, "sha256:" + "0" * 64) == "missing"  # nothing is pulled
-    assert image_identity_state(IMAGE, None) == "unpinned"
+    # a mutable tag alone is unpinned; a name@sha256:<digest> reference is itself a pin
+    assert image_identity_state(IMAGE, None) == ("verified" if "@sha256:" in IMAGE else "unpinned")
     b = Box(tmp_path / "workspaces", image=image_id)
     h, sb = await started(b)
     try:
