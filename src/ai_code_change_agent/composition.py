@@ -76,6 +76,12 @@ from ai_code_change_agent.execution.docker.dependencies import DockerDependencyP
 from ai_code_change_agent.execution.docker.image_identity import image_identity_state
 from ai_code_change_agent.execution.docker.metadata_verifier import MetadataVerifier
 from ai_code_change_agent.execution.docker.process import SubprocessRunner
+from ai_code_change_agent.execution.docker.release_manifest import (
+    ManifestError,
+    ReleaseManifest,
+    load_release_manifest,
+    release_image_state,
+)
 from ai_code_change_agent.execution.docker.resolver_network import ResolverEgress, egress_hosts
 from ai_code_change_agent.execution.docker.runtime import (
     IMAGE_BUILD_HINT,
@@ -382,8 +388,56 @@ def _image(settings: Settings) -> str:
     if settings.workspace_root is None or settings.workspace_image is None:
         msg = "WORKSPACE_ROOT and WORKSPACE_IMAGE are required for execution"
         raise ConfigurationError(msg)
+    if _release_enforced(settings):  # staging/production: the reviewed manifest's image id
+        return _release_manifest().image_id
     # a pinned image id is what runs: immutable, unlike the tag it was verified under
     return settings.workspace_image_id or settings.workspace_image
+
+
+def _release_enforced(settings: Settings) -> bool:
+    return settings.app_env in ("staging", "production")
+
+
+def _release_manifest() -> ReleaseManifest:
+    try:
+        return load_release_manifest()
+    except ManifestError as exc:
+        raise ConfigurationError(f"{exc.code}: {exc}") from None
+
+
+def _require_release_identity(
+    settings: Settings, state_of: Callable[[ReleaseManifest], str]
+) -> None:
+    """Staging and production run only the image the reviewed release manifest names: that exact
+    reference (an immutable digest, never a tag), that image id, that platform. Nothing is pulled
+    and no other image is tried; containers then run by the manifest's image id."""
+    manifest = _release_manifest()
+    if settings.workspace_image != manifest.reference or settings.workspace_image_id not in (
+        None,
+        manifest.image_id,
+    ):
+        msg = (
+            "execution_image_not_approved: WORKSPACE_IMAGE must be exactly the reviewed release "
+            f"reference {manifest.reference} (and WORKSPACE_IMAGE_ID, when set, its image id); "
+            "a tag or any other image is refused in staging and production"
+        )
+        raise ConfigurationError(msg)
+    state = state_of(manifest)
+    problems = {
+        "mismatch": "execution_image_mismatch: the local image is not the approved artifact",
+        "platform_mismatch": (
+            f"execution_image_platform_mismatch: the approved platform is {manifest.platform}"
+        ),
+        "missing": "execution_image_missing: the approved image is not on this machine",
+    }
+    if state == "verified":
+        return
+    msg = (
+        f"{problems.get(state, 'execution_image_unverifiable: Docker could not verify the image')} "
+        f"({manifest.reference}). The sandbox never pulls and no other image is used; load the "
+        f"approved image by digest, or fix the manifest through review. {IMAGE_BUILD_HINT}"
+    )
+    raise ConfigurationError(msg)
 
 
 def build_workspace_runtime(settings: Settings) -> DockerWorkspaceRuntime:
@@ -651,6 +705,7 @@ def require_execution_image(
     settings: Settings,
     check: Callable[[str], str] | None = None,
     identity: Callable[[str, str | None], str] | None = None,
+    release: Callable[[ReleaseManifest], str] | None = None,
 ) -> None:
     """Fail fast, before the worker takes a job, when WORKSPACE_IMAGE is not built locally or was
     built before the current test result protocol (its label). Nothing is pulled (the sandbox runs
@@ -659,6 +714,8 @@ def require_execution_image(
     if settings.workspace_root is None or settings.workspace_image is None:
         return
     _require_image_identity(settings, identity or image_identity_state)
+    if _release_enforced(settings):
+        _require_release_identity(settings, release or release_image_state)
     image = _image(settings)  # the pinned id when configured: the image that will really run
     state = (check or check_image_present)(image)
     if state == "missing":
