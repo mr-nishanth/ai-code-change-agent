@@ -51,11 +51,9 @@ target.
    - **Refuses a Story that was already accepted.** The per-Story guard exists, so a new delivery would be
      a duplicate.
    - Resolves the repository with the worker's resolver and shows its base branch.
-   - Reads the campaign spend from its ledger, and refuses when the budget is exhausted.
 5. **Summary.** It shows:
    - the Story, the repository and its base branch;
    - the model, with its per-phase call and USD caps;
-   - the campaign spent and remaining;
    - the workflow approval mode;
    - the Story's attachments: which would be sent to the agent and which skipped, and why
      (metadata only; the worker checks the content);
@@ -66,7 +64,7 @@ target.
 6. **No prompt.** There is no typed confirmation: use `DRY_RUN=1` to inspect first. When GitHub or Jira
    is configured, it prints "External writes enabled by configuration: the worker
    may open a draft PR on ... and post a Jira report" before sending. The workflow's own approval gates
-   and the budget still apply.
+   and the per-phase caps still apply.
 7. **Signed delivery.** It builds the real Story's `jira:issue_created` event, signs the exact bytes and
    posts them to the local Floci HTTP API, the simulator's code path. Only `accepted` passes.
 8. **Worker.** It starts the background worker when none is running (`worker-start`). The worker:

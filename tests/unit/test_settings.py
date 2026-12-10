@@ -66,6 +66,21 @@ def test_a_removed_write_switch_left_in_an_old_env_file_is_ignored(
         assert name.lower() not in Settings.model_fields and not hasattr(loaded, name.lower())
 
 
+def test_the_removed_campaign_budget_in_an_old_env_file_is_ignored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The phase, model-call, tool-call and time caps are what bounds a run."""
+    env = tmp_path / "old.env"
+    env.write_text("LLM_CAMPAIGN_BUDGET_USD=not-a-number\nLLM_CAMPAIGN_ID=Not A Valid Id\n")
+    monkeypatch.setenv("LLM_CAMPAIGN_ID", "4444")
+    loaded = Settings(_env_file=env)
+    assert not [name for name in Settings.model_fields if "campaign" in name]
+    assert loaded.llm_max_cost_per_phase_usd == 2.0
+    assert loaded.deep_agent_max_model_calls == 80
+    assert loaded.agent_max_tool_calls_per_run == 200
+    assert loaded.deep_agent_run_timeout_seconds == 5400
+
+
 def test_repair_cycles_and_tool_calls_are_bounded() -> None:
     d = s()
     assert (d.agent_max_repair_cycles, d.max_repair_attempts) == (3, 2)

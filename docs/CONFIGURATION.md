@@ -305,8 +305,6 @@ Cost guards apply to every model. Usage is always recorded to the usage ledger i
 | `AGENT_MAX_TOOL_CALLS_PER_RUN` | `200` |  | worker | Tool calls per agent phase run (10..5000; LangChain `ToolCallLimitMiddleware`, exit behaviour `error`). A run past it ends with `agent_tool_call_limit`; never disabled. |
 | `AGENT_MAX_REVIEW_REVISIONS` | `3` |  | worker | Same-PR review revisions per pull request (1..10, ADR-022), counted durably from revision slots (no comment wording resets it); a slot is consumed only when the agent starts. Reaching it refuses further `/acca revise` comments with `REVISION_LIMIT_REACHED`; the PR is left untouched. |
 | `LLM_MAX_COST_PER_PHASE_USD` | `2.0` |  | worker | USD per agent phase run; Bedrock ids use the matching Claude list price. |
-| `LLM_CAMPAIGN_BUDGET_USD` | `1.00` |  | worker | Shared USD ceiling for every job of the campaign, checked before each model call (retries count; missing usage keeps the worst-case reservation). Reserved at the worst-case price of the next call, then replaced by the priced cost. A store failure refuses the call. |
-| `LLM_CAMPAIGN_ID` | `s2131` |  | worker | Campaign counter id; a new id starts a new counter but does not raise the ceiling. DynamoDB counter item `CAMP#<id>`. |
 | `DEEP_AGENT_RUN_TIMEOUT_SECONDS` | `5400` |  | worker | Wall-clock budget per agent phase. |
 | `DEEP_AGENT_EXECUTE_TIMEOUT_SECONDS` | `300` |  | worker | Time limit of one sandbox command. |
 
@@ -357,7 +355,7 @@ The local scripts read the same Settings and add no keys:
   `JIRA_API_TOKEN` (read-only REST), and honours `JIRA_PROJECT_KEYS` (any issue type). It also reads the repository
   mapping table and sends nothing for a Summary the worker would refuse, so Floci must be up even with `DRY_RUN=1`.
 - `scripts/local_status.py` (`make local-status`) reads `SQS_JOB_QUEUE_NAME` from Settings (fallback: shell `ACCA_SQS_JOB_QUEUE_NAME`, default `acca-local-jobs`).
-- `scripts/run_story.py` (`make run-story ISSUE=..`) reads the same Settings. Its summary shows `LLM_PROVIDER`, `LLM_MODEL`, `LLM_CAMPAIGN_ID` and `LLM_CAMPAIGN_BUDGET_USD` with the spend from the ledger, `WORKFLOW_APPROVAL_MODE`, and whether the configured credentials mean a draft PR (GitHub) and a Jira comment (Jira REST).
+- `scripts/run_story.py` (`make run-story ISSUE=..`) reads the same Settings. Its summary shows `LLM_PROVIDER`, `LLM_MODEL`, `DEEP_AGENT_MAX_MODEL_CALLS`, `LLM_MAX_COST_PER_PHASE_USD`, `WORKFLOW_APPROVAL_MODE`, and whether the configured credentials mean a draft PR (GitHub) and a Jira comment (Jira REST).
 
 See [LOCAL-POC.md](LOCAL-POC.md).
 

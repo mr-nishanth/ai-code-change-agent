@@ -10,7 +10,6 @@ import json
 import os
 import re
 import tomllib
-from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Literal
@@ -383,10 +382,6 @@ class Settings(BaseSettings):
     # implementation, correction). An attempt has at most 1 + AGENT_MAX_REPAIR_CYCLES phases.
     deep_agent_max_model_calls: int = Field(default=80, ge=5, le=1000)
     llm_max_cost_per_phase_usd: float = Field(default=2.0, gt=0, le=1000)
-    # Shared ceiling across jobs. The phase cap above still applies. A new id starts a new
-    # counter; it does not raise this ceiling. Default is the S2131 campaign stop.
-    llm_campaign_budget_usd: Decimal = Field(default=Decimal("1.00"), gt=0, le=1000)
-    llm_campaign_id: str = Field(default="s2131", pattern=r"^[a-z0-9][a-z0-9._-]{0,63}$")
     deep_agent_execute_timeout_seconds: int = Field(default=300, ge=5, le=3600)
     deep_agent_run_timeout_seconds: float = Field(default=5400, ge=60, le=86_400)  # per phase
 

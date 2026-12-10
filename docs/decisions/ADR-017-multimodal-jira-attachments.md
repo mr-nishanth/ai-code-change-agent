@@ -42,6 +42,7 @@ on the Anthropic API and on Bedrock, accept images and PDFs as message content.
 
 - **Agent input:** the agent can use screenshots and specification PDFs.
 - **Cost:** image and PDF tokens count against the existing per-phase and campaign budgets.
+  (Note, 2026-12-10: the campaign budget was removed; the per-phase budget and call caps remain.)
 - **Phase threads:** each phase thread carries the blocks once, in its first message.
 - **Sandbox unchanged:** attachments never enter the Docker sandbox. Its isolation (no network,
   read-only root, no capabilities, no socket, no secrets) is unchanged.

@@ -74,10 +74,6 @@ def test_uuids_are_lowercase_canonical() -> None:
 def test_components_are_checked() -> None:
     with pytest.raises(ValueError, match="non-empty"):
         keys.issue_guard("")
-    with pytest.raises(ValueError, match="'#'"):
-        keys.campaign_pk("camp#1")
-    with pytest.raises(ValueError, match="'#'"):
-        keys.campaign_hold("camp", "call#1")
     # a final component may contain the separator: an exact-match key stays unambiguous
     assert keys.delivery("a#b").pk == "DELIVERY#a#b"
 

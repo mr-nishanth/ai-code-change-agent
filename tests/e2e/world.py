@@ -131,11 +131,8 @@ def settings_document(
         "workflow_approval_mode": "manual",
         "llm_provider": "anthropic",
         "llm_model": MODEL,
-        # The scripted model is unpriced and the context window is inflated so a checkpoint
-        # offloads to S3. The worst-case reservation would exceed the 1.00 USD campaign default.
-        "llm_campaign_budget_usd": "1000",
-        "llm_campaign_id": "e2e-synthetic",
         "anthropic_api_key": "sk-test-never-used",
+        # inflated so a checkpoint offloads to S3
         "llm_context_tokens": 2_000_000,
         "reference_search_enabled": False,
         "max_concurrent_jobs": 1,

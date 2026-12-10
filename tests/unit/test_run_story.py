@@ -136,11 +136,6 @@ def _stores(table: _Table | None = None, github: _Github | None = None) -> Any:
     )
 
 
-def _spent(units: int) -> _Table:
-    k = keys.campaign_spent("s2131")
-    return _Table({(k.pk, k.sk): {"spent_units": units}})
-
-
 # ---- environment ---------------------------------------------------------------------------------
 
 
@@ -248,16 +243,15 @@ def test_environment_reports_missing_jira_configuration() -> None:
 # ---- preflight -----------------------------------------------------------------------------------
 
 
-async def test_preflight_builds_the_plan_from_the_live_check_and_ledger() -> None:
-    plan = await run_story.preflight(_settings(), _stores(table=_spent(372_347_250)), _raw())
+async def test_preflight_builds_the_plan_from_the_live_check() -> None:
+    plan = await run_story.preflight(_settings(), _stores(), _raw())
     assert (plan.issue_key, plan.issue_id, plan.repository, plan.base_branch) == (
         "KAN-123",
         "10123",
         "mr-nishanth/automate_connector",
         "main",
     )
-    assert plan.spent_usd == Decimal("0.0372347250")
-    assert plan.remaining_usd == Decimal("1.00") - Decimal("0.0372347250")
+    assert (plan.max_model_calls, plan.max_cost_per_phase_usd) == (80, Decimal("2.0"))
 
 
 async def test_preflight_refuses_a_story_that_was_already_accepted() -> None:
@@ -360,11 +354,6 @@ async def test_preflight_refuses_a_bad_declaration_before_any_read(summary: str,
     with pytest.raises(run_story.StopRun, match=code):
         await run_story.preflight(_settings(), _stores(github=github), raw)
     assert github.calls == []
-
-
-async def test_preflight_refuses_an_exhausted_budget() -> None:
-    with pytest.raises(run_story.StopRun, match="exhausted"):
-        await run_story.preflight(_settings(), _stores(table=_spent(10_000_000_000)), _raw())
 
 
 # ---- multi-repository Stories (the intake's decision, mirrored) ---------------------------------
@@ -538,8 +527,8 @@ async def test_an_invalid_mapping_in_a_multi_story_names_the_keyword_not_its_val
 
 def test_single_repository_output_is_unchanged() -> None:
     plan = run_story.Plan(
-        "KAN-123", "10123", "Add VIN", "KAN", "o/r", "main", "anthropic", "m", "s2131",
-        Decimal("0.04"), Decimal("1.00"), 80, Decimal("2.0"), "automatic", True, True,
+        "KAN-123", "10123", "Add VIN", "KAN", "o/r", "main", "anthropic", "m", 80,
+        Decimal("2.0"), "automatic", True, True,
     )  # fmt: skip
     text = run_story.summary(plan)
     assert "Repository:   o/r, base branch main" in text
@@ -549,8 +538,8 @@ def test_single_repository_output_is_unchanged() -> None:
 
 def _plan(*repos: str) -> run_story.Plan:
     return run_story.Plan(
-        "KAN-65", "1", "Many", "KAN", repos[0], "main", "anthropic", "m", "s2131",
-        Decimal("0.04"), Decimal("1.00"), 80, Decimal("2.0"), "automatic", True, True,
+        "KAN-65", "1", "Many", "KAN", repos[0], "main", "anthropic", "m", 80,
+        Decimal("2.0"), "automatic", True, True,
         repositories=tuple((r, "main") for r in repos) if len(repos) > 1 else (),
     )  # fmt: skip
 
@@ -822,10 +811,11 @@ async def test_snapshot_reads_the_parent_of_a_multi_repository_request(
 def test_summary_states_model_budget_and_authorisations() -> None:
     plan = run_story.Plan(
         "KAN-123", "10123", "Add VIN", "KAN", "o/r", "main", "anthropic", "claude-haiku-5-5",
-        "s2131", Decimal("0.04"), Decimal("1.00"), 80, Decimal("2.0"), "automatic", True, False,
+        80, Decimal("2.0"), "automatic", True, False,
     )  # fmt: skip
     text = "\n".join(run_story.summary(plan))
-    assert "USD 0.9600 left" in text and "claude-haiku-5-5" in text
+    assert "at most 80 calls per phase, USD 2.0 per phase" in text and "claude-haiku-5-5" in text
+    assert "Budget:" not in text and "campaign" not in text
     assert "Draft PR:     yes" in text and "Jira report:  no" in text
     assert "no ngrok" in text
 
@@ -936,8 +926,8 @@ async def test_monitor_stops_at_the_timeout_and_on_a_refused_intake() -> None:
 def wired(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
     calls: dict[str, Any] = {"sent": 0, "started": 0}
     plan = run_story.Plan(
-        "KAN-123", "10123", "Add VIN", "KAN", "o/r", "main", "anthropic", "m", "s2131",
-        Decimal("0.04"), Decimal("1.00"), 80, Decimal("2.0"), "automatic", True, True,
+        "KAN-123", "10123", "Add VIN", "KAN", "o/r", "main", "anthropic", "m", 80,
+        Decimal("2.0"), "automatic", True, True,
     )  # fmt: skip
     monkeypatch.setattr(run_story, "load_settings", _settings)
     monkeypatch.setattr(run_story, "CliStores", lambda settings: object())

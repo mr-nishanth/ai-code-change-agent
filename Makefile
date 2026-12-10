@@ -17,7 +17,7 @@
 # Secrets come from .env through the Settings class; no target prints them.
 #
 # Side effects: only targets marked LLM/GITHUB/JIRA in their help line can cause model calls or
-# external writes, and only through the worker as configured (.env) and within the campaign budget.
+# external writes, and only through the worker as configured (.env) and within its per-phase caps.
 
 SHELL := /bin/bash
 .DEFAULT_GOAL := help

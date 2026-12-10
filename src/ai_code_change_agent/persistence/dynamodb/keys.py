@@ -60,13 +60,6 @@ def _last(value: str) -> str:
     return value
 
 
-def _inner(value: str) -> str:
-    """A component followed by more key material: non-empty and without the separator."""
-    if SEP in _last(value):
-        raise ValueError("key component must not contain '#'")
-    return value
-
-
 def _id(value: Id) -> str:
     return encode_uuid(value)
 
@@ -216,18 +209,6 @@ def llm_call_guard(call_id: str) -> Key:
 
 def provider_message_guard(provider_message_id: str) -> Key:
     return Key(_join("LLMMSG", _last(provider_message_id)), SK_GUARD)
-
-
-def campaign_pk(campaign_id: str) -> str:
-    return _join("CAMP", _inner(campaign_id))
-
-
-def campaign_spent(campaign_id: str) -> Key:
-    return Key(campaign_pk(campaign_id), "SPENT")
-
-
-def campaign_hold(campaign_id: str, call_id: str) -> Key:
-    return Key(campaign_pk(campaign_id), "HOLD#" + _inner(call_id))
 
 
 # Jobs and the outbox

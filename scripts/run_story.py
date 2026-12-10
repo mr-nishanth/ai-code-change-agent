@@ -14,8 +14,8 @@ Steps, all through the existing components:
     repositories exactly as the worker does (only the Summary's [keyword] declaration and the
     mapping table;
     the same all-or-nothing preflight with one read-only GET /repos/{owner}/{name} per repository
-    with its owner's PAT), read the campaign budget from its ledger;
- 3. print the execution summary: Story, repository and base branch, model, budget, and whether the
+    with its owner's PAT);
+ 3. print the execution summary: Story, repository and base branch, model, caps, and whether the
     configuration lets the worker open a draft PR and post a Jira comment;
  4. --dry-run stops here and sends nothing. Otherwise the requested issue key is the target: no
     terminal and no retyped key is needed (the summary above states what is enabled);
@@ -23,7 +23,7 @@ Steps, all through the existing components:
     require `accepted`;
  6. start the background worker if none runs (`make worker-start`); it relays the outbox, takes the
     job from SQS, re-reads the Story from Jira and runs the workflow (Deep Agent, Docker sandbox,
-    validation, draft PR, Jira report) under its own approval policy and budget;
+    validation, draft PR, Jira report) under its own approval policy and caps;
  7. follow the request and attempt states until a terminal state or the timeout (Ctrl-C stops only
     the monitoring; the worker keeps going), then print the result: status, failure code, draft PR
     (looked up read-only with `gh`), Jira report state and the attempt's model cost, and write it
@@ -42,7 +42,7 @@ import sys
 import time
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -112,7 +112,6 @@ from scripts.jira_webhook_simulator import cli as sim  # noqa: E402
 from scripts.send_test_webhook import local_url  # noqa: E402
 
 EXIT_OK, EXIT_FAILED, EXIT_REFUSED = 0, 1, 2
-CAMPAIGN_UNIT = Decimal("1E-10")  # persistence/dynamodb/campaign_store.py _UNIT
 TERMINAL = frozenset(
     {
         AttemptStatus.COMPLETED,
@@ -143,9 +142,6 @@ class Plan:
     base_branch: str
     provider: str
     model: str
-    campaign: str
-    spent_usd: Decimal
-    ceiling_usd: Decimal
     max_model_calls: int
     max_cost_per_phase_usd: Decimal
     approval_mode: str
@@ -168,10 +164,6 @@ class Plan:
     def repository_list(self) -> str:
         """ "a (main), b (master)": every repository with its base branch."""
         return ", ".join(f"{name} ({branch})" for name, branch in self.targets)
-
-    @property
-    def remaining_usd(self) -> Decimal:
-        return self.ceiling_usd - self.spent_usd
 
 
 # ---- 1. environment --------------------------------------------------------------------------
@@ -276,9 +268,7 @@ async def preflight(settings: Settings, stores: CliStores, raw: dict[str, Any]) 
                 + "\n".join(f"  {line}" for line in live_guidance(result)),
             )
         repository, base_branch = target.full_name, target.default_branch
-    spent_item = await stores.table.get(keys.campaign_spent(settings.llm_campaign_id))
-    spent = Decimal(str((spent_item or {}).get("spent_units", 0))) * CAMPAIGN_UNIT
-    plan = Plan(
+    return Plan(
         issue_key=issue.key,
         issue_id=issue.id,
         summary=sim.printable(issue.summary),
@@ -287,19 +277,11 @@ async def preflight(settings: Settings, stores: CliStores, raw: dict[str, Any]) 
         base_branch=base_branch,
         provider=str(settings.llm_provider),
         model=str(settings.llm_model),
-        campaign=settings.llm_campaign_id,
-        spent_usd=spent,
-        ceiling_usd=Decimal(str(settings.llm_campaign_budget_usd)),
         max_model_calls=settings.deep_agent_max_model_calls,
         max_cost_per_phase_usd=Decimal(str(settings.llm_max_cost_per_phase_usd)),
         approval_mode=str(settings.workflow_approval_mode),
         draft_pr_enabled=settings.github_configured,
         jira_report_enabled=settings.jira_rest_configured,
-    )
-    if plan.remaining_usd <= 0:
-        raise StopRun(EXIT_REFUSED, f"campaign {plan.campaign} budget is exhausted")
-    return replace(
-        plan,
         attachments=attachment_preview(settings, issue),
         repositories=repositories,
         task_options=options.labels,
@@ -387,8 +369,6 @@ def summary(plan: Plan) -> list[str]:
         else f"Repository:   {plan.repository}, base branch {plan.base_branch}",
         f"Model:        {plan.provider} {plan.model}; at most {plan.max_model_calls} calls per "
         f"phase, USD {plan.max_cost_per_phase_usd} per phase",
-        f"Budget:       campaign {plan.campaign}: USD {plan.spent_usd:.4f} spent of "
-        f"{plan.ceiling_usd}, USD {plan.remaining_usd:.4f} left (hard ceiling, enforced per call)",
         f"Approvals:    workflow approval mode {plan.approval_mode}",
         f"Draft PR:     {yes[plan.draft_pr_enabled]}",
         f"Jira report:  {yes[plan.jira_report_enabled]}",

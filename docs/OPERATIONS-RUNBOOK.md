@@ -25,7 +25,7 @@ Commands for running ACCA locally (Floci + Docker, no ngrok) and the reasons beh
 
 ### Starting from a clean slate
 
-`make clean-floci-data` (destructive, asks first) deletes Floci and its data volume: all local jobs, requests, attempts, artifacts and the usage ledger. Then `make local-up`. Effects: the per-Story duplicate guard is gone and the campaign spend counter restarts at zero (real model spend is unchanged). Jira and GitHub are not touched.
+`make clean-floci-data` (destructive, asks first) deletes Floci and its data volume: all local jobs, requests, attempts, artifacts and the usage ledger. Then `make local-up`. Effects: the per-Story duplicate guard and the recorded model costs are gone (real model spend is unchanged). Jira and GitHub are not touched.
 
 ### Picking the repository
 
