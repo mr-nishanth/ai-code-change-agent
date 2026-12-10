@@ -107,6 +107,7 @@ _NOT_SELECTED_WARNINGS: Mapping[ManifestType, str] = {
     "pipfile": "unread_pipfile",
     "pipfile_lock": "unread_pipfile_lock",
     "poetry_lock": "unread_poetry_lock",
+    "uv_lock": "uv_lock_not_selected",
     "pdm_lock": "unread_pdm_lock",
     "environment_yml": "unread_environment_yml",
 }
@@ -420,6 +421,13 @@ def _has_runtime_requirements(reader: _RepoReader) -> bool:
         if exc.detail == "unsafe_manifest_path":  # requirements/ itself is not a real directory
             return False
         raise
+
+
+def _lock_describes_project(locked: ManifestDiscoveryResult, pyproject: dict[str, Any]) -> bool:
+    """Whether a uv.lock locks runtime dependencies of this project. A workspace root's lock
+    always counts: its dependencies belong to the members."""
+    uv_cfg = _table(_table(pyproject.get("tool")).get("uv"))
+    return bool(locked.categories.runtime) or "workspace" in uv_cfg
 
 
 def _unprovisioned_tables(pyproject: dict[str, Any]) -> tuple[str, ...]:
@@ -1497,26 +1505,13 @@ def _select(
 
     pyproject_result: ManifestDiscoveryResult | None = None
     pyproject_name: str | None = None
-    # a pyproject.toml with missing or empty [project].dependencies (`uv init` writes `[]`) leaves
-    # the runtime dependencies to requirements files when the repository has them (its test/dev
-    # groups are still merged in)
-    defer_to_requirements = False
     if _is_manifest_pyproject(pyproject):
         pyproject_result, pyproject_name = _parse_pyproject_data(
             pyproject, env, max_packages=max_packages
         )
-        defer_to_requirements = (
-            not has_uv_lock
-            and not pyproject.get("project", {}).get("dependencies")
-            and _has_runtime_requirements(reader)
-        )
-        if uses_poetry and "project" not in pyproject and not defer_to_requirements:
-            raise DependencyPolicyError(
-                DependencyFailureCode.MANIFEST_INVALID, detail="poetry_without_pep621"
-            )
-
+    locked: ManifestDiscoveryResult | None = None
     if has_uv_lock:
-        return _parse_uv_lock(
+        locked = _parse_uv_lock(
             reader,
             env,
             max_packages=max_packages,
@@ -1524,6 +1519,22 @@ def _select(
             pyproject_result=pyproject_result,
             pyproject_name=pyproject_name,
         )
+
+    # a pyproject.toml with missing or empty [project].dependencies (`uv init` writes `[]`) leaves
+    # the runtime dependencies to requirements files when the repository has them (its test/dev
+    # groups are still merged in), unless a uv.lock really describes the project
+    defer_to_requirements = (
+        pyproject_result is not None
+        and not pyproject.get("project", {}).get("dependencies")
+        and not (locked and _lock_describes_project(locked, pyproject))
+        and _has_runtime_requirements(reader)
+    )
+    if uses_poetry and "project" not in pyproject and not defer_to_requirements:
+        raise DependencyPolicyError(
+            DependencyFailureCode.MANIFEST_INVALID, detail="poetry_without_pep621"
+        )
+    if locked is not None and not defer_to_requirements:
+        return locked
 
     unprovisioned = _unprovisioned_tables(pyproject)
     if pyproject_result is not None and not defer_to_requirements:
@@ -1558,6 +1569,8 @@ def _select(
                     index_url=index_url,
                 )
             )
+    if locked is not None and not runtime_list:  # nothing to prefer over the lock
+        return locked
     for filename in REQUIREMENTS_DEV_FILES:
         if reader.exists_regular(filename):
             test_dev_list.extend(

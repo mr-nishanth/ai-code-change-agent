@@ -171,6 +171,161 @@ def test_empty_project_dependencies_without_requirements_mean_none(discover: Dis
     assert (result.source_kind, _names(result), result.warnings) == ("pyproject.toml", [], ())
 
 
+# --- empty or missing dependencies beside requirements files (`uv init` in a pip repository) -----
+
+# as written by `uv lock` (0.11) for the pyproject.toml files below
+EMPTY_PROJECT = '[project]\nname = "demo-app"\nversion = "0.1.0"\ndependencies = []\n'
+STRAY_LOCK = """version = 1
+requires-python = ">=3.12"
+
+[[package]]
+name = "demo-app"
+version = "0.1.0"
+source = { virtual = "." }
+"""
+INICONFIG = f"""
+[[package]]
+name = "iniconfig"
+version = "2.3.1"
+source = {{ registry = "https://pypi.org/simple" }}
+wheels = [{{ url = "https://files.pythonhosted.org/iniconfig-2.3.1-py3-none-any.whl", hash = "sha256:{H1}" }}]
+"""
+DEV_ONLY_LOCK = (
+    STRAY_LOCK + '\n[package.dev-dependencies]\ndev = [{ name = "iniconfig" }]\n' + INICONFIG
+)
+WORKSPACE_LOCK = (
+    STRAY_LOCK.replace("[[package]]", '[manifest]\nmembers = ["demo-app", "lib"]\n\n[[package]]')
+    + INICONFIG
+    + '\n[[package]]\nname = "lib"\nversion = "0.1.0"\nsource = { virtual = "lib" }\n'
+    + 'dependencies = [{ name = "iniconfig" }]\n'
+)
+CLICK = ["click==8.1.7"]
+COMMENTS = {"requirements.txt": "# nothing yet\n"}
+
+
+@pytest.mark.parametrize(
+    ("files", "source", "names", "warning"),
+    [
+        pytest.param(
+            {"pyproject.toml": EMPTY_PROJECT, "uv.lock": STRAY_LOCK, **REQS},
+            "requirements.txt",
+            CLICK,
+            "uv_lock_not_selected",
+            id="1-stray-lock",
+        ),
+        pytest.param(
+            {
+                "pyproject.toml": EMPTY_PROJECT.replace("dependencies = []\n", ""),
+                "uv.lock": STRAY_LOCK,
+                **REQS,
+            },
+            "requirements.txt",
+            CLICK,
+            "uv_lock_not_selected",
+            id="2-stray-lock-no-key",
+        ),
+        pytest.param(
+            {
+                "pyproject.toml": EMPTY_PROJECT + '[dependency-groups]\ndev = ["iniconfig"]\n',
+                "uv.lock": DEV_ONLY_LOCK,
+                **REQS,
+            },
+            "requirements.txt",
+            [*CLICK, "iniconfig"],
+            "uv_lock_not_selected",
+            id="3-dev-only-lock",
+        ),
+        pytest.param(
+            {
+                "pyproject.toml": EMPTY_PROJECT + '[tool.uv.workspace]\nmembers = ["lib"]\n',
+                "uv.lock": WORKSPACE_LOCK,
+                **REQS,
+            },
+            "uv.lock",
+            [],
+            "requirements_files_not_selected",
+            id="4-workspace-root",
+        ),
+        pytest.param(
+            {"pyproject.toml": PEP621, "uv.lock": UV_LOCK, **REQS},
+            "uv.lock",
+            ["flask==3.1.0"],
+            "requirements_files_not_selected",
+            id="5-real-dependencies",
+        ),
+        pytest.param(
+            {"pyproject.toml": EMPTY_PROJECT, "uv.lock": STRAY_LOCK},
+            "uv.lock",
+            [],
+            None,
+            id="6-no-requirements",
+        ),
+        pytest.param(
+            {"pyproject.toml": EMPTY_PROJECT, **COMMENTS},
+            "requirements.txt",
+            [],
+            None,
+            id="7-comments-only",
+        ),
+        pytest.param(
+            {"pyproject.toml": EMPTY_PROJECT, "uv.lock": STRAY_LOCK, **COMMENTS},
+            "uv.lock",
+            [],
+            "requirements_files_not_selected",
+            id="7-comments-only-with-lock",
+        ),
+        pytest.param(
+            {"pyproject.toml": EMPTY_PROJECT, "requirements/base.txt": "click==8.1.7\n"},
+            "requirements.txt",
+            CLICK,
+            None,
+            id="8-requirements-dir",
+        ),
+        pytest.param(
+            {
+                "pyproject.toml": EMPTY_PROJECT,
+                "requirements.txt": "-r requirements/pinned.txt\n",
+                "requirements/pinned.txt": "click==8.1.7\n",
+            },
+            "requirements.txt",
+            CLICK,
+            None,
+            id="8-include",
+        ),
+        pytest.param(
+            {"pyproject.toml": EMPTY_PROJECT, "requirements-dev.txt": "pytest\n"},
+            "pyproject.toml",
+            [],
+            "requirements_files_not_selected",
+            id="9-dev-requirements-only",
+        ),
+        pytest.param(
+            {"pyproject.toml": EMPTY_PROJECT + POETRY_NO_DEPS, **REQS},
+            "requirements.txt",
+            CLICK,
+            None,
+            id="10-poetry-without-dependency-tables",
+        ),
+        pytest.param(
+            {
+                "pyproject.toml": '[project]\nname = "demo-app"\ndynamic = ["dependencies"]\n',
+                **REQS,
+            },
+            "requirements.txt",
+            CLICK,
+            None,
+            id="11-dynamic",
+        ),
+    ],
+)
+def test_empty_dependencies_beside_requirements(
+    discover: Discover, files: Files, source: str, names: list[str], warning: str | None
+) -> None:
+    result = discover(files)
+    assert (result.source_kind, _names(result)) == (source, names)
+    assert warning is None or warning in result.warnings
+
+
 # --- S4: setup.cfg ------------------------------------------------------------------------------
 
 

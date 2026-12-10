@@ -129,7 +129,7 @@ Discovery now does two separate things. The **selector** (`domain/dependencies/m
 
 | Repository root holds | Provisioned from | Warning or refusal |
 |---|---|---|
-| `uv.lock` | `uv.lock`, checked against `pyproject.toml` | an unread `poetry.lock`, `pdm.lock`, `environment.yml`, Pipfile, requirements file, `setup.py` or distribution `setup.cfg` is a warning |
+| `uv.lock` | `uv.lock`, checked against `pyproject.toml`. Exception: `[project].dependencies` is missing or empty, the lock holds no runtime dependency of the project, it is not a uv workspace and the runtime requirements files declare some: those are used as below (`uv_lock_not_selected`) | an unread `poetry.lock`, `pdm.lock`, `environment.yml`, Pipfile, requirements file, `setup.py` or distribution `setup.cfg` is a warning |
 | `uv.lock` + `poetry.lock` + `[tool.poetry]` | nothing | `BLOCKED` `dependency_manifest_conflict` |
 | `pyproject.toml` with non-empty `[project].dependencies` | `pyproject.toml` | requirements files, `requirements-dev.txt` included, are not merged: `requirements_files_not_selected` |
 | `pyproject.toml` where that list is missing or empty, with optional or dependency groups, + a runtime requirements file (`requirements.txt`, else `requirements/{base,common,prod,production,requirements}.txt`) | requirements files for runtime and dev; the pyproject test/dev groups are merged in (a disagreement is `dependency_conflict`). The dev requirements files are then read under the requirements rules, so a `-e .[extra]` line in one is refused | `pyproject_groups_merged_with_requirements` |
