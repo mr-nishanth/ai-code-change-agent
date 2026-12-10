@@ -5,8 +5,8 @@ aws_region          = "us-east-1"
 deletion_protection = false
 
 # Floci's default network, and the local Ubuntu 24.04 systemd image (infra/floci/ec2).
-vpc_id        = "vpc-default"
-subnet_id     = "subnet-default-a"
+vpc_id        = "vpc-default-us-east-1"
+subnet_id     = "subnet-default-us-east-1-a"
 ami_id        = "ami-acca-ubuntu2404"
 instance_type = "t4g.medium"
 

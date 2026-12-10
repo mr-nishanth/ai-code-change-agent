@@ -18,6 +18,7 @@ Session Manager, alarm evaluation, real network rules and the approved linux/amd
 import argparse
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -57,6 +58,8 @@ COPIED = (
 SKIPPED = shutil.ignore_patterns(".terraform", "*.tfstate*", "*.tfvars", "floci")
 SANDBOX_IMAGE = "ai-code-change-agent/execution-python:0.3.0"
 BOOTSTRAP_TIMEOUT_SECONDS = 1200
+INSTANCE_ID = re.compile(r"i-[0-9a-f]{8,}")
+ANONYMOUS_VOLUME = re.compile(r"[0-9a-f]{64}")
 
 
 def terraform_env() -> dict[str, str]:
@@ -126,6 +129,8 @@ class Instance:
     """The container Floci started for the EC2 instance; `docker exec` stands in for SSM."""
 
     def __init__(self, instance_id: str) -> None:
+        if not INSTANCE_ID.fullmatch(instance_id):  # an empty filter would match every container
+            raise SystemExit("FAIL no instance id")
         names = run(["docker", "ps", "--filter", f"name={instance_id}", "--format", "{{.Names}}"])
         check(len(names.split()) == 1, f"instance {instance_id} is running ({names.strip()})")
         self.name = names.strip()
@@ -268,6 +273,13 @@ def check_webhook_to_worker(
 
     wait_for(claimed, "worker on the instance took the job from SQS", 180)
 
+    def shipped() -> bool:
+        group = outputs["worker_log_group"]
+        streams = client("logs").describe_log_streams(logGroupName=group)["logStreams"]
+        return any(s["logStreamName"] == outputs["worker_instance_id"] for s in streams)
+
+    wait_for(shipped, "worker log shipped to CloudWatch by the agent", 120)
+
 
 def check_sandbox(instance: Instance) -> None:
     """The repository's sandbox acceptance, run on the instance as the worker's user."""
@@ -276,9 +288,10 @@ def check_sandbox(instance: Instance) -> None:
         "/opt/acca/uv/bin/uv sync -q --frozen --no-python-downloads --python /usr/bin/python3.12",
         timeout=900,
     )
+    image_id = instance.sh(f"docker image inspect --format '{{{{.Id}}}}' {SANDBOX_IMAGE}").strip()
     output = instance.sh(
         "cd /opt/acca/app && runuser -u acca -- "
-        f"env HOME=/var/lib/acca WORKSPACE_IMAGE={SANDBOX_IMAGE} "
+        f"env HOME=/var/lib/acca WORKSPACE_IMAGE={SANDBOX_IMAGE} WORKSPACE_IMAGE_ID={image_id} "
         "/var/lib/acca/check-venv/bin/python scripts/linux_sandbox_acceptance.py "
         "--require-linux --evidence /tmp/sandbox-evidence.json 2>&1",
         timeout=1200,
@@ -321,24 +334,39 @@ def smoke(outputs: dict[str, Any]) -> None:
 
 
 def instance_volumes(stack: Path) -> list[str]:
-    """The anonymous volumes of the instance container (Floci's terminate leaves them behind)."""
-    ids = subprocess.run(  # noqa: S603 - fixed program, our own arguments
+    """The anonymous /var/lib/docker volume of this run's instance container, which Floci's
+    terminate leaves behind. Nothing else is ever selected: without a well-formed instance id
+    (a failed apply) the answer is empty, because an empty name filter matches every container."""
+    done = subprocess.run(  # noqa: S603 - fixed program, our own arguments
         ["terraform", f"-chdir={stack}", "output", "-raw", "worker_instance_id"],  # noqa: S607
         env=terraform_env(),
         capture_output=True,
         text=True,
         check=False,
     )
-    if ids.returncode != 0:
+    instance_id = done.stdout.strip()
+    if done.returncode != 0 or not INSTANCE_ID.fullmatch(instance_id):
         return []
-    names = run(
-        ["docker", "ps", "-a", "--filter", f"name={ids.stdout.strip()}", "--format", "{{.Names}}"]
-    )
+    listed = ["docker", "ps", "-a", "--filter", f"name={instance_id}", "--format", "{{.Names}}"]
     volumes: list[str] = []
-    for name in names.split():
+    for name in run(listed).split():
         mounts = json.loads(run(["docker", "inspect", name]))[0]["Mounts"]
-        volumes += [m["Name"] for m in mounts if m["Type"] == "volume"]
+        volumes += [
+            m["Name"]
+            for m in mounts
+            if m["Type"] == "volume"
+            and m["Destination"] == "/var/lib/docker"
+            and ANONYMOUS_VOLUME.fullmatch(m["Name"])
+        ]
     return volumes
+
+
+def remove_volume_helper() -> None:
+    """Floci keeps a privileged helper container for EBS volumes; remove it once no instance is
+    left. Floci starts a new one when it needs it."""
+    listed = ["docker", "ps", "-a", "--filter", "name=floci-aws-ec2-", "--format", "{{.Names}}"]
+    if run(listed).split() == ["floci-aws-ec2-volume-helper"]:
+        run(["docker", "rm", "-f", "floci-aws-ec2-volume-helper"])
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -368,6 +396,9 @@ def main(argv: list[str] | None = None) -> int:
         check(True, "terraform apply")
         raw = json.loads(terraform(stack, "output", "-json"))
         smoke({name: value["value"] for name, value in raw.items()})
+    except SystemExit as failure:
+        print(failure, file=sys.stderr)  # before the clean-up, which could fail too
+        raise
     finally:
         if args.keep:
             print(f"kept (state in {stack}); run again without --keep to destroy")
@@ -375,7 +406,8 @@ def main(argv: list[str] | None = None) -> int:
             volumes = instance_volumes(stack)
             terraform(stack, "destroy", "-auto-approve", "-input=false", "-no-color", *variables)
             if volumes:
-                run(["docker", "volume", "rm", "-f", *volumes])
+                run(["docker", "volume", "rm", *volumes])
+            remove_volume_helper()
             check(True, "terraform destroy (instance terminated, its volumes removed)")
     return 0
 
