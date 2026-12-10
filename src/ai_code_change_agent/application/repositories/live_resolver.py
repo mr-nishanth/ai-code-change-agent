@@ -6,12 +6,11 @@ default repository, no description marker and no LLM. For each one the resolver
 
 1. reads it live with the configured token (the RepositoryAccess port). A private repository the
    token was not granted is refused by the Git host itself (404); a public one is readable by any
-   token, so the adapter
-   also requires it in the token's grant list (the Git host adapter; the exact grant semantics of
+   token, so the adapter also requires it in the token's grant list (the exact grant semantics of
    that list for fine-grained tokens are LIVE_ENVIRONMENT_UNVERIFIED);
 2. refuses an archived or disabled repository, one the token user cannot write to
-   (`permissions.push` false) and one whose primary language is not allowed (setting
-   ACCA_REPOSITORY_LANGUAGES, default Python); a repository that reports no language is accepted;
+   (`permissions.push` false) and one whose primary language has no execution adapter
+   (execution_adapters.py: Python today); a repository that reports no language is accepted;
 3. returns the authorised target with the provider's canonical owner/name casing, its immutable
    id and default branch, the built-in default profile, and a safe verification record.
 
@@ -208,9 +207,8 @@ class LiveRepositoryResolver:
             return _failed(
                 ResolutionOutcome.PROFILE_UNSUPPORTED,
                 REPOSITORY_PROFILE_UNSUPPORTED,
-                f"ACCA accepts repositories whose primary language is {self._language_text} "
-                "(ACCA_REPOSITORY_LANGUAGES); this repository's primary language is reported as "
-                "another language.",
+                f"ACCA works on {self._language_text} repositories only: support for this "
+                "repository's primary language is not built yet.",
                 detail=f"{full_name}: primary language not {self._language_text}",
                 verification=record(REPOSITORY_PROFILE_UNSUPPORTED, **seen),
             )

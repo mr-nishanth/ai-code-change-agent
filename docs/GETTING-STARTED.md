@@ -55,7 +55,7 @@ If intake cannot start, the Jira comment says `Reason: <code> (<detail>)`, `Fix:
 | `github_credential_invalid` | 401: expired, revoked or mistyped token | issue a new token, update `APP_GITHUB_TOKEN`, restart the worker |
 | `github_rate_limited` | 429, or 403 with a rate-limit signal | **retried automatically**; `Retry-After` / `x-ratelimit-reset` honoured (cap 900 s) |
 | `github_unavailable` | 5xx, timeout, transport error, unusable body | **retried automatically** |
-| `repository_profile_unsupported` | repository archived, or its primary language is reported as not Python | unarchive it or name a Python repository (a repository reporting no language is accepted) |
+| `repository_profile_unsupported` | repository archived, or its primary language is reported as not Python (support for other languages is not built yet) | unarchive it or name a Python repository (a repository reporting no language is accepted) |
 | `repository_identity_changed` | a retry found the stored name now answering with another repository id | file a new issue |
 
 Retries (`JOB_MAX_ATTEMPTS`, default 3) re-check live but keep the stored identity (provider, owner/name, GitHub repository id, default branch). A Summary or mapping edited after intake does not change the target. The terminal codes `repository_operation_not_authorized`, `github_required_permission_missing`, `github_token_invalid`, `repository_identity_changed` and `repository_archived` can also appear later, from the baseline read or delivery; see [SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md#diagnosing-github-permission-errors).

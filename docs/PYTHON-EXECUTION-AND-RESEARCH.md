@@ -66,3 +66,12 @@ The agent is told to cite the URLs and retrieval dates it relied on in its repor
 
 Web search runs only when `LLM_PROVIDER=anthropic` and `REFERENCE_SEARCH_ENABLED=true`. On Bedrock only `fetch_reference` is available. The search provider sits behind the `ReferenceSearcher` port, so it can be replaced without changing the agent.
 See also [ADR-011](decisions/ADR-011-harness-side-reference-fetching.md).
+
+## TODO: other languages
+
+Only the Python adapter exists, so only Python repositories are accepted (the list comes from `ADAPTER_LANGUAGES` in `execution_adapters.py`; there is no setting). A repository in another language is refused with `repository_profile_unsupported`. Not built yet:
+
+- **JavaScript / TypeScript adapter:** execution image, dependency discovery and offline install, test, lint and type-check commands and their result parsing.
+- **Java adapter:** the same parts for Maven or Gradle.
+
+Each needs its own `ExecutionAdapter`, profile template and `ADAPTER_LANGUAGES` entry.

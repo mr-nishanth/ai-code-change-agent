@@ -210,7 +210,6 @@ unless the host provides one (docs/OPERATIONS-RUNBOOK.md, optional xfs project q
 | `GIT_COMMIT_IDENTITY_EMAIL` | - |  | worker | Email of the same commit identity. No default. The worker needs it to start. |
 | `ACCA_GITHUB_RATE_LIMIT_INLINE_WAIT_SECONDS` | `30` |  | worker | A GitHub rate limit (primary or secondary) whose wait is at most this (0..120 s) is waited out inline, once; a longer wait reschedules the job through the queue's retry path (the worker slot is freed, the wait is GitHub's Retry-After or reset time plus jitter) within `JOB_MAX_ATTEMPTS`, after which the issue fails with `github_rate_limited` and a Jira note saying when the limit resets. |
 | `ACCA_GITHUB_MAX_REQUESTS_PER_JOB` | `300` |  | worker | GitHub requests one job may send (10..5000), so a multi-repository fan-out or a loop cannot drain the token's hourly quota; exceeding it fails with `github_request_budget_exceeded` (terminal). |
-| `ACCA_REPOSITORY_LANGUAGES` | `Python` |  | worker | Comma-separated primary languages (as GitHub reports them, e.g. `Python,Jupyter Notebook`) an issue's repository may have; any other is refused with `repository_profile_unsupported`, one that reports no language is accepted. The built-in validation profile runs Python. |
 
 
 ## Model provider and Deep Agent

@@ -58,7 +58,6 @@ def valid_github_token(token: str) -> bool:
 
 # A Jira custom field id, never a system field.
 JIRA_CUSTOM_FIELD_RE = re.compile(r"customfield_[0-9]{1,18}")
-_LANGUAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 +#.'-]{0,39}")
 _IMAGE = re.compile(r"[a-z0-9][a-z0-9._/-]{0,199}(:[A-Za-z0-9._-]{1,128})?(@sha256:[0-9a-f]{64})?")
 _EMPTY_IS_UNSET = (
     "legacy_max_repair_attempts",
@@ -275,11 +274,6 @@ class Settings(BaseSettings):
     github_max_requests_per_job: int = Field(
         default=300, ge=10, le=5000, validation_alias="ACCA_GITHUB_MAX_REQUESTS_PER_JOB"
     )
-    # Primary languages (as GitHub reports them) a Story's repository may have; comma-separated.
-    # A repository that reports no language is accepted. The built-in profile runs Python.
-    repository_languages: str = Field(
-        default="Python", validation_alias="ACCA_REPOSITORY_LANGUAGES"
-    )
 
     # ---- LLM and Deep Agent ---------------------------------------------------------------
     # anthropic: the Claude API for local development and tests.
@@ -454,18 +448,6 @@ class Settings(BaseSettings):
         return self.agent_max_repair_cycles - 1
 
     # ---- validators ----------------------------------------------------------------------------
-    @field_validator("repository_languages")
-    @classmethod
-    def _repository_languages(cls, value: str) -> str:
-        names = [n.strip() for n in value.split(",")]
-        if not any(names) or not all(_LANGUAGE.fullmatch(n) for n in names if n):
-            msg = (
-                "ACCA_REPOSITORY_LANGUAGES must be a comma-separated list of GitHub language "
-                "names such as 'Python' or 'Python,Jupyter Notebook'"
-            )
-            raise ValueError(msg)
-        return ",".join(n for n in names if n)
-
     @field_validator(*_EMPTY_IS_UNSET, mode="before")
     @classmethod
     def _empty_is_unset(cls, value: object) -> object:
@@ -845,10 +827,6 @@ class Settings(BaseSettings):
     @property
     def github_configured(self) -> bool:
         return self.app_github_token is not None
-
-    @property
-    def repository_language_list(self) -> tuple[str, ...]:
-        return tuple(n for n in self.repository_languages.split(",") if n)
 
     @property
     def llm_ledger_provider(self) -> str:

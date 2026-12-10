@@ -63,11 +63,9 @@ class CliStores:
         configured token); read-only. Without a token every check is github_not_configured."""
         auth = build_github_auth(self.settings)
         return (
-            build_live_repository_resolver(auth, self.settings)
+            build_live_repository_resolver(auth)
             if auth is not None
-            else LiveRepositoryResolver(
-                _NoToken(), languages=self.settings.repository_language_list
-            )
+            else LiveRepositoryResolver(_NoToken())
         )
 
     def job_queue(self) -> DynamoSqsJobQueue:

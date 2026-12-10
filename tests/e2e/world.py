@@ -302,9 +302,7 @@ def install(world: World, setattr_: Callable[[Any, str, Any], None]) -> None:
         reader = GitHubBaselineReader(auth=auth, transport=hub.transport(), policy=policy)
         return TargetBaselineProvider(BaselineReaders({"github": reader}))
 
-    def live_resolver(
-        auth: Any, settings: Settings | None = None, policy: Any = None
-    ) -> LiveRepositoryResolver:
+    def live_resolver(auth: Any, policy: Any = None) -> LiveRepositoryResolver:
         # the intake's live repository check reaches the fake GitHub, never api.github.com; the
         # worker's one shared request policy (rate limits, retries, budget) still applies
         client = GitHubRepositoryClient(auth=auth, transport=hub.transport(), policy=policy)

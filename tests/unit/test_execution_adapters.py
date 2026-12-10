@@ -29,11 +29,12 @@ from ai_code_change_agent.domain.changes.states import AttemptStatus
 from ai_code_change_agent.domain.dependencies.manifests import ManifestDiscoveryResult
 from ai_code_change_agent.domain.repositories.command_policy import CommandKind
 from ai_code_change_agent.domain.repositories.profile import RepositoryProfile
+from ai_code_change_agent.domain.repositories.selection import parse_reference
 from ai_code_change_agent.domain.repositories.templates import builtin_profile_document
 from ai_code_change_agent.domain.repositories.toolchains import single_toolchain
 from ai_code_change_agent.execution.docker.python_toolchain import PYTHON_CONTAINER
 from ai_code_change_agent.execution.docker.sandbox import SandboxLimits, SandboxManager
-from ai_code_change_agent.execution_adapters import ExecutionAdapter
+from ai_code_change_agent.execution_adapters import ADAPTER_LANGUAGES, ExecutionAdapter
 from ai_code_change_agent.orchestration.steps import dependency_preparation
 from ai_code_change_agent.validation.adapter import ChecksBlocked, ChecksContext, ChecksRun
 from ai_code_change_agent.validation.decision import blocking_reason
@@ -53,6 +54,7 @@ from ai_code_change_agent.validation.schemas import (
     ValidationReport,
 )
 from tests.support.changes import python_profile
+from tests.support.live_repos import live_resolver, repo_state
 from tests.support.workflow import make_rig
 from tests.unit.execution.fakes import FILES, FakeRunner, ListBaseline, created, make_runtime, spec
 from tests.unit.validation.test_engine_evidence import APP, data
@@ -492,3 +494,19 @@ async def test_a_second_adapter_runs_through_the_unchanged_workflow(tmp_path: Pa
     assert seen == ["fake", "fake"]  # the sandbox is started for the profile's toolchain
     # a PASSED test without verified platform evidence never reaches delivery
     assert att.status is not AttemptStatus.COMPLETED and rig.publisher.requests == []
+
+
+def test_the_accepted_repository_languages_are_the_adapters_languages(tmp_path: Path) -> None:
+    """One source of truth: a repository language is accepted only when an adapter can build and
+    validate it; no setting widens that."""
+    assert set(ADAPTER_LANGUAGES) == set(execution_adapters(_settings(tmp_path)))
+    assert list(ADAPTER_LANGUAGES.values()) == ["Python"]
+    assert "repository_languages" not in Settings.model_fields
+
+
+async def test_a_language_without_an_adapter_is_refused_as_not_built_yet() -> None:
+    resolver = live_resolver(repo_state("acme", "web-app", language="TypeScript"))
+    result = await resolver.authorise(parse_reference("acme/web-app"))
+    assert result.code == "repository_profile_unsupported" and result.advice is not None
+    assert "Python" in result.advice and "not built yet" in result.advice
+    assert "TypeScript" not in result.advice  # provider text is never echoed

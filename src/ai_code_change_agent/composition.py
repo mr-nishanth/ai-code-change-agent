@@ -96,7 +96,11 @@ from ai_code_change_agent.execution.docker.runtime import (
 )
 from ai_code_change_agent.execution.docker.sandbox import SandboxLimits, SandboxManager
 from ai_code_change_agent.execution.s3_artifacts import S3ArtifactStore
-from ai_code_change_agent.execution_adapters import ExecutionAdapter, python_adapter
+from ai_code_change_agent.execution_adapters import (
+    ADAPTER_LANGUAGES,
+    ExecutionAdapter,
+    python_adapter,
+)
 from ai_code_change_agent.ingress.intake import app_table as app_table
 from ai_code_change_agent.ingress.intake import build_webhook_service as build_webhook_service
 from ai_code_change_agent.integrations.aws import AwsClients
@@ -397,15 +401,13 @@ def build_github_policy(settings: Settings) -> GitHubRequestPolicy:
 
 
 def build_live_repository_resolver(
-    auth: GitHubTokenAuth,
-    settings: Settings | None = None,
-    policy: GitHubRequestPolicy | None = None,
+    auth: GitHubTokenAuth, policy: GitHubRequestPolicy | None = None
 ) -> LiveRepositoryResolver:
     """The intake's and the multi-repository coordinator's resolver: every selected owner/repo is
-    authorised by a live GET with the configured token."""
-    languages = settings.repository_language_list if settings is not None else ("Python",)
+    authorised by a live GET with the configured token, and accepted only in a language an
+    execution adapter exists for."""
     return LiveRepositoryResolver(
-        GitHubRepositoryClient(auth=auth, policy=policy), languages=languages
+        GitHubRepositoryClient(auth=auth, policy=policy), languages=ADAPTER_LANGUAGES.values()
     )
 
 
@@ -914,7 +916,7 @@ async def worker_app(settings: Settings, aws: AwsClients | None = None) -> Async
         )
         github_policy = build_github_policy(settings)
         # one live resolver (same extractor and checks) for single- and multi-repository Stories
-        resolver = build_live_repository_resolver(auth, settings, github_policy)
+        resolver = build_live_repository_resolver(auth, github_policy)
         coordinator = build_coordinator(
             settings,
             store=DynamoMultiRepoStore(app_table(settings, clients)),
