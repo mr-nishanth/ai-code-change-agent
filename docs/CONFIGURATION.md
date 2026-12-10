@@ -72,7 +72,7 @@ The Lambda builds its webhook service from these variables plus `APP_ENV`, `LOG_
 |---|---|---|---|---|
 | `JIRA_WEBHOOK_SECRET` | - | **yes** | Lambda | Required: for the Lambda (in staging/production it refuses to start without it); never by the worker or CLI. HMAC secret configured on the Jira webhook; without it (or JIRA_PROJECT_KEYS) the Lambda answers 503 webhook_not_configured. The Lambda holds only this secret. |
 | `JIRA_PROJECT_KEYS` | (empty) |  | Lambda | Required: for the Lambda (in staging/production it refuses to start without it); never by the worker or CLI. Comma-separated Jira project keys the webhook accepts (the only Jira-side scope: there is no Jira-project guard on repositories; the PAT's selected repositories authorise them). |
-| `JIRA_WEBHOOK_EVENT` | `jira:issue_created` |  | Lambda | The issue-created event that creates a change request, for **every issue type** (Story, Bug, Task, Epic, custom types such as Feature; only `JIRA_PROJECT_KEYS` scopes). Other events are ignored, except `comment_created`, which may carry `/acca revise` (ADR-022; fixed, not a setting). |
+| `JIRA_WEBHOOK_EVENT` | `jira:issue_created` |  | Lambda | The issue-created event that creates a change request, for **every issue type** (Story, Bug, Task, Epic, custom types such as Feature; only `JIRA_PROJECT_KEYS` scopes). Other events are ignored, except `comment_created`, which may carry `/revise` (ADR-022; fixed, not a setting). |
 | `JIRA_WEBHOOK_MAX_BODY_BYTES` | `1048576` |  | Lambda | Largest webhook body (1024..10485760); larger is 413 payload_too_large. |
 | `JIRA_DELIVERY_RETENTION_DAYS` | `30` |  | Lambda | Days a Jira delivery dedupe record lives (DynamoDB TTL, 1..365); the issue guard is permanent. |
 
@@ -284,7 +284,7 @@ Cost guards apply to every model. Usage is always recorded to the usage ledger i
 |---|---|---|---|---|
 | `DEEP_AGENT_MAX_MODEL_CALLS` | `80` |  | worker | Model calls per agent phase run. |
 | `AGENT_MAX_TOOL_CALLS_PER_RUN` | `200` |  | worker | Tool calls per agent phase run (10..5000; LangChain `ToolCallLimitMiddleware`, exit behaviour `error`). A run past it ends with `agent_tool_call_limit`; never disabled. |
-| `AGENT_MAX_REVIEW_REVISIONS` | `3` |  | worker | Same-PR review revisions per pull request (1..10, ADR-022), counted durably from revision slots (no comment wording resets it); a slot is consumed only when the agent starts. Reaching it refuses further `/acca revise` comments with `REVISION_LIMIT_REACHED`; the PR is left untouched. |
+| `AGENT_MAX_REVIEW_REVISIONS` | `3` |  | worker | Same-PR review revisions per pull request (1..10, ADR-022), counted durably from revision slots (no comment wording resets it); a slot is consumed only when the agent starts. Reaching it refuses further `/revise` comments with `REVISION_LIMIT_REACHED`; the PR is left untouched. |
 | `LLM_MAX_COST_PER_PHASE_USD` | `2.0` |  | worker | USD per agent phase run; Bedrock ids use the matching Claude list price. |
 | `DEEP_AGENT_RUN_TIMEOUT_SECONDS` | `5400` |  | worker | Wall-clock budget per agent phase. |
 | `DEEP_AGENT_EXECUTE_TIMEOUT_SECONDS` | `300` |  | worker | Time limit of one sandbox command. |
@@ -314,7 +314,7 @@ Five counters bound one issue; none of them resets another, and none is a substi
 - No blind loop: when a repair produces the same changeset and the same failure fingerprint (failed checks, failing test ids or normalised error head) as the cycle before, the attempt ends `repair_no_progress` before the budget is used up.
 - Delivery still requires a passed validation report; an attempt never reaches the final gate on a `FAILED` or `BLOCKED` cycle, and publishing refuses a report that did not pass whatever approved it.
 - The attempt record keeps `repair_count`, the summed `model_call_count` and `tool_call_count` of every phase run, and the last cycle's `repair_fingerprint`, `repair_changeset_sha256` and `repair_note` (why the cycle ran). `changes show` prints the repair count.
-- A review revision (a reviewer asking for changes on a delivered pull request, `/acca revise`, ADR-022) is a new attempt with its own repair cycles, not a repair cycle of the delivered attempt. Revisions are counted separately (`AGENT_MAX_REVIEW_REVISIONS` per pull request, durable slots; a revision spends its slot only if its agent started). Counters stay separate: repair cycles (per attempt), model and tool calls (per phase run), job attempts (transient retries), review revisions (per pull request).
+- A review revision (a reviewer asking for changes on a delivered pull request, `/revise`, ADR-022) is a new attempt with its own repair cycles, not a repair cycle of the delivered attempt. Revisions are counted separately (`AGENT_MAX_REVIEW_REVISIONS` per pull request, durable slots; a revision spends its slot only if its agent started). Counters stay separate: repair cycles (per attempt), model and tool calls (per phase run), job attempts (transient retries), review revisions (per pull request).
 
 ## Local only: not settings
 

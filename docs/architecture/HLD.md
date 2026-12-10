@@ -18,7 +18,7 @@ In scope (implemented on `main`):
 - Independent validation in fresh, network-less containers.
 - Delivery as a draft pull request through the GitHub REST API with a personal access token (create-only branch, never merge).
 - Durable Jira outcome comments (posted whenever Jira REST is configured).
-- Same-PR review revisions (ADR-022): an authorised `/acca revise <feedback>` Jira comment on a delivered single-repository issue runs a new attempt from the draft PR's head and fast-forwards the same branch (no second PR, never a force push), bounded by `AGENT_MAX_REVIEW_REVISIONS`.
+- Same-PR review revisions (ADR-022): an authorised `/revise <feedback>` Jira comment on a delivered single-repository issue runs a new attempt from the draft PR's head and fast-forwards the same branch (no second PR, never a force push), bounded by `AGENT_MAX_REVIEW_REVISIONS`.
 - Multi-repository issues (up to `MULTI_REPO_MAX_REPOSITORIES`, default 5) as a parent with one child attempt per repository.
 - Python repositories only: one execution image and a `python`-only command policy.
 
@@ -28,7 +28,7 @@ Out of scope: non-Python toolchains, automatic merging, Jira transitions or fiel
 
 | Aspect | Description |
 |---|---|
-| Trigger | Jira webhook `POST /webhooks/jira`, event `jira:issue_created` (configurable), signed with HMAC-SHA256; optionally `comment_created` carrying `/acca revise` (ADR-022); every Jira issue type |
+| Trigger | Jira webhook `POST /webhooks/jira`, event `jira:issue_created` (configurable), signed with HMAC-SHA256; optionally `comment_created` carrying `/revise` (ADR-022); every Jira issue type |
 | Inputs | The issue (re-read from Jira REST by the worker; the webhook payload is not trusted), the repository named in the issue (checked live against the PAT) with the built-in default Python profile, the repository's default-branch commit read through the GitHub API |
 | Processing | Intake job, then the LangGraph workflow: prepare, plan, plan gate, implement, validate (with repair), final gate, deliver, report, cleanup |
 | Outputs | A draft pull request on a new `aica/...` branch; write-once artifacts in S3 (plan, changeset, reports, manifest); one Jira comment per outcome; an LLM cost ledger in DynamoDB |
@@ -87,7 +87,7 @@ Source: [diagrams/end-to-end-workflow.html](diagrams/end-to-end-workflow.html)
 13. **Report.** One Jira comment per attempt outcome, through a durable, deduplicated report (whenever Jira REST is configured).
 14. **Cleanup.** Sandboxes and workspaces are removed; a failed or rejected attempt is reported once.
 
-**Review revision (ADR-022).** After step 13, the issue's reporter or assignee may comment `/acca revise <feedback>` on the issue (any type). For a valid command on an issue ACCA has a request for, the Lambda records a `JIRACOMMENT#` guard, a revision record and a `code_change.revise` job in one transaction (ordinary comments, edits and deletions are recorded, never executed). The worker re-reads the comment and the issue from Jira and allows the author only if they are the issue's reporter or assignee (else one reply, `revision_not_authorized`; no list to configure), finds the newest delivered attempt's PR pointer, verifies the PR live (open, same branch, head unchanged), reserves a revision slot (consumed only when the agent starts; the comment and PR are re-checked before every agent run and before the push) and starts a NEW attempt linked to the delivered one whose baseline is the PR head. Steps 6-14 run unchanged (the feedback is framed untrusted input; gates as configured); delivery adds one commit to the PR branch by a fast-forward ref update (`force: false`), or stops with `pr_head_changed` when the branch moved. One result comment per revision.
+**Review revision (ADR-022).** After step 13, the issue's reporter or assignee may comment `/revise <feedback>` on the issue (any type). For a valid command on an issue ACCA has a request for, the Lambda records a `JIRACOMMENT#` guard, a revision record and a `code_change.revise` job in one transaction (ordinary comments, edits and deletions are recorded, never executed). The worker re-reads the comment and the issue from Jira and allows the author only if they are the issue's reporter or assignee (else one reply, `revision_not_authorized`; no list to configure), finds the newest delivered attempt's PR pointer, verifies the PR live (open, same branch, head unchanged), reserves a revision slot (consumed only when the agent starts; the comment and PR are re-checked before every agent run and before the push) and starts a NEW attempt linked to the delivered one whose baseline is the PR head. Steps 6-14 run unchanged (the feedback is framed untrusted input; gates as configured); delivery adds one commit to the PR branch by a fast-forward ref update (`force: false`), or stops with `pr_head_changed` when the branch moved. One result comment per revision.
 
 ### 6.1 Approval gates
 

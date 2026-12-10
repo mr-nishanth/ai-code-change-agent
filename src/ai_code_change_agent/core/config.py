@@ -413,7 +413,7 @@ class Settings(BaseSettings):
     # a run past it ends with agent_tool_call_limit. Never disabled.
     agent_max_tool_calls_per_run: int = Field(default=200, ge=10, le=5000)
     # Same-PR review revisions per pull request (ruling R8), counted durably from the revision
-    # slots; reaching it refuses further `/acca revise` comments (REVISION_LIMIT_REACHED).
+    # slots; reaching it refuses further `/revise` comments (REVISION_LIMIT_REACHED).
     agent_max_review_revisions: int = Field(default=3, ge=1, le=10)
 
     @property

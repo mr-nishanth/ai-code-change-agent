@@ -216,20 +216,20 @@ The `validation_report` artifact holds, per test command, `evidence` (verificati
 | `workspace_disk_space_low`, `workspace_limit_exceeded`, `workspace_file_count_exceeded` | the host or a validation command hit a workspace limit | free disk on the worker host, or check what the commands write |
 | a Git host code (`repository_archived`, `github_access_denied`, ...) | the baseline could not be read again while validating | fix the repository access (see the Retryable line) |
 
-## 8. Review revisions (`/acca revise`, ADR-022)
+## 8. Review revisions (`/revise`, ADR-022)
 
 A revision is a new attempt on the same issue (`make issue-status` shows attempt 2, 3, ...; the attempt item carries `revision_id`, `revision_number`, `parent_attempt_id`, `pr_number`, `pr_branch`, `pr_head_sha`). The revision record is `REQ#<rid>/REV#<revision_id>` (status and `reason`); slots are `REQ#<rid>/REVSLOT#<n>` (`state` `reserved` or `started`). The record's `agent_started_at` means the slot is consumed, `slot_released_at` that it was given back. Before deploying the slot lifecycle, drain old workers (an old one runs the agent without marking the slot). Worker log events: `revision_attempt_adopted`, `revision_agent_refused`, `revision_push_refused`, `revision_started`, `revision_refused` (reason, status), `revision_status_not_recorded`; webhook: `webhook_comment_conflict`.
 
 | Symptom | Cause | What to do |
 |---|---|---|
-| comment ignored, no reply | ordinary comment, invalid `/acca` command (`comment_command_invalid`), ACCA's own comment, an edit/deletion, an issue ACCA has no request for, or **Comment: created** not ticked on the Jira webhook | check the delivery item's `ignore_reason`; tick the event |
+| comment ignored, no reply | ordinary comment, `/revise` without feedback or with too much (`comment_command_invalid`), ACCA's own comment, an edit/deletion, an issue ACCA has no request for, or **Comment: created** not ticked on the Jira webhook | check the delivery item's `ignore_reason`; tick the event |
 | reply `revision_not_authorized` | the author is neither the issue's reporter nor its assignee (read from Jira at revision time; no list) | ask the reporter or assignee to comment, or reassign the issue |
-| reply `revision_command_invalid` | not `/acca revise <feedback>`, empty or too long feedback | post a corrected comment |
+| reply `revision_command_invalid` | not `/revise <feedback>`, empty or too long feedback | post a corrected comment |
 | reply `revision_pr_closed` / `revision_pr_missing` | the PR is closed or merged, or the issue has no recorded PR (delivered before ADR-022, or never delivered) | file a new issue |
 | `AWAITING_HUMAN_INTERVENTION`, `pr_head_changed` | someone pushed to the PR branch (before or during the revision); nothing was written | review the branch; continue by hand or file a new issue; ACCA never overwrites it |
 | reply `revision_already_running` | an attempt or another revision of the issue is still running (or paused at a gate) | wait for it (or approve/reject it), then comment again |
 | `REVISION_LIMIT_REACHED` (reason `revision_limit_reached`) | `AGENT_MAX_REVIEW_REVISIONS` slots consumed (revisions whose agent started, plus slots claimed before the slot lifecycle) | a person takes over; raising the limit only for new revisions |
-| reply `revision_comment_edited` | the comment was edited after it was posted (before the claim, an agent run or the push) | post a new `/acca revise` comment; never edit one |
+| reply `revision_comment_edited` | the comment was edited after it was posted (before the claim, an agent run or the push) | post a new `/revise` comment; never edit one |
 | attempt FAILED `revision_reservation_lost` | the revision no longer held its slot when the agent was about to start; no model call | check the record and slots; comment again |
 | attempt FAILED `revision_check_unavailable` | the worker has no revision revalidation wired; fail closed | fix the worker configuration or deployment; comment again |
 | job failed `jira_response_invalid` | Jira returned a comment without `created`/`updated` | check the Jira response; comment again |
@@ -239,7 +239,7 @@ A revision is a new attempt on the same issue (`make issue-status` shows attempt
 | `REVISION_FAILED`, result comment says "NOT applied" | validation failed or was BLOCKED, or the agent failed; nothing was pushed and the pull request is untouched | read the attempt's validation report like any failed attempt; the slot is consumed only if the agent started (else the report says "No revision slot was used.") |
 | `revision_job_failed` | Jira or GitHub unavailable through every job retry | check the services; comment again |
 
-### Stuck revision slot (every new `/acca revise` is refused `revision_already_running`)
+### Stuck revision slot (every new `/revise` is refused `revision_already_running`)
 
 A slot `REQ#<rid>/REVSLOT#<n>` whose owner revision never finished (its job died and the dead hook failed too, so the record stays `REVIEW_FEEDBACK_RECEIVED` or `REVISION_QUEUED` with no `attempt_id`) blocks later revisions. Nothing releases it automatically (fails closed). Check first that the owner's job is `DEAD` (the revision item carries `job_id`; read it with `aws dynamodb get-item --table-name "$DYNAMODB_TABLE_NAME" --key '{"PK":{"S":"JOB#<job_id>"},"SK":{"S":"JOB"}}' --projection-expression '#s' --expression-attribute-names '{"#s":"status"}'`), then end the record; the next revision's claim releases its reservation (a slot with no `state` predates the lifecycle and stays consumed):
 

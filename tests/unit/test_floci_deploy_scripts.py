@@ -239,7 +239,7 @@ def test_the_revise_option_sends_a_signed_comment_created_delivery() -> None:
     from ai_code_change_agent.application.webhooks.payload import comment_event
 
     body = send_test_webhook.comment_payload(
-        "KAN", "KAN-7", "10007", "20001", "557058:aaaa", "/acca revise fix it"
+        "KAN", "KAN-7", "10007", "20001", "557058:aaaa", "/revise fix it"
     )
     parsed = comment_event(json.loads(body))
     assert (parsed.issue_key, parsed.project_key, parsed.comment.comment_id) == (
@@ -247,7 +247,7 @@ def test_the_revise_option_sends_a_signed_comment_created_delivery() -> None:
         "KAN",
         "20001",
     )
-    assert parsed.comment.text.startswith("/acca revise fix it")
+    assert parsed.comment.text.startswith("/revise fix it")
     assert send_test_webhook.signature(body, jira.SECRET) == jira.sign(body)
 
 

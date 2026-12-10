@@ -58,7 +58,7 @@ def story(delivery_id: str = "d-story") -> ReceivedDelivery:
 
 
 def revision_delivery(
-    delivery_id: str = "d-c1", *, text: str = "/acca revise fix", issue: IssueRef = ISSUE
+    delivery_id: str = "d-c1", *, text: str = "/revise fix", issue: IssueRef = ISSUE
 ) -> ReceivedDelivery:
     return ReceivedDelivery(
         delivery_id=delivery_id, payload_sha256=f"{delivery_id:0>64}"[:64].replace("-", "0"),
@@ -132,7 +132,7 @@ async def test_a_redelivered_comment_is_a_duplicate_and_another_body_a_conflict(
     assert await repo.record(revision_delivery("d-c1")) is Outcome.ACCEPTED
     assert await repo.record(revision_delivery("d-c1")) is Outcome.DUPLICATE  # same delivery
     assert await repo.record(revision_delivery("d-c2")) is Outcome.DUPLICATE  # Jira retry
-    edited = revision_delivery("d-c3", text="/acca revise something else")
+    edited = revision_delivery("d-c3", text="/revise something else")
     assert await repo.record(edited) is Outcome.CONFLICT
     grouped = by_entity(app_table)
     assert len([j for j in grouped["job"] if j["kind"] == REVISE_JOB_KIND]) == 1

@@ -1,6 +1,6 @@
 """Same-PR review revision job (`code_change.revise`, ADR-022, rulings R4-R11).
 
-The webhook recorded an authorised `/acca` comment as a revision record and this job. The handler
+The webhook recorded an authorised `/revise` comment as a revision record and this job. The handler
 trusts nothing from the webhook beyond the ids:
 
 1. it re-reads the comment from Jira (deleted or no longer visible: refused; a role/group
@@ -89,14 +89,14 @@ Launch = Callable[[uuid.UUID], Awaitable[Any]]
 _log = get_logger("revision")
 Rj = RevisionRejection
 _EXPLAIN: dict[str, str] = {
-    Rj.COMMAND_INVALID: "the comment is not a valid '/acca revise <feedback>' command",
+    Rj.COMMAND_INVALID: "the comment is not a valid '/revise <feedback>' command",
     Rj.COMMENT_UNAVAILABLE: "the comment was deleted or is not visible to ACCA's Jira account",
     Rj.NOT_AUTHORIZED: (
         "only the issue's reporter or assignee may request a revision; ask one of them to post "
-        "the '/acca revise <feedback>' comment"
+        "the '/revise <feedback>' comment"
     ),
     Rj.COMMENT_EDITED: (
-        "the comment was edited after it was posted; post a new '/acca revise <feedback>' "
+        "the comment was edited after it was posted; post a new '/revise <feedback>' "
         "comment instead of editing one"
     ),
     Rj.PARENT_STALE: (
@@ -124,10 +124,9 @@ _EXPLAIN: dict[str, str] = {
     Rj.JOB_DEAD: "the revision job failed on every automatic retry (Jira or GitHub unavailable)",
 }
 _COMMAND_DETAIL = {
-    CommandError.UNKNOWN_COMMAND: "unknown /acca command; use '/acca revise <feedback>'",
-    CommandError.FEEDBACK_MISSING: "feedback is required after '/acca revise'",
+    CommandError.FEEDBACK_MISSING: "feedback is required after '/revise'",
     CommandError.FEEDBACK_TOO_LONG: f"the feedback is longer than {MAX_FEEDBACK_CHARS} characters",
-    CommandError.NOT_A_COMMAND: "the comment does not start with /acca",
+    CommandError.NOT_A_COMMAND: "the comment does not start with /revise",
 }
 
 

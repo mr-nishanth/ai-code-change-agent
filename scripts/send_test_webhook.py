@@ -1,5 +1,5 @@
 """Send one signed synthetic Jira `jira:issue_created` delivery to the webhook (no Jira, no GitHub),
-or with --revise a `comment_created` delivery carrying an `/acca revise` command (ADR-022).
+or with --revise a `comment_created` delivery carrying a `/revise` command (ADR-022).
 
     uv run python scripts/send_test_webhook.py [--url URL] [--project KEY] [--issue-key KEY]
         [--issue-id ID] [--issue-type Story] [--delivery-id ID]
@@ -108,7 +108,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--revise",
         metavar="FEEDBACK",
-        help="send '/acca revise FEEDBACK' as comment_created on --issue-key/--issue-id",
+        help="send '/revise FEEDBACK' as comment_created on --issue-key/--issue-id",
     )
     parser.add_argument("--author", help="the comment author's Jira accountId (with --revise)")
     parser.add_argument("--comment-id", help="numeric comment id (default: random)")
@@ -138,7 +138,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.revise is not None:
         comment_id = args.comment_id or str(800_000 + secrets.randbelow(100_000))
         event = f"comment_created (comment {comment_id} by {args.author})"
-        text = f"/acca revise {args.revise}"
+        text = f"/revise {args.revise}"
         body = comment_payload(project, issue_key, issue_id, comment_id, args.author, text)
     else:
         event = EVENT

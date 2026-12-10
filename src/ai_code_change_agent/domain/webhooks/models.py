@@ -14,7 +14,7 @@ class IgnoreReason(StrEnum):
     PROJECT_OUT_OF_SCOPE = "project_out_of_scope"
     # Comment events (ADR-022). Recorded, never executed.
     COMMENT_NOT_A_COMMAND = "comment_not_a_command"  # an ordinary comment
-    COMMENT_COMMAND_INVALID = "comment_command_invalid"  # /acca but not a valid revise command
+    COMMENT_COMMAND_INVALID = "comment_command_invalid"  # /revise without usable feedback
     COMMENT_FROM_BOT = "comment_from_bot"  # the platform's own report
     COMMENT_EVENT_NOT_EXECUTED = "comment_event_not_executed"  # comment_updated / _deleted
     REVISION_REQUEST_UNKNOWN = "revision_request_unknown"  # no change request for the Story
@@ -80,7 +80,7 @@ class IssueRef:
 
 @dataclass(frozen=True)
 class CommentRef:
-    """A verified `/acca revise` comment event (ADR-022). `text` is the comment's plain text
+    """A verified `/revise` comment event (ADR-022). `text` is the comment's plain text
     (untrusted, already bounded); `content_sha256` hashes comment id, author and text, so the
     same comment redelivered compares equal and an edited body under the same id does not."""
 

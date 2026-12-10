@@ -1,4 +1,4 @@
-"""ADR-022 worker side: a `/acca revise` revision of the Story's existing draft pull request.
+"""ADR-022 worker side: a `/revise` revision of the Story's existing draft pull request.
 
 Real steps, graph, validation engine and artifact store (tests/support/workflow.py); the Jira
 comment, the pull request's live state and the publisher are fakes. Each case maps to the review
@@ -358,7 +358,7 @@ async def test_a_deleted_or_invisible_comment_is_refused(tmp_path: Path, error: 
 async def test_a_visibility_restricted_comment_is_refused_without_its_text(tmp_path: Path) -> None:
     ctx = await delivered(tmp_path)
     ctx.comments.restricted = True
-    ctx.comments.text = "/acca revise secret-plan-xyz"
+    ctx.comments.text = "/revise secret-plan-xyz"
     revision = await ctx.revise()
     assert revision.reason == "revision_comment_restricted"
     assert "secret-plan-xyz" not in ctx.reporter.reports[-1][1] and revision.feedback is None
@@ -455,18 +455,12 @@ async def test_every_issue_type_is_delivered_and_revised(tmp_path: Path, issue_t
     assert revision.status is R.REVISION_DELIVERED and len(ctx.publisher.updates) == 1
 
 
-@pytest.mark.parametrize(
-    ("text", "detail"),
-    [("/acca revise", "feedback is required"), ("/acca revize x", "unknown /acca command")],
-)
-async def test_an_invalid_command_is_refused_with_a_reply(
-    tmp_path: Path, text: str, detail: str
-) -> None:
+async def test_an_invalid_command_is_refused_with_a_reply(tmp_path: Path) -> None:
     ctx = await delivered(tmp_path)
-    ctx.comments.text = text
+    ctx.comments.text = "/revise"
     revision = await ctx.revise()
     assert revision.reason == "revision_command_invalid"
-    assert detail in ctx.reporter.reports[-1][1]
+    assert "feedback is required" in ctx.reporter.reports[-1][1]
 
 
 async def test_an_edited_comment_is_refused_and_never_runs(tmp_path: Path) -> None:
@@ -474,7 +468,7 @@ async def test_an_edited_comment_is_refused_and_never_runs(tmp_path: Path) -> No
     someone else with Edit All Comments) must never run under the author's identity."""
     ctx = await delivered(tmp_path)
     ctx.comments.edited = True
-    ctx.comments.text = "/acca revise the edited request"
+    ctx.comments.text = "/revise the edited request"
     revision = await ctx.revise()
     assert revision.status is R.REVISION_REJECTED and revision.reason == "revision_comment_edited"
     assert revision.feedback is None and len(await ctx.attempts()) == 1

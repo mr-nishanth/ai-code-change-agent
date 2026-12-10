@@ -201,14 +201,14 @@ async def test_get_comment_reads_one_comment_by_its_id_and_flags_restricted_visi
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append(request.url.path)
-        restricted = comment_payload("20001", "/acca revise x")
+        restricted = comment_payload("20001", "/revise x")
         restricted["visibility"] = {"type": "role", "value": "Developers"}
         return json_response(restricted)
 
     comment = await _reader(handler).get_comment("TST-1", "20001")
     assert seen == ["/rest/api/3/issue/TST-1/comment/20001"]
     assert comment.id == "20001" and comment.restricted is True
-    assert comment.body is not None and comment.body.text.startswith("/acca revise x")
+    assert comment.body is not None and comment.body.text.startswith("/revise x")
 
 
 async def test_get_comment_refuses_a_bad_id_and_maps_404_to_not_found() -> None:
@@ -228,7 +228,7 @@ async def test_get_comment_expands_properties_and_flags_an_internal_service_desk
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append(request)
-        note = comment_payload("20001", "/acca revise x")
+        note = comment_payload("20001", "/revise x")
         note["properties"] = [{"key": "sd.public.comment", "value": {"internal": True}}]
         return json_response(note)
 

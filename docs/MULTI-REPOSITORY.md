@@ -138,7 +138,7 @@ parent: when every child is final -> COMPLETED | PARTIALLY_COMPLETED | FAILED
 
 - **GitHub rate limits:** see [SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md#rate-limits-and-edge-cases). The token has one per-process rate-limit gate, and each job has its own request budget (`GITHUB_MAX_REQUESTS_PER_JOB`).
 
-- **Review revisions:** `/acca revise` is not supported for multi-repository issues ([ADR-022](decisions/ADR-022-same-pr-review-revision.md)).
+- **Review revisions:** `/revise` is not supported for multi-repository issues ([ADR-022](decisions/ADR-022-same-pr-review-revision.md)).
 - **Failed child:** its dependents are BLOCKED (`upstream_failed:<repository>`). Siblings that completed keep their PRs.
 - **Retry:** `make change-retry ID=<child-id>` (`ai-code-change changes retry-child`) re-runs only that child, plus the children it blocked. It starts a new attempt and branch; history is kept. The parent then reports again in a new round.
 - **Replays:** a replayed webhook or intake reuses the existing parent. Every status change is compare-and-set, and every child job has a dedupe key.

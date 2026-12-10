@@ -2,7 +2,7 @@
 
 Items, in the Story's change aggregate (`PK = REQ#<rid>`):
 
-- `REQ#<rid>/REV#<revision_id>`: one per authorised `/acca revise` comment, created by the webhook
+- `REQ#<rid>/REV#<revision_id>`: one per authorised `/revise` comment, created by the webhook
   (REVIEW_FEEDBACK_RECEIVED). Every status write is one conditional `UpdateItem` whose condition is
   the set of statuses the target may start from (domain/changes/revisions.py), or the target itself
   (an idempotent repeat); a lost race is `RevisionConflictError` with the status found.

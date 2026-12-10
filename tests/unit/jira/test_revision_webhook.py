@@ -1,4 +1,4 @@
-"""ADR-022 webhook side: `comment_created` with an `/acca revise` command (rulings R4, R6, R13).
+"""ADR-022 webhook side: `comment_created` with a `/revise` command (rulings R4, R6, R13).
 
 A valid command on an issue ACCA already has a request for becomes a revise job, whoever wrote it:
 the Lambda does not authorise (the worker allows only the issue's reporter or assignee and replies
@@ -80,7 +80,7 @@ async def test_every_issue_type_accepts_intake_and_a_revise_command(issue_type: 
 
 @pytest.mark.parametrize(
     "text",
-    ["Looks good to me!", "please /acca revise this", "  ", "acca revise x", "/accarevise x"],
+    ["Looks good to me!", "please /revise this", "  ", "acca revise x", "/accarevise x"],
 )
 async def test_an_ordinary_comment_is_recorded_and_never_executed(text: str) -> None:
     svc, repo = await story_known()
@@ -89,9 +89,7 @@ async def test_an_ordinary_comment_is_recorded_and_never_executed(text: str) -> 
     assert repo.revision_jobs == [] and repo.deliveries["c-1"].comment is None
 
 
-@pytest.mark.parametrize(
-    "text", ["/acca revise", "/acca revize fix it", "/ACCA help", "/acca revise " + "x" * 4001]
-)
+@pytest.mark.parametrize("text", ["/revise", "/Revise:  ", "/revise\n", "/revise " + "x" * 4001])
 async def test_an_invalid_command_is_recorded_and_never_queued(text: str) -> None:
     """Anyone may comment, so an invalid command never costs a job (bounded spam)."""
     svc, repo = await story_known()
@@ -111,7 +109,7 @@ async def test_the_lambda_does_not_authorise_the_author_the_worker_does() -> Non
 
 async def test_the_platforms_own_report_is_never_a_command() -> None:
     svc, repo = await story_known()
-    text = "/acca revise loop\nReport ID: aica-report-attempt-1"
+    text = "/revise loop\nReport ID: aica-report-attempt-1"
     res = await send(svc, comment_payload(text))
     assert res.reason == IgnoreReason.COMMENT_FROM_BOT and repo.revision_jobs == []
 
@@ -150,16 +148,16 @@ async def test_a_redelivered_comment_is_a_duplicate_and_runs_once() -> None:
 
 async def test_the_same_comment_id_with_another_body_is_a_conflict_and_never_re_run() -> None:
     svc, repo = await story_known()
-    await send(svc, comment_payload("/acca revise one"), "c-1")
-    res = await send(svc, comment_payload("/acca revise two"), "c-2")
+    await send(svc, comment_payload("/revise one"), "c-1")
+    res = await send(svc, comment_payload("/revise two"), "c-2")
     assert res.outcome is Outcome.CONFLICT and repo.revision_jobs == ["20001"]
 
 
 @pytest.mark.parametrize("event", ["comment_updated", "comment_deleted"])
 async def test_comment_updates_and_deletions_are_recorded_and_never_executed(event: str) -> None:
     svc, repo = await story_known()
-    await send(svc, comment_payload("/acca revise one"), "c-1")
-    res = await send(svc, comment_payload("/acca revise edited", event=event), "c-2")
+    await send(svc, comment_payload("/revise one"), "c-1")
+    res = await send(svc, comment_payload("/revise edited", event=event), "c-2")
     assert res.outcome is Outcome.IGNORED
     assert res.reason == IgnoreReason.COMMENT_EVENT_NOT_EXECUTED
     assert repo.revision_jobs == ["20001"]  # the processed comment is not re-run
@@ -186,7 +184,7 @@ async def test_a_payload_without_project_and_type_takes_the_project_from_the_key
 
 async def test_a_plain_string_body_is_read_like_adf() -> None:
     svc, _ = await story_known()
-    res = await send(svc, comment_payload("/acca revise fix the typo", as_adf=False))
+    res = await send(svc, comment_payload("/revise fix the typo", as_adf=False))
     assert res.outcome is Outcome.ACCEPTED
 
 
@@ -201,38 +199,36 @@ def test_the_story_event_and_the_comment_events_are_classified() -> None:
 
 def test_adf_text_and_the_content_hash() -> None:
     doc = {"type": "doc", "content": [
-        {"type": "paragraph", "content": [{"type": "text", "text": "/acca revise a"},
+        {"type": "paragraph", "content": [{"type": "text", "text": "/revise a"},
                                           {"type": "hardBreak"}, {"type": "text", "text": "b"}]},
         {"type": "bulletList", "content": [{"type": "listItem", "content": [
             {"type": "paragraph", "content": [{"type": "text", "text": "c"}]}]}]},
     ]}  # fmt: skip
-    assert adf_text(doc) == "/acca revise a\nb\nc\n\n"
+    assert adf_text(doc) == "/revise a\nb\nc\n\n"
     nested: dict[str, Any] = {"type": "text", "text": "deep"}
     for _ in range(100):
         nested = {"type": "paragraph", "content": [nested]}
     assert "deep" not in adf_text(nested)  # bounded depth
-    a = comment_event(comment_payload("/acca revise x")).comment
-    b = comment_event(comment_payload("/acca revise y")).comment
+    a = comment_event(comment_payload("/revise x")).comment
+    b = comment_event(comment_payload("/revise y")).comment
     assert a.content_sha256 != b.content_sha256
-    assert (
-        a.content_sha256 == comment_event(comment_payload("/acca revise x")).comment.content_sha256
-    )
+    assert a.content_sha256 == comment_event(comment_payload("/revise x")).comment.content_sha256
 
 
 @pytest.mark.parametrize(
     ("text", "expected"),
     [
-        ("/acca revise Rename greet", ReviseCommand("Rename greet")),
-        ("  /ACCA Revise:  fix it \n second line ", ReviseCommand("fix it \n second line")),
-        ("/acca revise\nmulti\nline", ReviseCommand("multi\nline")),
-        ("/acca revise", CommandError.FEEDBACK_MISSING),
-        ("/acca revise    \n  ", CommandError.FEEDBACK_MISSING),
-        ("/acca revised x", CommandError.UNKNOWN_COMMAND),
-        ("/acca merge", CommandError.UNKNOWN_COMMAND),
-        ("hello /acca revise x", CommandError.NOT_A_COMMAND),
-        ("/accax revise x", CommandError.NOT_A_COMMAND),
-        ("/acca revise " + "x" * 101, CommandError.FEEDBACK_TOO_LONG),
-        ("/acca revise a\u202eb\x00c", ReviseCommand("abc")),
+        ("/revise Rename greet", ReviseCommand("Rename greet")),
+        ("  /Revise:  fix it \n second line ", ReviseCommand("fix it \n second line")),
+        ("/revise\nmulti\nline", ReviseCommand("multi\nline")),
+        ("/revise", CommandError.FEEDBACK_MISSING),
+        ("/revise    \n  ", CommandError.FEEDBACK_MISSING),
+        ("/revised x", CommandError.NOT_A_COMMAND),
+        ("/merge", CommandError.NOT_A_COMMAND),
+        ("hello /revise x", CommandError.NOT_A_COMMAND),
+        ("/acca revise x", CommandError.NOT_A_COMMAND),
+        ("/revise " + "x" * 101, CommandError.FEEDBACK_TOO_LONG),
+        ("/revise a\u202eb\x00c", ReviseCommand("abc")),
     ],
 )
 def test_the_revise_command_parser(text: str, expected: object) -> None:

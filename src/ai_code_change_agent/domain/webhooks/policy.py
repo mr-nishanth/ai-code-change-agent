@@ -6,7 +6,7 @@ from enum import StrEnum
 
 from ai_code_change_agent.domain.webhooks.models import IgnoreReason, IssueRef
 
-# The only comment event that may carry an `/acca revise` command (ADR-022). Fixed: an edit or a
+# The only comment event that may carry a `/revise` command (ADR-022). Fixed: an edit or a
 # deletion must never execute, so it is not configurable.
 REVISION_EVENT = "comment_created"
 # Comment events that are recorded but never executed (ADR-022): a processed comment is never

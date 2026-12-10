@@ -16,9 +16,9 @@ An accepted delivery is ONE `TransactWriteItems` (W1), every item created with
    intake job, QUEUED, with its GSI3 outbox keys. The API never calls SQS; the dispatcher in the
    worker relays the job.
 
-A revision comment (ADR-022, `comment_created` with an authorised `/acca` command) is the same kind
-of single transaction, after one consistent `GetItem` of the Story's `JIRAISSUE#` guard (no guard:
-the Story has no request, the delivery is recorded IGNORED `revision_request_unknown`):
+A revision comment (ADR-022, `comment_created` with an authorised `/revise` command) is the same
+kind of single transaction, after one consistent `GetItem` of the Story's `JIRAISSUE#` guard (no
+guard: the Story has no request, the delivery is recorded IGNORED `revision_request_unknown`):
 
 0. the delivery item (`ACCEPTED_REVISION`), as above;
 1. `JIRACOMMENT#<comment_id>/GUARD` -> revision id and the comment's content hash; it already

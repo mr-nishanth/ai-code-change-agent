@@ -56,7 +56,7 @@ def adf(text: str) -> dict[str, Any]:
 
 
 def comment_payload(
-    text: str = "/acca revise Rename greet() to farewell()",
+    text: str = "/revise Rename greet() to farewell()",
     *,
     event: str = "comment_created",
     comment_id: str = "20001",

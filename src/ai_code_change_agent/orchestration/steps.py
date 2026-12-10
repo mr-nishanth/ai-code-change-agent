@@ -489,7 +489,7 @@ _CODE_ADVICE.update(
         ),
         VALIDATION_OPT_OUT_NOT_SUPPORTED_FOR_REVISION: (
             "no: remove the Skip validation option from the issue, then post a new "
-            "'/acca revise <feedback>' comment (the revision limit applies)"
+            "'/revise <feedback>' comment (the revision limit applies)"
         ),
         "validation_opt_out_not_requested": _OPERATOR_REVALIDATE,
     }
@@ -2011,7 +2011,7 @@ class CodeChangeSteps:
         head_sha: str | None,
     ) -> None:
         """Persist the delivered pull request on the attempt (ADR-022): the pointer a later
-        `/acca revise` comment updates. A receipt without one cannot be the base of a revision."""
+        `/revise` comment updates. A receipt without one cannot be the base of a revision."""
         if not (number and url and branch and head_sha):
             _log.warning("pull_request_pointer_incomplete", attempt_id=str(a.id))
             return
@@ -2319,7 +2319,7 @@ def _revision_failure_text(a: CodeChangeAttempt, issue_key: str, text: str) -> s
             "recorded head): ACCA overwrote nothing and stopped. If this revision's delivery had "
             "been retried after an interrupted push, its commit may already be on the branch "
             "below the new commits: check the pull request. A person must review the new "
-            "commits; post a new '/acca revise <feedback>' comment afterwards if needed."
+            "commits; post a new '/revise <feedback>' comment afterwards if needed."
         )
     elif a.failure_code == DELIVERY_UNKNOWN:
         status = (
@@ -2329,7 +2329,7 @@ def _revision_failure_text(a: CodeChangeAttempt, issue_key: str, text: str) -> s
     else:
         status = (
             "The review feedback was NOT applied: the pull request was not changed by this "
-            "revision. Fix the cause, then post a new '/acca revise <feedback>' comment (the "
+            "revision. Fix the cause, then post a new '/revise <feedback>' comment (the "
             "revision limit applies)."
         )
     return "\n".join(

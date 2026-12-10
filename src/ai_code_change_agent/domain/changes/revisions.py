@@ -1,6 +1,6 @@
 """Same-PR review revisions (ADR-022): the revision record's statuses and their legal transitions.
 
-A revision is one authorised `/acca revise <feedback>` Jira comment on a Story whose single
+A revision is one authorised `/revise <feedback>` Jira comment on a Story whose single
 repository already has an open draft pull request from the platform. It never reopens an attempt:
 the work runs as a NEW attempt linked to the delivered one (`CodeChangeAttempt.parent_attempt_id`,
 `revision_id`, `revision_number`). These statuses live on the revision record

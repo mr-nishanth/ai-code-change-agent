@@ -58,7 +58,7 @@ def _set(target: Any, **values: Any) -> Callable[[], None]:
 CHANGES: dict[str, tuple[Callable[[Ctx], Callable[[], None]], str]] = {
     "edited": (lambda c: _set(c.comments, edited=True), "revision_comment_edited"),
     "body_changed": (
-        lambda c: _set(c.comments, text="/acca revise Delete everything instead"),
+        lambda c: _set(c.comments, text="/revise Delete everything instead"),
         "revision_comment_edited",
     ),
     "command_gone": (

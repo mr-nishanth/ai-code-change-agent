@@ -1,8 +1,10 @@
 # ADR-022: Same-PR review revisions triggered by a Jira comment
 
+> 2026-12-10: the command is now `/revise <feedback>`; `/acca revise` is not recognised.
+
 Status: accepted (2026-12-04); revision budget policy changed 2026-12-08 ([slots](#revision-slots-2026-12-08)). Amends ADR-016 (webhook ingress: a second, comment event) and the publisher's
 create-only rule of ADR-019/ADR-021 (one fast-forward ref update). Binding rulings: R4-R12 of the review-feedback task.
-Details: [SETUP-JIRA-WEBHOOK.md](../SETUP-JIRA-WEBHOOK.md#review-revisions-acca-revise),
+Details: [SETUP-JIRA-WEBHOOK.md](../SETUP-JIRA-WEBHOOK.md#review-revisions-revise),
 [SECURITY.md](../SECURITY.md#review-revisions-adr-022), [architecture/LLD.md](../architecture/LLD.md).
 
 ## Context

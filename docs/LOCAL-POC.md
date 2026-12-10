@@ -294,7 +294,7 @@ Command table, clean-slate steps and the reasons behind known failures: [OPERATI
 
 ## Review revisions locally
 
-With a delivered issue (draft PR recorded) and the worker running, an `/acca revise <feedback>` comment by the issue's reporter or assignee revises the same PR (any issue type) ([SETUP-JIRA-WEBHOOK.md](SETUP-JIRA-WEBHOOK.md#review-revisions-acca-revise)). It needs the tunnel and **Comment: created** on the Jira webhook, no extra setting. Without Jira: `uv run python scripts/send_test_webhook.py --revise "<feedback>" --author <accountId> --issue-key KAN-n --issue-id <id>`; the worker still re-reads the comment from Jira, so a synthetic comment id that does not exist is refused (`revision_comment_unavailable`). Floci-backed tests: `uv run pytest -m floci tests/integration/floci/test_revision_dynamo.py -rs`.
+With a delivered issue (draft PR recorded) and the worker running, a `/revise <feedback>` comment by the issue's reporter or assignee revises the same PR (any issue type) ([SETUP-JIRA-WEBHOOK.md](SETUP-JIRA-WEBHOOK.md#review-revisions-revise)). It needs the tunnel and **Comment: created** on the Jira webhook, no extra setting. Without Jira: `uv run python scripts/send_test_webhook.py --revise "<feedback>" --author <accountId> --issue-key KAN-n --issue-id <id>`; the worker still re-reads the comment from Jira, so a synthetic comment id that does not exist is refused (`revision_comment_unavailable`). Floci-backed tests: `uv run pytest -m floci tests/integration/floci/test_revision_dynamo.py -rs`.
 
 ## Known limitations
 

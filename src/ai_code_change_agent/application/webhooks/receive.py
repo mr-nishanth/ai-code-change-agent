@@ -4,7 +4,7 @@ Two event kinds execute anything (both only through a recorded job, never here),
 issue type (Story, Bug, Task, Epic, custom types such as Feature; only the project is scoped):
 
 - the issue-created event (JIRA_WEBHOOK_EVENT, `jira:issue_created`): one change request per issue;
-- `comment_created` (ADR-022): a comment whose text is a valid `/acca revise <feedback>` command,
+- `comment_created` (ADR-022): a comment whose text is a valid `/revise <feedback>` command,
   not the platform's own report, on an issue ACCA already has a request for (checked when it is
   recorded) becomes a revision job. The Lambda does not authorise the author: the worker allows
   only the issue's reporter or assignee, from Jira REST, and replies to anyone else. Ordinary
@@ -165,7 +165,7 @@ class ReceiveJiraWebhook:
 
     def _revision(self, data: object) -> tuple[IssueRef, CommentRef, IgnoreReason | None]:
         """A `comment_created` delivery: the project of its issue, the platform's own report
-        marker and a valid `/acca revise` command. No author check here (the worker authorises
+        marker and a valid `/revise` command. No author check here (the worker authorises
         against the issue's reporter and assignee); never authorises by the comment's text."""
         parsed = comment_event(data)
         issue = IssueRef(

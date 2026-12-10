@@ -690,7 +690,7 @@ def test_malformed_events_are_logged_as_rejections_without_content(
 
 def test_comment_events_map_to_http_200_with_their_outcome(repo: InMemoryWebhookRepository) -> None:
     """ADR-022 through the native handler: an ordinary comment and an invalid command are
-    `ignored`, a valid `/acca revise` on a known issue is `accepted` (a revise job; the
+    `ignored`, a valid `/revise` on a known issue is `accepted` (a revise job; the
     worker authorises its author), a redelivery `duplicate`; every one is HTTP 200."""
     from tests.support.jira import OTHER_ACCOUNT, comment_payload
 
@@ -708,7 +708,7 @@ def test_comment_events_map_to_http_200_with_their_outcome(repo: InMemoryWebhook
         return dict(json.loads(response["body"]))
 
     assert send(comment_payload("nice work"), "c0")["status"] == "ignored"
-    assert send(comment_payload("/acca revise", comment_id="20009"), "c1")["status"] == "ignored"
+    assert send(comment_payload("/revise", comment_id="20009"), "c1")["status"] == "ignored"
     assert send(comment_payload(author=OTHER_ACCOUNT), "c2")["status"] == "accepted"
     assert send(comment_payload(author=OTHER_ACCOUNT), "c3")["status"] == "duplicate"
     assert repo.revision_jobs == ["20001"]

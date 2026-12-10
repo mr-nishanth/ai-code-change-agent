@@ -119,7 +119,7 @@ class FakeComments:
     """Jira's authoritative comment (`get_comment`), its issue (`get_issue`: reporter and assignee,
     the only accounts allowed to request a revision) and the platform account (`/myself`)."""
 
-    def __init__(self, text: str = "/acca revise Say Bye instead", author: str = ALLOWED) -> None:
+    def __init__(self, text: str = "/revise Say Bye instead", author: str = ALLOWED) -> None:
         self.text = text
         self.author = author
         self.restricted = False
