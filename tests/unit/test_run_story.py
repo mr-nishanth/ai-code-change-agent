@@ -182,6 +182,39 @@ def test_environment_reports_missing_env_docker_and_busy_queue(
 
 
 @pytest.mark.usefixtures("healthy")
+@pytest.mark.parametrize(
+    "identity",
+    [{}, {"git_commit_identity_name": "ACCA"}, {"git_commit_identity_email": "acca@example.com"}],
+)
+def test_environment_needs_a_commit_identity_to_open_pull_requests(
+    identity: dict[str, str],
+) -> None:
+    """Without it the worker dies at start-up, after the Story's one delivery was accepted."""
+    values: dict[str, object] = {
+        "git_commit_identity_name": None,
+        "git_commit_identity_email": None,
+    }
+    settings = _settings(
+        github_pr_create_enabled=True,
+        github_pat_token="ghp_" + "x" * 36,
+        github_pat_token_owner="mr-nishanth",
+        **{**values, **identity},
+    )
+    failed = _failed(run_story.check_environment(settings, _healthy_client()))
+    assert failed == {"commit identity set (GIT_COMMIT_IDENTITY_NAME and _EMAIL)"}
+
+
+@pytest.mark.usefixtures("healthy")
+def test_environment_needs_no_commit_identity_without_pull_requests() -> None:
+    settings = _settings(
+        github_pr_create_enabled=False,
+        git_commit_identity_name=None,
+        git_commit_identity_email=None,
+    )
+    assert _failed(run_story.check_environment(settings, _healthy_client())) == set()
+
+
+@pytest.mark.usefixtures("healthy")
 def test_environment_reports_unreachable_floci(monkeypatch: pytest.MonkeyPatch) -> None:
     def down(client: Any) -> Any:
         raise EndpointConnectionError(endpoint_url="http://127.0.0.1:4566/")

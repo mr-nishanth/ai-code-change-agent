@@ -89,7 +89,9 @@ from ai_code_change_agent.application.workspaces.errors import (  # noqa: E402
     WORKSPACE_LIMIT_HINTS,
 )
 from ai_code_change_agent.cli.stores import CliStores  # noqa: E402
+from ai_code_change_agent.composition import commit_identity  # noqa: E402
 from ai_code_change_agent.core.config import Settings  # noqa: E402
+from ai_code_change_agent.core.errors import ConfigurationError  # noqa: E402
 from ai_code_change_agent.domain import attachments as rules  # noqa: E402
 from ai_code_change_agent.domain.changes.multirepo import (  # noqa: E402
     DeclarationError,
@@ -196,6 +198,13 @@ def check_environment(settings: Settings, client: local_status.Client) -> list[t
         ("model configured", bool(settings.llm_provider and settings.llm_model)),
         ("Docker available", docker_ready()),
     ]
+    if settings.github_pr_create_enabled:  # the worker needs it to start; checked before sending
+        try:
+            commit_identity(settings)
+            identity = True
+        except ConfigurationError:
+            identity = False
+        checks.append(("commit identity set (GIT_COMMIT_IDENTITY_NAME and _EMAIL)", identity))
     try:
         checks.append(("webhook Lambda and route on Floci", local_status.lambda_status(client)[0]))
         checks.append(

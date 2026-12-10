@@ -142,13 +142,19 @@ class RunUsageCounter(AgentMiddleware[Any, Any, Any]):
         return await handler(request)
 
 
-_SO_ERROR = "Error: Failed to parse structured output"
+# The SDK's two retried structured-output errors (langchain agents/structured_output.py), as it
+# words the ToolMessages it feeds back: bad arguments, and two or more answers in one turn.
+_SO_ERRORS = (
+    "Error: Failed to parse structured output",
+    "Error: Model incorrectly returned multiple structured responses",
+)
 
 
 class BoundStructuredOutputRetries(AgentMiddleware[Any, Any, Any]):
-    """Stops a run whose final structured answer keeps failing validation. The SDK feeds each
-    parse error back and retries without a limit (observed: 176 identical retries); after
-    `limit` consecutive failures the run ends as agent_output_invalid instead of burning tokens."""
+    """Stops a run whose final structured answer keeps being refused. The SDK feeds each error
+    back and retries without a limit (observed: 176 identical retries); after `limit` consecutive
+    failed turns the run ends as agent_output_invalid instead of burning tokens. A turn is one
+    model answer; it failed when every ToolMessage answering it is one of those errors."""
 
     def __init__(self, limit: int = 3) -> None:
         super().__init__()
@@ -156,14 +162,15 @@ class BoundStructuredOutputRetries(AgentMiddleware[Any, Any, Any]):
 
     def _check(self, state: Any) -> None:
         failures = 0
+        answers: list[bool] = []  # of the turn being read, newest first: is each one an error?
         for message in reversed(state.get("messages", []) if isinstance(state, dict) else []):
             if isinstance(message, ToolMessage):
-                if str(message.content).startswith(_SO_ERROR):
-                    failures += 1
-                    continue
+                answers.append(str(message.content).startswith(_SO_ERRORS))
+                continue
+            if not isinstance(message, AIMessage) or not all(answers):
                 break
-            if not isinstance(message, AIMessage):
-                break
+            failures += bool(answers)
+            answers = []
         if failures >= self.limit:
             raise AgentRunError("agent_output_invalid")
 

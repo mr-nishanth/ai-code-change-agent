@@ -275,6 +275,22 @@ def test_structured_output_retries_are_bounded() -> None:
         bound.before_model({"messages": loop}, None)
 
 
+async def test_repeated_multiple_structured_answers_end_as_invalid_output(tmp_path: Path) -> None:
+    """Two final answers in one turn get one error ToolMessage per call from the SDK: that is one
+    failed turn, and three of them end the run, long before the model-call cap."""
+    from ai_code_change_agent.agents.coding.configuration import CodingAgentConfig
+
+    def twice(i: int) -> AIMessage:
+        calls = [call("ImplementationPlan", PLAN.model_dump(), n).tool_calls[0] for n in (i, -i)]
+        return AIMessage(content="", tool_calls=calls)
+
+    looping = ScriptedChatModel(script=[twice(i) for i in range(1, 30)])
+    agent = CodingAgent(looping, CodingAgentConfig(max_model_calls=20))
+    with pytest.raises(AgentRunError, match=r"^agent_output_invalid"):
+        await agent.plan(STORY, sandbox(tmp_path, False), thread_id="t")
+    assert len([prompt for prompt in looping.seen if prompt]) == 3
+
+
 async def test_a_runaway_loop_stops_at_the_model_call_cap(tmp_path: Path) -> None:
     from ai_code_change_agent.agents.coding.configuration import CodingAgentConfig
 

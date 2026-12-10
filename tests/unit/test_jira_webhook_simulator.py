@@ -12,10 +12,13 @@ from scripts.jira_webhook_simulator import cli
 
 from ai_code_change_agent.application.webhooks.payload import envelope_event, issue_ref
 from ai_code_change_agent.core.config import Settings
+from ai_code_change_agent.persistence.dynamodb.errors import PersistenceError
 from tests.support import jira
+from tests.support.mappings import FakeMappings
 
 TOKEN = "jira-api-token-never-printed"
 REAL_FETCH = cli.fetch_issue
+SUMMARY = "[api] Add customer profile validation"
 
 
 def _settings(**overrides: object) -> Settings:
@@ -40,7 +43,7 @@ def _issue(key: str = "KAN-35", project: str = "KAN", issue_type: str = "Story")
         "key": key,
         "self": "https://example.atlassian.net/rest/api/3/issue/10035",
         "fields": {
-            "summary": "Add customer profile validation",
+            "summary": SUMMARY,
             "description": {"type": "doc", "version": 1, "content": []},
             "project": {"key": project},
             "issuetype": {"name": issue_type},
@@ -56,6 +59,8 @@ def _wire(
     """Settings, Jira fetch and webhook POST stubs; returns what was posted."""
     sent: dict[str, Any] = {}
     monkeypatch.setattr(cli, "load_settings", _settings)
+    mappings = FakeMappings({"api": "acme/api"})
+    monkeypatch.setattr(cli, "repository_mappings", lambda settings: mappings)
     monkeypatch.setattr(cli, "fetch_issue", lambda settings, key: issue or _issue())
     monkeypatch.setattr(cli, "local_url", lambda: "http://127.0.0.1:4566/restapis/x/webhooks/jira")
 
@@ -78,7 +83,7 @@ def test_event_carries_the_real_story_and_parses_like_jira() -> None:
         "10035",
         "Story",
     )
-    assert data["issue"]["fields"]["summary"] == "Add customer profile validation"
+    assert data["issue"]["fields"]["summary"] == SUMMARY
     assert cli.signature(body, jira.SECRET) == jira.sign(body)
 
 
@@ -151,6 +156,44 @@ def test_unsupported_stories_are_refused_before_sending(
     assert reason in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("extra", [[], ["--dry-run"]])
+@pytest.mark.parametrize(
+    ("summary", "code"),
+    [
+        ("Fix login", "repository_declaration_missing"),
+        ("[nothing] Fix login", "repository_keyword_unknown"),
+    ],
+)
+def test_a_summary_the_worker_would_block_is_refused_before_sending(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    summary: str,
+    code: str,
+    extra: list[str],
+) -> None:
+    issue = _issue()
+    issue["fields"]["summary"] = summary
+    sent = _wire(monkeypatch, issue=issue)
+    assert cli.main(["--issue", "KAN-35", *extra]) == 2
+    assert sent == {}
+    assert code in capsys.readouterr().err
+
+
+def test_an_unreadable_mapping_table_sends_nothing(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sent = _wire(monkeypatch)
+
+    class Broken:
+        async def get_many(self, keywords: object) -> dict[str, Any]:
+            raise PersistenceError("table_missing")
+
+    monkeypatch.setattr(cli, "repository_mappings", lambda settings: Broken())
+    assert cli.main(["--issue", "KAN-35"]) == 1
+    assert sent == {}
+    assert "nothing was sent" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize(
     "argv", [["--issue", "not a key"], ["--issue", "KAN-35", "--url", "https://example.com/hook"]]
 )
@@ -210,7 +253,7 @@ def test_summary_is_printed_without_terminal_control_characters(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     issue = _issue()
-    issue["fields"]["summary"] = "Fix\x1b[2J\x1b[H it\r\n" + "x" * 500
+    issue["fields"]["summary"] = "[api] Fix\x1b[2J\x1b[H it\r\n" + "x" * 500
     _wire(monkeypatch, issue=issue)
     assert cli.main(["--issue", "KAN-35", "--dry-run"]) == 0
     out = capsys.readouterr().out

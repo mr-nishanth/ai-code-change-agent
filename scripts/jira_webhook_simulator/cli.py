@@ -13,12 +13,14 @@ nothing is sent.
 The body is serialized exactly once and those bytes are signed
 (`X-Hub-Signature: sha256=<HMAC-SHA256>` with JIRA_WEBHOOK_SECRET) and sent. The issue's project
 is checked against JIRA_PROJECT_KEYS before sending, like the webhook does (every issue type is
-accepted). --target local-api (the default) posts to the invoke URL of the HTTP API
-deployed on Floci by scripts/deploy_webhook_lambda_floci.py; --url overrides it (loopback only).
+accepted), and its Summary declaration against the repository mapping table, like the worker does
+(also with --dry-run, so Floci must be up). --target local-api (the default) posts to the invoke
+URL of the HTTP API deployed on Floci by scripts/deploy_webhook_lambda_floci.py; --url overrides it
+(loopback only).
 
 The webhook stores only the delivery and a job; the worker later re-reads the authoritative Story
 by its key. Credentials and the secret are never printed. Exit codes: 0 accepted or duplicate
-(or dry run), 1 failure, 2 refused before sending (bad key or project).
+(or dry run), 1 failure, 2 refused before sending (bad key, project or repository declaration).
 """
 
 import argparse
@@ -42,7 +44,20 @@ if str(PROJECT_ROOT) not in sys.path:  # run as a file: make the scripts package
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from ai_code_change_agent.application.jira.errors import JiraIntegrationError  # noqa: E402
+from ai_code_change_agent.application.repositories.diagnostics import live_guidance  # noqa: E402
+from ai_code_change_agent.application.repositories.live_resolver import (  # noqa: E402
+    selection_failure,
+)
+from ai_code_change_agent.application.repositories.summary_selection import (  # noqa: E402
+    RepositoryMappingReader,
+    resolve_summary,
+)
+from ai_code_change_agent.cli.stores import CliStores  # noqa: E402
 from ai_code_change_agent.core.config import Settings  # noqa: E402
+from ai_code_change_agent.domain.repositories.selection import (  # noqa: E402
+    RepositorySelectionError,
+)
+from ai_code_change_agent.domain.webhooks.models import PersistenceError  # noqa: E402
 from ai_code_change_agent.integrations.jira.authentication import BasicAuthenticator  # noqa: E402
 from ai_code_change_agent.integrations.jira.client import (  # noqa: E402
     JiraClientConfig,
@@ -108,6 +123,24 @@ def check_story(issue: dict[str, Any], issue_key: str, settings: Settings) -> No
     if project not in settings.jira_project_keys:
         allowed = ", ".join(sorted(settings.jira_project_keys)) or "none"
         raise RefusedError(f"project {project} is not in JIRA_PROJECT_KEYS ({allowed})")
+
+
+def repository_mappings(settings: Settings) -> RepositoryMappingReader:
+    return CliStores(settings).repository_mappings()
+
+
+def check_repositories(issue: dict[str, Any], settings: Settings) -> None:
+    """The Summary declares only mapped, enabled repositories, decided exactly as the worker
+    does. A delivery it would BLOCK still uses up the Story, so it is not sent."""
+    summary = issue["fields"].get("summary")
+    try:
+        asyncio.run(resolve_summary(summary, repository_mappings(settings)))
+    except RepositorySelectionError as exc:
+        failed = selection_failure(exc)
+        detail = f" ({failed.detail})" if failed.detail != failed.failure_code else ""
+        guidance = "".join(f"\n  {line}" for line in live_guidance(failed))
+        msg = f"repository not selected: {failed.failure_code}{detail}.{guidance}"
+        raise RefusedError(msg) from None
 
 
 def printable(text: object, limit: int = 200) -> str:
@@ -200,6 +233,7 @@ def main(argv: list[str] | None = None) -> int:
             require_loopback(args.url)
         issue = fetch_issue(settings, issue_key)
         check_story(issue, issue_key, settings)
+        check_repositories(issue, settings)
     except RefusedError as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return EXIT_REFUSED
@@ -208,6 +242,10 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_FAILED
     except DeployError as exc:
         print(f"simulator failed: {exc}", file=sys.stderr)
+        return EXIT_FAILED
+    except (PersistenceError, ClientError, BotoCoreError) as exc:
+        reason = type(exc).__name__
+        print(f"repository mappings not readable: {reason}; nothing was sent", file=sys.stderr)
         return EXIT_FAILED
 
     fields = issue["fields"]

@@ -129,7 +129,7 @@ worker, as configured, within the budget); **Confirm** says whether it asks firs
 | `lambda-deploy-local` (= `lambda-deploy`) | create or update role, function and HTTP API on Floci | yes | | | | `lambda-delete` |
 | `lambda-status` | function state, API id, route, invoke URL, pinned ngrok command | | | | | |
 | `webhook-synthetic` (= `test-webhook`) | level 1 synthetic delivery | | yes | job fails at the worker (no such Story) | | |
-| `jira-sim ISSUE=.. [DRY_RUN=1]` | signed delivery for a real Story, no checks or monitoring (prefer `run-story`) | | yes | yes, if a worker runs | | |
+| `jira-sim ISSUE=.. [DRY_RUN=1]` | signed delivery for a real Story; checks only its project and Summary declaration, no monitoring (prefer `run-story`) | | yes | yes, if a worker runs | | |
 | `image-build` / `image-build-browser` | build the execution / browser image; skipped when the tag exists, `FORCE=1` rebuilds; optional `ACCA_CORPORATE_CA_FILE` as BuildKit secret | Docker image | | | | |
 | `image-status` | execution and browser image present or missing, tag, short id (read-only) | | | | | |
 | `doctor` | read-only prerequisite check (uv, Python 3.12, Docker, architecture, CA variables); needs only python3 | | | | | |
