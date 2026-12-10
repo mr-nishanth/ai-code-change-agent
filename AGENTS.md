@@ -21,7 +21,7 @@ Rules for any coding agent working in this repository. Product: **AI Code Change
   Persistence is AWS-native (ADR-015): DynamoDB is the only database (application table + checkpoint table), job state lives in DynamoDB and SQS (standard queue + DLQ) only delivers job ids, artifacts are write-once S3 objects, LangGraph checkpoints use `DynamoDBSaver` with S3 offload. The webhook Lambda never calls SQS or S3. Do not add another database, cache or queue service. Locally all of it runs on Floci (ADR-014, ADR-015).
 
 ## Security invariants
-- The Jira payload never grants access. The Story only *names* its repositories with the keywords at the start of its Summary (`[billing] Title`; `domain/repositories/declaration.py`), looked up in the DynamoDB mapping table (`domain/repositories/mapping.py`, ADR-023; the description never selects one). A mapping grants nothing: the authority is the token **of each repository's owner** (`GITHUB_PAT_TOKENS`; a missing owner fails closed, another owner's token is never used), checked live, all or nothing. Use fine-grained tokens ("Only select repositories"); classic tokens also work, and for them the mapping table is the practical boundary:
+- The Jira payload never grants access. The Story only *names* its repositories with the keywords at the start of its Summary (`[billing] Title`; `domain/repositories/declaration.py`), looked up in the DynamoDB mapping table (`domain/repositories/mapping.py`, ADR-023; the description never selects one). A mapping grants nothing: the authority is what the one GitHub token (`APP_GITHUB_TOKEN`) may access, checked live, all or nothing. Use a fine-grained token for the team's organisation ("Only select repositories"); a classic token is needed for several owners, and for it the mapping table is the practical boundary:
   - at intake (`LiveRepositoryResolver`, one `GET /repos/{owner}/{repo}`), again at the start of every baseline read (`GET /repositories/{id}`), before the first push and immediately before the draft-PR POST;
   - the authorised target (provider, canonical owner/name, immutable provider repository id, default branch) is stored on the request and attempt and reused by every retry, which re-checks it live; the agent and its tools never receive a repository argument.
 
@@ -38,7 +38,7 @@ Rules for any coding agent working in this repository. Product: **AI Code Change
 - **GitHub writes:** only through `integrations/github/publisher.py`:
   - create-only refs and draft PRs;
   - never merge, force-push or write the default branch;
-  - on whenever GitHub credentials are configured (`GITHUB_PAT_TOKENS` or `GITHUB_PAT_TOKEN`); there is no separate switch. Tests and acceptance run without real credentials.
+  - on whenever GitHub credentials are configured (`APP_GITHUB_TOKEN`); there is no separate switch. Tests and acceptance run without real credentials.
 - **Jira writes:** only `integrations/jira/reporting.py` (one outcome comment), on whenever Jira REST is configured (`JIRA_BASE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN`).
 - **SDK confinement:** `deepagents`, `langgraph`, `langchain_anthropic`, `langchain_aws`, `langgraph_checkpoint_aws`, `boto3`/`botocore` stay in their packages; `jwt` and `cryptography` are not used by the application. `tests/unit/test_architecture.py` guards this.
 
@@ -56,7 +56,7 @@ Rules for any coding agent working in this repository. Product: **AI Code Change
 ## Engineering
 - Python 3.12 and `uv` only (`uv sync`, `uv add`, `uv run`). Commit `uv.lock`.
 - Pydantic v2, boto3 (DynamoDB, SQS and S3 clients only from `integrations/aws/clients.py`), `langgraph-checkpoint-aws==1.3.0` (exact pin), structlog. There are no migrations: table schemas live in `infra/floci/schema/` and every invariant is a condition expression or transaction.
-- Configuration uses unprefixed names, except the AWS settings, which use `ACCA_` so the shell's `AWS_*` variables never configure the application (see `docs/CONFIGURATION.md`). `.env` is never committed. `.env.example` has placeholders only.
+- Configuration uses unprefixed names, except `APP_AWS_REGION` and `APP_AWS_ENDPOINT_URL`, so the shell's `AWS_*` variables never configure the application (see `docs/CONFIGURATION.md`). `.env` is never committed. `.env.example` has placeholders only.
 - **AWS endpoints:** development and test always use the local Floci endpoint (`http://127.0.0.1:4566` from the host, `http://acca-floci:4566` from containers) with the dummy credentials `test`/`test`; never weaken the endpoint guard in `core/config.py`. Real AWS calls need explicit owner authorisation, like real model calls.
 - **Local services:** `make floci-up` (`docker compose -f infra/docker-compose.yml up -d --wait`), then `make floci-bootstrap` (`sh infra/floci/init/bootstrap.sh`). `make help` lists every target of the local stack (`make local-prepare`, `make run-issue ISSUE=..`, `make local-status`, `make local-down`, ...); see `docs/LOCAL-POC.md`. Never pass `--remove-orphans` to `docker compose` on project `ai-code-change-agent` (it would remove containers an older checkout left in that project). Debugging: `docs/DOCKER-DEBUGGING.md`.
 - **Quality gate before reporting done** (`make check` runs all four; `make lint`, `make typecheck` and `make test` run them separately):

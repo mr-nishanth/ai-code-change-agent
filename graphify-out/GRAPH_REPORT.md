@@ -1,7 +1,7 @@
 # Graph Report - ai-code-change-agent
 
 ## Corpus Check
-- 686 files · ~643,340 words
+- 686 files · ~643,349 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 22 file(s) not represented in the graph (top: (none) 11, .tftpl 3, .example 2)
 
