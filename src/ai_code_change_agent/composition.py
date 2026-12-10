@@ -988,7 +988,6 @@ async def worker_app(settings: Settings, aws: AwsClients | None = None) -> Async
                     clear_tool_outputs_tokens=settings.llm_context_tokens // 2,
                     max_model_calls=settings.deep_agent_max_model_calls,
                     max_tool_calls=settings.agent_max_tool_calls_per_run,
-                    max_phase_cost_usd=settings.llm_max_cost_per_phase_usd,
                     browser_max_actions=settings.browser_max_actions,
                     browser_navigation_timeout_ms=settings.browser_navigation_timeout_ms,
                     browser_action_timeout_ms=settings.browser_action_timeout_ms,

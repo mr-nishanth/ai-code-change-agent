@@ -43,7 +43,7 @@ async def test_the_parent_report_states_each_childs_real_validation_outcome(
     artifacts = artifact_service(tmp_path / "artifacts")
     coordinator, store, _, _, changes = make_real(artifacts)
     parent = await coordinator.start(
-        uuid.uuid4(), "SHOP-100", "SHOP", declare("Repository: acme/a\nRepository: acme/b\n")
+        uuid.uuid4(), "SHOP-100", declare("Repository: acme/a\nRepository: acme/b\n")
     )
     for key, decision in (("a", Decision.PASSED), ("b", Decision.NOT_VALIDATED)):
         attempt = await begin(store, changes, key)

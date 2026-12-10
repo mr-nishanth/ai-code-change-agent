@@ -206,12 +206,12 @@ class ReviseHandler:
             _log.warning("revision_overtaken", revision_id=str(revision.id))
             stored = await self._revisions.get(request_id, revision_id)
             if stored is not None and not stored.terminal and stored.attempt_id is not None:
-                await self._resume(stored, stored.attempt_id)
+                await self._resume(stored.attempt_id)
 
     async def _process(self, revision: Revision) -> None:
         revision = await self._adopt(revision)
         if revision.attempt_id is not None:
-            await self._resume(revision, revision.attempt_id)
+            await self._resume(revision.attempt_id)
             return
         try:
             await self._run(revision)
@@ -274,9 +274,9 @@ class ReviseHandler:
         )
         _log.info("revision_started", revision_id=str(revision.id), attempt_id=str(attempt.id),
                   number=number, pr_number=link.pr_number)  # fmt: skip
-        await self._resume(revision, attempt.id)
+        await self._resume(attempt.id)
 
-    async def _resume(self, revision: Revision, attempt_id: uuid.UUID) -> None:
+    async def _resume(self, attempt_id: uuid.UUID) -> None:
         attempt = await self._changes.get_attempt(attempt_id)
         if not attempt.terminal:
             await self._start(attempt_id)  # resumes from its checkpoint after a crash
@@ -295,7 +295,7 @@ class ReviseHandler:
         if own is None:
             return False
         revision = await self._name_attempt(revision, own.id)
-        await self._resume(revision, own.id)
+        await self._resume(own.id)
         return True
 
     async def _adopt(self, revision: Revision) -> Revision:

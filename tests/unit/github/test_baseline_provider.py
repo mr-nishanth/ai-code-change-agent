@@ -19,7 +19,6 @@ from tests.support.workflow import TARGET
 
 SHA = "a" * 40
 RID = TARGET.repository_id
-PVID = uuid.uuid4()  # the provider never reads profiles: any id is passed through
 
 
 class StubReader:
@@ -45,51 +44,43 @@ def provider(reader: object, key: str = "github") -> TargetBaselineProvider:
 async def test_the_stored_target_is_read_at_the_given_commit() -> None:
     reader = StubReader((BaselineFile("a.txt", b"a"),))
     p = provider(reader)
-    source = await p.baseline_for(
-        repository_id=RID, profile_version_id=PVID, base_commit_sha=SHA, target=TARGET
-    )
+    source = await p.baseline_for(repository_id=RID, base_commit_sha=SHA, target=TARGET)
     assert [f.path async for f in source.files()] == ["a.txt"]
     ((target, sha),) = reader.reads
     assert sha == SHA and target == ProviderRepository(
         "github", "424242", "acme", "shop-service", "main"
     )
-    assert await p.pin(repository_id=RID, profile_version_id=PVID, target=TARGET) == SHA
+    assert await p.pin(repository_id=RID, target=TARGET) == SHA
 
 
 async def test_an_attempt_without_a_stored_target_fails_closed() -> None:
     reader = StubReader()
     with pytest.raises(BaselineError) as err:
-        await provider(reader).pin(repository_id=RID, profile_version_id=PVID)
+        await provider(reader).pin(repository_id=RID)
     assert err.value.code == "repository_target_missing" and reader.pins == []
 
 
 async def test_a_target_that_is_not_the_attempts_repository_is_refused() -> None:
     reader = StubReader()
     with pytest.raises(BaselineError) as err:
-        await provider(reader).pin(
-            repository_id=uuid.uuid4(), profile_version_id=PVID, target=TARGET
-        )
+        await provider(reader).pin(repository_id=uuid.uuid4(), target=TARGET)
     assert err.value.code == "target_identity_invalid" and reader.pins == []
 
 
 async def test_there_is_no_fallback_to_another_provider() -> None:
     with pytest.raises(BaselineError) as err:
-        await provider(StubReader(), key="gitlab").pin(
-            repository_id=RID, profile_version_id=PVID, target=TARGET
-        )
+        await provider(StubReader(), key="gitlab").pin(repository_id=RID, target=TARGET)
     assert err.value.code == "baseline_provider_unavailable"
     other = replace(TARGET, provider="gitlab")
     with pytest.raises(BaselineError) as err:
-        await provider(StubReader()).pin(
-            repository_id=other.repository_id, profile_version_id=PVID, target=other
-        )
+        await provider(StubReader()).pin(repository_id=other.repository_id, target=other)
     assert err.value.code == "baseline_provider_unavailable"
 
 
 async def test_a_reader_returning_another_commit_is_refused() -> None:
     with pytest.raises(BaselineError) as err:
         await provider(StubReader(commit="b" * 40)).read(
-            repository_id=RID, profile_version_id=PVID, base_commit_sha=SHA, target=TARGET
+            repository_id=RID, base_commit_sha=SHA, target=TARGET
         )
     assert err.value.code == "baseline_mismatch"
 
@@ -97,8 +88,6 @@ async def test_a_reader_returning_another_commit_is_refused() -> None:
 async def test_the_real_reader_behind_the_stored_target(tmp_path: Path) -> None:
     rig = reader_rig(tmp_path)
     p = provider(rig.reader)
-    sha = await p.pin(repository_id=RID, profile_version_id=PVID, target=TARGET)
-    baseline = await p.read(
-        repository_id=RID, profile_version_id=PVID, base_commit_sha=sha, target=TARGET
-    )
+    sha = await p.pin(repository_id=RID, target=TARGET)
+    baseline = await p.read(repository_id=RID, base_commit_sha=sha, target=TARGET)
     assert sha == rig.sha and {f.path for f in baseline.files} == set(FILES)

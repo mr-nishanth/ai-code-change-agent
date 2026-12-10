@@ -133,7 +133,6 @@ class ChildContext:
     repository_key: str
     role: str | None
     responsibility: str | None
-    siblings: tuple[str, ...]
     downstream: tuple[str, ...]
     upstream_contracts: tuple[UpstreamContract, ...]
     sibling_parts: tuple[tuple[str, str | None, str | None], ...] = ()
@@ -207,7 +206,6 @@ class Coordinator:
         self,
         request_id: uuid.UUID,
         issue_key: str,
-        project_key: str,
         declarations: Sequence[RepositoryDeclaration],
         *,
         on_authorised: Callable[[], Awaitable[Any]] | None = None,
@@ -234,9 +232,7 @@ class Coordinator:
                 for i, d in enumerate(declarations, 1)
             ]
         }
-        checked = await preflight_repositories(
-            self._resolver, issue_key, project_key, declarations, self._max
-        )
+        checked = await preflight_repositories(self._resolver, declarations, self._max)
         if checked.retryable is not None:  # all or nothing: no parent, no child; retried
             raise ResolutionRetryableError(*checked.retryable)
         problems, codes = checked.problems, checked.codes
@@ -702,7 +698,6 @@ class Coordinator:
             repository_key=child.repository_key,
             role=child.role,
             responsibility=child.responsibility,
-            siblings=tuple(c.repository_key for c in children if c.id != child.id),
             downstream=tuple(
                 c.repository_key for c in children if child.repository_key in c.depends_on
             ),

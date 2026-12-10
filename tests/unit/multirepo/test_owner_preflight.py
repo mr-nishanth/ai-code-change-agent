@@ -86,7 +86,7 @@ async def test_every_selected_repository_passes_and_each_child_keeps_its_owner(
 ) -> None:
     h = hub(*selected)
     c, store, queue = coordinator(h, credentials("acme", "globex", "initech"))
-    parent = await c.start(uuid.uuid4(), "KAN-65", "KAN", declarations_for(selected, ""))
+    parent = await c.start(uuid.uuid4(), "KAN-65", declarations_for(selected, ""))
     assert parent.status is ParentStatus.RUNNING
     children = sorted(store.children.values(), key=lambda ch: ch.position)
     assert [ch.repository_key for ch in children] == list(selected)  # selection order kept
@@ -149,7 +149,7 @@ async def test_one_failing_repository_refuses_the_whole_story(scenario: str) -> 
     breaks(h, owners)
     c, store, queue = coordinator(h, credentials(*owners))
     with pytest.raises(MultiRepoBlockedError) as raised:
-        await c.start(uuid.uuid4(), "KAN-70", "KAN", declarations_for(CROSS, ""))
+        await c.start(uuid.uuid4(), "KAN-70", declarations_for(CROSS, ""))
     assert raised.value.code == code
     report = raised.value.report
     assert f"globex/web: {code}" in report and "Nothing was cloned" in report
@@ -174,7 +174,7 @@ async def test_every_failure_is_listed_with_its_owner() -> None:
     h.repos.pop("initech/cli")
     c, store, _ = coordinator(h, credentials("acme", "initech"))  # no globex credential
     with pytest.raises(MultiRepoBlockedError) as raised:
-        await c.start(uuid.uuid4(), "KAN-71", "KAN", declarations_for(CROSS, ""))
+        await c.start(uuid.uuid4(), "KAN-71", declarations_for(CROSS, ""))
     report = raised.value.report
     assert "globex/web: github_owner_not_configured" in report
     assert "initech/cli: repository_not_accessible" in report
@@ -280,7 +280,7 @@ async def test_an_unreadable_grant_list_for_an_outage_retries_and_stores_nothing
     h.grant_list_status = 503
     c, store, queue = coordinator(h, credentials("acme", "globex", "initech"))
     with pytest.raises(ResolutionRetryableError) as raised:
-        await c.start(uuid.uuid4(), "KAN-72", "KAN", declarations_for(CROSS, ""))
+        await c.start(uuid.uuid4(), "KAN-72", declarations_for(CROSS, ""))
     assert raised.value.code == "github_unavailable"
     assert store.parents == {} and store.children == {} and queue.jobs == {}
 
@@ -292,7 +292,7 @@ async def test_the_grant_list_is_read_once_per_owner_per_job() -> None:
         h.repos[n]["private"] = False
     c, store, _ = coordinator(h, credentials("globex"))
     with request_budget(100):  # the worker's per-job context
-        await c.start(uuid.uuid4(), "KAN-73", "KAN", declarations_for(names, ""))
+        await c.start(uuid.uuid4(), "KAN-73", declarations_for(names, ""))
     assert [p for _, p in h.methods].count("/user/repos") == 1
     assert len(store.children) == 3
 
@@ -310,14 +310,14 @@ async def test_a_bare_dependency_name_shared_by_two_owners_is_refused() -> None:
     c, store, queue = coordinator(h, credentials("acme", "globex"))
     story = "- Repository: acme/web\n  Depends on: api\n"
     with pytest.raises(MultiRepoBlockedError) as raised:
-        await c.start(uuid.uuid4(), "KAN-75", "KAN", declarations_for(selected, story))
+        await c.start(uuid.uuid4(), "KAN-75", declarations_for(selected, story))
     assert raised.value.code == "dependency_ambiguous_repository"
     assert "acme/api, globex/api" in raised.value.report
     assert store.children == {} and queue.jobs == {}
     # owner/name is unambiguous
     ok = "- Repository: acme/web\n  Depends on: globex/api\n"
     c2, store2, _ = coordinator(hub(*selected), credentials("acme", "globex"))
-    await c2.start(uuid.uuid4(), "KAN-76", "KAN", declarations_for(selected, ok))
+    await c2.start(uuid.uuid4(), "KAN-76", declarations_for(selected, ok))
     web = next(ch for ch in store2.children.values() if ch.repository_key == "acme/web")
     assert web.depends_on == ("globex/api",)
 

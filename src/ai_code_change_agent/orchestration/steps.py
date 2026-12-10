@@ -964,7 +964,7 @@ class CodeChangeSteps:
                 StoryAttachmentNote(n.attachment_id, n.name, n.mime_type, n.reason)
                 for n in bundle.notes
             )
-        loaded = await self._d.profiles.get(a.profile_version_id)
+        profile = await self._d.profiles.get(a.profile_version_id)
         assert a.base_commit_sha is not None  # noqa: S101 - pinned before planning
         feedback = await self._review_feedback(a)
         brief = None
@@ -974,7 +974,6 @@ class CodeChangeSteps:
                 brief = MultiRepoBrief(
                     role=ctx.role,
                     responsibility=ctx.responsibility,
-                    siblings=ctx.siblings,
                     downstream=ctx.downstream,
                     upstream_contracts=tuple(
                         (c.repository_key, c.sha256, c.text) for c in ctx.upstream_contracts
@@ -996,9 +995,9 @@ class CodeChangeSteps:
                 repository_description=mapped.description if mapped else None,
                 # the authorised target's canonical owner/name (a label only: the agent cannot
                 # choose or change the repository); the profile key for a legacy attempt
-                repository_key=a.target.full_name if a.target else loaded.profile.repository_key,
+                repository_key=a.target.full_name if a.target else profile.repository_key,
                 base_commit_sha=a.base_commit_sha,
-                validation_commands=tuple(" ".join(c.argv) for c in loaded.profile.commands),
+                validation_commands=tuple(" ".join(c.argv) for c in profile.commands),
                 multi_repo=brief,
                 attachments=attachments,
                 unavailable_attachments=unavailable,
@@ -1109,7 +1108,6 @@ class CodeChangeSteps:
         assert a.base_commit_sha is not None  # noqa: S101
         source = await self._d.baselines.baseline_for(  # the authorised target, re-checked live
             repository_id=a.repository_id,
-            profile_version_id=a.profile_version_id,
             base_commit_sha=a.base_commit_sha,
             target=a.target,
         )
@@ -1123,7 +1121,7 @@ class CodeChangeSteps:
         )
         await self._d.runtime.destroy_attempt_workspaces(a.id)  # crash recovery (same attempt)
         handle = await self._d.runtime.create(spec, source)
-        profile = (await self._d.profiles.get(a.profile_version_id)).profile
+        profile = await self._d.profiles.get(a.profile_version_id)
         if not profile.toolchains:  # never a silent default execution image
             raise WorkflowPreconditionError("profile_toolchain_missing")
         toolchain = single_toolchain(profile, self._d.toolchains)
@@ -1176,15 +1174,14 @@ class CodeChangeSteps:
         if a.status is not S.PREPARING:
             return StepResult(a.status.value)
         try:
-            loaded = await self._d.profiles.get(a.profile_version_id)
-            blocked = dependency_preparation(loaded.profile, self._d.toolchains)
+            profile = await self._d.profiles.get(a.profile_version_id)
+            blocked = dependency_preparation(profile, self._d.toolchains)
             if blocked:
                 a = await self._d.changes.transition(attempt_id, S.BLOCKED, failure_code=blocked)
                 return StepResult(a.status.value, failure_code=blocked)
             if a.base_commit_sha is None:
                 sha = await self._d.baselines.pin(
                     repository_id=a.repository_id,
-                    profile_version_id=a.profile_version_id,
                     target=a.target,
                 )
                 await self._d.changes.pin_baseline(attempt_id, sha)
@@ -1315,7 +1312,7 @@ class CodeChangeSteps:
             self._d.artifacts, self._scope(a), a.plan_ref, a.plan_sha256, ImplementationPlan
         )
         discovered = await self._discovered(a)
-        profile = (await self._d.profiles.get(a.profile_version_id)).profile
+        profile = await self._d.profiles.get(a.profile_version_id)
         reasons: list[str] = []
         try:
             self._toolchain_of(profile).merge(discovered, plan.dependencies)
@@ -1373,7 +1370,7 @@ class CodeChangeSteps:
             attempt_id=a.id,
             changes=doc.changes(),
             base_commit_sha=manifest.base_commit_sha,
-            profile=(await self._d.profiles.get(a.profile_version_id)).profile,
+            profile=await self._d.profiles.get(a.profile_version_id),
             task_options=TaskOptions.of_snapshot(a.task_options),
             allow_unvalidated=self._d.allow_unvalidated_delivery,
         )
@@ -1387,7 +1384,7 @@ class CodeChangeSteps:
         return await toolchain.bundle(toolchain.merge(discovered, plan.dependencies))
 
     async def _dependency_toolchain(self, a: CodeChangeAttempt) -> DependencyToolchain:
-        return self._toolchain_of((await self._d.profiles.get(a.profile_version_id)).profile)
+        return self._toolchain_of(await self._d.profiles.get(a.profile_version_id))
 
     def _toolchain_of(self, profile: RepositoryProfile) -> DependencyToolchain:
         """The dependency toolchain of the profile's toolchain (prepare BLOCKED any other)."""
@@ -1519,7 +1516,7 @@ class CodeChangeSteps:
             cs_ref, cs_sha = await self._latest(a, ArtifactKind.CHANGESET)
             doc = await load_verified(self._d.artifacts, scope, cs_ref, cs_sha, ChangesetDocument)
             changes = doc.changes()
-            loaded = await self._d.profiles.get(a.profile_version_id)
+            profile = await self._d.profiles.get(a.profile_version_id)
             commit = a.base_commit_sha
             options = TaskOptions.of_snapshot(a.task_options)  # never Jira again
             discovered = await self._discovered(a)
@@ -1541,7 +1538,6 @@ class CodeChangeSteps:
                     try:
                         return await self._d.baselines.baseline_for(
                             repository_id=a.repository_id,
-                            profile_version_id=a.profile_version_id,
                             base_commit_sha=commit,
                             target=a.target,
                         )
@@ -1563,11 +1559,11 @@ class CodeChangeSteps:
                     repository_id=a.repository_id,
                     profile_version_id=a.profile_version_id,
                     base_commit_sha=commit,
-                    profile=loaded.profile,
+                    profile=profile,
                     plan=plan,
                     changes=changes,
                     baseline=fresh_baseline,
-                    validation_policy=loaded.profile.validation_policy,
+                    validation_policy=profile.validation_policy,
                     dependency_dir=bundle.site_dir if bundle else None,
                     task_options=options,
                 )
@@ -1583,7 +1579,7 @@ class CodeChangeSteps:
                 attempt_id=a.id,
                 changes=changes,
                 base_commit_sha=commit,
-                profile=loaded.profile,
+                profile=profile,
                 job_id=str(claim.job_id) if claim else None,
                 task_options=options,
                 allow_unvalidated=self._d.allow_unvalidated_delivery,
@@ -1711,7 +1707,6 @@ class CodeChangeSteps:
         request = await self._d.changes.get_request(a.request_id)
         baseline = await self._d.baselines.read(
             repository_id=a.repository_id,
-            profile_version_id=a.profile_version_id,
             base_commit_sha=a.base_commit_sha,
             target=a.target,
         )
@@ -1797,7 +1792,7 @@ class CodeChangeSteps:
             attempt_id=a.id,
             changes=doc.changes(),
             base_commit_sha=manifest.base_commit_sha,
-            profile=(await self._d.profiles.get(a.profile_version_id)).profile,
+            profile=await self._d.profiles.get(a.profile_version_id),
             task_options=TaskOptions.of_snapshot(a.task_options),
             allow_unvalidated=self._d.allow_unvalidated_delivery,  # off in this worker = refused
         )
@@ -1811,7 +1806,6 @@ class CodeChangeSteps:
             return await self._fail(a.id, "repository_not_authorised")
         baseline = await self._d.baselines.read(  # re-verified (and repository access re-checked)
             repository_id=a.repository_id,
-            profile_version_id=a.profile_version_id,
             base_commit_sha=manifest.base_commit_sha,
             target=a.target,
         )

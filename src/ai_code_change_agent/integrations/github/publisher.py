@@ -310,7 +310,6 @@ class GitHubPublisher:
             commit_sha=expected_commit,
             tree_hash=request.result_tree_hash,
             created=created,
-            pr_id=str(number),
             pr_url=url,
             pr_number=number,
             pr_head_sha=head,
@@ -740,9 +739,7 @@ class GitHubPublisher:
             await self._write_objects(
                 api, repo, request, entries, base_tree, expected_tree, expected_commit, steps
             )
-            await self._fast_forward(
-                api, repo, request.branch, expected_head, expected_commit, steps
-            )
+            await self._fast_forward(api, repo, request.branch, expected_commit, steps)
         # Only a re-read proves what the pull request now points at.
         after = await self._read_pull_request(api, repo, pr_number)
         if not after.open:
@@ -759,7 +756,6 @@ class GitHubPublisher:
             commit_sha=expected_commit,
             tree_hash=request.result_tree_hash,
             created=False,
-            pr_id=str(pr_number),
             pr_url=url,
             pr_number=pr_number,
             pr_head_sha=expected_commit,
@@ -772,7 +768,6 @@ class GitHubPublisher:
         api: _Api,
         repo: str,
         branch: str,
-        expected_head: str,
         commit: str,
         steps: list[DeliveryStep],
     ) -> None:

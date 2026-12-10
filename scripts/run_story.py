@@ -259,7 +259,7 @@ async def preflight(settings: Settings, stores: CliStores, raw: dict[str, Any]) 
             declarations = declarations_of(resolution, story_text(issue))
         except DeclarationError as exc:
             raise StopRun(EXIT_REFUSED, f"invalid repository dependencies: {exc}") from None
-        repositories = await resolve_declared(settings, stores, issue, declarations)
+        repositories = await resolve_declared(settings, stores, declarations)
         repository, base_branch = repositories[0]
     else:
         result = await stores.live_resolver().authorise(references[0])
@@ -305,7 +305,6 @@ async def preflight(settings: Settings, stores: CliStores, raw: dict[str, Any]) 
 async def resolve_declared(
     settings: Settings,
     stores: CliStores,
-    issue: Any,
     declarations: list[RepositoryDeclaration],
 ) -> tuple[tuple[str, str], ...]:
     """Every selected repository resolved live by the coordinator's own preflight
@@ -313,13 +312,8 @@ async def resolve_declared(
     cap, duplicate check and dependency validation). All or nothing: one failure refuses the run
     and every failure is named with its repository, owner, code and fix.
     Returns (owner/name, base branch) in dependency order."""
-    project = issue.project.key if issue.project and issue.project.key else ""
     checked = await preflight_repositories(
-        stores.live_resolver(),
-        issue.key,
-        project,
-        declarations,
-        settings.multi_repo_max_repositories,
+        stores.live_resolver(), declarations, settings.multi_repo_max_repositories
     )
     if checked.retryable is not None:
         name, result = checked.retryable

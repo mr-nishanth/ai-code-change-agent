@@ -10,16 +10,13 @@ Rules (fail closed, each with a fixed code):
 * owner: letters, digits and single hyphens, no leading or trailing hyphen, at most 39 characters;
 * repo: [A-Za-z0-9._-]{1,100}, never "." or "..", never a ".git" suffix;
 * anything else is REPOSITORY_REFERENCE_INVALID: URLs, clone URLs, SSH forms (git@host:o/r),
-  extra path segments, other separators, whitespace inside, non-ASCII characters;
-* the same repository twice (compared case-insensitively) is REPOSITORY_REFERENCE_DUPLICATE.
+  extra path segments, other separators, whitespace inside, non-ASCII characters.
 """
 
 import re
-from collections.abc import Sequence
 from dataclasses import dataclass
 
 # Fixed failure codes (lowercase, like every other workflow code). Jira text names them.
-REPOSITORY_SELECTION_REQUIRED = "repository_selection_required"
 REPOSITORY_SELECTION_AMBIGUOUS = "repository_selection_ambiguous"
 REPOSITORY_REFERENCE_INVALID = "repository_reference_invalid"
 REPOSITORY_PROFILE_UNSUPPORTED = "repository_profile_unsupported"
@@ -32,8 +29,6 @@ REPOSITORY_DISABLED = "repository_disabled"  # disabled by the Git host: never a
 # The keyword of the description's per-repository annotation blocks (Role, Depends on...). The
 # annotations never select a repository (domain/changes/multirepo.py).
 MARKER_KEYWORD = r"(?:repository|repo)"
-REPOSITORY_REFERENCE_DUPLICATE = "repository_reference_duplicate"
-MAX_REFERENCES = 50  # far above ACCA_MULTI_REPO_MAX_REPOSITORIES; the coordinator caps further
 
 OWNER = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}")
 NAME = re.compile(r"[A-Za-z0-9._-]{1,100}")
@@ -105,22 +100,10 @@ def parse_reference(value: str) -> RepositoryReference:
     return RepositoryReference(owner, name)
 
 
-def select_references(values: Sequence[str]) -> tuple[RepositoryReference, ...]:
-    """Every value as exactly one repository (surrounding whitespace only is ignored; no wrapping
-    punctuation, URL or other separator is repaired), in order, or a RepositorySelectionError.
-    Any malformed value fails the whole selection; a repository named twice (case-insensitively)
-    is a duplicate."""
-    if not values:
-        raise RepositorySelectionError(REPOSITORY_SELECTION_REQUIRED)
-    if len(values) > MAX_REFERENCES:
-        raise RepositorySelectionError(REPOSITORY_SELECTION_AMBIGUOUS, "too many repositories")
-    found: dict[str, RepositoryReference] = {}
-    for value in values:
-        text = value.strip()
-        if not text.isascii() or text.count("/") != 1 or text.endswith("."):
-            raise RepositorySelectionError(REPOSITORY_REFERENCE_INVALID)
-        reference = RepositoryReference(*text.split("/"))
-        if reference.key in found:
-            raise RepositorySelectionError(REPOSITORY_REFERENCE_DUPLICATE, reference.full_name)
-        found[reference.key] = reference
-    return tuple(found.values())
+def exact_reference(value: str) -> RepositoryReference:
+    """The value as exactly one repository: surrounding whitespace only is ignored; no wrapping
+    punctuation, URL or other separator is repaired."""
+    text = value.strip()
+    if not text.isascii() or text.count("/") != 1 or text.endswith("."):
+        raise RepositorySelectionError(REPOSITORY_REFERENCE_INVALID)
+    return RepositoryReference(*text.split("/"))

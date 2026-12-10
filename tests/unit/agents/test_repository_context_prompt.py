@@ -31,7 +31,6 @@ def test_a_multi_repository_run_is_told_what_the_other_repositories_are_for() ->
     brief = MultiRepoBrief(
         role="Automation backend",
         responsibility="Runs scheduled jobs.",
-        siblings=("acme/billing",),
         downstream=(),
         sibling_parts=(("acme/billing", "Billing backend", "Handles subscriptions."),),
     )

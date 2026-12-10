@@ -14,6 +14,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from ai_code_change_agent.application.repositories.live_resolver import selection_failure
 from ai_code_change_agent.domain.changes.multirepo import (
     DeclarationError,
     RepositoryDeclaration,
@@ -22,11 +23,11 @@ from ai_code_change_agent.domain.changes.multirepo import (
 )
 from ai_code_change_agent.domain.repositories.resolution import (
     RepositoryVerification,
-    ResolutionRequest,
     ResolutionResult,
 )
 from ai_code_change_agent.domain.repositories.selection import (
     RepositorySelectionError,
+    exact_reference,
     parse_reference,
 )
 
@@ -125,8 +126,6 @@ def plan_dependencies(
 
 async def preflight_repositories(
     resolver: Any,
-    issue_key: str,
-    project_key: str,
     declarations: Sequence[RepositoryDeclaration],
     max_repositories: int,
 ) -> Preflight:
@@ -139,9 +138,13 @@ async def preflight_repositories(
         out.codes.append("multi_repository_too_many")
     for i, d in enumerate(declarations[:max_repositories], 1):
         name = named_reference(d.reference, i)
-        result: ResolutionResult = await resolver.resolve(
-            ResolutionRequest(issue_key, project_key, (d.reference,))
-        )
+        result: ResolutionResult
+        try:
+            reference = exact_reference(d.reference)
+        except RepositorySelectionError as exc:
+            result = selection_failure(exc)
+        else:
+            result = await resolver.authorise(reference)
         if result.verification is not None:
             out.verifications.append(result.verification)
         if result.retryable:  # all or nothing: nothing is decided, the caller retries

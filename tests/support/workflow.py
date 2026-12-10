@@ -30,10 +30,7 @@ from ai_code_change_agent.application.jira.models import (
     JiraProject,
     JiraRichText,
 )
-from ai_code_change_agent.application.repositories.profile_reader import (
-    LoadedProfile,
-    ProfileReader,
-)
+from ai_code_change_agent.application.repositories.profile_reader import ProfileReader
 from ai_code_change_agent.application.workspaces.models import BaselineFile, WorkspaceHandle
 from ai_code_change_agent.application.workspaces.target_baseline import TargetBaselineProvider
 from ai_code_change_agent.domain.repositories.profile import RepositoryProfile
@@ -221,17 +218,13 @@ class StaticProfiles(ProfileReader):
     """The rig's profile, by its version id (a test may pass its own)."""
 
     def __init__(self, version_id: uuid.UUID, document: dict[str, Any]) -> None:
-        self._loaded = LoadedProfile(
-            version_id,
-            1,
-            hashlib.sha256(repr(sorted(document.items())).encode()).hexdigest(),
-            RepositoryProfile.model_validate(document),
-        )
+        self._version_id = version_id
+        self._profile = RepositoryProfile.model_validate(document)
 
-    async def get(self, version_id: uuid.UUID) -> LoadedProfile:
-        if version_id != self._loaded.version_id:
+    async def get(self, version_id: uuid.UUID) -> RepositoryProfile:
+        if version_id != self._version_id:
             raise AssertionError("unexpected profile version")
-        return self._loaded
+        return self._profile
 
 
 class RecordingPublisher:

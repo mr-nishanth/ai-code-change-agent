@@ -18,7 +18,6 @@ def test_the_suggested_verify_command_parses_with_the_real_cli() -> None:
 @pytest.mark.parametrize(
     ("code", "fix"),
     [
-        ("repository_selection_required", "Start the Story's Summary"),
         ("repository_declaration_missing", "Start the Story's Summary"),
         ("repository_declaration_malformed", "Close the bracket"),
         ("repository_declaration_ambiguous", "one bracket group"),
@@ -28,7 +27,6 @@ def test_the_suggested_verify_command_parses_with_the_real_cli() -> None:
         ("repository_keyword_unknown", "mappings list"),
         ("repository_mapping_disabled", "disabled"),
         ("repository_mapping_invalid", "incomplete or invalid"),
-        ("repository_reference_duplicate", "selected twice"),
         ("repository_selection_ambiguous", "declare fewer"),
         ("github_owner_not_configured", "GITHUB_PAT_TOKENS"),
         ("github_push_permission_missing", "write"),

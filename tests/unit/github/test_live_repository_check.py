@@ -9,18 +9,17 @@ from typing import Any
 import httpx
 import pytest
 
+from ai_code_change_agent.application.multirepo.preflight import preflight_repositories
 from ai_code_change_agent.application.repositories.live_resolver import LiveRepositoryResolver
 from ai_code_change_agent.application.repositories.profile_reader import ProfileReader
+from ai_code_change_agent.domain.changes.multirepo import RepositoryDeclaration
 from ai_code_change_agent.domain.repositories.resolution import (
     ResolutionOutcome,
-    ResolutionRequest,
     ResolutionResult,
 )
+from ai_code_change_agent.domain.repositories.selection import exact_reference
 from ai_code_change_agent.domain.repositories.target import repository_uuid
-from ai_code_change_agent.domain.repositories.templates import (
-    BUILTIN_PROFILE_SHA256,
-    BUILTIN_PROFILE_VERSION_ID,
-)
+from ai_code_change_agent.domain.repositories.templates import BUILTIN_PROFILE_VERSION_ID
 from ai_code_change_agent.integrations.github.authentication import single_owner
 from ai_code_change_agent.integrations.github.http import GitHubRequestPolicy
 from ai_code_change_agent.integrations.github.repositories import (
@@ -74,14 +73,17 @@ def no_wait_policy() -> GitHubRequestPolicy:
     return GitHubRequestPolicy(inline_wait_cap_seconds=0, sleep=_no_sleep, rand=lambda: 0.0)
 
 
-async def resolve(answer: Answer, reference: str = "acme/shop-service") -> ResolutionResult:
+SHOP = exact_reference("acme/shop-service")
+
+
+async def resolve(answer: Answer) -> ResolutionResult:
     resolver, _ = rig(answer)
-    return await resolver.resolve(ResolutionRequest("SHOP-1", "SHOP", (reference,)))
+    return await resolver.authorise(SHOP)
 
 
 async def test_a_granted_python_repository_resolves_to_its_canonical_target() -> None:
     resolver, seen = rig(lambda _: httpx.Response(200, json=body()))
-    result = await resolver.resolve(ResolutionRequest("SHOP-1", "SHOP", ("acme/shop-service",)))
+    result = await resolver.authorise(SHOP)
     assert result.resolved and result.target is not None
     target = result.target
     assert (target.provider, target.owner, target.name) == ("github", "Acme", "Shop-Service")
@@ -89,7 +91,6 @@ async def test_a_granted_python_repository_resolves_to_its_canonical_target() ->
     assert target.resolved_at == NOW
     assert result.repository_id == repository_uuid("github", "424242") == target.repository_id
     assert result.profile_version_id == BUILTIN_PROFILE_VERSION_ID
-    assert result.profile_sha256 == BUILTIN_PROFILE_SHA256
     (request,) = seen
     assert request.method == "GET" and request.url.path == "/repos/acme/shop-service"
     assert request.url.host == "api.github.com"
@@ -182,17 +183,8 @@ async def test_a_rate_limit_carries_the_providers_wait() -> None:
 @pytest.mark.parametrize("reference", ["acme/..", "acme/shop.git", "https://github.com/a/b"])
 async def test_an_invalid_reference_never_reaches_github(reference: str) -> None:
     resolver, seen = rig(lambda _: httpx.Response(200, json=body()))
-    result = await resolver.resolve(ResolutionRequest("SHOP-1", "SHOP", (reference,)))
-    assert result.failure_code == "repository_reference_invalid" and seen == []
-
-
-async def test_no_or_several_references_never_reach_github() -> None:
-    resolver, seen = rig(lambda _: httpx.Response(200, json=body()))
-    none = await resolver.resolve(ResolutionRequest("SHOP-1", "SHOP", ()))
-    two = await resolver.resolve(ResolutionRequest("SHOP-1", "SHOP", ("acme/a", "acme/b")))
-    assert none.failure_code == "repository_selection_required"
-    assert two.failure_code == "repository_selection_ambiguous"
-    assert seen == []
+    checked = await preflight_repositories(resolver, [RepositoryDeclaration(reference)], 5)
+    assert checked.codes == ["repository_reference_invalid"] and seen == []
 
 
 async def test_the_adapter_itself_refuses_dot_segments_without_a_request() -> None:
@@ -211,7 +203,7 @@ async def test_the_adapter_itself_refuses_dot_segments_without_a_request() -> No
 
 async def test_a_recheck_reads_the_stored_name_again() -> None:
     resolver, seen = rig(lambda _: httpx.Response(200, json=body()))
-    first = await resolver.resolve(ResolutionRequest("SHOP-1", "SHOP", ("acme/shop-service",)))
+    first = await resolver.authorise(SHOP)
     assert first.target is not None
     again = await resolver.recheck(first.target)
     assert again.target is not None and again.target.same_repository(first.target)
@@ -219,9 +211,9 @@ async def test_a_recheck_reads_the_stored_name_again() -> None:
 
 
 async def test_the_builtin_profile_is_read_by_its_version_id() -> None:
-    loaded = await ProfileReader().get(BUILTIN_PROFILE_VERSION_ID)
-    assert loaded.sha256 == BUILTIN_PROFILE_SHA256 and loaded.profile.toolchains == ("python",)
-    assert [c.argv for c in loaded.profile.commands] == [("python", "-m", "pytest", "-q")]
+    profile = await ProfileReader().get(BUILTIN_PROFILE_VERSION_ID)
+    assert profile.toolchains == ("python",)
+    assert [c.argv for c in profile.commands] == [("python", "-m", "pytest", "-q")]
 
 
 def test_a_malformed_retry_after_is_ignored_not_raised() -> None:

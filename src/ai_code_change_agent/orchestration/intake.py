@@ -171,7 +171,6 @@ class IntakeHandler:
                     await self._coordinator.start(
                         request_id,
                         issue.key,
-                        request.jira_project_key,
                         declarations,
                         on_authorised=partial(self._record, request_id, resolution),
                     )

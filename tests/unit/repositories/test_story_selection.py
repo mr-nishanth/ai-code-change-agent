@@ -13,8 +13,8 @@ from ai_code_change_agent.domain.repositories import selection as sel
 from ai_code_change_agent.domain.repositories.declaration import DECLARATION_MISSING
 from ai_code_change_agent.domain.repositories.selection import (
     RepositorySelectionError,
+    exact_reference,
     parse_reference,
-    select_references,
 )
 from tests.support.live_repos import declare
 from tests.support.mappings import FakeMappings, summary_for
@@ -55,57 +55,22 @@ MALFORMED = [
 ]
 
 
-def code(*values: str) -> str:
+def code(value: str) -> str:
     with pytest.raises(RepositorySelectionError) as raised:
-        select_references(values)
+        exact_reference(value)
     return raised.value.code
 
 
-def names(*values: str) -> list[str]:
-    return [r.full_name for r in select_references(values)]
-
-
-# ---- one value, several values ---------------------------------------------------------------
+# ---- one value is exactly one repository ------------------------------------------------------
 def test_one_value_is_a_single_repository() -> None:
-    assert names("acme/shop-service") == ["acme/shop-service"]
-    assert names("  Acme/Shop_Service.v2  ") == ["Acme/Shop_Service.v2"]  # case kept
-
-
-def test_same_owner_four_repositories_keep_selection_order() -> None:  # KAN-65 shape
-    four = ("acme/web", "acme/api", "acme/worker", "acme/docs")
-    assert names(*four) == list(four)
-
-
-def test_cross_owner_three_repositories_keep_selection_order() -> None:
-    three = ("acme/api", "globex/web", "initech/cli")
-    assert names(*three) == list(three)
+    assert exact_reference("acme/shop-service").full_name == "acme/shop-service"
+    assert exact_reference("  Acme/Shop_Service.v2  ").full_name == "Acme/Shop_Service.v2"
 
 
 # ---- refusals ---------------------------------------------------------------------------------
-def test_no_value_is_refused() -> None:
-    assert code() == sel.REPOSITORY_SELECTION_REQUIRED
-
-
-@pytest.mark.parametrize("value", MALFORMED)
-def test_a_malformed_value_is_invalid_even_next_to_a_valid_one(value: str) -> None:
+@pytest.mark.parametrize("value", [*MALFORMED, "  "])
+def test_a_malformed_value_is_invalid(value: str) -> None:
     assert code(value) == sel.REPOSITORY_REFERENCE_INVALID
-    assert code("acme/ok", value) == sel.REPOSITORY_REFERENCE_INVALID
-
-
-def test_a_blank_value_is_invalid() -> None:
-    assert code("acme/ok", "  ") == sel.REPOSITORY_REFERENCE_INVALID
-
-
-def test_a_duplicate_is_refused_case_insensitively_and_named() -> None:
-    with pytest.raises(RepositorySelectionError) as raised:
-        select_references(("Acme/Shop", "acme/api", "ACME/SHOP"))
-    assert raised.value.code == sel.REPOSITORY_REFERENCE_DUPLICATE
-    assert raised.value.detail == "ACME/SHOP"
-
-
-def test_far_too_many_values_are_refused() -> None:
-    many = tuple(f"acme/r{i}" for i in range(sel.MAX_REFERENCES + 1))
-    assert code(*many) == sel.REPOSITORY_SELECTION_AMBIGUOUS
 
 
 # ---- the description never selects, adds or overrides ---------------------------------------

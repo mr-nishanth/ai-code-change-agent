@@ -20,13 +20,12 @@ class CodingAgentConfig:
     # Clear old tool outputs (no model call) once the prompt exceeds this many tokens; keeps the
     # last five results and the todo list. Summarisation (built in) handles the rest.
     clear_tool_outputs_tokens: int = 60_000
-    # Hard guards against runaway loops, for any model: model calls per phase run (the SDK's
-    # recursion limit counts graph steps, not paid calls) and a USD budget per phase run.
+    # Hard guard against runaway loops, for any model: model calls per phase run (the SDK's
+    # recursion limit counts graph steps, not paid calls).
     max_model_calls: int = 80
     # Tool calls per phase run (ToolCallLimitMiddleware, exit_behavior="error"): a run past it
     # ends with agent_tool_call_limit instead of looping on tools (AGENT_MAX_TOOL_CALLS_PER_RUN).
     max_tool_calls: int = 200
-    max_phase_cost_usd: float | None = 2.0
     # Browser tools (only injected for a Story with a website target): actions per phase and the
     # per-command timeouts passed to the runner.
     browser_max_actions: int = 40
@@ -45,12 +44,12 @@ class MultiRepoBrief:
 
     role: str | None
     responsibility: str | None
-    siblings: tuple[str, ...]  # other repositories, changed by separate isolated runs
     downstream: tuple[str, ...]  # repositories that consume this one's published contract
     upstream_contracts: tuple[tuple[str, str, str], ...] = ()  # (repository key, sha256, text)
     # upstream repositories whose run skipped validation on the Story's request (NOT VALIDATED)
     unvalidated_upstreams: tuple[str, ...] = ()
-    # (repository key, role, responsibility) of the other repositories: what is NOT this run's part
+    # (repository key, role, responsibility) of the other repositories, changed by separate
+    # isolated runs: what is NOT this run's part
     sibling_parts: tuple[tuple[str, str | None, str | None], ...] = ()
 
 

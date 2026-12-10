@@ -35,7 +35,7 @@ def test_options_are_platform_instructions_in_every_phase() -> None:
         review_feedback="please rename it",
         revision_number=1,
         multi_repo=MultiRepoBrief(
-            role="api", responsibility=None, siblings=("web",), downstream=()
+            role="api", responsibility=None, downstream=(), sibling_parts=(("web", None, None),)
         ),
     )
     for task in (
@@ -75,7 +75,7 @@ def test_an_unvalidated_upstream_contract_is_marked() -> None:
         multi_repo=MultiRepoBrief(
             role="web",
             responsibility=None,
-            siblings=("api",),
+            sibling_parts=(("api", None, None),),
             downstream=(),
             upstream_contracts=(("api", "a" * 64, "GET /x"),),
             unvalidated_upstreams=("api",),

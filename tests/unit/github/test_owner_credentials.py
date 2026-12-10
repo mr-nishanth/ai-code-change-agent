@@ -395,7 +395,7 @@ def test_no_token_reaches_the_story_or_the_agent_prompt(monkeypatch: pytest.Monk
     context = StoryContext(
         story.issue_key, story.summary, story.description, story.acceptance_criteria,
         "globex/web", "c" * 40, ("python -m pytest -q",),
-        multi_repo=MultiRepoBrief("frontend", None, ("acme/api",), ()),
+        multi_repo=MultiRepoBrief("frontend", None, (), sibling_parts=(("acme/api", None, None),)),
     )  # fmt: skip
     text = repr(story) + planning_task(context)
     for token in (TOKEN_A, TOKEN_B, TOKEN_C):

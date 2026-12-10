@@ -62,7 +62,6 @@ class TargetBaselineProvider:
         self,
         *,
         repository_id: uuid.UUID,
-        profile_version_id: uuid.UUID,
         target: RepositoryTarget | None = None,
     ) -> str:
         reader, repository = self._target(repository_id, target)
@@ -72,7 +71,6 @@ class TargetBaselineProvider:
         self,
         *,
         repository_id: uuid.UUID,
-        profile_version_id: uuid.UUID,
         base_commit_sha: str,
         target: RepositoryTarget | None = None,
     ) -> VerifiedBaseline:
@@ -86,14 +84,12 @@ class TargetBaselineProvider:
         self,
         *,
         repository_id: uuid.UUID,
-        profile_version_id: uuid.UUID,
         base_commit_sha: str,
         target: RepositoryTarget | None = None,
     ) -> BaselineSource:
         return VerifiedBaselineSource(
             await self.read(
                 repository_id=repository_id,
-                profile_version_id=profile_version_id,
                 base_commit_sha=base_commit_sha,
                 target=target,
             )

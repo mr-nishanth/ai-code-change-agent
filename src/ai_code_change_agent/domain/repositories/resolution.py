@@ -23,15 +23,6 @@ class ResolutionOutcome(StrEnum):
     PROFILE_UNSUPPORTED = "PROFILE_UNSUPPORTED"  # archived, or not a Python repository
 
 
-@dataclass(frozen=True)
-class ResolutionRequest:
-    """Untrusted inputs from a Jira Story: the project and the configured reference value(s)."""
-
-    issue_key: str
-    project_key: str
-    references: tuple[str, ...] = ()
-
-
 PULL_REQUESTS_NOT_OBSERVABLE = "not_observable_before_write"
 
 
@@ -72,8 +63,6 @@ class ResolutionResult:
     repository_id: uuid.UUID | None = None
     repository_key: str | None = None
     profile_version_id: uuid.UUID | None = None
-    profile_version: int | None = None
-    profile_sha256: str | None = None
     # never a token or a provider response body
     target: RepositoryTarget | None = None
     code: str | None = None  # the fixed failure code of an unresolved result

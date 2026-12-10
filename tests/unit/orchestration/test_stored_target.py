@@ -262,22 +262,18 @@ async def test_a_target_that_is_not_the_attempts_repository_is_refused() -> None
 
     reader = StubReader()
     provider = TargetBaselineProvider(BaselineReaders({"github": reader}))
-    sha = await provider.pin(
-        repository_id=TARGET.repository_id, profile_version_id=TARGET.repository_id, target=TARGET
-    )
+    sha = await provider.pin(repository_id=TARGET.repository_id, target=TARGET)
     assert sha == workflow.BASE and reader.repositories == [TARGET_REPOSITORY]
     other = TARGET.__class__(**{**TARGET.__dict__, "provider_repository_id": "1"})
     with pytest.raises(BaselineError, match="target_identity_invalid"):
         await provider.pin(
             repository_id=TARGET.repository_id,
-            profile_version_id=TARGET.repository_id,
             target=other,
         )
     unknown = TARGET.__class__(**{**TARGET.__dict__, "provider": "gitlab"})
     with pytest.raises(BaselineError, match="baseline_provider_unavailable"):  # no fallback
         await provider.read(
             repository_id=unknown.repository_id,
-            profile_version_id=TARGET.repository_id,
             base_commit_sha=workflow.BASE,
             target=unknown,
         )

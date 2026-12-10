@@ -92,7 +92,6 @@ class DeliveryReceipt:
     commit_sha: str | None = None
     tree_hash: str | None = None  # platform tree hash re-computed from the commit that now exists
     created: bool = False  # False when an identical delivery already existed
-    pr_id: str | None = None
     pr_url: str | None = None
     failure_code: str | None = None
     pr_number: int | None = None

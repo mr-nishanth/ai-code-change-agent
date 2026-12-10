@@ -43,27 +43,21 @@ from ai_code_change_agent.domain.repositories.mapping import (
 from ai_code_change_agent.domain.repositories.resolution import (
     RepositoryVerification,
     ResolutionOutcome,
-    ResolutionRequest,
     ResolutionResult,
 )
 from ai_code_change_agent.domain.repositories.selection import (
     REPOSITORY_ARCHIVED,
     REPOSITORY_DISABLED,
     REPOSITORY_PROFILE_UNSUPPORTED,
-    REPOSITORY_REFERENCE_DUPLICATE,
     REPOSITORY_REFERENCE_INVALID,
     REPOSITORY_SELECTION_AMBIGUOUS,
-    REPOSITORY_SELECTION_REQUIRED,
     RepositoryReference,
     RepositorySelectionError,
     parse_reference,
-    select_references,
 )
 from ai_code_change_agent.domain.repositories.target import RepositoryTarget
 from ai_code_change_agent.domain.repositories.templates import (
     BUILTIN_PROFILE_LANGUAGE,
-    BUILTIN_PROFILE_SHA256,
-    BUILTIN_PROFILE_VERSION,
     BUILTIN_PROFILE_VERSION_ID,
 )
 
@@ -83,19 +77,15 @@ SELECTION_ADVICE = {
     MAPPING_DISABLED: "The keyword's mapping is disabled. " + _FIX_MAPPING,
     MAPPING_INVALID: "The keyword's mapping is incomplete or invalid; an operator must fix it. "
     + _FIX_MAPPING,
-    REPOSITORY_SELECTION_REQUIRED: _FIX_SUMMARY,
     REPOSITORY_SELECTION_AMBIGUOUS: "The Summary selects more repositories than one Story may "
     "change; declare fewer.",
     REPOSITORY_REFERENCE_INVALID: "A repository must be exactly owner/repo. " + _FIX_MAPPING,
-    REPOSITORY_REFERENCE_DUPLICATE: "The same repository is selected twice.",
 }
 _OUTCOME = {
     DECLARATION_MISSING: ResolutionOutcome.MISSING_REFERENCE,
-    REPOSITORY_SELECTION_REQUIRED: ResolutionOutcome.MISSING_REFERENCE,
     KEYWORD_UNKNOWN: ResolutionOutcome.MISSING_REFERENCE,
     DECLARATION_AMBIGUOUS: ResolutionOutcome.AMBIGUOUS_REFERENCE,
     REPOSITORY_SELECTION_AMBIGUOUS: ResolutionOutcome.AMBIGUOUS_REFERENCE,
-    REPOSITORY_REFERENCE_DUPLICATE: ResolutionOutcome.AMBIGUOUS_REFERENCE,
 }
 GITHUB_PUSH_PERMISSION_MISSING = "github_push_permission_missing"
 _CREDENTIAL = {"github_owner_not_configured": "missing", "github_credential_invalid": "invalid"}
@@ -150,16 +140,6 @@ class LiveRepositoryResolver:
         if not self._languages:
             raise ValueError("at least one repository language must be allowed")
         self._language_text = ", ".join(sorted(language.strip() for language in languages))
-
-    async def resolve(self, request: ResolutionRequest) -> ResolutionResult:
-        """Exactly one reference, validated strictly, then authorised live."""
-        try:
-            references = select_references(request.references)
-        except RepositorySelectionError as exc:
-            return selection_failure(exc)
-        if len(references) != 1:
-            return selection_failure(RepositorySelectionError(REPOSITORY_SELECTION_AMBIGUOUS))
-        return await self.authorise(references[0])
 
     async def recheck(self, stored: RepositoryTarget) -> ResolutionResult:
         """A fresh live check of a stored target (a retried intake): the same owner/name is read
@@ -256,8 +236,6 @@ class LiveRepositoryResolver:
             repository_id=target.repository_id,
             repository_key=target.full_name,
             profile_version_id=BUILTIN_PROFILE_VERSION_ID,
-            profile_version=BUILTIN_PROFILE_VERSION,
-            profile_sha256=BUILTIN_PROFILE_SHA256,
             target=target,
             verification=record("", **seen),
         )

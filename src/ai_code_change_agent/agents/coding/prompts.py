@@ -282,9 +282,10 @@ def _multi_repo_block(story: StoryContext) -> str:
     brief = story.multi_repo
     if brief is None:
         return _repository_block(story)
+    siblings = ", ".join(key for key, _, _ in brief.sibling_parts) or "none"
     lines = [
         "\nMULTI-REPOSITORY STORY. You work ONLY in this repository "
-        f"({story.repository_key}); the other repositories ({', '.join(brief.siblings) or 'none'}) "
+        f"({story.repository_key}); the other repositories ({siblings}) "
         "are changed by separate, isolated runs. Implement only this repository's part.",
     ]
     part = [f"Role: {brief.role}"] if brief.role else []

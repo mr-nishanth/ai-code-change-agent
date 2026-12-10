@@ -63,7 +63,7 @@ async def main(work: str, repository_key: str) -> None:
     )
     agent = CodingAgent(
         build_chat_model(s),
-        CodingAgentConfig(max_model_calls=30, max_phase_cost_usd=1.0, run_timeout_seconds=900),
+        CodingAgentConfig(max_model_calls=30, run_timeout_seconds=900),
         tools,
         usage.handlers,
     )

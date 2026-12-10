@@ -421,7 +421,7 @@ async def test_children_resumed_after_their_gates_finish_the_parent_once(
         reporter=durable(reporter), max_repositories=5, max_job_attempts=3,
     )  # fmt: skip
     request_id = await seed_request(app_table)
-    parent = await coordinator.start(request_id, "SHOP-9", "SHOP", declare(TWO))
+    parent = await coordinator.start(request_id, "SHOP-9", declare(TWO))
     _, children = await store.load(parent.id)
     attempts: dict[str, CodeChangeAttempt] = {}
     for c in children:  # each CHILD job ran up to its plan gate and SUCCEEDED
@@ -487,7 +487,7 @@ async def test_the_owner_preflight_record_is_stored_without_any_token(app_table:
         max_repositories=5, max_job_attempts=3,
     )  # fmt: skip
     request_id = await seed_request(app_table)
-    parent = await coordinator.start(request_id, "SHOP-9", "SHOP", declarations_for(CROSS, ""))
+    parent = await coordinator.start(request_id, "SHOP-9", declarations_for(CROSS, ""))
     loaded, children = await store.load(parent.id)
     record = loaded.declaration["verification"]
     assert [(v["repository"], v["owner"], v["owner_access"]) for v in record] == [

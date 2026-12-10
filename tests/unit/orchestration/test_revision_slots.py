@@ -630,7 +630,7 @@ async def test_an_overtaken_last_attempt_resumes_the_recorded_attempt(tmp_path: 
         )
         return number
 
-    async def resume(revision: Revision, attempt_id: uuid.UUID) -> None:
+    async def resume(attempt_id: uuid.UUID) -> None:
         resumed.append(attempt_id)
 
     ctx.handler._claim_slot = claim  # type: ignore[method-assign]

@@ -30,7 +30,7 @@ from ai_code_change_agent.composition import (
 from ai_code_change_agent.core.config import Settings
 from ai_code_change_agent.core.errors import ConfigurationError
 from ai_code_change_agent.domain.changes.states import AttemptStatus
-from ai_code_change_agent.domain.repositories.resolution import ResolutionRequest
+from ai_code_change_agent.domain.repositories.selection import exact_reference
 from ai_code_change_agent.domain.repositories.target import repository_uuid
 from ai_code_change_agent.domain.repositories.templates import BUILTIN_PROFILE_VERSION_ID
 from ai_code_change_agent.integrations.aws import AwsClients
@@ -166,7 +166,7 @@ async def test_an_intake_retry_reuses_the_stored_target_and_only_re_checks_it_li
 async def test_an_intake_retry_refuses_when_the_stored_name_now_is_another_repository() -> None:
     changes = MemoryChanges()
     request = changes.add_request()
-    resolved = await resolver().resolve(ResolutionRequest("SHOP-1", "SHOP", ("acme/shop-service",)))
+    resolved = await resolver().authorise(exact_reference("acme/shop-service"))
     assert resolved.target is not None and resolved.repository_id is not None
     await changes.service().assign_repository(
         request.id, resolved.repository_id, BUILTIN_PROFILE_VERSION_ID, target=resolved.target
@@ -612,7 +612,7 @@ async def test_a_request_with_a_stored_target_never_re_reads_the_story_for_repos
 
     changes = MemoryChanges()
     request = changes.add_request()
-    resolved = await resolver().resolve(ResolutionRequest("SHOP-1", "SHOP", ("acme/shop-service",)))
+    resolved = await resolver().authorise(exact_reference("acme/shop-service"))
     assert resolved.target is not None and resolved.repository_id is not None
     await changes.service().assign_repository(
         request.id, resolved.repository_id, BUILTIN_PROFILE_VERSION_ID, target=resolved.target
