@@ -12,6 +12,7 @@ from pathlib import Path
 
 from pydantic import SecretStr
 
+from ai_code_change_agent.application.costs.pricing import PriceTable
 from ai_code_change_agent.core.config import Settings
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -140,6 +141,17 @@ def test_required_markers_agree_between_env_example_and_the_doc() -> None:
             example_required.add(name)
     assert example_required, "no required key marked in .env.example"
     assert doc_required == example_required, (doc_required, example_required)
+
+
+def test_the_price_file_example_in_the_doc_loads_and_replaces_the_built_in_table(
+    tmp_path: Path,
+) -> None:
+    section = CONFIGURATION.split("### Price file (`LLM_PRICING_FILE`)", 1)[1]
+    path = tmp_path / "prices.json"
+    path.write_text(section.split("```json\n", 1)[1].split("```", 1)[0])
+    table = PriceTable.from_file(path)
+    assert table.knows("claude-haiku-5-5") and table.knows("us.anthropic.claude-sonnet-5-5-v1:0")
+    assert not table.knows("claude-opus-5-5")  # not merged with the built-in table
 
 
 def test_the_removed_database_settings_stay_removed() -> None:

@@ -267,8 +267,35 @@ Two providers only: `anthropic` (Claude API, local development and tests) and `b
 | `LLM_MAX_OUTPUT_TOKENS` | `8192` |  | worker | Output tokens per model call. |
 | `LLM_CONTEXT_TOKENS` | `128000` |  | worker | Model input window: drives summarisation (85%) and tool-output trimming (50%). Set as the model profile's `max_input_tokens`; Deep Agents keeps 10% after summarising, and the agent keeps the last five tool outputs. |
 | `LLM_REQUESTS_PER_MINUTE` | (unlimited) |  | worker | Client-side pacing of model calls (empty = unlimited). `InMemoryRateLimiter` on the model spaces calls before the provider rate-limits. |
-| `LLM_PRICING_FILE` | (built-in table) |  | worker, CLI | Optional JSON price list (absolute, `~/` or checkout-relative; empty = unset) overriding the built-in table. Built-in table: `application/costs/pricing.py`, version `anthropic-api-2026-11-25`. |
+| `LLM_PRICING_FILE` | (built-in table) |  | worker, CLI | Optional JSON price list (absolute, `~/` or checkout-relative; empty = unset) that replaces the built-in table. Leave empty for `claude-haiku-5-5`, `claude-sonnet-5-5` and `claude-opus-5-5`. See [Price file](#price-file-llm_pricing_file). Built-in table: `application/costs/pricing.py`, version `anthropic-api-2026-11-25`. |
 | `DEEP_AGENT_RECURSION_LIMIT` | `250` |  | worker | LangGraph recursion limit of one agent run. |
+
+### Price file (`LLM_PRICING_FILE`)
+
+Leave it empty for `claude-haiku-5-5`, `claude-sonnet-5-5` and `claude-opus-5-5`: their prices are built in. Their Bedrock ids (for example `us.anthropic.claude-sonnet-5-5-v1:0`) need no file for the cost cap, which uses the same list price, but reports show their cost as unknown, and such an id cannot be `LLM_FALLBACK_MODEL` until a file prices it. Set a file only for that, for another model, or when your prices differ.
+
+The file **replaces** the built-in table; it is not merged with it. List every model you use. Rates are USD per million tokens; all five are required, `long_context` and `long_context_threshold` are optional. The numbers below are examples: put your own.
+
+```json
+{
+  "version": "my-prices-2026-12",
+  "models": {
+    "claude-haiku-5-5": {
+      "input": "0.10", "output": "0.50",
+      "cache_write_5m": "0.125", "cache_write_1h": "0.20", "cache_read": "0.01",
+      "long_context": {
+        "input": "0.50", "output": "2.50",
+        "cache_write_5m": "0.625", "cache_write_1h": "1.00", "cache_read": "0.05"
+      },
+      "long_context_threshold": 100000
+    },
+    "us.anthropic.claude-sonnet-5-5-v1:0": {
+      "input": "2.00", "output": "10.00",
+      "cache_write_5m": "2.50", "cache_write_1h": "4.00", "cache_read": "0.10"
+    }
+  }
+}
+```
 
 
 ## AWS services (DynamoDB, SQS, S3)

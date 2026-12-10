@@ -45,6 +45,22 @@ obsolete names without printing values.
 | `LLM_FALLBACK_MODEL` (optional) | a second model of the same provider, used when a call fails |
 | `ANTHROPIC_API_KEY` (`anthropic`) or `BEDROCK_REGION` (`bedrock`) | model access |
 
+### Which model: testing and production
+
+| Setting | Testing (current) | Production example |
+|---|---|---|
+| `LLM_MODEL` | `claude-haiku-5-5` | `claude-sonnet-5-5` |
+| `LLM_FALLBACK_MODEL` | `claude-haiku-5-5` | `claude-haiku-5-5` |
+
+`.env.example` has the testing values, with the production ones commented out. The fallback is asked only
+when the main model fails; when both are the same model it only retries that model. Sonnet costs more per
+token than Haiku, so a phase reaches `LLM_MAX_COST_PER_PHASE_USD` sooner. Staging and production require
+`LLM_PROVIDER=bedrock`: use your Bedrock model ids there, with a
+[price file](CONFIGURATION.md#price-file-llm_pricing_file) if you set a fallback. No price file is needed
+for the three Claude 5.5 ids above.
+
+### Approval signing key
+
 `APPROVAL_SIGNING_KEY` signs every "this change is approved" record that ACCA saves in DynamoDB. The
 signature is checked just before ACCA pushes to GitHub, so someone who can write to the database cannot
 fake an approval and get code pushed. For example, a record added by hand that says "`cli:alice` approved

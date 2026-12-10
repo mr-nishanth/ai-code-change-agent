@@ -68,7 +68,7 @@ call_cost = input x input_rate + output x output_rate + cache_write_5m x w5 + ca
 - A Haiku prompt is measured as input + cache writes + cache reads. Over 100,000 tokens, every category of that request pays the long-context rate.
 - `inference_geo: "us"` multiplies the cost by 1.1.
 - A model without a configured price is reported as unknown cost.
-- To override the rates, set `LLM_PRICING_FILE` to an absolute path to a JSON price list. The format is in `PriceTable.from_file`.
+- To override the rates, set `LLM_PRICING_FILE` to a JSON price list. It replaces the built-in table, so list every model you use. Format and example: [CONFIGURATION.md](CONFIGURATION.md#price-file-llm_pricing_file).
 
 ## Reports
 
