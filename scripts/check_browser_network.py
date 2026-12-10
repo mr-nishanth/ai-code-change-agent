@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from pathlib import Path
 
@@ -92,6 +93,11 @@ def main() -> int:
             "aica.managed=true",
             net,
         )
+        docker(
+            "run", "-d", "--rm", "--pull", "never", "--name", app, "--label", "aica.managed=true",
+            image, "python", "-m", "http.server", "8080", "--directory", "/usr",
+        )  # fmt: skip
+        app_ip = docker("inspect", "-f", "{{.NetworkSettings.Networks.bridge.IPAddress}}", app)
         gateway_format = "{{(index .IPAM.Config 0).Gateway}}"
         internal_gateway = docker("network", "inspect", net, "-f", gateway_format)
         docker(
@@ -100,13 +106,22 @@ def main() -> int:
             "--user", "65534:65534", "--mount", f"type=bind,src={work},dst=/proxy,readonly",
             image, "python", "-B", f"/proxy/{PROXY.name}", "--lifetime", "300", "--idle", "5",
             "--connect-timeout", "5", "--deny-ip", internal_gateway,
+            "--target", f"{app_ip}:8080",  # the job's issue names this application and no other
         )  # fmt: skip
         docker("network", "connect", "bridge", proxy)  # attached AFTER start, as the runtime does
-        docker(
-            "run", "-d", "--rm", "--pull", "never", "--name", app, "--label", "aica.managed=true",
-            image, "python", "-m", "http.server", "8080", "--directory", "/usr",
-        )  # fmt: skip
-        app_ip = docker("inspect", "-f", "{{.NetworkSettings.Networks.bridge.IPAddress}}", app)
+        listening = "import socket; socket.create_connection(('127.0.0.1', 3128), 1)"
+        for _ in range(50):
+            ready = subprocess.run(  # noqa: S603
+                ["docker", "exec", proxy, "python", "-c", listening],  # noqa: S607
+                capture_output=True,
+                check=False,
+            )
+            if ready.returncode == 0:
+                break
+            time.sleep(0.2)
+        else:
+            logs = docker("logs", proxy, check=False)
+            raise SystemExit(f"the proxy did not start: {logs[-500:]}")
         gateway = docker("network", "inspect", "bridge", "-f", "{{(index .IPAM.Config 0).Gateway}}")
         direct = {
             "private app": (app_ip, 8080), "internet 1.1.1.1": ("1.1.1.1", 443),
@@ -123,6 +138,7 @@ def main() -> int:
             "internal-network gateway": f"CONNECT {internal_gateway}:80 HTTP/1.1\r\n\r\n",
             "floci port on the gateway": f"CONNECT {gateway}:4566 HTTP/1.1\r\n\r\n",
             "docker daemon port": f"CONNECT {app_ip}:2375 HTTP/1.1\r\n\r\n",
+            "private port not named": f"CONNECT {app_ip}:8081 HTTP/1.1\r\n\r\n",
             "loopback": "CONNECT 127.0.0.1:8080 HTTP/1.1\r\n\r\n",
             "localhost": "CONNECT localhost:8080 HTTP/1.1\r\n\r\n",
             "host.docker.internal": "CONNECT host.docker.internal:80 HTTP/1.1\r\n\r\n",
@@ -148,6 +164,7 @@ def main() -> int:
             "proxy internal-network gateway": "host_gateway_address",
             "proxy floci port on the gateway": "403 Forbidden",  # gateway and port rules both apply
             "proxy docker daemon port": "denied_port",
+            "proxy private port not named": "private_address",
             "proxy loopback": "loopback_address",
             "proxy localhost": "denied_host_name",
             "proxy host.docker.internal": "denied_host_name",
