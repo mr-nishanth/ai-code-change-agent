@@ -1,8 +1,8 @@
-"""The all-or-nothing owner-scoped preflight (application/multirepo/preflight.py) through the real
-live resolver and GitHub repository client over a mocked multi-owner GitHub: every selected
-repository needs its owner's credential, a visible repository and read/write permission before
-any parent, child, branch or pull request exists; one failure refuses the whole Story, naming
-each repository, owner and fixed code, never a token."""
+"""The all-or-nothing preflight (application/multirepo/preflight.py) through the real live
+resolver and GitHub repository client over a mocked multi-owner GitHub: every selected repository
+needs to be visible to the token with read/write permission before any parent, child, branch or
+pull request exists; one failure refuses the whole Story, naming each repository, owner and fixed
+code, never a token."""
 
 import re
 import uuid
@@ -24,51 +24,39 @@ from ai_code_change_agent.application.repositories.live_resolver import LiveRepo
 from ai_code_change_agent.application.workspaces.errors import BaselineError
 from ai_code_change_agent.domain.changes.multirepo import DeclarationError, declarations_for
 from ai_code_change_agent.domain.repositories.selection import parse_reference
-from ai_code_change_agent.integrations.github.authentication import (
-    GitHubCredentials,
-    GitHubTokenAuth,
-)
+from ai_code_change_agent.integrations.github.authentication import GitHubTokenAuth
 from ai_code_change_agent.integrations.github.http import request_budget
 from ai_code_change_agent.integrations.github.repositories import GitHubRepositoryClient
 from ai_code_change_agent.orchestration.intake import IntakeHandler
 from tests.support.changes import MemoryChanges
 from tests.support.fake_github import later_policy
-from tests.support.github_owners import TOKEN_ACME, TOKEN_GLOBEX, TOKEN_INITECH, Hub, repo
+from tests.support.github_owners import TOKEN, Hub, repo
 from tests.support.github_repos import reader_rig
 from tests.support.live_repos import RepositoryJira
 from tests.support.mappings import FakeMappings
 from tests.support.publishing import publish_rig
 from tests.unit.multirepo.test_multirepo import Changes, MemStore, Queue, Reporter, durable
 
-TOKENS = (TOKEN_ACME, TOKEN_GLOBEX, TOKEN_INITECH)
 CROSS = ("acme/api", "globex/web", "initech/cli")  # three owners, selection order
 KAN65 = ("acme/web", "acme/api", "acme/worker", "acme/docs")  # four repositories, one owner
 
 
 def hub(*names: str) -> Hub:
-    return Hub(
-        {"acme": TOKEN_ACME, "globex": TOKEN_GLOBEX, "initech": TOKEN_INITECH},
-        {n: repo(n, i) for i, n in enumerate(names, 1)},
-    )
+    return Hub({n: repo(n, i) for i, n in enumerate(names, 1)})
 
 
-def credentials(*owners: str) -> GitHubCredentials:
-    tokens = {"acme": TOKEN_ACME, "globex": TOKEN_GLOBEX, "initech": TOKEN_INITECH}
-    return GitHubCredentials({o: GitHubTokenAuth(SecretStr(tokens[o])) for o in owners})
-
-
-def resolver(h: Hub, creds: GitHubCredentials) -> LiveRepositoryResolver:
+def resolver(h: Hub) -> LiveRepositoryResolver:
     client = GitHubRepositoryClient(
-        credentials=creds, transport=h.transport(), policy=later_policy()
+        auth=GitHubTokenAuth(SecretStr(h.token)), transport=h.transport(), policy=later_policy()
     )
     return LiveRepositoryResolver(client)
 
 
-def coordinator(h: Hub, creds: GitHubCredentials) -> tuple[Coordinator, MemStore, Queue]:
+def coordinator(h: Hub) -> tuple[Coordinator, MemStore, Queue]:
     store, queue = MemStore(), Queue()
     c = Coordinator(
         store=store, changes=Changes(), queue=queue, artifacts=None,  # type: ignore[arg-type]
-        resolver=resolver(h, creds), reporter=durable(Reporter()), max_repositories=5,
+        resolver=resolver(h), reporter=durable(Reporter()), max_repositories=5,
         max_job_attempts=3,
     )  # fmt: skip
     return c, store, queue
@@ -76,7 +64,7 @@ def coordinator(h: Hub, creds: GitHubCredentials) -> tuple[Coordinator, MemStore
 
 def no_token(text: str) -> bool:
     """No configured token and nothing shaped like one (the advice's 'github_pat_...' is text)."""
-    return not any(t in text for t in TOKENS) and not re.search(r"github_pat_\w{20,}", text)
+    return TOKEN not in text and not re.search(r"github_pat_\w{20,}", text)
 
 
 # ---- everything passes ------------------------------------------------------------------------
@@ -85,14 +73,14 @@ async def test_every_selected_repository_passes_and_each_child_keeps_its_owner(
     selected: tuple[str, ...],
 ) -> None:
     h = hub(*selected)
-    c, store, queue = coordinator(h, credentials("acme", "globex", "initech"))
+    c, store, queue = coordinator(h)
     parent = await c.start(uuid.uuid4(), "KAN-65", declarations_for(selected, ""))
     assert parent.status is ParentStatus.RUNNING
     children = sorted(store.children.values(), key=lambda ch: ch.position)
     assert [ch.repository_key for ch in children] == list(selected)  # selection order kept
     assert [ch.target.owner for ch in children if ch.target] == [n.split("/")[0] for n in selected]
-    # each repository was read once, with its own owner's token
-    assert sorted(h.seen) == sorted((f"/repos/{n}", n.split("/")[0]) for n in selected)
+    # each repository was read once, with the one token
+    assert sorted(h.seen) == sorted(f"/repos/{n}" for n in selected) and h.unauthenticated == 0
     record = parent.declaration["verification"]
     assert [(v["repository"], v["owner_access"], v["push"], v["code"]) for v in record] == [
         (n, "configured", True, "") for n in selected
@@ -111,31 +99,26 @@ def _sso() -> httpx.Response:
 
 
 SCENARIOS: dict[str, tuple[Any, str]] = {
-    # the owner of globex/web has no credential: refused before any request to it
-    "missing-owner-credential": (lambda h, owners: owners.remove("globex"),
-                                 "github_owner_not_configured"),
-    "unauthorized-401": (lambda h, owners: h.revoked.add("globex"), "github_credential_invalid"),
-    "nonexistent-404": (lambda h, owners: h.repos.pop("globex/web"), "repository_not_accessible"),
-    "private-not-granted": (lambda h, owners: h.tokens.update(globex="github_pat_other"),
-                            "repository_not_accessible"),
-    "no-read": (lambda h, owners: h.repos["globex/web"].update(
+    "unauthorized-401": (lambda h: h.revoked.add("globex"), "github_credential_invalid"),
+    "nonexistent-404": (lambda h: h.repos.pop("globex/web"), "repository_not_accessible"),
+    "no-read": (lambda h: h.repos["globex/web"].update(
         permissions={"admin": False, "push": False, "pull": False}), "github_access_denied"),
-    "no-push": (lambda h, owners: h.repos["globex/web"].update(
+    "no-push": (lambda h: h.repos["globex/web"].update(
         permissions={"admin": False, "push": False, "pull": True}),
         "github_push_permission_missing"),
-    "org-approval-or-sso": (lambda h, owners: h.answers.update({"globex/web": _sso()}),
+    "org-approval-or-sso": (lambda h: h.answers.update({"globex/web": _sso()}),
                             "github_access_denied"),
-    "org-approval-wording": (lambda h, owners: h.answers.update({"globex/web": httpx.Response(
+    "org-approval-wording": (lambda h: h.answers.update({"globex/web": httpx.Response(
         403, json={"message": "Organization administrators must approve this token first."})}),
         "github_access_denied"),
     # a token still pending organisation approval sees private repositories as missing (404)
-    "pending-approval-404": (lambda h, owners: h.not_granted.add("globex/web"),
+    "pending-approval-404": (lambda h: h.not_granted.add("globex/web"),
                              "repository_not_accessible"),
     # public: readable by any token, but not in globex's token selection
-    "public-not-granted": (lambda h, owners: (h.repos["globex/web"].update(private=False),
+    "public-not-granted": (lambda h: (h.repos["globex/web"].update(private=False),
                                               h.not_granted.add("globex/web")),
                            "repository_not_accessible"),
-    "public-grant-list-unreadable": (lambda h, owners: (h.repos["globex/web"].update(private=False),
+    "public-grant-list-unreadable": (lambda h: (h.repos["globex/web"].update(private=False),
                                                         h.__dict__.update(grant_list_status=403)),
                                      "github_grant_unverifiable"),
 }  # fmt: skip
@@ -144,10 +127,9 @@ SCENARIOS: dict[str, tuple[Any, str]] = {
 @pytest.mark.parametrize("scenario", sorted(SCENARIOS))
 async def test_one_failing_repository_refuses_the_whole_story(scenario: str) -> None:
     h = hub(*CROSS)
-    owners = ["acme", "globex", "initech"]
     breaks, code = SCENARIOS[scenario]
-    breaks(h, owners)
-    c, store, queue = coordinator(h, credentials(*owners))
+    breaks(h)
+    c, store, queue = coordinator(h)
     with pytest.raises(MultiRepoBlockedError) as raised:
         await c.start(uuid.uuid4(), "KAN-70", declarations_for(CROSS, ""))
     assert raised.value.code == code
@@ -162,8 +144,6 @@ async def test_one_failing_repository_refuses_the_whole_story(scenario: str) -> 
     assert store.children == {} and queue.jobs == {}  # no child, no branch, no PR job
     # every other repository was still checked (all failures are listed at once)
     assert {"acme", "initech"} <= h.owners_reached()
-    if scenario == "missing-owner-credential":
-        assert "globex" not in h.owners_reached()  # no request without the owner's token
     record = {v["repository"]: v for v in parent.declaration["verification"]}
     assert record["globex/web"]["code"] == code
     assert no_token(str(parent.declaration))
@@ -172,18 +152,20 @@ async def test_one_failing_repository_refuses_the_whole_story(scenario: str) -> 
 async def test_every_failure_is_listed_with_its_owner() -> None:
     h = hub(*CROSS)
     h.repos.pop("initech/cli")
-    c, store, _ = coordinator(h, credentials("acme", "initech"))  # no globex credential
+    h.revoked.add("globex")
+    c, store, _ = coordinator(h)
     with pytest.raises(MultiRepoBlockedError) as raised:
         await c.start(uuid.uuid4(), "KAN-71", declarations_for(CROSS, ""))
     report = raised.value.report
-    assert "globex/web: github_owner_not_configured" in report
+    assert "globex/web: github_credential_invalid" in report
     assert "initech/cli: repository_not_accessible" in report
     assert store.children == {}
 
 
 # ---- single-repository intake: the same checks ------------------------------------------------
-async def test_a_single_repository_without_its_owners_credential_never_starts() -> None:
+async def test_a_single_repository_the_token_cannot_see_never_starts() -> None:
     h = hub("initech/cli")
+    h.not_granted.add("initech/cli")
 
     class Comments:
         def __init__(self) -> None:
@@ -204,17 +186,17 @@ async def test_a_single_repository_without_its_owners_credential_never_starts() 
         changes=changes.service(),
         jira=RepositoryJira("initech/cli"),
         mappings=FakeMappings.of("initech/cli"),
-        resolver=resolver(h, credentials("acme")),
+        resolver=resolver(h),
         start=start,
         reporter=comments,
     )
-    with pytest.raises(JobFailedError, match=r"^github_owner_not_configured$"):
+    with pytest.raises(JobFailedError, match=r"^repository_not_accessible$"):
         await handler(
             Job(uuid.uuid4(), "code_change.intake", {"code_change_request_id": str(req.id)}, 1, 3)
         )
-    assert started == [] and h.seen == []
+    assert started == [] and h.seen == ["/repos/initech/cli"]
     (text,) = comments.texts
-    assert "github_owner_not_configured" in text and "initech/cli" in text and no_token(text)
+    assert "repository_not_accessible" in text and "initech/cli" in text and no_token(text)
 
 
 async def test_a_description_marker_never_overrides_the_single_selected_repository() -> None:
@@ -230,7 +212,7 @@ async def test_a_description_marker_never_overrides_the_single_selected_reposito
         changes=changes.service(),
         jira=RepositoryJira("acme/api", text="Repository: evil/stolen\nTarget Repository: evil/x"),
         mappings=FakeMappings.of("acme/api"),
-        resolver=resolver(h, credentials("acme")),
+        resolver=resolver(h),
         start=start,
     )
     await handler(
@@ -238,10 +220,10 @@ async def test_a_description_marker_never_overrides_the_single_selected_reposito
     )
     stored = await changes.service().get_request(req.id)
     assert stored.target is not None and stored.target.full_name == "acme/api"
-    assert h.seen == [("/repos/acme/api", "acme")] and len(started) == 1
+    assert h.seen == ["/repos/acme/api"] and len(started) == 1
 
 
-# ---- after the preflight: live revalidation with the owner's token ----------------------------
+# ---- after the preflight: live revalidation with the token ------------------------------------
 async def test_a_token_revoked_between_pin_and_read_stops_the_baseline_read(
     tmp_path: Path,
 ) -> None:
@@ -278,7 +260,7 @@ async def test_an_unreadable_grant_list_for_an_outage_retries_and_stores_nothing
     h = hub(*CROSS)
     h.repos["globex/web"]["private"] = False
     h.grant_list_status = 503
-    c, store, queue = coordinator(h, credentials("acme", "globex", "initech"))
+    c, store, queue = coordinator(h)
     with pytest.raises(ResolutionRetryableError) as raised:
         await c.start(uuid.uuid4(), "KAN-72", declarations_for(CROSS, ""))
     assert raised.value.code == "github_unavailable"
@@ -290,7 +272,7 @@ async def test_the_grant_list_is_read_once_per_owner_per_job() -> None:
     h = hub(*names)
     for n in names:
         h.repos[n]["private"] = False
-    c, store, _ = coordinator(h, credentials("globex"))
+    c, store, _ = coordinator(h)
     with request_budget(100):  # the worker's per-job context
         await c.start(uuid.uuid4(), "KAN-73", declarations_for(names, ""))
     assert [p for _, p in h.methods].count("/user/repos") == 1
@@ -299,7 +281,7 @@ async def test_the_grant_list_is_read_once_per_owner_per_job() -> None:
 
 async def test_a_private_repository_needs_no_grant_list() -> None:
     h = hub("acme/api")
-    resolved = await resolver(h, credentials("acme")).authorise(parse_reference("acme/api"))
+    resolved = await resolver(h).authorise(parse_reference("acme/api"))
     assert resolved.resolved and "/user/repos" not in [p for _, p in h.methods]
 
 
@@ -307,7 +289,7 @@ async def test_a_private_repository_needs_no_grant_list() -> None:
 async def test_a_bare_dependency_name_shared_by_two_owners_is_refused() -> None:
     selected = ("acme/api", "globex/api", "acme/web")
     h = hub(*selected)
-    c, store, queue = coordinator(h, credentials("acme", "globex"))
+    c, store, queue = coordinator(h)
     story = "- Repository: acme/web\n  Depends on: api\n"
     with pytest.raises(MultiRepoBlockedError) as raised:
         await c.start(uuid.uuid4(), "KAN-75", declarations_for(selected, story))
@@ -316,7 +298,7 @@ async def test_a_bare_dependency_name_shared_by_two_owners_is_refused() -> None:
     assert store.children == {} and queue.jobs == {}
     # owner/name is unambiguous
     ok = "- Repository: acme/web\n  Depends on: globex/api\n"
-    c2, store2, _ = coordinator(hub(*selected), credentials("acme", "globex"))
+    c2, store2, _ = coordinator(hub(*selected))
     await c2.start(uuid.uuid4(), "KAN-76", declarations_for(selected, ok))
     web = next(ch for ch in store2.children.values() if ch.repository_key == "acme/web")
     assert web.depends_on == ("globex/api",)
@@ -333,8 +315,7 @@ async def test_a_multi_repository_intake_never_reads_a_description_repository() 
     """The Summary selects acme/api and globex/web; the description also declares evil/stolen (with
     a role) and a Dependencies edge: evil/stolen is never read, never a child."""
     h = hub("acme/api", "globex/web", "evil/stolen")
-    creds = credentials("acme", "globex")
-    c, store, _ = coordinator(h, creds)
+    c, store, _ = coordinator(h)
     changes = MemoryChanges()
     req = changes.add_request()
 
@@ -350,7 +331,7 @@ async def test_a_multi_repository_intake_never_reads_a_description_repository() 
         changes=changes.service(),
         jira=RepositoryJira("acme/api", "globex/web", text=text),
         mappings=FakeMappings.of("acme/api", "globex/web"),
-        resolver=resolver(h, creds),
+        resolver=resolver(h),
         start=start,
         coordinator=c,
     )

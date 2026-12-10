@@ -19,12 +19,11 @@ applies:
   backoff) and the slot is free meanwhile. A write that was rate limited is never re-sent here:
   GitHub did not apply it, and the publisher's next run re-reads the remote state (branch, open
   pull request) before any write, so a retry never duplicates a pull request.
-* **No thundering herd, per owner.** GitHub counts a rate limit per credential, and ACCA has one
-  credential per repository owner (integrations/github/authentication.py). A rate-limited answer
-  closes that credential's gate until the limit resets: every other request of this process with
-  the same credential (any job) then waits inline (short) or is rescheduled at once (long),
-  without spending a request GitHub would refuse anyway. Another owner's requests are not held.
-  The gate is keyed by a one-way digest of the Authorization header, never by the token itself.
+* **No thundering herd.** GitHub counts a rate limit per credential. A rate-limited answer closes
+  that credential's gate until the limit resets: every other request of this process with it (any
+  job) then waits inline (short) or is rescheduled at once (long), without spending a request
+  GitHub would refuse anyway. The gate is keyed by a one-way digest of the Authorization header,
+  never by the token itself.
 * **Transient errors.** Idempotent reads (GET) are retried a bounded number of times on a 500,
   502, 503 or 504 and on timeouts or transport failures (DNS, TLS, connection reset), with
   jittered backoff; then the caller's own retryable code applies. Writes are never retried here
@@ -230,8 +229,8 @@ def requests_left() -> int | None:
 
 # ---- the policy --------------------------------------------------------------------------------
 def gate_key(headers: dict[str, str]) -> str:
-    """The rate-limit gate of one credential: a one-way digest of its Authorization header (one
-    credential per owner), '' for an unauthenticated request. Never the token itself."""
+    """The rate-limit gate of one credential: a one-way digest of its Authorization header, ''
+    for an unauthenticated request. Never the token itself."""
     value = headers.get("Authorization", "")
     return hashlib.sha256(value.encode()).hexdigest()[:32] if value else ""
 

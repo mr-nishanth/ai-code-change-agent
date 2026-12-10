@@ -42,7 +42,7 @@ def service(tmp_path: Path) -> ArtifactService:
     [
         (f"key={AWS}", "aws_access_key"),
         (f"token {GH}", "github_token"),
-        (f"GITHUB_PAT_TOKEN={PAT}", "github_token"),
+        (f"APP_GITHUB_TOKEN={PAT}", "github_token"),
         (f"Authorization: Bearer {PAT}", "github_token"),
         (PEM, "private_key"),
         ("sk-ant-" + "x1" * 20, "anthropic_key"),

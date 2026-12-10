@@ -45,7 +45,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from pydantic import SecretStr
 
 from ai_code_change_agent.application.jobs.queue import JobStatus
 from ai_code_change_agent.application.multirepo.models import ChildStatus, ParentStatus
@@ -702,9 +701,8 @@ MULTI_STORY = (
     "Acceptance criteria:",
     "- greet returns Goodbye",
 )
-# Two owners: acme (the rig's legacy token, bound to acme) and globex (its own token).
+# Two owners, one token.
 MULTI_REPOSITORIES = ("acme/shop-service", "globex/web-app")
-GLOBEX_PAT = "github_pat_" + "GLOBEX0TEST0TOKEN" * 4
 
 
 def small_planning_script(child: int) -> list[Any]:
@@ -732,22 +730,17 @@ def child_implementation_script(child: int) -> list[Any]:
 async def test_a_multi_repository_story_in_manual_mode_completes_its_parent_once(
     rig: Rig, monkeypatch: pytest.MonkeyPatch, revoke_second: bool
 ) -> None:
-    """A cross-owner Story (acme and globex, one token each): two children, each paused at its
-    plan gate, approved through the CLI (plan, then final); each child reads and publishes with
-    its own owner's token; the parent completes with one aggregated Jira comment (S2117 fix 1).
-    With owner B's token revoked after A's PR: B fails, publishes nothing, and the parent never
-    reports success."""
+    """A cross-owner Story (acme and globex): two children, each paused at its plan gate,
+    approved through the CLI (plan, then final); both read and publish with the one token; the
+    parent completes with one aggregated Jira comment (S2117 fix 1). With the token's access to
+    B revoked after A's PR: B fails, publishes nothing, and the parent never reports success."""
     started = time.monotonic()
-    settings = rig.settings.model_copy(
-        update={"github_pat_tokens": SecretStr(json.dumps({"globex": GLOBEX_PAT}))}
-    )
+    settings = rig.settings
     changes = build_change_service(settings, rig.inspect)
-    # two repositories of two owners, each answering only its owner's token
+    # two repositories of two owners
     web_bare = rig.res.root / "web.git"
     commit(web_bare, REPO_FILES)
-    web = FakeGitHub(
-        web_bare, owner="globex", name="web-app", repo_id=WEB_REPO_ID, token=GLOBEX_PAT
-    )
+    web = FakeGitHub(web_bare, owner="globex", name="web-app", repo_id=WEB_REPO_ID)
     shop = rig.world.hub
     jira = FakeJira(description=MULTI_STORY, repositories=MULTI_REPOSITORIES)
     model = ScriptedChatModel(
@@ -863,9 +856,6 @@ async def test_a_multi_repository_story_in_manual_mode_completes_its_parent_once
             assert by_key["acme/shop-service"].status is ChildStatus.COMPLETED
             assert by_key["globex/web-app"].status is ChildStatus.FAILED
             assert by_key["globex/web-app"].pr_url is None
-            # every globex request carried globex's token, every acme request acme's
-            assert {r.headers["Authorization"] for r in web.requests} == {f"Bearer {GLOBEX_PAT}"}
-            assert {r.headers["Authorization"] for r in shop.requests} == {f"Bearer {FAKE_PAT}"}
             return
 
         async def settled() -> bool:
@@ -886,9 +876,9 @@ async def test_a_multi_repository_story_in_manual_mode_completes_its_parent_once
         *["code_change.resume"] * 4,
     ]  # no parent_report retry job: the single report POST succeeded
     assert len(shop.pulls) == 1 and len(web.pulls) == 1  # one draft PR per repository
-    # each owner's repository saw only its owner's token
-    assert {r.headers["Authorization"] for r in web.requests} == {f"Bearer {GLOBEX_PAT}"}
-    assert {r.headers["Authorization"] for r in shop.requests} == {f"Bearer {FAKE_PAT}"}
+    # both owners' repositories saw the one token
+    for hub in (shop, web):
+        assert {r.headers["Authorization"] for r in hub.requests} == {f"Bearer {FAKE_PAT}"}
     for hub in (shop, web):
         (pr,) = hub.pulls.values()
         head = hub.ref(pr["head"]["ref"])

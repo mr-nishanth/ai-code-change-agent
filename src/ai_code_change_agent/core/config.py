@@ -6,7 +6,6 @@ Production-like environments fail fast when required configuration is missing.
 """
 
 import ipaddress
-import json
 import os
 import re
 import tomllib
@@ -57,11 +56,8 @@ def valid_github_token(token: str) -> bool:
     return bool(GITHUB_PAT_RE.fullmatch(token) or GITHUB_CLASSIC_TOKEN_RE.fullmatch(token))
 
 
-# A GitHub owner (user or organisation) login: the same rule as domain/repositories/selection.py.
-GITHUB_OWNER_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}")
 # A Jira custom field id, never a system field.
 JIRA_CUSTOM_FIELD_RE = re.compile(r"customfield_[0-9]{1,18}")
-MAX_GITHUB_OWNERS = 50
 _LANGUAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 +#.'-]{0,39}")
 _IMAGE = re.compile(r"[a-z0-9][a-z0-9._/-]{0,199}(:[A-Za-z0-9._-]{1,128})?(@sha256:[0-9a-f]{64})?")
 _EMPTY_IS_UNSET = (
@@ -77,9 +73,7 @@ _EMPTY_IS_UNSET = (
     "jira_options_field",
     "git_commit_identity_name",
     "git_commit_identity_email",
-    "github_pat_token",
-    "github_pat_tokens",
-    "github_pat_token_owner",
+    "app_github_token",
     "llm_model",
     "llm_fallback_model",
     "anthropic_api_key",
@@ -183,61 +177,6 @@ def _split_set(value: object) -> object:
     return value
 
 
-class _DuplicateKeyError(Exception):
-    """A JSON object repeats a key (json.loads would silently keep the last value)."""
-
-
-def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    out: dict[str, object] = {}
-    for key, value in pairs:
-        if key in out:
-            raise _DuplicateKeyError
-        out[key] = value
-    return out
-
-
-def _owner_tokens(raw: SecretStr | None) -> dict[str, SecretStr]:
-    """GITHUB_PAT_TOKENS: a JSON object {"owner": "github_pat_..."}. Every owner a valid login
-    (case-insensitive, unique), every token a personal access token,
-    no fine-grained token twice: it reaches one owner only, while one classic token may serve
-    several. Error messages never contain a token (nor the input)."""
-    if raw is None:
-        return {}
-    try:
-        parsed = json.loads(raw.get_secret_value(), object_pairs_hook=_unique_pairs)
-    except _DuplicateKeyError:
-        msg = "GITHUB_PAT_TOKENS names the same owner twice (owners are case-insensitive)"
-        raise ValueError(msg) from None
-    except ValueError:
-        msg = 'GITHUB_PAT_TOKENS must be a JSON object {"owner": "github_pat_..."}'
-        raise ValueError(msg) from None
-    if not isinstance(parsed, dict) or not parsed:
-        msg = 'GITHUB_PAT_TOKENS must be a non-empty JSON object {"owner": "github_pat_..."}'
-        raise ValueError(msg)
-    if len(parsed) > MAX_GITHUB_OWNERS:
-        msg = f"GITHUB_PAT_TOKENS holds more than {MAX_GITHUB_OWNERS} owners"
-        raise ValueError(msg)
-    out: dict[str, SecretStr] = {}
-    seen: set[str] = set()
-    for owner, token in parsed.items():
-        key = owner.strip().lower() if isinstance(owner, str) else ""
-        if not GITHUB_OWNER_RE.fullmatch(key):
-            msg = "GITHUB_PAT_TOKENS has a key that is not a GitHub user or organisation login"
-            raise ValueError(msg)
-        if key in out:
-            msg = "GITHUB_PAT_TOKENS names the same owner twice (owners are case-insensitive)"
-            raise ValueError(msg)
-        if not isinstance(token, str) or not valid_github_token(token):
-            msg = "GITHUB_PAT_TOKENS values must be fine-grained or classic personal access tokens"
-            raise ValueError(msg)
-        if token in seen and GITHUB_PAT_RE.fullmatch(token):
-            msg = "GITHUB_PAT_TOKENS uses the same token for two owners (one token, one owner)"
-            raise ValueError(msg)
-        seen.add(token)
-        out[key] = SecretStr(token)
-    return out
-
-
 class Settings(BaseSettings):
     # hide_input_in_errors: a validation error never echoes the loaded values (tokens included).
     model_config = SettingsConfigDict(
@@ -315,15 +254,12 @@ class Settings(BaseSettings):
     jira_attachment_max_total_bytes: int = Field(default=13_000_000, ge=1024, le=25_165_824)
     jira_attachment_max_count: int = Field(default=5, ge=1, le=20)
 
-    # ---- GitHub (fine-grained personal access token; worker only) -------------------------------
-    # Repository access: Metadata read, Contents read/write, Pull requests read/write. In staging
-    # and production it is injected into the worker environment from AWS Secrets Manager.
-    # A fine-grained PAT reaches ONE owner (user or organisation): one token per owner, as a JSON
-    # object {"owner": "github_pat_..."} (owner keys case-insensitive). The legacy single token
-    # GITHUB_PAT_TOKEN is bound to exactly one owner: GITHUB_PAT_TOKEN_OWNER (required with it).
-    github_pat_tokens: SecretStr | None = None
-    github_pat_token: SecretStr | None = None
-    github_pat_token_owner: str | None = None
+    # ---- GitHub (personal access token; worker only) -------------------------------------------
+    # One token for every repository. Fine-grained (recommended, resource owner = your
+    # organisation; Metadata read, Contents read/write, Pull requests read/write) or classic
+    # (needed for repositories under several owners). In staging and production it is injected
+    # into the worker environment from AWS Secrets Manager.
+    app_github_token: SecretStr | None = None
     # The approved author AND committer of every commit ACCA creates (the worker requires both).
     git_commit_identity_name: str | None = None
     git_commit_identity_email: str | None = None
@@ -769,37 +705,11 @@ class Settings(BaseSettings):
         sources = load_reference_sources(self.reference_sources_file)
         self._reference_hosts = sources.allowed_hosts
         self._reference_secondary_hosts = sources.secondary_hosts
-        if self.github_pat_token is not None and not valid_github_token(
-            self.github_pat_token.get_secret_value()
+        if self.app_github_token is not None and not valid_github_token(
+            self.app_github_token.get_secret_value()
         ):
-            msg = "GITHUB_PAT_TOKEN must be a fine-grained or classic personal access token"
+            msg = "APP_GITHUB_TOKEN must be a fine-grained or classic personal access token"
             raise ValueError(msg)  # the value itself is never part of the message
-        owners = _owner_tokens(self.github_pat_tokens)  # never echoes a value
-        if self.github_pat_token is not None and self.github_pat_token_owner is None:
-            # a fine-grained PAT reaches ONE resource owner and GitHub has no API that names it
-            # (GET /user is the token's user, not an organisation owner): never guessed
-            msg = "GITHUB_PAT_TOKEN needs GITHUB_PAT_TOKEN_OWNER (the owner it was created for)"
-            raise ValueError(msg)
-        if self.github_pat_token_owner is not None:
-            if not GITHUB_OWNER_RE.fullmatch(self.github_pat_token_owner.strip()):
-                msg = "GITHUB_PAT_TOKEN_OWNER must be a GitHub user or organisation login"
-                raise ValueError(msg)
-            if self.github_pat_token is None:
-                msg = "GITHUB_PAT_TOKEN_OWNER needs GITHUB_PAT_TOKEN"
-                raise ValueError(msg)
-            if self.github_pat_token_owner.strip().lower() in owners:
-                msg = "the same owner is configured in GITHUB_PAT_TOKENS and GITHUB_PAT_TOKEN_OWNER"
-                raise ValueError(msg)
-        if (
-            self.github_pat_token is not None
-            and GITHUB_PAT_RE.fullmatch(self.github_pat_token.get_secret_value())
-            and any(
-                t.get_secret_value() == self.github_pat_token.get_secret_value()
-                for t in owners.values()
-            )
-        ):
-            msg = "GITHUB_PAT_TOKEN is also configured in GITHUB_PAT_TOKENS (one token, one owner)"
-            raise ValueError(msg)
         if self.jira_options_field is not None and not JIRA_CUSTOM_FIELD_RE.fullmatch(
             self.jira_options_field
         ):
@@ -934,12 +844,7 @@ class Settings(BaseSettings):
 
     @property
     def github_configured(self) -> bool:
-        return self.github_pat_token is not None or self.github_pat_tokens is not None
-
-    @property
-    def github_owner_tokens(self) -> dict[str, SecretStr]:
-        """GITHUB_PAT_TOKENS as owner (lower-cased) -> token; validated at load."""
-        return _owner_tokens(self.github_pat_tokens)
+        return self.app_github_token is not None
 
     @property
     def repository_language_list(self) -> tuple[str, ...]:

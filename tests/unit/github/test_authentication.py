@@ -1,13 +1,12 @@
-"""GitHub authentication with a fine-grained personal access token (GITHUB_PAT_TOKEN)."""
+"""GitHub authentication with a fine-grained personal access token (APP_GITHUB_TOKEN)."""
 
-import asyncio
 import logging
 import pickle
 
 import pytest
 from pydantic import SecretStr, ValidationError
 
-from ai_code_change_agent.composition import build_github_credentials
+from ai_code_change_agent.composition import build_github_auth
 from ai_code_change_agent.core.config import Settings
 from ai_code_change_agent.integrations.github.authentication import (
     HEADERS,
@@ -20,20 +19,6 @@ from tests.support.fake_github import FAKE_PAT
 
 def s(**kw: object) -> Settings:
     return Settings(_env_file=None, **kw)  # type: ignore[arg-type]
-
-
-def test_the_pat_is_loaded_from_settings_as_a_secret(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("GITHUB_PAT_TOKEN", FAKE_PAT)
-    monkeypatch.setenv("GITHUB_PAT_TOKEN_OWNER", "acme")
-    loaded = s()
-    assert isinstance(loaded.github_pat_token, SecretStr) and loaded.github_configured
-    assert loaded.github_pat_token.get_secret_value() == FAKE_PAT
-    assert FAKE_PAT not in repr(loaded) and FAKE_PAT not in str(loaded.model_dump())
-    credentials = build_github_credentials(s())
-    assert credentials is not None and credentials.owners == ("acme",)
-    auth = asyncio.run(credentials.for_owner("ACME"))
-    assert isinstance(auth, GitHubTokenAuth)
-    assert auth.headers()["Authorization"] == f"Bearer {FAKE_PAT}"
 
 
 def test_the_request_headers_are_exact() -> None:
@@ -52,11 +37,11 @@ def test_a_missing_or_empty_pat_builds_no_github_client_and_has_no_fallback(
 ) -> None:
     for name in ("GITHUB_APP_ID", "GITHUB_APP_INSTALLATION_ID", "GITHUB_APP_PRIVATE_KEY_PATH"):
         monkeypatch.setenv(name, "1")  # retired App variables are ignored, never a fallback
-    assert build_github_credentials(s()) is None
-    monkeypatch.setenv("GITHUB_PAT_TOKEN", "")
+    assert build_github_auth(s()) is None
+    monkeypatch.setenv("APP_GITHUB_TOKEN", "")
     loaded = s()
-    assert loaded.github_pat_token is None and not loaded.github_configured
-    assert build_github_credentials(loaded) is None
+    assert loaded.app_github_token is None and not loaded.github_configured
+    assert build_github_auth(loaded) is None
     for retired in ("github_app_id", "github_app_installation_id", "github_app_private_key_path"):
         assert retired not in Settings.model_fields
 
@@ -73,7 +58,7 @@ def test_a_missing_or_empty_pat_builds_no_github_client_and_has_no_fallback(
 )
 def test_a_malformed_token_is_refused_without_echoing_it(token: str) -> None:
     with pytest.raises(ValidationError) as err:
-        s(github_pat_token=token)
+        s(app_github_token=token)
     assert "personal access token" in str(err.value)
     assert token not in str(err.value) and token.strip() not in str(err.value)
     assert not valid_token(SecretStr(token))

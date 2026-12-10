@@ -1,12 +1,12 @@
-"""Live repository resolution: each repository of a Story, authorised by the credential of its
-owner.
+"""Live repository resolution: each repository of a Story, authorised by what the Git host token
+may access.
 
 The names come from the Summary declaration and the mapping table (summary_selection.py). No
 default repository, no description marker and no LLM. For each one the resolver
 
-1. reads it live with its owner's own credential (the RepositoryAccess port; an owner without a
-   credential is refused before any request). A private repository the token was not granted is
-   refused by the Git host itself (404); a public one is readable by any token, so the adapter
+1. reads it live with the configured token (the RepositoryAccess port). A private repository the
+   token was not granted is refused by the Git host itself (404); a public one is readable by any
+   token, so the adapter
    also requires it in the token's grant list (the Git host adapter; the exact grant semantics of
    that list for fine-grained tokens are LIVE_ENVIRONMENT_UNVERIFIED);
 2. refuses an archived or disabled repository, one the token user cannot write to
@@ -88,7 +88,7 @@ _OUTCOME = {
     REPOSITORY_SELECTION_AMBIGUOUS: ResolutionOutcome.AMBIGUOUS_REFERENCE,
 }
 GITHUB_PUSH_PERMISSION_MISSING = "github_push_permission_missing"
-_CREDENTIAL = {"github_owner_not_configured": "missing", "github_credential_invalid": "invalid"}
+_CREDENTIAL = {"github_not_configured": "missing", "github_credential_invalid": "invalid"}
 
 
 def story_text(issue: JiraIssue) -> str:
@@ -185,8 +185,8 @@ class LiveRepositoryResolver:
                 ResolutionOutcome.ACCESS_REFUSED,
                 GITHUB_PUSH_PERMISSION_MISSING,
                 "The Git host reports no write (push) permission on this repository for the "
-                "owner's token user, so ACCA could not publish a branch. Grant write access (and "
-                "the token's Contents and Pull requests write), then file the issue again.",
+                "token's user, so ACCA could not publish a branch. Give the token access to this "
+                "repository with Contents and Pull requests write, then file the issue again.",
                 detail=f"{full_name}: no push permission",
                 verification=record(GITHUB_PUSH_PERMISSION_MISSING, **seen),
             )

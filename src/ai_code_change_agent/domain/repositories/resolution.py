@@ -28,15 +28,15 @@ PULL_REQUESTS_NOT_OBSERVABLE = "not_observable_before_write"
 
 @dataclass(frozen=True)
 class RepositoryVerification:
-    """The safe record of one repository's preflight (never a token, a header or a body): which
-    owner's credential was used, whether the repository is visible to it and the read/write
+    """The safe record of one repository's preflight (never a token, a header or a body): whether
+    the token worked, whether the repository is visible to it and the read/write
     permissions the Git host reports. A token's pull-request grant cannot be read without a
     write, so it is never claimed (ADR-019: write access is never probed); it is re-checked live
     just before the pull request is created."""
 
     repository: str  # owner/name as selected (canonical once visible)
     owner: str
-    owner_access: str  # the owner's credential: "configured", "missing" or "invalid"
+    owner_access: str  # the token: "configured", "missing" or "invalid"
     visible: bool
     pull: bool | None = None
     push: bool | None = None

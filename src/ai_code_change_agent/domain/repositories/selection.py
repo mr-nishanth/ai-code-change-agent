@@ -3,7 +3,7 @@
 A Story selects repositories only through its Summary's `[keyword, ...]` declaration and the
 mapping table (declaration.py, mapping.py; ADR-023). No LLM, no network, no default repository.
 
-The reference is only a NAME. Authorisation is the live check with the owner's credential
+The reference is only a NAME. Authorisation is the live check against the Git host token
 (application/repositories/live_resolver.py); the canonical casing is the one the Git host returns.
 
 Rules (fail closed, each with a fixed code):

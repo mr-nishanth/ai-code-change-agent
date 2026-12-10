@@ -22,7 +22,7 @@ other exception, including an unknown one, stays terminal: the step fails the at
   and the live repository check's `RepositoryAccessError` when it is `retryable`
   (`github_rate_limited`, `github_unavailable`).
 
-Every other GitHub code is terminal: no credential for the owner (`github_owner_not_configured`),
+Every other GitHub code is terminal: no token configured (`github_not_configured`),
 an invalid token (`github_token_invalid`, `github_credential_invalid`), refused or revoked access
 (`github_access_denied`, `repository_not_accessible`, `repository_operation_not_authorized`), a
 missing token permission (`github_required_permission_missing`,

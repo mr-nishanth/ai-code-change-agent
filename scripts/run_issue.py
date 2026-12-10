@@ -14,7 +14,7 @@ Steps, all through the existing components:
     repositories exactly as the worker does (only the Summary's [keyword] declaration and the
     mapping table;
     the same all-or-nothing preflight with one read-only GET /repos/{owner}/{name} per repository
-    with its owner's PAT);
+    with the GitHub token);
  3. print the execution summary: issue, repository and base branch, model, caps, and whether the
     configuration lets the worker open a draft PR and post a Jira comment;
  4. --dry-run stops here and sends nothing. Otherwise the requested issue key is the target: no
@@ -294,7 +294,7 @@ async def resolve_declared(
     declarations: list[RepositoryDeclaration],
 ) -> tuple[tuple[str, str], ...]:
     """Every selected repository resolved live by the coordinator's own preflight
-    (application/multirepo/preflight.py: the owner's credential, one read-only GET each, the same
+    (application/multirepo/preflight.py: one read-only GET each with the GitHub token, the same
     cap, duplicate check and dependency validation). All or nothing: one failure refuses the run
     and every failure is named with its repository, owner, code and fix.
     Returns (owner/name, base branch) in dependency order."""

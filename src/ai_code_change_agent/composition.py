@@ -101,7 +101,6 @@ from ai_code_change_agent.ingress.intake import app_table as app_table
 from ai_code_change_agent.ingress.intake import build_webhook_service as build_webhook_service
 from ai_code_change_agent.integrations.aws import AwsClients
 from ai_code_change_agent.integrations.github.authentication import (
-    GitHubCredentials,
     GitHubTokenAuth,
 )
 from ai_code_change_agent.integrations.github.baseline import PROVIDER_KEY as GITHUB_KEY
@@ -398,38 +397,31 @@ def build_github_policy(settings: Settings) -> GitHubRequestPolicy:
 
 
 def build_live_repository_resolver(
-    credentials: GitHubCredentials,
+    auth: GitHubTokenAuth,
     settings: Settings | None = None,
     policy: GitHubRequestPolicy | None = None,
 ) -> LiveRepositoryResolver:
     """The intake's and the multi-repository coordinator's resolver: every selected owner/repo is
-    authorised by a live GET with its owner's own PAT."""
+    authorised by a live GET with the configured token."""
     languages = settings.repository_language_list if settings is not None else ("Python",)
     return LiveRepositoryResolver(
-        GitHubRepositoryClient(credentials=credentials, policy=policy), languages=languages
+        GitHubRepositoryClient(auth=auth, policy=policy), languages=languages
     )
 
 
-def build_github_credentials(settings: Settings) -> GitHubCredentials | None:
-    """The owner-scoped GitHub credentials of this process (shared by the live repository check,
-    the baseline reader and the publisher): one fine-grained PAT per owner from GITHUB_PAT_TOKENS,
-    plus the legacy GITHUB_PAT_TOKEN bound to GITHUB_PAT_TOKEN_OWNER (required with it). None
-    without any token. Never a default token and never another owner's token."""
-    if not settings.github_configured:
-        return None
-    return GitHubCredentials(
-        {owner: GitHubTokenAuth(token) for owner, token in settings.github_owner_tokens.items()},
-        legacy=GitHubTokenAuth(settings.github_pat_token) if settings.github_pat_token else None,
-        legacy_owner=settings.github_pat_token_owner,
-    )
+def build_github_auth(settings: Settings) -> GitHubTokenAuth | None:
+    """The configured token (shared by the live repository check, the baseline reader and the
+    publisher), or None without one."""
+    token = settings.app_github_token
+    return None if token is None else GitHubTokenAuth(token)
 
 
 def build_baseline_provider(
-    credentials: GitHubCredentials | None, policy: GitHubRequestPolicy | None = None
+    auth: GitHubTokenAuth | None, policy: GitHubRequestPolicy | None = None
 ) -> TargetBaselineProvider:
     readers = BaselineReaders()
-    if credentials is not None:
-        readers.register(GITHUB_KEY, GitHubBaselineReader(credentials=credentials, policy=policy))
+    if auth is not None:
+        readers.register(GITHUB_KEY, GitHubBaselineReader(auth=auth, policy=policy))
     return TargetBaselineProvider(readers)
 
 
@@ -446,16 +438,14 @@ def commit_identity(settings: Settings) -> CommitIdentity:
 
 def build_delivery_publishers(
     settings: Settings,
-    credentials: GitHubCredentials | None,
+    auth: GitHubTokenAuth | None,
     policy: GitHubRequestPolicy | None = None,
 ) -> DeliveryPublishers:
-    """The GitHub publisher is registered whenever GitHub credentials are configured; it then
+    """The GitHub publisher is registered whenever a GitHub token is configured; it then
     needs the commit identity."""
     publishers = DeliveryPublishers()
-    if credentials is not None:
-        publisher = GitHubPublisher(
-            credentials=credentials, identity=commit_identity(settings), policy=policy
-        )
+    if auth is not None:
+        publisher = GitHubPublisher(auth=auth, identity=commit_identity(settings), policy=policy)
         publishers.register(GITHUB_KEY, publisher)
     return publishers
 
@@ -887,9 +877,9 @@ async def worker_app(settings: Settings, aws: AwsClients | None = None) -> Async
     if jira is None:
         msg = "JIRA_BASE_URL, JIRA_EMAIL and JIRA_API_TOKEN are required for the worker"
         raise ConfigurationError(msg)
-    auth = build_github_credentials(settings)
+    auth = build_github_auth(settings)
     if auth is None:
-        msg = "GITHUB_PAT_TOKENS (or GITHUB_PAT_TOKEN) is required for the worker"
+        msg = "APP_GITHUB_TOKEN is required for the worker"
         raise ConfigurationError(msg)
     changes = build_change_service(settings, clients)
     runtime = build_workspace_runtime(settings)

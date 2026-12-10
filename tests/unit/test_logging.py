@@ -43,7 +43,7 @@ def test_emits_json_without_secret(capsys: pytest.CaptureFixture[str]) -> None:
 def test_github_token_and_authorization_log_fields_are_redacted() -> None:
     pat = "github_pat_" + "Z" * 60
     out = redact_sensitive(
-        None, "info", {"github_pat_token": pat, "authorization": f"Bearer {pat}", "repo": "a/b"}
+        None, "info", {"app_github_token": pat, "authorization": f"Bearer {pat}", "repo": "a/b"}
     )
-    assert out["github_pat_token"] == REDACTED and out["authorization"] == REDACTED
+    assert out["app_github_token"] == REDACTED and out["authorization"] == REDACTED
     assert out["repo"] == "a/b"

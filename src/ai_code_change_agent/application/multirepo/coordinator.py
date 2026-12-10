@@ -157,11 +157,10 @@ def _blocked_report(issue_key: str, problems: list[str]) -> str:
         "Nothing was cloned, changed or published: every repository is checked before any of "
         "them starts, and one that fails stops them all. Fix the issue or the credentials:\n"
         + "\n".join(f"- {p}" for p in problems)
-        + "\nEach repository the Summary's keywords map to must "
-        "have a credential for its owner (GITHUB_PAT_TOKENS: a fine-grained personal access token "
-        "created for that owner, listing it under 'Only select repositories'), be active (not "
-        "archived), writable and have an accepted primary language; dependencies must name "
-        "selected repositories and form no cycle.\nRetryable: no, the cause must be fixed first."
+        + "\nEach repository the Summary's keywords map to must be accessible to ACCA's token "
+        "(APP_GITHUB_TOKEN: give the token access to it), be active (not archived), writable and "
+        "have an accepted primary language; dependencies must name selected repositories and "
+        "form no cycle.\nRetryable: no, the cause must be fixed first."
     )
 
 

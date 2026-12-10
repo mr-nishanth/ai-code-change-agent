@@ -466,24 +466,18 @@ async def test_children_resumed_after_their_gates_finish_the_parent_once(
 
 
 async def test_the_owner_preflight_record_is_stored_without_any_token(app_table: Table) -> None:
-    """A cross-owner start through the real live check (owner-scoped tokens, mocked GitHub):
+    """A cross-owner start through the real live check (mocked GitHub):
     the parent item keeps the per-repository verification record and no token-shaped text."""
-    from ai_code_change_agent.application.repositories.live_resolver import (
-        LiveRepositoryResolver,
-    )
     from ai_code_change_agent.domain.changes.multirepo import declarations_for
-    from ai_code_change_agent.integrations.github.repositories import GitHubRepositoryClient
+    from tests.support.github_owners import TOKEN
     from tests.unit.multirepo.test_multirepo import Queue, Reporter, durable
-    from tests.unit.multirepo.test_owner_preflight import CROSS, TOKENS, credentials, hub
+    from tests.unit.multirepo.test_preflight import CROSS, hub, resolver
 
     h = hub(*CROSS)
-    client = GitHubRepositoryClient(
-        credentials=credentials("acme", "globex", "initech"), transport=h.transport()
-    )
     store = DynamoMultiRepoStore(app_table)
     coordinator = Coordinator(
         store=store, changes=None, queue=Queue(), artifacts=None,  # type: ignore[arg-type]
-        resolver=LiveRepositoryResolver(client), reporter=durable(Reporter()),
+        resolver=resolver(h), reporter=durable(Reporter()),
         max_repositories=5, max_job_attempts=3,
     )  # fmt: skip
     request_id = await seed_request(app_table)
@@ -494,5 +488,5 @@ async def test_the_owner_preflight_record_is_stored_without_any_token(app_table:
         (n, n.split("/")[0], "configured") for n in CROSS
     ]
     raw = str(await all_items(app_table))
-    assert "github_pat_" not in raw and not any(t in raw for t in TOKENS)
+    assert "github_pat_" not in raw and TOKEN not in raw
     assert len(children) == 3

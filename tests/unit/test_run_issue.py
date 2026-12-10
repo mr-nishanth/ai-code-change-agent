@@ -190,8 +190,7 @@ def test_environment_needs_a_commit_identity_to_open_pull_requests(
         "git_commit_identity_email": None,
     }
     settings = _settings(
-        github_pat_token="ghp_" + "x" * 36,
-        github_pat_token_owner="mr-nishanth",
+        app_github_token="ghp_" + "x" * 36,
         approval_signing_key="k" * 32,
         **{**values, **identity},
     )
@@ -213,8 +212,7 @@ def test_environment_needs_no_commit_identity_without_github_credentials() -> No
 def test_environment_needs_the_approval_signing_key_with_github_configured(key: str | None) -> None:
     """The worker would refuse to start, after the Story's one delivery was accepted."""
     settings = _settings(
-        github_pat_token="ghp_" + "x" * 36,
-        github_pat_token_owner="mr-nishanth",
+        app_github_token="ghp_" + "x" * 36,
         git_commit_identity_name="ACCA",
         git_commit_identity_email="acca@example.com",
         approval_signing_key=key,
@@ -272,9 +270,9 @@ def _denied(code: str) -> RepositoryAccessError:
         (None, _Github(), "repository_declaration_missing", "Start the issue's Summary"),
         (
             "Repository: b/c",
-            _Github(_denied("github_owner_not_configured")),
-            "github_owner_not_configured",
-            "GITHUB_PAT_TOKENS",
+            _Github(_denied("github_not_configured")),
+            "github_not_configured",
+            "APP_GITHUB_TOKEN",
         ),
         (
             "Repository: https://github.com/a/b",
@@ -292,7 +290,7 @@ def _denied(code: str) -> RepositoryAccessError:
             "Repository: a/b",
             _Github(_denied("github_credential_invalid")),
             "github_credential_invalid",
-            "GITHUB_PAT_TOKEN",
+            "APP_GITHUB_TOKEN",
         ),
         (
             "Repository: a/b",

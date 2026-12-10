@@ -57,6 +57,5 @@ class RepositoryAccessError(Exception):
 
 class RepositoryAccess(Protocol):
     async def read_repository(self, *, owner: str, name: str) -> ProviderRepositoryState:
-        """Read the repository with its owner's credential, or raise RepositoryAccessError (an
-        owner without a credential fails before any request)."""
+        """Read the repository with the configured token, or raise RepositoryAccessError."""
         ...

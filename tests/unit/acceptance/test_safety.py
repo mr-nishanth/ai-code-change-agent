@@ -102,7 +102,7 @@ def test_no_fixed_checkout_path_is_compiled_in() -> None:
     ("configured", "reason"),
     [
         (
-            {"github_pat_token": FAKE_PAT, "github_pat_token_owner": "acme"},
+            {"app_github_token": FAKE_PAT},
             "GitHub credentials are configured",
         ),
         (
@@ -129,7 +129,9 @@ def test_delivery_and_bad_credentials_do_not_start_the_suite(tmp_path: Path) -> 
     safety = inspect_safety(
         tmp_path,
         _git(tmp_path),
-        settings=_settings(github_pat_token=FAKE_PAT, github_pat_token_owner="acme"),
+        settings=_settings(
+            app_github_token=FAKE_PAT,
+        ),
         credentials=lambda _settings: False,
     )
     assert safety.may_run_suite is False

@@ -43,8 +43,7 @@ def test_child_processes_see_no_vendor_credentials(
 ) -> None:
     """Real-looking credentials in the environment and in .env reach no child process."""
     configured = {
-        "GITHUB_PAT_TOKEN": FAKE_PAT,
-        "GITHUB_PAT_TOKEN_OWNER": "acme",
+        "APP_GITHUB_TOKEN": FAKE_PAT,
         "JIRA_BASE_URL": "https://tenant.atlassian.net",
         "JIRA_EMAIL": "bot@example.invalid",
         "JIRA_API_TOKEN": "jira-token",

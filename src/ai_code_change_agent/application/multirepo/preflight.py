@@ -2,8 +2,8 @@
 read-only `make run-issue` preflight (scripts/run_issue.py), so both decide alike.
 
 For EVERY repository the Story's keywords map to, before any parent, child, branch, clone,
-push, pull request or model call: the owner's credential is resolved (an owner without one fails
-before any request), the repository is read live with it (credential valid, repository visible,
+push, pull request or model call: the repository is read live with the token (token valid,
+repository visible,
 pull and push permission as the Git host reports them, organisation SSO/approval hints), the cap and
 duplicates are checked and the dependency graph is planned. One failure refuses the whole Story;
 every failure is listed with its repository, owner and fixed code (never a secret). A temporary

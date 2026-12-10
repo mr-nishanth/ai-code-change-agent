@@ -343,7 +343,7 @@ async def test_no_worker_secret_reaches_the_sandbox_or_a_dependency_container(
     box: Box, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     secrets = {
-        "GITHUB_PAT_TOKEN": "ghp-secret-0001", "JIRA_API_TOKEN": "jira-secret-0002",
+        "APP_GITHUB_TOKEN": "ghp-secret-0001", "JIRA_API_TOKEN": "jira-secret-0002",
         "AWS_SECRET_ACCESS_KEY": "aws-secret-0003", "ANTHROPIC_API_KEY": "key-secret-0004",
     }  # fmt: skip
     for key, value in secrets.items():

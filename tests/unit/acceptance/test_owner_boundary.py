@@ -93,8 +93,7 @@ def test_production_delivery_still_requires_a_person(monkeypatch: pytest.MonkeyP
         llm_provider="bedrock",
         jira_webhook_secret="x",
         jira_project_keys="SHOP",
-        github_pat_token=FAKE_PAT,
-        github_pat_token_owner="acme",
+        app_github_token=FAKE_PAT,
     )
     assert loaded.manual_final_approval_required() is True
     assert decide(_filled(), catalog=CATALOG, local_only=True) == "APPROVED"

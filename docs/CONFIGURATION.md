@@ -7,13 +7,13 @@ Settings are defined in `src/ai_code_change_agent/core/config.py` (Pydantic Sett
 - **Read by:** `worker` (`uv run ai-code-change worker`), `Lambda` (the Jira webhook intake handler, `ingress/lambda_handler.py`), `CLI` (the other `ai-code-change` commands), `all` (all three). Every process builds the whole `Settings` at start-up, so every process validates the value of every variable, even one it never uses. Process-specific staging and production requirements are checked by that process only (least privilege): the worker requires `LLM_PROVIDER=bedrock` (`composition.require_worker_environment`), the Lambda requires `JIRA_WEBHOOK_SECRET` and `JIRA_PROJECT_KEYS` (`WebhookHandler.from_settings`); neither needs the other's variables.
 - **Required:** a bold **Required** in the Purpose column means the local worker refuses to start without it; other conditions are spelled out as `Required: <condition>`. `--deployed` (both scripts; for a staging or production worker env file) skips the keys whose marker is conditional (`Required: yes (development/test ...)`, that is `ACCA_AWS_ENDPOINT_URL`) and reports the keys marked `must be unset in staging/production` (`ACCA_AWS_ENDPOINT_URL`, `ACCA_BEDROCK_ENDPOINT_URL`) when they are set; `check_env_keys.py` then exits with status 1. The requirements are the worker's: a Lambda-only env file will list worker keys as missing; the Lambda needs only the keys marked "Read by: Lambda" (or `all`).
 - **Secrets** are `SecretStr` and never logged. Validation errors never echo setting values (`hide_input_in_errors`).
-- **GitHub** is reached with one personal access token per repository owner, `GITHUB_PAT_TOKENS` (a JSON object owner -> token; the legacy `GITHUB_PAT_TOKEN` is bound to exactly one owner), worker and CLI only. Fine-grained tokens are recommended; classic tokens also work ([SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md), [ADR-021](decisions/ADR-021-owner-scoped-credentials-and-jira-field-repository-selection.md)).
+- **GitHub** is reached with one personal access token, `APP_GITHUB_TOKEN`, worker and CLI only. A fine-grained token is recommended; a classic one also works ([SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md)).
 - **Repositories** come only from the keywords at the start of the Jira Summary (`[billing] Title`), looked up in the mapping table `ACCA_DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME` ([MULTI-REPOSITORY.md](MULTI-REPOSITORY.md#choosing-repositories-summary-keywords), [ADR-023](decisions/ADR-023-summary-keyword-repository-mapping.md)). The issue description never selects one.
 - **Empty is unset** for optional strings and secrets.
 - **Configured means on.** There is no delivery or reporting switch: with GitHub credentials the worker opens draft pull requests, with Jira REST it posts the outcome comment. `CODE_CHANGE_DELIVERY_ENABLED`, `GITHUB_PR_CREATE_ENABLED` and `JIRA_REPORTING_ENABLED` were removed on 2026-12-10; an old `.env` that still has them starts normally and they are ignored (`make env-check` lists them as obsolete).
 - **Fail-fast rules:**
-  - a `GITHUB_PAT_TOKEN` or `GITHUB_PAT_TOKENS` value that is neither a fine-grained token (`github_pat_...`) nor a classic one (`ghp_...`), a malformed `GITHUB_PAT_TOKENS` (not a JSON object, an invalid owner, a repeated key exactly or case-insensitively, more than 50 owners, one fine-grained token for two owners), `GITHUB_PAT_TOKEN` without `GITHUB_PAT_TOKEN_OWNER`, the same owner in `GITHUB_PAT_TOKENS` and `GITHUB_PAT_TOKEN_OWNER`, a `JIRA_OPTIONS_FIELD` that is not `customfield_<number>`, a malformed `GIT_COMMIT_IDENTITY_NAME` or `GIT_COMMIT_IDENTITY_EMAIL` and partial Jira REST configuration are refused (messages never contain a token);
-  - the worker refuses to start without any GitHub token (`GITHUB_PAT_TOKENS` or `GITHUB_PAT_TOKEN`; there is no GitHub App fallback), without the repository mapping table (it must exist and be `ACTIVE`), without `GIT_COMMIT_IDENTITY_NAME` and `GIT_COMMIT_IDENTITY_EMAIL`, and without `APPROVAL_SIGNING_KEY`;
+  - an `APP_GITHUB_TOKEN` value that is neither a fine-grained token (`github_pat_...`) nor a classic one (`ghp_...`), a `JIRA_OPTIONS_FIELD` that is not `customfield_<number>`, a malformed `GIT_COMMIT_IDENTITY_NAME` or `GIT_COMMIT_IDENTITY_EMAIL` and partial Jira REST configuration are refused (messages never contain a token);
+  - the worker refuses to start without `APP_GITHUB_TOKEN`, without the repository mapping table (it must exist and be `ACTIVE`), without `GIT_COMMIT_IDENTITY_NAME` and `GIT_COMMIT_IDENTITY_EMAIL`, and without `APPROVAL_SIGNING_KEY`;
   - `JOB_HEARTBEAT_SECONDS` must be at most half of `JOB_LEASE_SECONDS`;
   - `JOB_SWEEP_SECONDS` must be at least `JOB_RELAY_SECONDS`;
   - staging and production refuse `ACCA_AWS_ENDPOINT_URL` and `ACCA_BEDROCK_ENDPOINT_URL` (every process);
@@ -33,19 +33,14 @@ uv run python scripts/check_env_keys.py staging.env --deployed  # staging/produc
 `sync_env_comments.py --apply` refuses to run when `.env.bak` exists (add `--overwrite-backup`). It rewrites the file in `.env.example` order with each key's comment block above it, copies every value and line ending byte for byte (lines are split on `\n` only, as python-dotenv does), drops keys Settings does not read (listing their names) and does not carry over the file's own comments (the backup keeps them). A quoted value that is never closed makes the following lines unreadable (reported by line number only) up to the next line that assigns a Settings key; both scripts then exit with status 2 and `--apply` writes nothing. A file that is not valid UTF-8 is reported as `<path>: not valid UTF-8` (no byte or position) with exit status 2. Like Settings, both scripts treat an empty or whitespace-only value (also `""` or `''`) of an empty-is-unset key as unset: such a required key is listed as missing, and such a must-be-unset key passes `--deployed`.
 
 
-## Repository mapping and GitHub tokens: how to configure
+## Repository mapping and the GitHub token
 
-Which repository an issue means is data in the mapping table, not an environment variable: see [Choosing repositories](MULTI-REPOSITORY.md#choosing-repositories-summary-keywords) and the [runbook](OPERATIONS-RUNBOOK.md#repository-mappings). The environment holds the credentials.
+Which repository an issue means is data in the mapping table, not an environment variable: see [Choosing repositories](MULTI-REPOSITORY.md#choosing-repositories-summary-keywords) and the [runbook](OPERATIONS-RUNBOOK.md#repository-mappings). The environment holds one GitHub token, `APP_GITHUB_TOKEN`, used for every repository.
 
-| Setting | What it is | Why it exists / when to use it | Format (placeholders only) | Required |
-|---|---|---|---|---|
-| `GITHUB_PAT_TOKENS` | JSON map owner -> token | **Preferred.** GitHub limits a fine-grained PAT to one resource owner, so every owner needs its own token. Use it for two or more owners, and also for one owner when you want to add owners later without changing the shape | One-line JSON object: `{"acme":"github_pat_<token-for-acme>","acme-labs":"github_pat_<token-for-acme-labs>"}` (owners case-insensitive, at most 50, one token per owner) | The worker needs this **or** `GITHUB_PAT_TOKEN` (+ owner) |
-| `GITHUB_PAT_TOKEN` | Legacy single token | Kept for existing single-owner setups. Bound to exactly one owner and never used for another | `github_pat_<token-for-acme>` | No (alternative to `GITHUB_PAT_TOKENS`) |
-| `GITHUB_PAT_TOKEN_OWNER` | The owner `GITHUB_PAT_TOKEN` belongs to | The owner is never guessed (`GET /user` names the token's user, not an organisation owner), so it must be stated | A user or organisation login, for example `acme` (no `_`; must not also be a `GITHUB_PAT_TOKENS` key) | **Yes** whenever `GITHUB_PAT_TOKEN` is set; startup error `GITHUB_PAT_TOKEN needs GITHUB_PAT_TOKEN_OWNER (the owner it was created for)` otherwise |
-
-Which to use: **one owner** -> legacy `GITHUB_PAT_TOKEN` + `GITHUB_PAT_TOKEN_OWNER` (example A) or a one-entry `GITHUB_PAT_TOKENS`; **two or more owners** -> `GITHUB_PAT_TOKENS` (example B); **staging/production** -> the same JSON held in AWS Secrets Manager and injected into the worker environment (example C). A repository whose owner has no token is refused with `github_owner_not_configured` before any request; another owner's token is never tried. Tokens are read by the worker and the CLI only, never by the webhook Lambda or a sandbox. Never put a real token in a document, a ticket or a commit; `.env` is git-ignored.
-
-**Classic tokens (`ghp_...`)** also work. They need the `repo` scope (`public_repo` is enough for a public repository), and one classic token may serve several owners. **Security trade-off:** a classic token reaches every repository its user can, so the mapping table, and who can write it, becomes the practical boundary. Fine-grained tokens remain recommended.
+- **Recommended: a fine-grained token** (`github_pat_...`) whose resource owner is your organisation (one team, one organisation, one deployment), Repository access "Only select repositories", with Metadata read, Contents read and write and Pull requests read and write.
+- A fine-grained token covers **one** owner. Repositories under several owners need a **classic token** (`ghp_...`) with the `repo` scope (`public_repo` is enough for a public repository). **Security trade-off:** a classic token reaches every repository its user can, so the mapping table, and who can write it, becomes the practical boundary.
+- Every repository of an issue is checked live with the token before any work. One the token cannot access is refused (`repository_not_accessible`): give the token access to that repository.
+- The token is read by the worker and the CLI only, sent to `api.github.com` only, and never given to the webhook Lambda or any container. Never put a real token in a document, a ticket or a commit; `.env` is git-ignored.
 
 **Commit identity** (needed to open pull requests): the worker does not start without both. They are the author and committer of every commit ACCA creates.
 
@@ -56,35 +51,7 @@ GIT_COMMIT_IDENTITY_EMAIL=<email-address>
 
 Changing them while a delivery is being retried causes `branch_conflict`, so drain jobs first.
 
-**Example A: one owner, legacy token** (`.env`)
-
-```bash
-GITHUB_PAT_TOKEN=github_pat_<token-for-acme>
-GITHUB_PAT_TOKEN_OWNER=acme
-```
-
-Mappings must name `acme/<repo>` repositories only; a repository of any other owner fails with `github_owner_not_configured`.
-
-**Example B: two owners** (`.env`; one line, valid JSON, no trailing comma)
-
-```bash
-GITHUB_PAT_TOKENS={"acme":"github_pat_<token-for-acme>","acme-labs":"github_pat_<token-for-acme-labs>"}
-```
-
-Leave `GITHUB_PAT_TOKEN` and `GITHUB_PAT_TOKEN_OWNER` empty (or, if you keep them, `GITHUB_PAT_TOKEN_OWNER` must be an owner that is **not** a key of `GITHUB_PAT_TOKENS`). An issue may now declare keywords for `acme/<repo-a>` and `acme-labs/<repo-b>` together; each is authorised with its owner's token, all or nothing.
-
-**Example C: production through AWS Secrets Manager** (documentation only: no Secrets Manager integration or infrastructure exists in this repository yet; LIVE_ENVIRONMENT_UNVERIFIED)
-
-```bash
-# 1. the secret value is the same JSON object as example B (kept in a file outside the repository)
-aws secretsmanager create-secret --name acca/<env>/github-pat-tokens --secret-string file://<owners.json>
-# 2. the deployment injects the secret into the WORKER process environment at start, for example an
-#    ECS task-definition secret: name GITHUB_PAT_TOKENS, valueFrom <secret-arn>
-```
-
-The worker role gets `secretsmanager:GetSecretValue` on that one secret ARN (plus `kms:Decrypt` for a customer-managed key); the webhook Lambda never receives it. Adding an owner means updating the secret and restarting the worker; rotating a token means replacing that owner's entry, restarting, then revoking the old token.
-
-**Upgrade note:** an `.env` written before ADR-021 that holds only `GITHUB_PAT_TOKEN` now fails every Settings load (worker, `make run-issue`, `github verify`) with `GITHUB_PAT_TOKEN needs GITHUB_PAT_TOKEN_OWNER (the owner it was created for)` until `GITHUB_PAT_TOKEN_OWNER` is set. It is fail-closed on purpose; nothing is guessed.
+**Production:** the deployment injects `APP_GITHUB_TOKEN` into the worker environment from AWS Secrets Manager (documentation only: no Secrets Manager integration exists in this repository yet; LIVE_ENVIRONMENT_UNVERIFIED). The worker role gets `secretsmanager:GetSecretValue` on that one secret; the webhook Lambda never receives it. To rotate, replace the secret, restart the worker, then revoke the old token.
 
 Full per-variable reference: [Jira REST](#jira-rest) and [GitHub](#github) below. Declaring repositories in an issue: [MULTI-REPOSITORY.md](MULTI-REPOSITORY.md#choosing-repositories-summary-keywords). Token creation and rotation: [SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md).
 
@@ -238,9 +205,7 @@ unless the host provides one (docs/OPERATIONS-RUNBOOK.md, optional xfs project q
 
 | Variable | Default | Secret | Read by | Purpose |
 |---|---|---|---|---|
-| `GITHUB_PAT_TOKENS` | - | **yes** | worker, CLI | One personal access token per GitHub owner, as a JSON object `{"owner": "github_pat_..."}` (owner keys case-insensitive; at most 50). Recommended: fine-grained tokens, one per owner (Repository access "Only select repositories"; Contents read/write, Pull requests read/write, Metadata read-only). A repository whose owner has no token fails with `github_owner_not_configured` before any request; another owner's token is never used. Staging/production inject it from AWS Secrets Manager ([SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md)). Never given to the Lambda or a sandbox. |
-| `GITHUB_PAT_TOKEN` | - | **yes** | worker, CLI | Legacy single token (`github_pat_...`; or classic `ghp_`), still supported but bound to exactly one owner: `GITHUB_PAT_TOKEN_OWNER`, which must be set with it (startup error without it; the owner is never guessed). The worker needs this or `GITHUB_PAT_TOKENS`. Check with `uv run ai-code-change github verify`. |
-| `GITHUB_PAT_TOKEN_OWNER` | (none) |  | worker, CLI | Required with `GITHUB_PAT_TOKEN`: the owner the token was created for; must not also be a `GITHUB_PAT_TOKENS` key. Owners with `_` (Enterprise Managed Users) are refused. |
+| `APP_GITHUB_TOKEN` | - | **yes** | worker, CLI | **Required**. The one GitHub token, used for every repository: fine-grained (`github_pat_...`, recommended; resource owner = your organisation; "Only select repositories"; Metadata read, Contents and Pull requests read and write) or classic (`ghp_...`, `repo` scope; needed for repositories under several owners). Check with `uv run ai-code-change github verify`. Never given to the Lambda or any container ([SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md)). |
 | `GIT_COMMIT_IDENTITY_NAME` | - |  | worker | Name of the author and committer of every commit (1-100 printable characters, no `<` or `>`). No default. The worker needs it to start. Changing it while a delivery is being retried causes `branch_conflict`; drain jobs first. |
 | `GIT_COMMIT_IDENTITY_EMAIL` | - |  | worker | Email of the same commit identity. No default. The worker needs it to start. |
 | `ACCA_GITHUB_RATE_LIMIT_INLINE_WAIT_SECONDS` | `30` |  | worker | A GitHub rate limit (primary or secondary) whose wait is at most this (0..120 s) is waited out inline, once; a longer wait reschedules the job through the queue's retry path (the worker slot is freed, the wait is GitHub's Retry-After or reset time plus jitter) within `JOB_MAX_ATTEMPTS`, after which the issue fails with `github_rate_limited` and a Jira note saying when the limit resets. |

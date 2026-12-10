@@ -11,7 +11,7 @@ from pydantic import ValidationError
 from ai_code_change_agent.application.git_providers.delivery import DeliveryOutcome
 from ai_code_change_agent.composition import (
     build_delivery_publishers,
-    build_github_credentials,
+    build_github_auth,
     commit_identity,
 )
 from ai_code_change_agent.core.config import Settings
@@ -111,8 +111,7 @@ def test_pull_request_creation_without_a_whole_identity_fails_at_composition(
 ) -> None:
     with pytest.raises((ConfigurationError, ValidationError), match="GIT_COMMIT_IDENTITY"):
         s = settings(
-            github_pat_token=FAKE_PAT,
-            github_pat_token_owner="acme",
+            app_github_token=FAKE_PAT,
             **identity,
         )
-        build_delivery_publishers(s, build_github_credentials(s))
+        build_delivery_publishers(s, build_github_auth(s))

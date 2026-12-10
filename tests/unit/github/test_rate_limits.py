@@ -23,7 +23,7 @@ from ai_code_change_agent.integrations.github.http import (
     requests_left,
 )
 from ai_code_change_agent.integrations.github.repositories import GitHubRepositoryClient
-from tests.support.fake_github import FAKE_PAT, pat_auth, single_owner
+from tests.support.fake_github import FAKE_PAT, pat_auth
 
 NOW = 1_800_000_000.0  # the fake wall clock (epoch seconds)
 
@@ -296,7 +296,7 @@ async def test_the_per_job_request_budget_is_enforced_and_scoped_to_the_job() ->
 async def read(*answers: Any, cap: float = 0.0) -> tuple[Any, Script]:
     script = Script(*answers)
     client = GitHubRepositoryClient(
-        credentials=single_owner("acme", pat_auth()),
+        auth=pat_auth(),
         transport=httpx.MockTransport(script),
         policy=policy(Clock(), cap=cap),
     )

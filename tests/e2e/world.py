@@ -120,8 +120,7 @@ def settings_document(
         "jira_base_url": jira_rest.BASE_URL,
         "jira_email": jira_rest.EMAIL,
         "jira_api_token": jira_rest.TOKEN,
-        "github_pat_token": FAKE_PAT,
-        "github_pat_token_owner": "acme",  # bound to one owner: no GET /user discovery
+        "app_github_token": FAKE_PAT,
         "git_commit_identity_name": "Example Committer",
         "git_commit_identity_email": "committer@example.invalid",
         "approval_signing_key": "e2e-approval-signing-key-32-bytes!",
@@ -300,7 +299,7 @@ def install(world: World, setattr_: Callable[[Any, str, Any], None]) -> None:
         )
 
     def baselines(auth: Any, policy: Any = None) -> TargetBaselineProvider:
-        reader = GitHubBaselineReader(credentials=auth, transport=hub.transport(), policy=policy)
+        reader = GitHubBaselineReader(auth=auth, transport=hub.transport(), policy=policy)
         return TargetBaselineProvider(BaselineReaders({"github": reader}))
 
     def live_resolver(
@@ -308,13 +307,13 @@ def install(world: World, setattr_: Callable[[Any, str, Any], None]) -> None:
     ) -> LiveRepositoryResolver:
         # the intake's live repository check reaches the fake GitHub, never api.github.com; the
         # worker's one shared request policy (rate limits, retries, budget) still applies
-        client = GitHubRepositoryClient(credentials=auth, transport=hub.transport(), policy=policy)
+        client = GitHubRepositoryClient(auth=auth, transport=hub.transport(), policy=policy)
         return LiveRepositoryResolver(client)
 
     def publishers(settings: Settings, auth: Any, policy: Any = None) -> DeliveryPublishers:
         assert auth is not None
         publisher = GitHubPublisher(
-            credentials=auth,
+            auth=auth,
             identity=composition.commit_identity(settings),
             transport=hub.transport(),
             policy=policy,

@@ -26,6 +26,6 @@ def open_change_service(settings: Settings, uow: UowFactory) -> CodeChangeServic
     if settings.approval_seal_required() and authority is None:
         raise ConfigurationError(
             "APPROVAL_SIGNING_KEY is required when APP_ENV is staging or production, "
-            "or when GITHUB_PAT_TOKENS or GITHUB_PAT_TOKEN is configured"
+            "or when APP_GITHUB_TOKEN is configured"
         )
     return CodeChangeService(uow, max_repairs=settings.max_repair_attempts, authority=authority)

@@ -15,9 +15,7 @@ _EXTERNAL = ("amazonaws.com", "api.anthropic.com", "api.github.com", "atlassian.
 # credentials are configured, so acceptance removes the credentials: from its own Settings, and
 # from every child process as empty variables, which override .env. .env is not modified.
 VENDOR_CREDENTIALS = (
-    "github_pat_tokens",
-    "github_pat_token",
-    "github_pat_token_owner",
+    "app_github_token",
     "jira_base_url",
     "jira_email",
     "jira_api_token",

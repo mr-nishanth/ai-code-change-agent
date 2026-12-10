@@ -25,7 +25,7 @@ from ai_code_change_agent.integrations.github.repositories import (
     GitHubRepositoryClient,
     retry_after_seconds,
 )
-from tests.support.fake_github import FAKE_PAT, pat_auth, single_owner
+from tests.support.fake_github import FAKE_PAT, pat_auth
 
 NOW = datetime(2026, 12, 2, 12, 0, tzinfo=UTC)
 
@@ -56,7 +56,7 @@ def rig(answer: Answer) -> tuple[LiveRepositoryResolver, list[httpx.Request]]:
         return answer(request)
 
     client = GitHubRepositoryClient(
-        credentials=single_owner("acme", pat_auth()),
+        auth=pat_auth(),
         transport=httpx.MockTransport(handler),
         policy=no_wait_policy(),
     )
@@ -189,7 +189,7 @@ async def test_an_invalid_reference_never_reaches_github(reference: str) -> None
 async def test_the_adapter_itself_refuses_dot_segments_without_a_request() -> None:
     seen: list[httpx.Request] = []
     client = GitHubRepositoryClient(
-        credentials=single_owner("acme", pat_auth()),
+        auth=pat_auth(),
         transport=httpx.MockTransport(lambda r: seen.append(r) or httpx.Response(200)),  # type: ignore[func-returns-value]
     )
     from ai_code_change_agent.application.git_providers.ports import RepositoryAccessError

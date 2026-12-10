@@ -365,7 +365,7 @@ def _retries_exhausted_text(
     if result.reset_at is not None:
         when = result.reset_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
         reason = (
-            f"GitHub's API rate limit for the owner's token was still exhausted after {attempts} "
+            f"GitHub's API rate limit for ACCA's token was still exhausted after {attempts} "
             f"attempts; it resets at {when}"
         )
     else:

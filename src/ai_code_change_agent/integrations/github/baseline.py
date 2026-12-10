@@ -1,9 +1,7 @@
 """GitHub baseline reader: one exact commit of an authorised repository, fully verified.
 
-Flow (GET only; nothing is ever written). Every request carries the fine-grained PAT of the
-repository's owner (`CredentialProvider.for_owner`, chosen by the stored target's owner; an owner
-without a credential fails with `github_owner_not_configured` before any request); a 401 means
-the token is invalid, expired or revoked and fails at once.
+Flow (GET only; nothing is ever written). Every request carries the configured token; a 401 means
+it is invalid, expired or revoked and fails at once.
 
 1. The repository is re-read by its stored numeric id at the start of every operation: GitHub
    answers 404 when the token was not (or no longer) granted that repository.
@@ -51,8 +49,6 @@ from ai_code_change_agent.integrations.github.authentication import (
     HEADERS,
     INVALID_TOKEN,
     UNEXPECTED_RESPONSE,
-    CredentialProvider,
-    GitHubAuthError,
     GitHubTokenAuth,
 )
 from ai_code_change_agent.integrations.github.gitobj import blob_sha, tree_sha
@@ -134,13 +130,13 @@ class GitHubBaselineReader:
     def __init__(
         self,
         *,
-        credentials: CredentialProvider,
+        auth: GitHubTokenAuth,
         transport: httpx.AsyncBaseTransport | None = None,
         timeout_seconds: float = 30.0,
         sleep: Sleep = asyncio.sleep,
         policy: GitHubRequestPolicy | None = None,
     ) -> None:
-        self._credentials = credentials
+        self._auth = auth
         self._transport = transport
         self._timeout = httpx.Timeout(timeout_seconds, connect=5.0)
         # without a shared policy (tests): fixed RETRIES delays, no jitter
@@ -151,9 +147,8 @@ class GitHubBaselineReader:
     # ----- port ----------------------------------------------------------------------------
     async def pin(self, repository: ProviderRepository) -> str:
         self._check(repository)
-        auth = await self._auth(repository)
         async with self._client() as client:
-            s = _Session(client, auth, self._policy)
+            s = _Session(client, self._auth, self._policy)
             await self._verify_repository(s, repository, pinning=True)
             branch = quote(repository.default_branch, safe="/")
             response = await s.get(f"{self._repo(repository)}/git/ref/heads/{branch}")
@@ -180,21 +175,13 @@ class GitHubBaselineReader:
         self._check(repository)
         if not _SHA1.fullmatch(commit_sha):
             raise BaselineError("baseline_request_invalid")
-        auth = await self._auth(repository)
         async with self._client() as client:
-            s = _Session(client, auth, self._policy)
+            s = _Session(client, self._auth, self._policy)
             await self._verify_repository(s, repository, pinning=False)
             root = await self._commit_tree(s, repository, commit_sha)
             entries = await self._listing(s, repository, root)
             files = await self._archive(s, repository, commit_sha, entries)
         return VerifiedBaseline(commit_sha, files)
-
-    async def _auth(self, repository: ProviderRepository) -> GitHubTokenAuth:
-        """The stored owner's credential, before any request; never another owner's."""
-        try:
-            return await self._credentials.for_owner(repository.owner)
-        except GitHubAuthError as exc:
-            raise BaselineError(exc.code) from None
 
     # ----- identity --------------------------------------------------------------------------
     @staticmethod

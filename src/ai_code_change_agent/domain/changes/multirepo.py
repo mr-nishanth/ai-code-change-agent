@@ -16,7 +16,7 @@ selected repository with a block (free text is never read):
 and an optional "Dependencies:" section may add edges as lines "- <a> depends on <b>[, <c>]".
 An annotation block for a repository the field does not select is ignored: the description can
 never select, add or override a repository (ADR-021). Declarations only NAME repositories: the
-coordinator authorises every one with the live check of its owner's credential before any child
+coordinator authorises every one with the live check against the Git host token before any child
 exists (application/multirepo/preflight.py), all or nothing."""
 
 import re

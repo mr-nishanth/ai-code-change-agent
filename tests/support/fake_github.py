@@ -26,7 +26,6 @@ import httpx
 from pydantic import SecretStr
 
 from ai_code_change_agent.integrations.github.authentication import (
-    GitHubCredentials,
     GitHubTokenAuth,
 )
 from ai_code_change_agent.integrations.github.http import GitHubRequestPolicy
@@ -499,8 +498,3 @@ class FakeGitHub:
         if pr is None:
             return httpx.Response(404, json={"message": "Not Found"})
         return httpx.Response(200, json=pr)
-
-
-def single_owner(owner: str, auth: GitHubTokenAuth) -> GitHubCredentials:
-    """Credentials holding one owner's token."""
-    return GitHubCredentials({owner: auth})

@@ -495,41 +495,37 @@ _CODE_ADVICE.update(
     }
 )
 # Git host refusals after the Story's repository was authorised (terminal; retrying cannot help).
-_PAT = "the fine-grained personal access token of the repository's owner (GITHUB_PAT_TOKENS)"
+_PAT = "ACCA's GitHub token (APP_GITHUB_TOKEN)"
 _CODE_ADVICE.update(
     {
         REQUIRED_PERMISSION_MISSING: (
             f"no, fix the cause first: GitHub refused a write because {_PAT} lacks the permission "
-            "named above for this repository; grant it under the token's Repository permissions "
-            "(write access is never probed with a test branch or pull request). " + _NEW_STORY
+            "named above for this repository; give the token access to this repository with that "
+            "permission (write access is never probed with a test branch or pull request). "
+            + _NEW_STORY
         ),
         OPERATION_NOT_AUTHORIZED: (
-            f"no, fix the cause first: GitHub no longer lets {_PAT} access this repository (it was "
-            "removed from the token's 'Only select repositories', the token's access was revoked "
-            "or the repository was deleted); restore the grant. " + _NEW_STORY
+            f"no, fix the cause first: GitHub no longer lets {_PAT} access this repository (the "
+            "grant was removed, the token revoked or the repository deleted); give the token "
+            "access to this repository again (fine-grained: add it under 'Only select "
+            "repositories'). " + _NEW_STORY
         ),
         "github_token_invalid": (
-            "no, fix the cause first: GitHub rejected ACCA's access token (expired, revoked or "
-            "mistyped); an operator must issue a new fine-grained personal access token for the "
-            "repository's owner and update GITHUB_PAT_TOKENS. " + _NEW_STORY
+            f"no, fix the cause first: GitHub rejected {_PAT} (expired, revoked or mistyped); an "
+            "operator must issue a new token. " + _NEW_STORY
         ),
         "github_credential_invalid": (
-            "no, fix the cause first: GitHub rejected the access token of the repository's owner "
-            "(expired, revoked or mistyped); an operator must issue a new fine-grained personal "
-            "access token for that owner and update GITHUB_PAT_TOKENS. " + _NEW_STORY
+            f"no, fix the cause first: GitHub rejected {_PAT} (expired, revoked or mistyped); an "
+            "operator must issue a new token. " + _NEW_STORY
         ),
-        "github_owner_not_configured": (
-            "no, fix the cause first: ACCA has no GitHub credential for this repository's owner; "
-            "an operator must add a token created for that owner to GITHUB_PAT_TOKENS (another "
-            "owner's token is never used). " + _NEW_STORY
-        ),
-        "github_owner_configured_twice": (
-            "no, an operator must keep exactly one credential per owner (GITHUB_PAT_TOKENS and "
-            "GITHUB_PAT_TOKEN's owner name the same owner). " + _NEW_STORY
+        "github_not_configured": (
+            "no, fix the cause first: ACCA has no GitHub token; an operator must set "
+            "APP_GITHUB_TOKEN. " + _NEW_STORY
         ),
         "github_push_permission_missing": (
             "no, fix the cause first: GitHub reports no write permission on this repository for "
-            "the owner's token user; grant write access. " + _NEW_STORY
+            "the token's user; give the token access to this repository with write permission. "
+            + _NEW_STORY
         ),
         "repository_identity_changed": (
             "no, fix the cause first: the repository was renamed, transferred or replaced after "

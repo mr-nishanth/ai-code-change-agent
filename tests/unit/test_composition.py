@@ -151,7 +151,7 @@ async def test_the_worker_fails_fast_on_missing_jira_or_github_configuration(
         "jira_email": "a@b.c",
         "jira_api_token": "t",
     }
-    with pytest.raises(ConfigurationError, match=r"GITHUB_PAT_TOKENS \(or GITHUB_PAT_TOKEN\)"):
+    with pytest.raises(ConfigurationError, match="APP_GITHUB_TOKEN is required"):
         async with worker_app(floci_settings(**jira)):
             pass  # pragma: no cover - never entered
 
@@ -161,8 +161,7 @@ async def test_the_worker_does_not_start_with_an_unpriced_fallback_model(tmp_pat
         jira_base_url="https://jira.invalid",
         jira_email="a@b.c",
         jira_api_token="t",
-        github_pat_token=FAKE_PAT,
-        github_pat_token_owner="acme",
+        app_github_token=FAKE_PAT,
         approval_signing_key="composition-test-signing-key-32b!",
         workspace_root=str(tmp_path / "ws"),
         artifact_root=str(tmp_path / "artifacts"),
@@ -186,8 +185,7 @@ async def test_the_resume_handler_reports_through_the_cleanup_step_and_knows_the
         jira_base_url="https://jira.invalid",
         jira_email="a@b.c",
         jira_api_token="t",
-        github_pat_token=FAKE_PAT,
-        github_pat_token_owner="acme",
+        app_github_token=FAKE_PAT,
         git_commit_identity_name="Example Committer",
         git_commit_identity_email="committer@example.invalid",
         approval_signing_key="composition-test-signing-key-32b!",
@@ -275,8 +273,7 @@ def test_startup_warns_when_automatic_mode_cannot_approve_final(
         jira_webhook_secret="x",
         jira_project_keys="SHOP",
         workflow_approval_mode="automatic",
-        github_pat_token=FAKE_PAT,
-        github_pat_token_owner="acme",
+        app_github_token=FAKE_PAT,
     )
     note_manual_final_approval(forced)
     assert events == ["manual_final_approval_required"]
@@ -286,8 +283,7 @@ def test_startup_warns_when_automatic_mode_cannot_approve_final(
         app_env="test",
         ACCA_AWS_ENDPOINT_URL="http://127.0.0.1:4566",
         workflow_approval_mode="automatic",
-        github_pat_token=FAKE_PAT,
-        github_pat_token_owner="acme",
+        app_github_token=FAKE_PAT,
     )
     note_manual_final_approval(local)
     assert events == []
@@ -298,8 +294,7 @@ async def _worker_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reaper:
         jira_base_url="https://jira.invalid",
         jira_email="a@b.c",
         jira_api_token="t",
-        github_pat_token=FAKE_PAT,
-        github_pat_token_owner="acme",
+        app_github_token=FAKE_PAT,
         git_commit_identity_name="Example Committer",
         git_commit_identity_email="committer@example.invalid",
         approval_signing_key="composition-test-signing-key-32b!",

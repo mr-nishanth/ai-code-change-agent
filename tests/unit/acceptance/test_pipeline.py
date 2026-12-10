@@ -15,14 +15,13 @@ from ai_code_change_agent.acceptance.pipeline import _settings_for_run, run_loca
 from ai_code_change_agent.acceptance.report import AcceptanceReport
 from ai_code_change_agent.composition import (
     build_delivery_publishers,
-    build_github_credentials,
+    build_github_auth,
     build_jira_reporter,
 )
 from ai_code_change_agent.core.config import Settings
 
 REAL_LOOKING = {
-    "GITHUB_PAT_TOKEN": FAKE_PAT,
-    "GITHUB_PAT_TOKEN_OWNER": "acme",
+    "APP_GITHUB_TOKEN": FAKE_PAT,
     "GIT_COMMIT_IDENTITY_NAME": "Example Committer",
     "GIT_COMMIT_IDENTITY_EMAIL": "committer@example.invalid",
     "JIRA_BASE_URL": "https://tenant.atlassian.net",
@@ -129,7 +128,7 @@ def test_acceptance_can_build_no_publisher_and_no_reporter(
 
     assert overlay is True
     assert operator == {"github_configured": True, "jira_rest_configured": True}
-    credentials = build_github_credentials(forced)
+    credentials = build_github_auth(forced)
     assert credentials is None
     assert build_delivery_publishers(forced, credentials).keys == ()
     assert build_jira_reporter(forced).enabled is False
@@ -170,8 +169,7 @@ def test_the_primary_checkout_does_not_run_or_write(tmp_path: Path) -> None:
 
 def test_configured_github_credentials_block_the_suite(tmp_path: Path) -> None:
     loaded = settings(
-        github_pat_token=FAKE_PAT,
-        github_pat_token_owner="acme",
+        app_github_token=FAKE_PAT,
     )
     runner = FakeRunner()
     report = run_local(

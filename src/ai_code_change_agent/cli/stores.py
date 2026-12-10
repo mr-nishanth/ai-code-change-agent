@@ -19,7 +19,7 @@ from ai_code_change_agent.application.multirepo.coordinator import Coordinator
 from ai_code_change_agent.application.repositories.live_resolver import LiveRepositoryResolver
 from ai_code_change_agent.composition import (
     build_coordinator,
-    build_github_credentials,
+    build_github_auth,
     build_jira_reporter,
     build_live_repository_resolver,
     build_repository_mappings,
@@ -39,14 +39,10 @@ from ai_code_change_agent.persistence.dynamodb.usage_store import DynamoUsageSto
 
 
 class _NoToken:
-    """The live check without any GitHub credential: no owner is configured (no request)."""
+    """The live check without a GitHub token (no request)."""
 
     async def read_repository(self, *, owner: str, name: str) -> ProviderRepositoryState:
-        raise RepositoryAccessError(
-            "github_owner_not_configured",
-            advice="Neither GITHUB_PAT_TOKENS nor GITHUB_PAT_TOKEN is set.",
-            hint=f"owner {owner}",
-        )
+        raise RepositoryAccessError("github_not_configured", advice="APP_GITHUB_TOKEN is not set.")
 
 
 class CliStores:
@@ -64,8 +60,8 @@ class CliStores:
 
     def live_resolver(self) -> LiveRepositoryResolver:
         """The worker's own resolver (same GET /repos/{owner}/{name} with the
-        owner's PAT); read-only. Without a token every check is github_owner_not_configured."""
-        auth = build_github_credentials(self.settings)
+        configured token); read-only. Without a token every check is github_not_configured."""
+        auth = build_github_auth(self.settings)
         return (
             build_live_repository_resolver(auth, self.settings)
             if auth is not None

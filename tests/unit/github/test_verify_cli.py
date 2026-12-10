@@ -26,8 +26,7 @@ def hub(tmp_path: Path) -> FakeGitHub:
 
 
 def settings(token: str | None = FAKE_PAT) -> Settings:
-    owner = "acme" if token is not None else None
-    return Settings(_env_file=None, github_pat_token=token, github_pat_token_owner=owner)
+    return Settings(_env_file=None, app_github_token=token)
 
 
 def run(
@@ -133,7 +132,7 @@ def test_a_next_page_on_another_host_is_refused(tmp_path: Path) -> None:
 
 def test_a_missing_or_invalid_pat_fails_without_echoing_it(tmp_path: Path) -> None:
     code, _out, err = run(hub(tmp_path), token=None)
-    assert code == 1 and err == "error: neither GITHUB_PAT_TOKENS nor GITHUB_PAT_TOKEN is set\n"
+    assert code == 1 and err == "error: APP_GITHUB_TOKEN is not set\n"
 
     malformed = "gho_" + "q" * 36
     out, err_io = io.StringIO(), io.StringIO()

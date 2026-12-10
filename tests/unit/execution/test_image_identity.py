@@ -96,7 +96,7 @@ def test_a_null_repo_digest_list_is_an_empty_list_not_a_mismatch_for_an_id_pin()
 def test_the_docker_client_gets_no_secrets_from_the_worker_environment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("GITHUB_PAT_TOKEN", "super-secret")
+    monkeypatch.setenv("APP_GITHUB_TOKEN", "super-secret")
     monkeypatch.setenv("DOCKER_HOST", "unix:///x.sock")
     seen: dict[str, Any] = {}
 
@@ -105,7 +105,7 @@ def test_the_docker_client_gets_no_secrets_from_the_worker_environment(
         return subprocess.CompletedProcess(cmd, 0, f"{ID} []".encode(), b"")
 
     assert image_identity_state(TAG, ID, run=run) == "verified"
-    assert "GITHUB_PAT_TOKEN" not in seen["env"] and seen["env"]["DOCKER_HOST"] == "unix:///x.sock"
+    assert "APP_GITHUB_TOKEN" not in seen["env"] and seen["env"]["DOCKER_HOST"] == "unix:///x.sock"
 
 
 def test_garbled_inspect_output_is_never_verified() -> None:

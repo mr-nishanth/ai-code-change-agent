@@ -1,7 +1,7 @@
 """Keyword to repository mappings and the resolution of one Story's keywords.
 
 Operations maintain one item per keyword. A mapping only NAMES a repository: authorisation is
-the live check with the owner's credential, on every run. Resolution is all or nothing.
+the live check against the Git host token, on every run. Resolution is all or nothing.
 """
 
 from collections.abc import Mapping, Sequence

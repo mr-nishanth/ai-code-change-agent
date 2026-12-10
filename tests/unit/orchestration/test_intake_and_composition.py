@@ -19,7 +19,7 @@ from ai_code_change_agent.application.jobs.queue import Job, JobFailedError, Job
 from ai_code_change_agent.composition import (
     build_baseline_provider,
     build_delivery_publishers,
-    build_github_credentials,
+    build_github_auth,
     build_jira_reader,
     build_jira_reporter,
     build_reference_tools,
@@ -417,7 +417,7 @@ def test_composition_without_configuration_fails_fast_or_stays_disabled(tmp_path
         build_workspace_runtime(s)
     with pytest.raises(ConfigurationError):
         build_chat_model(s)
-    assert build_jira_reader(s) is None and build_github_credentials(s) is None
+    assert build_jira_reader(s) is None and build_github_auth(s) is None
     assert build_delivery_publishers(s, None).keys == ()
     assert repr(build_jira_reporter(s)) == "JiraOutcomeReporter(enabled=False)"
 
@@ -425,8 +425,7 @@ def test_composition_without_configuration_fails_fast_or_stays_disabled(tmp_path
 def test_composition_wires_one_auth_object_and_least_privilege(tmp_path: Path) -> None:
     reader_rig(tmp_path)
     s = settings(
-        github_pat_token=FAKE_PAT,
-        github_pat_token_owner="acme",
+        app_github_token=FAKE_PAT,
         workspace_root=str(tmp_path / "ws"),
         workspace_image="img:1",
         llm_model="claude-test",
@@ -435,8 +434,8 @@ def test_composition_wires_one_auth_object_and_least_privilege(tmp_path: Path) -
         jira_email="a@b.c",
         jira_api_token="t",
     )
-    auth = build_github_credentials(s)
-    assert auth is not None and auth.owners == ("acme",)  # bound to GITHUB_PAT_TOKEN_OWNER
+    auth = build_github_auth(s)
+    assert auth is not None
     with pytest.raises(ConfigurationError, match="GIT_COMMIT_IDENTITY_NAME"):
         build_delivery_publishers(s, auth)  # configured means on: no identity, no start
     identity = {

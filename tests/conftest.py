@@ -28,9 +28,7 @@ _AMBIENT_AWS = (
 # GitHub settings Settings reads (and the retired App names): a PAT or switch exported in the
 # shell must never leak into, or change the outcome of, a test.
 _AMBIENT_GITHUB = (
-    "GITHUB_PAT_TOKEN",
-    "GITHUB_PAT_TOKENS",
-    "GITHUB_PAT_TOKEN_OWNER",
+    "APP_GITHUB_TOKEN",
     "GIT_COMMIT_IDENTITY_NAME",
     "GIT_COMMIT_IDENTITY_EMAIL",
     "GITHUB_APP_ID",

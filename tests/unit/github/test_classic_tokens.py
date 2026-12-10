@@ -1,20 +1,19 @@
 """Classic personal access tokens (`ghp_`): accepted, then
 usable only with the scope that allows pushing and opening a pull request."""
 
-import json
 from typing import Any
 
 import httpx
 import pytest
-from pydantic import SecretStr, ValidationError
+from pydantic import SecretStr
 
 from ai_code_change_agent.application.git_providers.ports import RepositoryAccessError
-from ai_code_change_agent.composition import build_github_credentials
+from ai_code_change_agent.composition import build_github_auth
 from ai_code_change_agent.core.config import Settings
 from ai_code_change_agent.integrations.github.authentication import GitHubTokenAuth
 from ai_code_change_agent.integrations.github.repositories import GitHubRepositoryClient
-from tests.support.fake_github import later_policy, single_owner
-from tests.support.github_owners import TOKEN_ACME, repo
+from tests.support.fake_github import later_policy
+from tests.support.github_owners import TOKEN, repo
 
 CLASSIC = "ghp_" + "a1B2" * 9
 
@@ -23,44 +22,14 @@ def settings(**kw: object) -> Settings:
     return Settings(_env_file=None, app_env="test", **kw)  # type: ignore[arg-type]
 
 
-@pytest.mark.parametrize(
-    "kw",
-    [
-        {"github_pat_token": CLASSIC, "github_pat_token_owner": "acme"},
-        {"github_pat_tokens": json.dumps({"acme": CLASSIC})},
-    ],
-    ids=["single", "per-owner"],
-)
-def test_a_classic_token_is_accepted(kw: dict[str, str]) -> None:
-    credentials = build_github_credentials(settings(**kw))
-    assert credentials is not None and credentials.owners == ("acme",)
+def test_a_classic_token_is_accepted() -> None:
+    auth = build_github_auth(settings(app_github_token=CLASSIC))
+    assert auth is not None and auth.classic
 
 
 def test_the_credential_object_knows_which_kind_it_holds() -> None:
     assert GitHubTokenAuth(SecretStr(CLASSIC)).classic
-    assert not GitHubTokenAuth(SecretStr(TOKEN_ACME)).classic
-
-
-def test_one_classic_token_may_serve_two_owners_but_a_fine_grained_one_may_not() -> None:
-    both = settings(
-        github_pat_tokens=json.dumps({"acme": CLASSIC, "globex": CLASSIC}),
-    )
-    assert set(both.github_owner_tokens) == {"acme", "globex"}
-    settings(
-        github_pat_tokens=json.dumps({"globex": CLASSIC}),
-        github_pat_token=CLASSIC,
-        github_pat_token_owner="acme",
-    )
-    with pytest.raises(ValidationError, match="one token, one owner"):
-        settings(
-            github_pat_tokens=json.dumps({"acme": TOKEN_ACME, "globex": TOKEN_ACME}),
-        )
-    with pytest.raises(ValidationError, match="one token, one owner"):
-        settings(
-            github_pat_tokens=json.dumps({"globex": TOKEN_ACME}),
-            github_pat_token=TOKEN_ACME,
-            github_pat_token_owner="acme",
-        )
+    assert not GitHubTokenAuth(SecretStr(TOKEN)).classic
 
 
 async def read(scopes: str | None, *, private: bool = True) -> Any:
@@ -73,7 +42,7 @@ async def read(scopes: str | None, *, private: bool = True) -> Any:
         return httpx.Response(200, json=body, headers=headers)
 
     client = GitHubRepositoryClient(
-        credentials=single_owner("acme", GitHubTokenAuth(SecretStr(CLASSIC))),
+        auth=GitHubTokenAuth(SecretStr(CLASSIC)),
         transport=httpx.MockTransport(handle),
         policy=later_policy(),
     )

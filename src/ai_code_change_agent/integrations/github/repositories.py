@@ -1,14 +1,12 @@
-"""Read-only repository checks with the owner's fine-grained PAT: `GET /repos/{owner}/{name}`.
+"""Read-only repository checks with the configured token: `GET /repos/{owner}/{name}`.
 
 `read_repository` is the runtime live check (the RepositoryAccess port): the intake resolves each
-selected `owner/repo` through it. The credential is chosen by the repository's owner
-(`CredentialProvider.for_owner`); an owner without one is refused as
-`github_owner_not_configured` before any request. A private repository the token was not granted
-answers 404. A PUBLIC repository is readable by any token, so for a repository that is not private
-the owner's token must also list it in `GET /user/repos` (paginated, read once per owner per job):
-absent from a list read in full is `repository_not_accessible`; a list that cannot be read fails
-closed (`github_grant_unverifiable`, or the retryable rate-limit/outage codes). Whether
-`/user/repos` lists exactly a fine-grained token's selection is LIVE_ENVIRONMENT_UNVERIFIED.
+selected `owner/repo` through it. A private repository the token was not granted answers 404. A
+PUBLIC repository is readable by any token, so for a repository that is not private the token must
+also list it in `GET /user/repos` (paginated, read once per owner per job): absent from a list
+read in full is `repository_not_accessible`; a list that cannot be read fails closed
+(`github_grant_unverifiable`, or the retryable rate-limit/outage codes). Whether `/user/repos`
+lists exactly a fine-grained token's selection is LIVE_ENVIRONMENT_UNVERIFIED.
 
 Status mapping: 401 `github_credential_invalid`, 403 `github_access_denied` (SSO or approval
 advice when GitHub hints at it: heuristic), 429 or a rate-limited 403 `github_rate_limited`
@@ -39,11 +37,8 @@ from ai_code_change_agent.domain.repositories.target import valid_default_branch
 from ai_code_change_agent.integrations.github.authentication import (
     API_BASE,
     GITHUB_CREDENTIAL_INVALID,
-    GITHUB_OWNER_CONFIGURED_TWICE,
-    GITHUB_OWNER_NOT_CONFIGURED,
+    GITHUB_NOT_CONFIGURED,
     UNEXPECTED_RESPONSE,
-    CredentialProvider,
-    GitHubAuthError,
     GitHubTokenAuth,
 )
 from ai_code_change_agent.integrations.github.http import (
@@ -76,12 +71,12 @@ PROVIDER_RESPONSE_UNEXPECTED = UNEXPECTED_RESPONSE  # "provider_response_unexpec
 REPOSITORY_EMPTY = "repository_empty"
 GITHUB_RETRYABLE_CODES = frozenset({GITHUB_RATE_LIMITED, GITHUB_UNAVAILABLE})
 _SELECTION = (
-    "fine-grained personal access token for this repository's owner (GITHUB_PAT_TOKENS): its "
-    "'Repository access' must list this repository under 'Only select repositories', with "
-    "Metadata read, Contents read and write, and Pull requests read and write"
+    "give the token access to this repository (APP_GITHUB_TOKEN; a fine-grained token must list "
+    "it under 'Only select repositories', with Metadata read, Contents read and write, and Pull "
+    "requests read and write)"
 )
 _CLASSIC_SCOPE_ADVICE = (
-    "ACCA's classic GitHub token for this repository's owner lacks the 'repo' scope "
+    "ACCA's classic GitHub token lacks the 'repo' scope "
     "('public_repo' is enough for a public repository). An operator must issue a token with it."
 )
 SSO_ADVICE = (
@@ -91,28 +86,24 @@ SSO_ADVICE = (
     "or the token owner must authorise it for SSO; then file the issue again."
 )
 ADVICE = {
-    GITHUB_OWNER_NOT_CONFIGURED: "ACCA has no GitHub credential for this repository's owner. An "
-    "operator must add a fine-grained personal access token created for that owner to "
-    'GITHUB_PAT_TOKENS ({"owner": "github_pat_..."}); ACCA never uses another owner\'s token.',
-    GITHUB_OWNER_CONFIGURED_TWICE: "The same GitHub owner has two credentials (GITHUB_PAT_TOKENS "
-    "and GITHUB_PAT_TOKEN's owner); ACCA never picks one. An operator must keep exactly one.",
-    GITHUB_GRANT_UNVERIFIABLE: "ACCA could not read the list of repositories the owner's token "
-    "was granted (GET /user/repos), so it cannot prove this public repository is in the token's "
+    GITHUB_NOT_CONFIGURED: "ACCA has no GitHub token. An operator must set APP_GITHUB_TOKEN, then "
+    "file the issue again.",
+    GITHUB_GRANT_UNVERIFIABLE: "ACCA could not read the list of repositories its token was "
+    "granted (GET /user/repos), so it cannot prove this public repository is in the token's "
     "selection. An operator should check the token (organisation approval, SSO) and file the "
     "issue again.",
-    GITHUB_CREDENTIAL_INVALID: "GitHub rejected the access token for this repository's owner "
-    "(expired, revoked or mistyped). An operator must issue a new fine-grained personal access "
-    "token for that owner and update GITHUB_PAT_TOKENS (or GITHUB_PAT_TOKEN).",
+    GITHUB_CREDENTIAL_INVALID: "GitHub rejected ACCA's access token (expired, revoked or "
+    "mistyped). An operator must issue a new token and update APP_GITHUB_TOKEN.",
     GITHUB_PUSH_PERMISSION_MISSING: "GitHub reports no write (push) permission on this repository "
-    "for the owner's token user, so ACCA could not publish a branch. Grant write access, then "
-    "file the issue again.",
-    GITHUB_ACCESS_DENIED: f"GitHub refused access to this repository. Check ACCA's {_SELECTION}; "
-    "an organisation may also need to approve the token.",
+    "for the token's user, so ACCA could not publish a branch. An operator must give the token "
+    "access to this repository with write permission; then file the issue again.",
+    GITHUB_ACCESS_DENIED: f"GitHub refused access to this repository. An operator must "
+    f"{_SELECTION}; an organisation may also need to approve the token.",
     GITHUB_REQUIRED_PERMISSION_MISSING: "GitHub answered 'Resource not accessible by personal "
-    f"access token': the token lacks a repository permission. Check ACCA's {_SELECTION}.",
-    REPOSITORY_NOT_ACCESSIBLE: "The repository does not exist under this name or is not "
-    f"granted to the owner's token (GitHub answers the same for both). Check the keyword's "
-    f"repository mapping, then ACCA's {_SELECTION}.",
+    f"access token': the token lacks a repository permission. An operator must {_SELECTION}.",
+    REPOSITORY_NOT_ACCESSIBLE: "The repository does not exist under this name or the token has "
+    "no access to it (GitHub answers the same for both). Check the keyword's repository "
+    f"mapping, then {_SELECTION}.",
     GITHUB_RATE_LIMITED: "GitHub's API rate limit for ACCA's token was reached; the check is "
     "retried automatically after the limit resets.",
     GITHUB_UNAVAILABLE: "GitHub could not be reached (timeout, DNS, TLS or connection error) or "
@@ -194,12 +185,12 @@ class GitHubRepositoryClient:
     def __init__(
         self,
         *,
-        credentials: CredentialProvider,
+        auth: GitHubTokenAuth,
         transport: httpx.AsyncBaseTransport | None = None,
         timeout_seconds: float = 15.0,
         policy: GitHubRequestPolicy | None = None,
     ) -> None:
-        self._credentials = credentials
+        self._auth = auth
         self._transport = transport
         self._timeout = httpx.Timeout(timeout_seconds, connect=5.0)
         self._policy = policy or GitHubRequestPolicy()
@@ -220,7 +211,7 @@ class GitHubRepositoryClient:
             name,
         } & {".", ".."}:
             raise _error(REPOSITORY_NOT_ACCESSIBLE)
-        auth = await credential(self._credentials, owner)  # before any request to the repository
+        auth = self._auth
         try:
             async with self._client() as client:
                 response = await self._policy.send(
@@ -262,14 +253,14 @@ class GitHubRepositoryClient:
             if int(state.provider_repository_id) not in granted:
                 raise _error(
                     REPOSITORY_NOT_ACCESSIBLE,
-                    advice="The repository is public but not in the owner's token's 'Only select "
-                    f"repositories' list. Add it there. Check ACCA's {_SELECTION}.",
+                    advice="The repository is public but the token was not given access to it. "
+                    f"An operator must {_SELECTION}.",
                     hint="public, not granted",
                 )
         return state
 
     async def _granted(self, owner: str, auth: GitHubTokenAuth) -> frozenset[int]:
-        """The ids of every repository the owner's token lists (`GET /user/repos`, all pages),
+        """The ids of every repository the token lists (`GET /user/repos`, all pages),
         cached per owner for the current job. Fails closed: never a partial list."""
         cache = job_grants()
         key = owner.lower()
@@ -337,15 +328,6 @@ class GitHubRepositoryClient:
         except (ValueError, UnicodeDecodeError):
             return ""
         return _safe_name(body.get("full_name") if isinstance(body, dict) else None)
-
-
-async def credential(credentials: CredentialProvider, owner: str) -> GitHubTokenAuth:
-    """The owner's credential, or the fixed RepositoryAccessError (never another owner's token)."""
-    try:
-        return await credentials.for_owner(owner)
-    except GitHubAuthError as exc:
-        code = exc.code if exc.code in ADVICE else GITHUB_OWNER_NOT_CONFIGURED
-        raise _error(code, hint=f"owner {owner}") from None
 
 
 def _grant_page(response: httpx.Response) -> list[int]:

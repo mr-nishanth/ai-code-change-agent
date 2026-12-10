@@ -19,8 +19,7 @@ def test_configured_github_outside_development_and_test_requires_a_manual_final_
 ) -> None:
     monkeypatch.delenv("ACCA_AWS_ENDPOINT_URL", raising=False)
     delivery = {
-        "github_pat_token": FAKE_PAT,
-        "github_pat_token_owner": "acme",
+        "app_github_token": FAKE_PAT,
         "workflow_approval_mode": "automatic",
     }
     for env in ("staging", "production"):
@@ -126,7 +125,6 @@ def test_unprefixed_names_are_read_from_the_environment(monkeypatch: pytest.Monk
 @pytest.mark.parametrize(
     "kw",
     [
-        {"github_pat_token": "ghp_" + "a" * 36},
         {"jira_base_url": "https://x.atlassian.net"},
         {"jira_base_url": "http://x.atlassian.net", "jira_email": "a@b", "jira_api_token": "t"},
         {

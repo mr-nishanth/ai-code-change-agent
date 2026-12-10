@@ -120,7 +120,7 @@ _EXPLAIN: dict[str, str] = {
     Rj.ALREADY_RUNNING: "another attempt or revision for this issue is still running; try again "
     "after it finishes",
     Rj.REPOSITORY_NOT_ASSIGNED: "the issue never got a repository, so there is no pull request",
-    Rj.GITHUB_ACCESS: "GitHub refused access to the pull request with the owner's token",
+    Rj.GITHUB_ACCESS: "GitHub refused access to the pull request with ACCA's token",
     Rj.JOB_DEAD: "the revision job failed on every automatic retry (Jira or GitHub unavailable)",
 }
 _COMMAND_DETAIL = {

@@ -180,8 +180,7 @@ def test_staging_and_delivery_refuse_to_start_without_a_signing_key(
         _env_file=None,
         app_env="test",
         ACCA_AWS_ENDPOINT_URL="http://127.0.0.1:4566",
-        github_pat_token=FAKE_PAT,
-        github_pat_token_owner="acme",
+        app_github_token=FAKE_PAT,
     )
     with pytest.raises(ConfigurationError, match="APPROVAL_SIGNING_KEY"):
         open_change_service(local, lambda: None)  # type: ignore[arg-type, return-value]
@@ -204,8 +203,7 @@ def test_staging_and_delivery_refuse_to_start_without_a_signing_key(
         _env_file=None,
         app_env="development",
         ACCA_AWS_ENDPOINT_URL="http://127.0.0.1:4566",
-        github_pat_token=FAKE_PAT,
-        github_pat_token_owner="acme",
+        app_github_token=FAKE_PAT,
         approval_signing_key="short-key",
     )
     with pytest.raises(ConfigurationError, match="at least 32 bytes"):
