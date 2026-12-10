@@ -3,7 +3,6 @@ from typing import Any
 import httpx
 import pytest
 
-from ai_code_change_agent.core.config import Settings
 from ai_code_change_agent.integrations.jira.adf import to_rich_text
 from ai_code_change_agent.integrations.jira.client import _full_jitter
 from ai_code_change_agent.integrations.jira.mapper import map_issue
@@ -71,15 +70,3 @@ def test_non_dict_user_and_project_are_none() -> None:
     issue = map_issue(issue_payload(assignee="x", project=5), {})
     assert issue.assignee is None
     assert issue.project is None
-
-
-def test_repository_field_is_optional_and_empty_means_unset() -> None:
-    assert Settings.model_validate({"app_env": "test"}).jira_repository_field is None
-    assert (
-        Settings.model_validate(
-            {"app_env": "test", "jira_repository_field": "  "}
-        ).jira_repository_field
-        is None
-    )
-    s = Settings.model_validate({"app_env": "test", "jira_repository_field": "customfield_10050"})
-    assert s.jira_repository_field == "customfield_10050"

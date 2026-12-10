@@ -1,6 +1,6 @@
 """Deterministic coordination of a multi-repository Story (no model decides anything here).
 
-* start: authorise EVERY repository the Jira field selected with the live check of its owner's
+* start: authorise EVERY declared repository with the live check of its owner's
   credential (application/multirepo/preflight.py, shared with the run-story preflight) and
   validate the dependency graph before any child exists. One invalid, inaccessible or unsupported
   repository, or a bad graph, blocks the whole parent with that repository's code: no clone,
@@ -136,6 +136,7 @@ class ChildContext:
     siblings: tuple[str, ...]
     downstream: tuple[str, ...]
     upstream_contracts: tuple[UpstreamContract, ...]
+    sibling_parts: tuple[tuple[str, str | None, str | None], ...] = ()
 
 
 class MultiRepoBlockedError(Exception):
@@ -163,7 +164,7 @@ def _blocked_report(issue_key: str, problems: list[str]) -> str:
         "Nothing was cloned, changed or published: every repository is checked before any of "
         "them starts, and one that fails stops them all. Fix the Story or the credentials:\n"
         + "\n".join(f"- {p}" for p in problems)
-        + "\nEach repository must be selected in the Story's repository field as owner/repo, "
+        + "\nEach repository the Summary's keywords map to must "
         "have a credential for its owner (GITHUB_PAT_TOKENS: a fine-grained personal access token "
         "created for that owner, listing it under 'Only select repositories'), be active (not "
         "archived), writable and have an accepted primary language; dependencies must name "
@@ -208,7 +209,11 @@ class Coordinator:
         issue_key: str,
         project_key: str,
         declarations: Sequence[RepositoryDeclaration],
+        *,
+        on_authorised: Callable[[], Awaitable[Any]] | None = None,
     ) -> Parent:
+        """`on_authorised` runs once every repository passed the preflight, before anything is
+        created: the caller stores its resolution snapshot there."""
         existing = await self._store.find_by_request(request_id)
         if existing is not None:  # a replayed intake never creates a second parent
             parent = existing[0]
@@ -251,6 +256,8 @@ class Coordinator:
             parent, _ = await self._store.create(parent, [])
             await self._store.set_request_status(request_id, "BLOCKED")
             raise MultiRepoBlockedError(code, _blocked_report(issue_key, problems))
+        if on_authorised is not None:
+            await on_authorised()
         position = {key: i for i, key in enumerate(order)}
         parent = Parent(uuid.uuid4(), request_id, ParentStatus.RUNNING, declaration_doc)
         children = [
@@ -700,6 +707,9 @@ class Coordinator:
                 c.repository_key for c in children if child.repository_key in c.depends_on
             ),
             upstream_contracts=tuple(contracts),
+            sibling_parts=tuple(
+                (c.repository_key, c.role, c.responsibility) for c in children if c.id != child.id
+            ),
         )
 
     async def is_child(self, attempt_id: uuid.UUID) -> bool:

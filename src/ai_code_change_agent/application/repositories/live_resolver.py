@@ -1,20 +1,18 @@
-"""Live repository resolution: each repository the Story's Jira field selects, authorised by the
-credential of its owner.
+"""Live repository resolution: each repository of a Story, authorised by the credential of its
+owner.
 
-No project mapping, no default repository, no description marker and no LLM. The resolver
+The names come from the Summary declaration and the mapping table (summary_selection.py). No
+default repository, no description marker and no LLM. For each one the resolver
 
-1. takes the Story's repositories ONLY from the configured Jira multi-select field
-   (`field_references`, domain/repositories/selection.py `select_from_field`): one value is a
-   single-repository run, several a multi-repository fan-out in selection order;
-2. reads each one live with its owner's own credential (the RepositoryAccess port; an owner
-   without a credential is refused before any request). A private repository the token was not
-   granted is refused by the Git host itself (404); a public one is readable by any token, so the
-   adapter also requires it in the token's grant list (the Git host adapter; the exact grant
-   semantics of that list for fine-grained tokens are LIVE_ENVIRONMENT_UNVERIFIED);
-3. refuses an archived or disabled repository, one the token user cannot write to
+1. reads it live with its owner's own credential (the RepositoryAccess port; an owner without a
+   credential is refused before any request). A private repository the token was not granted is
+   refused by the Git host itself (404); a public one is readable by any token, so the adapter
+   also requires it in the token's grant list (the Git host adapter; the exact grant semantics of
+   that list for fine-grained tokens are LIVE_ENVIRONMENT_UNVERIFIED);
+2. refuses an archived or disabled repository, one the token user cannot write to
    (`permissions.push` false) and one whose primary language is not allowed (setting
    ACCA_REPOSITORY_LANGUAGES, default Python); a repository that reports no language is accepted;
-4. returns the authorised target with the provider's canonical owner/name casing, its immutable
+3. returns the authorised target with the provider's canonical owner/name casing, its immutable
    id and default branch, the built-in default profile, and a safe verification record.
 
 It never raises for an expected outcome: failures are results with a fixed `code`, `retryable`
@@ -29,6 +27,19 @@ from ai_code_change_agent.application.git_providers.ports import (
     RepositoryAccessError,
 )
 from ai_code_change_agent.application.jira.models import JiraIssue
+from ai_code_change_agent.domain.repositories.declaration import (
+    DECLARATION_AMBIGUOUS,
+    DECLARATION_MALFORMED,
+    DECLARATION_MISSING,
+    KEYWORD_EMPTY,
+    KEYWORD_INVALID,
+    KEYWORD_LIMIT,
+)
+from ai_code_change_agent.domain.repositories.mapping import (
+    KEYWORD_UNKNOWN,
+    MAPPING_DISABLED,
+    MAPPING_INVALID,
+)
 from ai_code_change_agent.domain.repositories.resolution import (
     RepositoryVerification,
     ResolutionOutcome,
@@ -38,9 +49,6 @@ from ai_code_change_agent.domain.repositories.resolution import (
 from ai_code_change_agent.domain.repositories.selection import (
     REPOSITORY_ARCHIVED,
     REPOSITORY_DISABLED,
-    REPOSITORY_FIELD_EMPTY,
-    REPOSITORY_FIELD_INVALID_TYPE,
-    REPOSITORY_FIELD_MISSING,
     REPOSITORY_PROFILE_UNSUPPORTED,
     REPOSITORY_REFERENCE_DUPLICATE,
     REPOSITORY_REFERENCE_INVALID,
@@ -49,7 +57,7 @@ from ai_code_change_agent.domain.repositories.selection import (
     RepositoryReference,
     RepositorySelectionError,
     parse_reference,
-    select_from_field,
+    select_references,
 )
 from ai_code_change_agent.domain.repositories.target import RepositoryTarget
 from ai_code_change_agent.domain.repositories.templates import (
@@ -59,32 +67,34 @@ from ai_code_change_agent.domain.repositories.templates import (
     BUILTIN_PROFILE_VERSION_ID,
 )
 
-_FIELD = "the Story's repository field (JIRA_REPOSITORY_FIELD, for example 'Target Repositories')"
-_FORM = "owner/repo (for example acme/shop-service)"
+_FORM = "'[keyword] Task title' or '[keyword-a, keyword-b] Task title'"
+_FIX_SUMMARY = f"Start the Story's Summary with the repository keywords: {_FORM}."
+_FIX_MAPPING = "An operator can check it with 'ai-code-change mappings list'."
 SELECTION_ADVICE = {
-    REPOSITORY_FIELD_MISSING: f"Jira did not return {_FIELD} for this Story: check that the field "
-    "id is right and that the field is on the Story's screen and context, then select the "
-    "target repositories in it.",
-    REPOSITORY_FIELD_INVALID_TYPE: f"{_FIELD} must be a multi-select (or select) list whose "
-    f"option values are {_FORM}.",
-    REPOSITORY_FIELD_EMPTY: f"Choose at least one repository in {_FIELD}. ACCA never reads "
-    "repositories from the description and has no default repository.",
-    REPOSITORY_SELECTION_REQUIRED: f"Choose at least one repository in {_FIELD}.",
-    REPOSITORY_SELECTION_AMBIGUOUS: f"{_FIELD} selects more repositories than one Story may "
-    "change; select fewer.",
-    REPOSITORY_REFERENCE_INVALID: f"Each option value of {_FIELD} must be exactly {_FORM}: the "
-    "owner and repository name only, no URL, no clone or SSH address, no '.git' suffix, no other "
-    "separator, no spaces. A Jira administrator must fix the option.",
-    REPOSITORY_REFERENCE_DUPLICATE: f"{_FIELD} selects the same repository twice (names are "
-    "compared case-insensitively); select it once.",
+    DECLARATION_MISSING: _FIX_SUMMARY + " ACCA has no default repository and never reads one "
+    "from the description.",
+    DECLARATION_MALFORMED: _FIX_SUMMARY + " Close the bracket and do not nest brackets.",
+    DECLARATION_AMBIGUOUS: _FIX_SUMMARY + " Use one bracket group.",
+    KEYWORD_EMPTY: _FIX_SUMMARY + " Remove the empty entry.",
+    KEYWORD_INVALID: _FIX_SUMMARY + " A keyword uses letters, digits, '-' and '_' only.",
+    KEYWORD_LIMIT: "The Summary names too many keywords; split the work into smaller Stories.",
+    KEYWORD_UNKNOWN: "No repository is mapped to this keyword. Correct it in the Summary or ask "
+    "an operator to add it. " + _FIX_MAPPING,
+    MAPPING_DISABLED: "The keyword's mapping is disabled. " + _FIX_MAPPING,
+    MAPPING_INVALID: "The keyword's mapping is incomplete or invalid; an operator must fix it. "
+    + _FIX_MAPPING,
+    REPOSITORY_SELECTION_REQUIRED: _FIX_SUMMARY,
+    REPOSITORY_SELECTION_AMBIGUOUS: "The Summary selects more repositories than one Story may "
+    "change; declare fewer.",
+    REPOSITORY_REFERENCE_INVALID: "A repository must be exactly owner/repo. " + _FIX_MAPPING,
+    REPOSITORY_REFERENCE_DUPLICATE: "The same repository is selected twice.",
 }
 _OUTCOME = {
-    REPOSITORY_FIELD_MISSING: ResolutionOutcome.MISSING_REFERENCE,
-    REPOSITORY_FIELD_INVALID_TYPE: ResolutionOutcome.REFERENCE_INVALID,
-    REPOSITORY_FIELD_EMPTY: ResolutionOutcome.MISSING_REFERENCE,
+    DECLARATION_MISSING: ResolutionOutcome.MISSING_REFERENCE,
     REPOSITORY_SELECTION_REQUIRED: ResolutionOutcome.MISSING_REFERENCE,
+    KEYWORD_UNKNOWN: ResolutionOutcome.MISSING_REFERENCE,
+    DECLARATION_AMBIGUOUS: ResolutionOutcome.AMBIGUOUS_REFERENCE,
     REPOSITORY_SELECTION_AMBIGUOUS: ResolutionOutcome.AMBIGUOUS_REFERENCE,
-    REPOSITORY_REFERENCE_INVALID: ResolutionOutcome.REFERENCE_INVALID,
     REPOSITORY_REFERENCE_DUPLICATE: ResolutionOutcome.AMBIGUOUS_REFERENCE,
 }
 GITHUB_PUSH_PERMISSION_MISSING = "github_push_permission_missing"
@@ -97,26 +107,8 @@ def story_text(issue: JiraIssue) -> str:
     return f"{issue.summary or ''}\n{issue.description.text if issue.description else ''}"
 
 
-def field_references(issue: JiraIssue, field: str) -> tuple[RepositoryReference, ...]:
-    """The repositories the Story's Jira field selects, in selection order (the field's option
-    values; ids are never used). Raises RepositorySelectionError with a fixed code: field missing,
-    not a select field, empty, a malformed value or a duplicate. Never a description fallback."""
-    value = issue.custom_fields.get(field)
-    if value is None:
-        raise RepositorySelectionError(REPOSITORY_FIELD_MISSING)
-    if value.kind == "null" or (value.kind == "options" and not value.values):
-        raise RepositorySelectionError(REPOSITORY_FIELD_EMPTY)
-    if not value.select_options:  # labels, users, versions, components, text: never a selection
-        raise RepositorySelectionError(REPOSITORY_FIELD_INVALID_TYPE)
-    if value.kind == "options":
-        return select_from_field(value.values)
-    if value.kind == "option" and value.text is not None:
-        return select_from_field((value.text,))
-    raise RepositorySelectionError(REPOSITORY_FIELD_INVALID_TYPE)
-
-
 def selection_failure(exc: RepositorySelectionError) -> ResolutionResult:
-    """A refused field selection as a resolution result (code, detail, advice)."""
+    """A refused selection as a resolution result (code, detail, advice)."""
     return _failed(_OUTCOME.get(exc.code, ResolutionOutcome.REFERENCE_INVALID), exc.code,
                    SELECTION_ADVICE.get(exc.code, ""), detail=exc.detail)  # fmt: skip
 
@@ -160,9 +152,9 @@ class LiveRepositoryResolver:
         self._language_text = ", ".join(sorted(language.strip() for language in languages))
 
     async def resolve(self, request: ResolutionRequest) -> ResolutionResult:
-        """Exactly one field value, validated strictly, then authorised live."""
+        """Exactly one reference, validated strictly, then authorised live."""
         try:
-            references = select_from_field(request.references)
+            references = select_references(request.references)
         except RepositorySelectionError as exc:
             return selection_failure(exc)
         if len(references) != 1:

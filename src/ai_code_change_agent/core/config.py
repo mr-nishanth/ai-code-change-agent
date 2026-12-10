@@ -45,11 +45,24 @@ _S3_BUCKET = re.compile(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]")
 # A local AWS endpoint override (Floci): loopback, or a single-label Docker host (acca-floci).
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _DOCKER_HOST = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")
-# A fine-grained personal access token. A classic token (ghp_) carries account-wide scopes: refused.
+# A fine-grained personal access token. A classic token (ghp_) carries account-wide scopes and no
+# repository selection, so it is refused unless GITHUB_ALLOW_CLASSIC_TOKENS=true.
 GITHUB_PAT_RE = re.compile(r"github_pat_[A-Za-z0-9_]{20,250}")
+GITHUB_CLASSIC_TOKEN_RE = re.compile(r"ghp_[A-Za-z0-9]{36,251}")
+_EMAIL = re.compile(
+    r"[^\s<>@,;\"]{1,64}@[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?\.[A-Za-z]{2,63}"
+)
+
+
+def github_token_allowed(token: str, *, allow_classic: bool) -> bool:
+    if GITHUB_PAT_RE.fullmatch(token):
+        return True
+    return allow_classic and GITHUB_CLASSIC_TOKEN_RE.fullmatch(token) is not None
+
+
 # A GitHub owner (user or organisation) login: the same rule as domain/repositories/selection.py.
 GITHUB_OWNER_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}")
-# The Jira repository field id (JIRA_REPOSITORY_FIELD): a custom field, never a system field.
+# A Jira custom field id, never a system field.
 JIRA_CUSTOM_FIELD_RE = re.compile(r"customfield_[0-9]{1,18}")
 MAX_GITHUB_OWNERS = 50
 _LANGUAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 +#.'-]{0,39}")
@@ -62,8 +75,9 @@ _EMPTY_IS_UNSET = (
     "jira_email",
     "jira_api_token",
     "jira_webhook_secret",
-    "jira_repository_field",
     "jira_options_field",
+    "git_commit_identity_name",
+    "git_commit_identity_email",
     "github_pat_token",
     "github_pat_tokens",
     "github_pat_token_owner",
@@ -187,10 +201,11 @@ def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return out
 
 
-def _owner_tokens(raw: SecretStr | None) -> dict[str, SecretStr]:
+def _owner_tokens(raw: SecretStr | None, allow_classic: bool = False) -> dict[str, SecretStr]:
     """GITHUB_PAT_TOKENS: a JSON object {"owner": "github_pat_..."}. Every owner a valid login
-    (case-insensitive, unique), every token a fine-grained PAT, no token twice. Error messages
-    never contain a token (nor the input)."""
+    (case-insensitive, unique), every token a fine-grained PAT (or a classic token when allowed),
+    no fine-grained token twice: it reaches one owner only, while one classic token may serve
+    several. Error messages never contain a token (nor the input)."""
     if raw is None:
         return {}
     try:
@@ -217,10 +232,15 @@ def _owner_tokens(raw: SecretStr | None) -> dict[str, SecretStr]:
         if key in out:
             msg = "GITHUB_PAT_TOKENS names the same owner twice (owners are case-insensitive)"
             raise ValueError(msg)
-        if not isinstance(token, str) or not GITHUB_PAT_RE.fullmatch(token):
-            msg = "GITHUB_PAT_TOKENS values must be fine-grained personal access tokens"
+        if not isinstance(token, str) or not github_token_allowed(
+            token, allow_classic=allow_classic
+        ):
+            msg = (
+                "GITHUB_PAT_TOKENS values must be fine-grained personal access tokens "
+                "(classic tokens need GITHUB_ALLOW_CLASSIC_TOKENS=true)"
+            )
             raise ValueError(msg)
-        if token in seen:
+        if token in seen and GITHUB_PAT_RE.fullmatch(token):
             msg = "GITHUB_PAT_TOKENS uses the same token for two owners (one token, one owner)"
             raise ValueError(msg)
         seen.add(token)
@@ -256,6 +276,10 @@ class Settings(BaseSettings):
     dynamodb_checkpoint_table_name: str = Field(
         default="acca-local-checkpoints", validation_alias="ACCA_DYNAMODB_CHECKPOINT_TABLE_NAME"
     )
+    dynamodb_repository_mappings_table_name: str = Field(
+        default="acca-local-repository-mappings",
+        validation_alias="ACCA_DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME",
+    )
     sqs_job_queue_name: str = Field(
         default="acca-local-jobs", validation_alias="ACCA_SQS_JOB_QUEUE_NAME"
     )
@@ -280,9 +304,6 @@ class Settings(BaseSettings):
     jira_project_keys: Annotated[frozenset[str], NoDecode] = frozenset()
     jira_webhook_event: str = "jira:issue_created"
     jira_webhook_max_body_bytes: int = Field(default=1_048_576, ge=1024, le=10_485_760)
-    # The Jira multi-select field (e.g. "Target Repositories", customfield_10067) whose option
-    # values are the Story's owner/repo targets: the only repository selection (worker: required).
-    jira_repository_field: str | None = None
     # The Jira multi-checkbox field (customfield_<number>) of the Story's task options ("Skip
     # validation", "No new tests", "No new test files", "No test file changes"); unset = none.
     jira_options_field: str | None = None
@@ -315,6 +336,13 @@ class Settings(BaseSettings):
     github_pat_tokens: SecretStr | None = None
     github_pat_token: SecretStr | None = None
     github_pat_token_owner: str | None = None
+    # Accept classic tokens (ghp_). Off by default: a classic token reaches every repository its
+    # user can, so only the mapping table limits which repositories ACCA works on.
+    github_allow_classic_tokens: bool = False
+    # The approved author AND committer of every commit ACCA creates (the worker requires both
+    # when GITHUB_PR_CREATE_ENABLED=true).
+    git_commit_identity_name: str | None = None
+    git_commit_identity_email: str | None = None
     github_pr_create_enabled: bool = False
     code_change_delivery_enabled: bool = False
     # The second key of the "Skip validation" task option: without it such a Story is BLOCKED.
@@ -681,7 +709,32 @@ class Settings(BaseSettings):
             raise ValueError(msg)
         return value
 
-    @field_validator("dynamodb_table_name", "dynamodb_checkpoint_table_name")
+    @field_validator("git_commit_identity_name")
+    @classmethod
+    def _identity_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        name = value.strip()
+        if not name or len(name) > 100 or not name.isprintable() or set(name) & set("<>"):
+            msg = "GIT_COMMIT_IDENTITY_NAME must be 1-100 printable characters without < or >"
+            raise ValueError(msg)
+        return name
+
+    @field_validator("git_commit_identity_email")
+    @classmethod
+    def _identity_email(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not _EMAIL.fullmatch(value.strip()):
+            msg = "GIT_COMMIT_IDENTITY_EMAIL must be an email address"
+            raise ValueError(msg)  # the value itself is never part of the message
+        return value.strip()
+
+    @field_validator(
+        "dynamodb_table_name",
+        "dynamodb_checkpoint_table_name",
+        "dynamodb_repository_mappings_table_name",
+    )
     @classmethod
     def _table_name(cls, value: str) -> str:
         if not _DYNAMODB_TABLE.fullmatch(value):
@@ -755,12 +808,16 @@ class Settings(BaseSettings):
         sources = load_reference_sources(self.reference_sources_file)
         self._reference_hosts = sources.allowed_hosts
         self._reference_secondary_hosts = sources.secondary_hosts
-        if self.github_pat_token is not None and not GITHUB_PAT_RE.fullmatch(
-            self.github_pat_token.get_secret_value()
+        allow_classic = self.github_allow_classic_tokens
+        if self.github_pat_token is not None and not github_token_allowed(
+            self.github_pat_token.get_secret_value(), allow_classic=allow_classic
         ):
-            msg = "GITHUB_PAT_TOKEN must be a fine-grained personal access token (github_pat_...)"
+            msg = (
+                "GITHUB_PAT_TOKEN must be a fine-grained personal access token (github_pat_...); "
+                "classic tokens need GITHUB_ALLOW_CLASSIC_TOKENS=true"
+            )
             raise ValueError(msg)  # the value itself is never part of the message
-        owners = _owner_tokens(self.github_pat_tokens)  # validates; never echoes a value
+        owners = _owner_tokens(self.github_pat_tokens, allow_classic)  # never echoes a value
         if self.github_pat_token is not None and self.github_pat_token_owner is None:
             # a fine-grained PAT reaches ONE resource owner and GitHub has no API that names it
             # (GET /user is the token's user, not an organisation owner): never guessed
@@ -776,24 +833,21 @@ class Settings(BaseSettings):
             if self.github_pat_token_owner.strip().lower() in owners:
                 msg = "the same owner is configured in GITHUB_PAT_TOKENS and GITHUB_PAT_TOKEN_OWNER"
                 raise ValueError(msg)
-        if self.github_pat_token is not None and any(
-            t.get_secret_value() == self.github_pat_token.get_secret_value()
-            for t in owners.values()
+        if (
+            self.github_pat_token is not None
+            and GITHUB_PAT_RE.fullmatch(self.github_pat_token.get_secret_value())
+            and any(
+                t.get_secret_value() == self.github_pat_token.get_secret_value()
+                for t in owners.values()
+            )
         ):
             msg = "GITHUB_PAT_TOKEN is also configured in GITHUB_PAT_TOKENS (one token, one owner)"
             raise ValueError(msg)
-        if self.jira_repository_field is not None and not JIRA_CUSTOM_FIELD_RE.fullmatch(
-            self.jira_repository_field
+        if self.jira_options_field is not None and not JIRA_CUSTOM_FIELD_RE.fullmatch(
+            self.jira_options_field
         ):
-            msg = "JIRA_REPOSITORY_FIELD must be a Jira custom field id (customfield_<number>)"
+            msg = "JIRA_OPTIONS_FIELD must be a Jira custom field id (customfield_<number>)"
             raise ValueError(msg)
-        if self.jira_options_field is not None:
-            if not JIRA_CUSTOM_FIELD_RE.fullmatch(self.jira_options_field):
-                msg = "JIRA_OPTIONS_FIELD must be a Jira custom field id (customfield_<number>)"
-                raise ValueError(msg)
-            if self.jira_options_field == self.jira_repository_field:
-                msg = "JIRA_OPTIONS_FIELD must differ from JIRA_REPOSITORY_FIELD"
-                raise ValueError(msg)
         if self.github_pr_create_enabled and not self.github_configured:
             msg = "GITHUB_PR_CREATE_ENABLED=true needs GITHUB_PAT_TOKENS or GITHUB_PAT_TOKEN"
             raise ValueError(msg)
@@ -943,7 +997,7 @@ class Settings(BaseSettings):
     @property
     def github_owner_tokens(self) -> dict[str, SecretStr]:
         """GITHUB_PAT_TOKENS as owner (lower-cased) -> token; validated at load."""
-        return _owner_tokens(self.github_pat_tokens)
+        return _owner_tokens(self.github_pat_tokens, self.github_allow_classic_tokens)
 
     @property
     def repository_language_list(self) -> tuple[str, ...]:

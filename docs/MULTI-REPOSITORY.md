@@ -2,9 +2,78 @@
 
 One Jira Story can change several authorised **Python** repositories (for example a backend API plus a Python client, SDK or worker). Other languages (Node.js, React/Next.js, Android, Kotlin/Java, Flutter, iOS/Swift) are out of scope. Each repository is changed by its own **child execution**. A **parent execution** coordinates them deterministically; no model makes coordination or authorisation decisions.
 
-## Story format
+## Choosing repositories: Summary keywords
 
-The repositories come **only** from the Story's Jira multi-select field (`JIRA_REPOSITORY_FIELD`, for example "Target Repositories"): two or more selected `owner/repo` values make a multi-repository Story, in the order they were selected; one keeps the single-repository flow ([ADR-021](decisions/ADR-021-owner-scoped-credentials-and-jira-field-repository-selection.md)). The description may annotate the selected repositories (free text is never read):
+This applies to every Story, with one repository or several ([ADR-023](decisions/ADR-023-summary-keyword-repository-mapping.md)). The **only** thing that selects a repository is the declaration at the start of the Jira Summary:
+
+```text
+[automation] Reject negative quantities
+[automation, billing] Migrate the approval workflow
+```
+
+Each keyword names a repository in the mapping table. The description never selects, adds or overrides a repository, and there is no default.
+
+### Declaration format
+
+- The Summary must start with `[` (leading spaces are ignored). Only that first bracket group is read; brackets later in the title are task text.
+- Keywords are separated by commas, trimmed and lowercased: `[ Billing , AUTOMATION ]` means `billing, automation`.
+- A keyword is 1 to 64 ASCII letters, digits, `-` or `_`, starting and ending with a letter or digit.
+- A repeated keyword counts once. At most 20 keywords. The declared order is kept.
+- A second bracket group directly after the first (`[a] [b] Title`) is refused as ambiguous.
+
+### Mappings
+
+One item per keyword in DynamoDB (`ACCA_DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME`, default `acca-local-repository-mappings`; locally `sh infra/floci/init/bootstrap.sh` creates it):
+
+| Attribute | Meaning |
+|---|---|
+| `keyword` | partition key, normalised as above; cannot be renamed |
+| `repository` | exactly `owner/repo` |
+| `role` | short role, one line, at most 100 characters |
+| `description` | what the repository is responsible for, one line, at most 500 characters |
+| `enabled` | a disabled mapping refuses the Story |
+
+```bash
+uv run ai-code-change mappings list                      # --json goes before "mappings"
+uv run ai-code-change mappings add billing --repository acme/billing-api \
+  --role "Billing backend" --description "Invoices and payment status"
+uv run ai-code-change mappings update billing --description "Invoices, payments and refunds"
+uv run ai-code-change mappings disable billing
+uv run ai-code-change mappings enable billing
+```
+
+`add` creates an enabled mapping and never overwrites one. `update` changes only the fields given (`--repository`, `--role`, `--description`). There is no delete command; disable instead.
+
+**Aliases:** several keywords may name the same repository (compared case-insensitively). `[billing, invoices]` then runs that repository **once**, with the role and description of the first declared keyword.
+
+### Resolution and the snapshot
+
+The worker reads the Summary from Jira (not from the webhook payload), looks up every keyword in one consistent `BatchGetItem`, and then checks every repository live with its owner's token. Resolution is all or nothing: one unknown, invalid or disabled keyword, or one inaccessible repository, refuses the Story. One repository after de-duplication is a single-repository run; two or more are a multi-repository Story, in declared order.
+
+Once every repository has passed the live check, the result (Summary, keywords, repositories, roles, descriptions) is stored once on the request item as `repository_resolution`. Retries reuse it, so editing the Summary or a mapping affects only jobs that are not yet resolved. Authorisation is still checked live on every run.
+
+A mapping only names a repository; it grants nothing. The agent receives the repository's role and description, and in a multi-repository run also those of the other repositories, as context only, never as permission.
+
+### Failure codes
+
+| Code | Cause | Fix |
+|---|---|---|
+| `repository_declaration_missing` | the Summary does not start with `[` | start it with `[keyword]` |
+| `repository_declaration_malformed` | bracket not closed, nested bracket or stray `]` | use one well-formed bracket group |
+| `repository_declaration_ambiguous` | two bracket groups at the start | put all keywords in one group |
+| `repository_keyword_empty` | `[]` or an empty entry (`[a,,b]`, trailing comma) | remove the empty entry |
+| `repository_keyword_invalid` | disallowed character or length | use ASCII letters, digits, `-`, `_` |
+| `repository_keyword_limit` | more than 20 keywords | split the Story |
+| `repository_keyword_unknown` | no mapping for the keyword | fix the Summary, or `mappings add` |
+| `repository_mapping_disabled` | the mapping is disabled | `mappings enable`, or use another keyword |
+| `repository_mapping_invalid` | the stored item is incomplete or invalid | fix the item with `mappings update` |
+| `repository_selection_ambiguous` | more repositories than one Story may change | declare fewer |
+
+A refused Story is not re-evaluated: fix the cause and file a new Story. GitHub access codes are listed in [GETTING-STARTED.md](GETTING-STARTED.md#naming-the-repository-in-a-story).
+
+### Description annotations (optional)
+
+The description may annotate the declared repositories (free text is never read). What it leaves out of `Role` and `Responsibility` is filled from the mapping's role and description.
 
 ```text
 Repositories:
@@ -23,26 +92,25 @@ Dependencies:            (optional, same meaning as "Depends on")
 - python-client depends on backend-api
 ```
 
-- **Selection:**
-  - each field value is exactly `owner/repo` (GitHub's character rules; never repaired); a URL, a bare name, another separator or anything else is `repository_reference_invalid`, and the invalid text is never echoed back; the same repository twice (case-insensitive) is `repository_reference_duplicate`; an empty or missing field is `repository_field_empty` / `repository_field_missing`;
-  - at most `MULTI_REPO_MAX_REPOSITORIES` (default 5);
-  - a description block (`Repository:` or `Target Repository:` line with Role, Responsibility, Depends on) only **annotates** a selected repository; a block naming a repository the field does not select is ignored: the description can never add, remove or override a repository. It can still **refuse** a Story: a `Dependencies:` edge whose source is not a selected repository is `dependency_unknown_repository`, and a bare dependency name shared by two selected repositories (`acme/api`, `globex/api`: "Depends on: api") is `dependency_ambiguous_repository` (write `owner/name`). Dependency text reaches Jira only sanitised (letters, digits, `._-`).
-- **Owner-scoped authorisation:** every selected repository is authorised with the fine-grained PAT **of its owner** (`GITHUB_PAT_TOKENS`), one `GET /repos/{owner}/{name}` each (`LiveRepositoryResolver`). Repositories of several owners need one token per owner; an owner without one is `github_owner_not_configured` (no request sent). The repository must be visible to that token, readable and writable (`permissions.pull`, `permissions.push`), not archived or disabled, and its primary language must be in `ACCA_REPOSITORY_LANGUAGES` (default `Python`). There is no allowlist.
+- **Annotations:**
+  - at most `MULTI_REPO_MAX_REPOSITORIES` (default 5) repositories per Story;
+  - a description block (`Repository:` or `Target Repository:` line with Role, Responsibility, Depends on) only **annotates** a declared repository; a block naming another repository is ignored: the description can never add, remove or override a repository. It can still **refuse** a Story: a `Dependencies:` edge whose source is not a declared repository is `dependency_unknown_repository`, and a bare dependency name shared by two declared repositories (`acme/api`, `globex/api`: "Depends on: api") is `dependency_ambiguous_repository` (write `owner/name`). Dependency text reaches Jira only sanitised (letters, digits, `._-`).
+- **Owner-scoped authorisation:** every declared repository is authorised with the token **of its owner** (`GITHUB_PAT_TOKENS`; fine-grained recommended, [token permissions](SETUP-GITHUB-PAT.md)), one `GET /repos/{owner}/{name}` each (`LiveRepositoryResolver`). Repositories of several owners need one token per owner; an owner without one is `github_owner_not_configured` (no request sent). The repository must be visible to that token, readable and writable (`permissions.pull`, `permissions.push`), not archived or disabled, and its primary language must be in `ACCA_REPOSITORY_LANGUAGES` (default `Python`). There is no allowlist.
 - **All or nothing, before any child work** (`application/multirepo/preflight.py`, shared with `make run-story`): every repository is checked before a parent or child exists.
   - One failing repository fails the whole Story. The Jira comment lists each failing repository by `owner/name` with its code (`github_owner_not_configured`, `github_credential_invalid`, `repository_not_accessible`, `github_access_denied`, `github_push_permission_missing`, `github_grant_unverifiable` (a public repository whose owner's grant list could not be read), `repository_archived`, `repository_profile_unsupported`, ...) and how to fix it; nothing is cloned, branched or published. The job fails with the first code.
   - A temporary failure (`github_rate_limited`, `github_unavailable`) stops the checks at once and stores nothing. The intake job is rescheduled through the queue's retry path, honouring GitHub's wait. When its `JOB_MAX_ATTEMPTS` are used up, the Story is refused with `github_rate_limited`, and the comment says when the limit resets (UTC) and to file a new Story after that.
   - A safe verification record per repository (owner, credential configured, visible, pull, push, code; never a token) is stored on the parent's declaration and logged as `repository_preflight`. Pull-request permission cannot be observed without a write; it is re-checked live just before the PR is created.
-- **Duplicates and order:** two values that turn out to be the same GitHub repository id are refused. Each child stores GitHub's canonical `owner/name`; children run in dependency order, ties in the field's selection order.
+- **Duplicates and order:** two values that turn out to be the same GitHub repository id are refused. Each child stores GitHub's canonical `owner/name`; children run in dependency order, ties in declared order.
 - **Authorised target per child:** each child (DynamoDB item) and each child attempt stores its own `repository_target` (provider, owner, name, provider repository id, default branch; never a token). The child's baseline download and its publish use that stored target, the owner's token and the live check by id, exactly like a single-repository attempt.
-- **`make run-story`:** its preflight makes the same decision as the intake (same field, same shared preflight). Several selected repositories: every one is resolved live (read-only GETs, same cap and duplicate rules, same dependency validation), one failure refuses the run naming each failing repository with its code and fix, and the summary lists `Repositories: a (main), b (master)`. Draft PRs are looked up per repository; `story-status` shows the parent and each child.
-- **Single- vs multi-repository:** the worker always wires the coordinator. An intake built without a coordinator refuses several selected repositories as `repository_selection_ambiguous` and never picks one of them.
-- **Dependencies:** they name selected repositories (key or repository name). They must form a DAG.
+- **`make run-story`:** its preflight makes the same decision as the intake (same declaration and mappings, same shared preflight). Several repositories: every one is resolved live (read-only GETs, same cap and duplicate rules, same dependency validation), one failure refuses the run naming each failing repository with its code and fix, and the summary lists `Repositories: a (main), b (master)`. Draft PRs are looked up per repository; `story-status` shows the parent and each child.
+- **Single- vs multi-repository:** the worker always wires the coordinator. An intake built without a coordinator refuses several repositories as `repository_selection_ambiguous` and never picks one of them.
+- **Dependencies:** they name declared repositories (key or repository name). They must form a DAG.
 - **Nothing is hard-coded:** no repository, owner, role or project is named in code.
 
 ## Lifecycle
 
 ```
-Story -> intake: read the Jira field -> preflight EVERY repository (owner's token) -> validate the dependency DAG
+Story -> intake: Summary keywords -> mapping table -> preflight EVERY repository (owner's token) -> validate the dependency DAG
       -> parent (code_change_parents) + one child per repository (code_change_children)
       -> queue the children whose dependencies are complete (job code_change.child, dedupe key)
 child: own attempt -> own workspace + sandbox (the Python execution image) -> own Deep Agent
@@ -55,7 +123,7 @@ parent: when every child is final -> COMPLETED | PARTIALLY_COMPLETED | FAILED
 - **Blocked before any work:** if any repository fails its live check (see above), or a dependency is unknown or cyclic, the parent is **BLOCKED** before anything runs (no download, workspace or model call). One Jira comment then lists exactly what to fix, and the parent stores the failure code so that a replay is refused the same way.
 - **Ordering:** independent children run in parallel, bounded by `MAX_CONCURRENT_JOBS`. A dependent child is queued only after every upstream child has **COMPLETED** (validated, PR created) **and** published a contract.
 - **Manual approval mode:** a child that stops at a gate leaves its `code_change.child` job SUCCEEDED and stays RUNNING. The `code_change.resume` job started by the approval finishes it: once the resumed attempt is terminal (COMPLETED, FAILED, REJECTED, or FAILED with `checkpoint_expired` when its checkpoint expired first) the child is recorded and the parent advanced, so the parent never stays RUNNING after its last child. A child still at a gate notifies nothing; a duplicate notification records nothing new and the parent is reported once. A late `code_change.resume` job for an old attempt that `retry-child` already unlinked from its child posts no comment of its own when its checkpoint has expired: the attempt's request has a parent, so it is never reported as a single-repository failure on the Story.
-- **Isolation:** each child has its own attempt, branch, workspace, sandbox, agent thread, validation and PR. Workspaces are never shared. Each child uses its owner's fine-grained PAT, only in worker GitHub code; no token is ever stored, logged, put in a job payload or shown to a model.
+- **Isolation:** each child has its own attempt, branch, workspace, sandbox, agent thread, validation and PR. Workspaces are never shared. Each child uses its owner's token, only in worker GitHub code; no token is ever stored, logged, put in a job payload or shown to a model.
 
 ## Cross-repository contracts
 
@@ -69,6 +137,7 @@ parent: when every child is final -> COMPLETED | PARTIALLY_COMPLETED | FAILED
 
 - **GitHub rate limits:** see [SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md#rate-limits-and-edge-cases). Each owner's token has its own per-process rate-limit gate (one owner's limit does not hold another's children), and each job has its own request budget (`ACCA_GITHUB_MAX_REQUESTS_PER_JOB`).
 
+- **Review revisions:** `/acca revise` is not supported for multi-repository issues ([ADR-022](decisions/ADR-022-same-pr-review-revision.md)).
 - **Failed child:** its dependents are BLOCKED (`upstream_failed:<repository>`). Siblings that completed keep their PRs.
 - **Retry:** `uv run ai-code-change changes retry-child <child-id>` re-runs only that child, plus the children it blocked. It starts a new attempt and branch; history is kept. The parent then reports again in a new round.
 - **Replays:** a replayed webhook or intake reuses the existing parent. Every status change is compare-and-set, and every child job has a dedupe key.

@@ -8,8 +8,9 @@
 # so that is one explicit command (it deletes the table's items):
 #   ACCA_DYNAMODB_RECREATE_ON_DRIFT=1 sh infra/floci/init/60-dynamodb.sh
 # The layout is compared with a short-lived probe table created from the same schema file.
-# Names: ACCA_DYNAMODB_TABLE_NAME (default acca-local-app) and
-# ACCA_DYNAMODB_CHECKPOINT_TABLE_NAME (default acca-local-checkpoints).
+# Names: ACCA_DYNAMODB_TABLE_NAME (default acca-local-app),
+# ACCA_DYNAMODB_CHECKPOINT_TABLE_NAME (default acca-local-checkpoints) and
+# ACCA_DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME (default acca-local-repository-mappings).
 set -eu
 ACCA_FLOCI_INIT_DIR=${ACCA_FLOCI_INIT_DIR:-$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)}
 # shellcheck source=infra/floci/init/_env.sh
@@ -42,7 +43,7 @@ wanted_layout() {
 ensure_table() {
   name=$1
   schema=$2
-  ttl_attribute=$3
+  ttl_attribute=${3:-}
   if awsl dynamodb describe-table --table-name "$name" >/dev/null 2>&1; then
     if [ "$(gsi_layout "$name")" = "$(wanted_layout "$name" "$schema")" ]; then
       log "dynamodb table $name exists"
@@ -59,6 +60,9 @@ ensure_table() {
   else
     create_table "$name" "$schema"
     log "dynamodb table $name created from $schema"
+  fi
+  if [ -z "$ttl_attribute" ]; then
+    return 0 # items never expire (the repository mappings)
   fi
   ttl_status=$(awsl dynamodb describe-time-to-live --table-name "$name" \
     --query TimeToLiveDescription.TimeToLiveStatus --output text)
@@ -81,3 +85,5 @@ ensure_table() {
 
 ensure_table "${ACCA_DYNAMODB_TABLE_NAME:-acca-local-app}" acca-app.json expires_at
 ensure_table "${ACCA_DYNAMODB_CHECKPOINT_TABLE_NAME:-acca-local-checkpoints}" acca-checkpoints.json ttl
+ensure_table "${ACCA_DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME:-acca-local-repository-mappings}" \
+  acca-repository-mappings.json

@@ -42,7 +42,7 @@ sequenceDiagram
     Q-->>W: ReceiveMessage (long poll, visibility = lease)
     W->>DB: conditional claim (lease, heartbeat), DynamoDB decides ownership
     W->>J: read Story (REST, read-only) and, per phase, its image/PDF attachments by id (validated, stored once in S3, ADR-017)
-    W->>GH: resolve every repository in the Jira field live with its owner's PAT (read-only GET; PAT selection is the authority, ADR-021)
+    W->>GH: Summary keywords -> mapping table; check every repository live with its owner's PAT (read-only GET; ADR-023, ADR-021)
     W->>G: start(attempt)
     G->>GH: re-read repository (token access check) + pin default branch to one commit
     G->>A: planning phase (read-only sandbox) -> plan
@@ -130,10 +130,10 @@ agent with its reason. They never enter the Docker sandbox. Details:
 
 ```
 Jira Story --webhook--> Lambda --job--> worker: IntakeHandler
-   Jira field (JIRA_REPOSITORY_FIELD) is the only selection; every repository is preflighted
-   with its owner's PAT (GITHUB_PAT_TOKENS), all or nothing (ADR-021)
-   one selected repository -> single attempt (unchanged)
-   several selected        -> Coordinator (application/multirepo): preflight all, DAG, parent row
+   the Summary's [keyword, ...] declaration + the mapping table are the only selection (ADR-023);
+   every repository is preflighted with its owner's PAT (GITHUB_PAT_TOKENS), all or nothing
+   one repository          -> single attempt (unchanged)
+   several repositories    -> Coordinator (application/multirepo): preflight all, DAG, parent row
                                -> code_change.child jobs (one per repository, bounded parallel)
                                   -> same LangGraph workflow per child attempt (own workspace,
                                      Python execution image, Deep Agent thread, validation, draft PR)

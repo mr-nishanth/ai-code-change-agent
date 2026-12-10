@@ -8,6 +8,8 @@ job queue, coordinator, steps, graph, handlers, worker) runs unchanged:
 - `build_baseline_provider` / `build_delivery_publishers` / `build_live_repository_resolver`: the
   real GitHub reader, publisher and live repository check over `FakeGitHub` (a real bare Git
   repository on disk);
+- the repository mapping table is real (Floci): the Story's Summary declares keywords that
+  `seed_mappings` put there;
 - `build_chat_model`: a scripted tool-calling model; its ledger rows carry provider `fake`
   (`UsageTracker`), so they can never be mistaken for spend;
 - `build_job_queue`: the real `DynamoSqsJobQueue`, with a 1 s long poll and a 2 s sweep grace so the
@@ -33,6 +35,8 @@ from ai_code_change_agent.application.git_providers.delivery import DeliveryPubl
 from ai_code_change_agent.application.repositories.live_resolver import LiveRepositoryResolver
 from ai_code_change_agent.application.workspaces.target_baseline import TargetBaselineProvider
 from ai_code_change_agent.core.config import Settings
+from ai_code_change_agent.domain.repositories.mapping import RepositoryMapping
+from ai_code_change_agent.integrations.aws import AwsClients
 from ai_code_change_agent.integrations.github.baseline import GitHubBaselineReader
 from ai_code_change_agent.integrations.github.publisher import GitHubPublisher
 from ai_code_change_agent.integrations.github.repositories import GitHubRepositoryClient
@@ -41,6 +45,7 @@ from ai_code_change_agent.persistence.dynamodb.job_queue import DynamoSqsJobQueu
 from tests.support import jira_rest
 from tests.support.fake_github import DOWNLOAD_HOST, FAKE_PAT, FakeGitHub
 from tests.support.jira import EVENT, SECRET
+from tests.support.mappings import keyword_for, summary_for
 from tests.support.models import ScriptedChatModel
 
 IMAGE_DEFAULT = "ai-code-change-agent/execution-python:0.3.0"
@@ -91,6 +96,7 @@ def settings_document(
     endpoint: str,
     table: str,
     checkpoint_table: str,
+    mappings_table: str,
     queue_name: str,
     bucket: str,
     root: Path,
@@ -104,6 +110,7 @@ def settings_document(
         "ACCA_AWS_ENDPOINT_URL": endpoint,
         "ACCA_DYNAMODB_TABLE_NAME": table,
         "ACCA_DYNAMODB_CHECKPOINT_TABLE_NAME": checkpoint_table,
+        "ACCA_DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME": mappings_table,
         "ACCA_SQS_JOB_QUEUE_NAME": queue_name,
         "ACCA_S3_BUCKET_NAME": bucket,
         "jira_webhook_secret": SECRET,
@@ -114,7 +121,8 @@ def settings_document(
         "jira_api_token": jira_rest.TOKEN,
         "github_pat_token": FAKE_PAT,
         "github_pat_token_owner": "acme",  # bound to one owner: no GET /user discovery
-        "jira_repository_field": jira_rest.REPOSITORY_FIELD_ID,
+        "git_commit_identity_name": "Example Committer",
+        "git_commit_identity_email": "committer@example.invalid",
         "github_pr_create_enabled": True,
         "code_change_delivery_enabled": True,
         "approval_signing_key": "e2e-approval-signing-key-32-bytes!",
@@ -179,8 +187,8 @@ def implementation_script() -> list[AIMessage]:
     ]
 
 
-# The Story selects acme/shop-service in its Target Repositories field (FakeJira.repositories); the
-# description's decoy line is never read. The intake authorises the field value live
+# The Story's Summary declares acme/shop-service through its mapped keyword (FakeJira.repositories);
+# the description's decoy line is never read. The intake authorises the mapped repository live
 # (GET /repos/acme/shop-service on the fake GitHub with acme's token) and stores the target.
 DESCRIPTION = (
     "Change the greeting.",
@@ -200,8 +208,8 @@ class FakeJira:
 
     calls: list[str] = field(default_factory=list)
     description: tuple[str, ...] = DESCRIPTION
-    # the Target Repositories field (JIRA_REPOSITORY_FIELD): set explicitly, never derived from
-    # the description (the worker never reads the description for a repository)
+    # what the Summary declares: set explicitly, never derived from the description (the worker
+    # never reads the description for a repository)
     repositories: tuple[str, ...] = ("acme/shop-service",)
     comments: list[dict[str, Any]] = field(default_factory=list)
     post_failures: list[int] = field(default_factory=list)  # statuses for the next POSTs
@@ -232,14 +240,9 @@ class FakeJira:
                 jira_rest.issue_payload(
                     ISSUE_KEY,
                     "10001",
-                    summary="Say goodbye",
+                    summary=summary_for(*self.repositories),
                     description=jira_rest.adf(*self.description),
                     project={"id": "100", "key": PROJECT, "name": "Shop"},
-                    **{
-                        jira_rest.REPOSITORY_FIELD_ID: jira_rest.repository_options(
-                            *self.repositories
-                        )
-                    },
                 )
             )
         return jira_rest.json_response({"errorMessages": ["not found"]}, status=404)
@@ -294,7 +297,7 @@ def install(world: World, setattr_: Callable[[Any, str, Any], None]) -> None:
     def jira_reader(settings: Settings) -> JiraCloudIssueReader:
         return JiraCloudIssueReader(
             jira_rest.make_client(world.jira.handle),
-            field_map={"repository": jira_rest.REPOSITORY_FIELD_ID},
+            field_map={},
             comment_page_size=settings.jira_comment_page_size,
             max_comments=settings.jira_max_comments,
         )
@@ -313,7 +316,12 @@ def install(world: World, setattr_: Callable[[Any, str, Any], None]) -> None:
 
     def publishers(settings: Settings, auth: Any, policy: Any = None) -> DeliveryPublishers:
         assert settings.github_pr_create_enabled and auth is not None
-        publisher = GitHubPublisher(credentials=auth, transport=hub.transport(), policy=policy)
+        publisher = GitHubPublisher(
+            credentials=auth,
+            identity=composition.commit_identity(settings),
+            transport=hub.transport(),
+            policy=policy,
+        )
         return DeliveryPublishers({"github": publisher})
 
     def job_queue(settings: Settings, aws: Any) -> DynamoSqsJobQueue:
@@ -335,6 +343,16 @@ def install(world: World, setattr_: Callable[[Any, str, Any], None]) -> None:
     setattr_(composition, "build_chat_model", lambda _settings: world.model)
     setattr_(composition, "build_job_queue", job_queue)
     setattr_(composition, "UsageTracker", usage_tracker)
+
+
+async def seed_mappings(settings: Settings, aws: AwsClients, *repositories: str) -> None:
+    """The operator's mapping table: one keyword per repository."""
+    store = composition.build_repository_mappings(settings, aws)
+    for repository in repositories:
+        keyword = keyword_for(repository)
+        await store.create(
+            RepositoryMapping(keyword, repository, f"The {keyword} code", "Service", True)
+        )
 
 
 def dump(document: dict[str, Any], bare: Path, path: Path) -> Path:

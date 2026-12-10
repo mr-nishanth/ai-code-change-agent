@@ -11,7 +11,8 @@ Steps, all through the existing components:
     Docker up, Floci reachable, webhook Lambda Active with its route, job queue idle;
  2. preflight (read-only): fetch the real Story (scripts/jira_webhook_simulator), check project and
     issue type, refuse a Story already accepted (its per-Story guard exists), resolve the target
-    repositories exactly as the worker does (only the Jira repository field, JIRA_REPOSITORY_FIELD;
+    repositories exactly as the worker does (only the Summary's [keyword] declaration and the
+    mapping table;
     the same all-or-nothing preflight with one read-only GET /repos/{owner}/{name} per repository
     with its owner's PAT), read the campaign budget from its ledger;
  3. print the execution summary: Story, repository and base branch, model, budget, and whether the
@@ -77,9 +78,12 @@ from ai_code_change_agent.application.repositories.diagnostics import (  # noqa:
     live_guidance,
 )
 from ai_code_change_agent.application.repositories.live_resolver import (  # noqa: E402
-    field_references,
     selection_failure,
     story_text,
+)
+from ai_code_change_agent.application.repositories.summary_selection import (  # noqa: E402
+    declarations_of,
+    resolve_summary,
 )
 from ai_code_change_agent.application.workspaces.errors import (  # noqa: E402
     WORKSPACE_LIMIT_HINTS,
@@ -90,14 +94,12 @@ from ai_code_change_agent.domain import attachments as rules  # noqa: E402
 from ai_code_change_agent.domain.changes.multirepo import (  # noqa: E402
     DeclarationError,
     RepositoryDeclaration,
-    declarations_for,
 )
 from ai_code_change_agent.domain.changes.states import AttemptStatus  # noqa: E402
 from ai_code_change_agent.domain.repositories.selection import (  # noqa: E402
     RepositorySelectionError,
 )
 from ai_code_change_agent.integrations.jira.mapper import map_issue  # noqa: E402
-from ai_code_change_agent.orchestration.intake import REPOSITORY_FIELD  # noqa: E402
 from ai_code_change_agent.persistence.dynamodb import keys  # noqa: E402
 from ai_code_change_agent.persistence.dynamodb.multirepo_store import (  # noqa: E402
     DynamoMultiRepoStore,
@@ -208,9 +210,7 @@ def check_environment(settings: Settings, client: local_status.Client) -> list[t
 
 
 async def preflight(settings: Settings, stores: CliStores, raw: dict[str, Any]) -> Plan:
-    field_map = (
-        {REPOSITORY_FIELD: settings.jira_repository_field} if settings.jira_repository_field else {}
-    )
+    field_map: dict[str, str] = {}
     if settings.jira_options_field:
         field_map[TASK_OPTIONS_FIELD] = settings.jira_options_field
     issue = map_issue(raw, field_map)
@@ -221,15 +221,6 @@ async def preflight(settings: Settings, stores: CliStores, raw: dict[str, Any]) 
             f"{issue.key} was already accepted (request {guard.get('request_id')}); a new delivery "
             "would be a duplicate. Create a new Story.",
         )
-    # The same decision as the worker's intake: the Jira repository field alone says whether it is
-    # one repository (the single live resolution) or several (every one resolved, all or nothing,
-    # by the coordinator's own preflight). The description never selects a repository.
-    if settings.jira_repository_field is None:
-        raise StopRun(
-            EXIT_REFUSED,
-            "JIRA_REPOSITORY_FIELD is not set: the Story's repositories come only from the Jira "
-            "repository field (customfield_<number>, e.g. 'Target Repositories').",
-        )
     try:  # the worker BLOCKs such a Story before any agent run: refuse it here too
         options = parse_task_options(issue)
     except TaskOptionError as exc:
@@ -239,8 +230,10 @@ async def preflight(settings: Settings, stores: CliStores, raw: dict[str, Any]) 
             "options field (JIRA_OPTIONS_FIELD): Skip validation, No new tests, "
             "No new test files, No test file changes.",
         ) from None
+    # The same decision as the worker's intake: the Summary's declaration and the mapping table
+    # alone say whether it is one repository or several. The description never selects one.
     try:
-        references = field_references(issue, REPOSITORY_FIELD)
+        resolution = await resolve_summary(issue.summary, stores.repository_mappings())
     except RepositorySelectionError as exc:
         failed = selection_failure(exc)
         raise StopRun(
@@ -250,10 +243,11 @@ async def preflight(settings: Settings, stores: CliStores, raw: dict[str, Any]) 
             + ".\n"
             + "\n".join(f"  {line}" for line in live_guidance(failed)),
         ) from None
+    references = [r.reference for r in resolution.repositories]
     repositories: tuple[tuple[str, str], ...] = ()
     if len(references) > 1:
         try:
-            declarations = declarations_for([r.full_name for r in references], story_text(issue))
+            declarations = declarations_of(resolution, story_text(issue))
         except DeclarationError as exc:
             raise StopRun(EXIT_REFUSED, f"invalid repository dependencies: {exc}") from None
         repositories = await resolve_declared(settings, stores, issue, declarations)

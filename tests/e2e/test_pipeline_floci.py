@@ -1,9 +1,9 @@
 """S2116 Task 18: the whole pipeline, locally and deterministically, on Floci and Docker.
 
 Signed synthetic Jira webhook -> Lambda handler (API Gateway HTTP API v2 events) -> DynamoDB (delivery, request, job +
-outbox) -> dispatcher relay -> SQS -> worker claim -> intake with fake Jira REST -> the Story's
-'Repository: acme/shop-service' line authorised live against the fake GitHub and
-stored on the request and attempt -> workflow with a scripted tool-calling model (planning in a read-only
+outbox) -> dispatcher relay -> SQS -> worker claim -> intake with fake Jira REST -> the Summary's
+'[acme-shop-service]' keyword looked up in the mapping table, authorised live against the fake GitHub
+and stored on the request and attempt -> workflow with a scripted tool-calling model (planning in a read-only
 Docker sandbox) -> plan gate interrupt -> CLI approve -> resume job -> implementation in a writable
 Docker sandbox on a real (local, bare) Git repository -> independent validation (pytest in the
 execution image) -> final gate -> CLI approve -> delivery to the real GitHub publisher over FakeGitHub.
@@ -17,8 +17,8 @@ A third runs a two-repository Story in manual approval mode: both children pause
 are approved through the CLI, finish through their RESUME jobs, and the parent completes with one
 aggregated Jira comment (two repositories behind one fake PAT, `MultiHub`, each authorised by the
 same live check).
-Repository authorisation (simplified PAT resolution): a Story without a repository line and one naming
-a repository the token cannot read are refused at intake with no attempt and no workspace; a grant
+Repository authorisation (simplified PAT resolution): a Story without a repository declaration and one
+naming a repository the token cannot read are refused at intake with no attempt and no workspace; a grant
 revoked between the final approval and publishing stops the attempt before any write; the fake PAT
 never appears in a DynamoDB item, an S3 object, an SQS message or the captured logs.
 A fourth (S2119) kills the intake job's only attempt and dead-letters its message: the sweep and the
@@ -86,6 +86,7 @@ from tests.e2e.world import (
     install,
     make_settings,
     planning_script,
+    seed_mappings,
     settings_document,
     tool_turn,
 )
@@ -186,6 +187,7 @@ def rig(resources: Resources, monkeypatch: pytest.MonkeyPatch) -> Iterator[Rig]:
         endpoint=resources.endpoint,
         table=resources.table,
         checkpoint_table=resources.checkpoint_table,
+        mappings_table=resources.mappings_table,
         queue_name=resources.queue_name,
         bucket=resources.bucket,
         root=resources.root,
@@ -200,8 +202,13 @@ def rig(resources: Resources, monkeypatch: pytest.MonkeyPatch) -> Iterator[Rig]:
     )
     install(world, monkeypatch.setattr)
     inspect = AwsClients(settings)
+    asyncio.run(seed_mappings(settings, inspect, *MULTI_REPOSITORIES))
     tally = capacity.Tally(
-        roles={resources.table: "app", resources.checkpoint_table: "checkpoints"}
+        roles={
+            resources.table: "app",
+            resources.checkpoint_table: "checkpoints",
+            resources.mappings_table: "mappings",
+        }
     )
     capacity.install(monkeypatch, tally)
     # the operator CLI reads its Settings from the environment, like a shell would
@@ -210,6 +217,7 @@ def rig(resources: Resources, monkeypatch: pytest.MonkeyPatch) -> Iterator[Rig]:
         "ACCA_AWS_ENDPOINT_URL": resources.endpoint,
         "ACCA_DYNAMODB_TABLE_NAME": resources.table,
         "ACCA_DYNAMODB_CHECKPOINT_TABLE_NAME": resources.checkpoint_table,
+        "ACCA_DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME": resources.mappings_table,
         "ACCA_SQS_JOB_QUEUE_NAME": resources.queue_name,
         "ACCA_S3_BUCKET_NAME": resources.bucket,
         "APPROVAL_SIGNING_KEY": "e2e-approval-signing-key-32-bytes!",
@@ -309,7 +317,7 @@ async def test_the_whole_pipeline_survives_a_crash_a_lost_message_and_a_large_ch
     started = time.monotonic()
     settings = rig.settings
     changes = build_change_service(settings, rig.inspect)
-    sqs_bodies: list[str] = []  # nothing seeded: the Story's repository line is the only source
+    sqs_bodies: list[str] = []
 
     # 1. Webhook -> Lambda handler -> one DynamoDB transaction (delivery, request, job + outbox entry).
     body = body_bytes(key=ISSUE_KEY, project=PROJECT, issue_id="10001", summary="Say goodbye")
@@ -359,6 +367,9 @@ async def test_the_whole_pipeline_survives_a_crash_a_lost_message_and_a_large_ch
         for sk in ("REQUEST", f"ATT#{attempt.id}")
     )
     assert stored_target(request_item) == stored_target(attempt_item) == TARGET_ITEM
+    snapshot = (await changes.get_request(request_id)).resolution
+    assert snapshot is not None and snapshot["keywords"] == ["acme-shop-service"]
+    assert [r["repository"] for r in snapshot["repositories"]] == ["acme/shop-service"]
     assert attempt.target is not None and attempt.target.full_name == "acme/shop-service"
     assert attempt.repository_id == attempt.target.repository_id
     assert attempt.base_commit_sha == hub.ref("main")
@@ -556,11 +567,11 @@ async def refused_at_intake(rig: Rig, jira: FakeJira, code: str) -> uuid.UUID:
     return request_id
 
 
-async def test_a_story_without_a_repository_line_is_refused_without_a_workspace(rig: Rig) -> None:
+async def test_a_story_without_a_declaration_is_refused_without_a_workspace(rig: Rig) -> None:
     no_line = FakeJira(
         description=("Change the greeting.", "Repository: acme/shop-service"), repositories=()
     )  # the description line is never a selection
-    await refused_at_intake(rig, no_line, "repository_field_empty")  # no field value selected
+    await refused_at_intake(rig, no_line, "repository_declaration_missing")
     assert rig.world.hub.calls == []  # nothing was looked up, nothing guessed
 
 
@@ -688,7 +699,7 @@ async def test_poison_messages_go_to_the_dlq_and_the_worker_keeps_running(rig: R
 WEB_REPO_ID = 424243
 MULTI_STORY = (
     "Change the greeting in both services.",
-    "Repository: evil/decoy-repo",  # never read: the field selects the repositories
+    "Repository: evil/decoy-repo",  # never read: the Summary selects the repositories
     "Acceptance criteria:",
     "- greet returns Goodbye",
 )

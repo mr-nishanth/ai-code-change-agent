@@ -13,7 +13,7 @@ make graphify-setup                      # pre-commit hook that keeps the commit
 cp .env.example .env && chmod 600 .env   # fill in values (section 2); never commit .env
 make infra-up infra-bootstrap            # Floci, then tables, queue + DLQ, bucket (idempotent); `make local-prepare` also deploys the webhook Lambda
 make image-build                         # execution image; skipped when the tag exists, FORCE=1 rebuilds; behind TLS inspection see "Corporate CA" below
-# no registration step: grant the repository to its owner's GitHub PAT ("Only select repositories", GITHUB_PAT_TOKENS) and select it in the Story's "Target Repositories" field (JIRA_REPOSITORY_FIELD)
+uv run ai-code-change mappings add <keyword> --repository <owner>/<repo> --role "<role>" --description "<what it does>"   # once per repository; its owner's token must grant it
 make worker-start                        # optional: make run-story starts the worker itself when none runs
 make run-story ISSUE=KAN-123 DRY_RUN=1   # checks + read-only preflight; sends nothing
 make run-story ISSUE=KAN-123             # sends the signed event; no terminal prompt, no retyped key
@@ -27,50 +27,39 @@ Notes:
 
 ### Naming the repository in a Story
 
-A Story needs no registration. It selects its repositories in the Jira multi-select field configured as `JIRA_REPOSITORY_FIELD` (for example "Target Repositories", `customfield_10067`), and the fine-grained PAT **of each repository's owner** decides whether ACCA may touch it (setup: [SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md)). The description is never read for a repository ([ADR-021](decisions/ADR-021-owner-scoped-credentials-and-jira-field-repository-selection.md)).
-
-- Each option's value is exactly `owner/repo`: owner of letters, digits and single hyphens (at most 39), repository `[A-Za-z0-9._-]` (1 to 100, never `.`, `..`, a trailing `.` or a `.git` suffix). A Jira administrator creates one option per repository.
-- **One** selected value is a single-repository run; **several** are a multi-repository fan-out in selection order ([MULTI-REPOSITORY.md](MULTI-REPOSITORY.md)).
-- Find the field id read-only: `GET /rest/api/3/field/search?query=Target%20Repositories` (or `GET /rest/api/3/issue/KAN-n?fields=customfield_10067`); see [SETUP-JIRA-WEBHOOK.md](SETUP-JIRA-WEBHOOK.md#target-repositories-field).
-
-Example Story:
+A Story names its repositories with keywords at the start of its **Summary**, and each keyword is looked up in the repository mapping table. The token **of each repository's owner** then decides whether ACCA may touch it (setup: [SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md)). The description never selects a repository ([ADR-023](decisions/ADR-023-summary-keyword-repository-mapping.md)).
 
 ```text
-Summary: Reject negative quantities in the cart API
-Target Repositories: acme/shop-service      (the Jira field, not a description line)
+Summary: [shop] Reject negative quantities in the cart API
 Description:
 Adding a negative quantity to the cart must return HTTP 422 instead of silently clamping it.
 Acceptance: a test in tests/test_cart.py covers it; existing tests still pass.
 ```
 
-Selection rules (`domain/repositories/selection.py`; deterministic, no model, no network, no project-mapping fallback and no default repository): the canonical owner/name casing and the immutable GitHub repository id come from GitHub, not from the Story; a value is never repaired (no wrapping punctuation, URL or separator is stripped) and an invalid value is never echoed into Jira.
+with the mapping `shop` -> `acme/shop-service`. **One** repository is a single-repository run; several (`[shop, billing] Title`) are a multi-repository Story in declared order. Format, mapping commands, aliases, snapshot behaviour and the declaration and mapping failure codes: [MULTI-REPOSITORY.md](MULTI-REPOSITORY.md#choosing-repositories-summary-keywords).
 
-**Migrating existing Stories:** a Story that names its repository only with a `Repository: owner/repo` description line no longer starts (`repository_field_empty` or `repository_field_missing`). Select the repositories in the field and file a new Story; an existing description line is ignored (it can no longer override or add a repository).
+**Migrating existing Stories:** the Jira repository field is no longer read, and neither is a `Repository:` description line. Add the mappings, then file a new Story whose Summary starts with the declaration.
 
-If intake cannot start, the Jira comment says `Reason: <code> (<owner/repo>)`, `Fix: ...` and `Retryable: no`. Codes and fixes:
+If intake cannot start, the Jira comment says `Reason: <code> (<detail>)`, `Fix: ...` and `Retryable: no`. Repository access codes and fixes:
 
 | Code | Cause | Fix |
 |---|---|---|
-| `repository_field_missing` | Jira did not return the field (wrong id, not on the screen or context) | fix `JIRA_REPOSITORY_FIELD` or the field's configuration |
-| `repository_field_empty` | no repository selected | select at least one, then create a new Story |
-| `repository_field_invalid_type` | the field is not a (multi-)select list | configure a multi-select field |
-| `repository_reference_invalid` | an option is a URL, `.git`, has another separator, bad characters or shape | a Jira administrator fixes the option to `owner/repo` |
-| `repository_reference_duplicate` | the same repository selected twice (case-insensitive) | select it once |
+| `repository_reference_invalid` | a repository value is not exactly `owner/repo` | fix the mapping |
 | `github_owner_not_configured` | no token for the repository's owner (nothing was sent) | add a token for that owner to `GITHUB_PAT_TOKENS`, restart the worker |
-| `repository_not_accessible` | GitHub answered 404 (or another refusal): misspelt, deleted, or **not selected in the owner's PAT** (a public repository must also be in that token's list) | fix the option; add the repository to that token's "Only select repositories" |
+| `repository_not_accessible` | GitHub answered 404 (or another refusal): misspelt, deleted, or **not selected in the owner's PAT** (a public repository must also be in that token's list) | fix the mapping; add the repository to that token's "Only select repositories" |
 | `github_access_denied` | 403, or no read permission | check the token's selection and permissions; an organisation may need to approve the token |
 | `github_push_permission_missing` | GitHub reports no write permission for the token user | grant write access |
 | `github_grant_unverifiable` | a public repository, and the owner's token's repository list (`GET /user/repos`) could not be read | check the token (organisation approval, SSO) |
-| `dependency_ambiguous_repository` | a bare dependency name matches two selected repositories (`acme/api`, `globex/api`) | write `owner/name` in "Depends on" |
+| `dependency_ambiguous_repository` | a bare dependency name matches two declared repositories (`acme/api`, `globex/api`) | write `owner/name` in "Depends on" |
 | `github_credential_invalid` | 401: expired, revoked or mistyped token of that owner | issue a new token, update `GITHUB_PAT_TOKENS`, restart the worker |
 | `github_rate_limited` | 429, or 403 with a rate-limit signal | **retried automatically**; `Retry-After` / `x-ratelimit-reset` honoured (cap 900 s) |
 | `github_unavailable` | 5xx, timeout, transport error, unusable body | **retried automatically** |
 | `repository_profile_unsupported` | repository archived, or its primary language is reported as not Python | unarchive it or name a Python repository (a repository reporting no language is accepted) |
 | `repository_identity_changed` | a retry found the stored name now answering with another repository id | file a new Story |
 
-Retries (`JOB_MAX_ATTEMPTS`, default 3) re-check live but keep the stored identity (provider, owner/name, GitHub repository id, default branch). A Story that is edited to another repository after intake does not change the target. The terminal codes `repository_operation_not_authorized`, `github_required_permission_missing`, `github_token_invalid`, `repository_identity_changed` and `repository_archived` can also appear later, from the baseline read or delivery; see [SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md#diagnosing-github-permission-errors).
+Retries (`JOB_MAX_ATTEMPTS`, default 3) re-check live but keep the stored identity (provider, owner/name, GitHub repository id, default branch). A Summary or mapping edited after intake does not change the target. The terminal codes `repository_operation_not_authorized`, `github_required_permission_missing`, `github_token_invalid`, `repository_identity_changed` and `repository_archived` can also appear later, from the baseline read or delivery; see [SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md#diagnosing-github-permission-errors).
 
-There is no repository registry (ADR-020): nothing is registered, mapped or enabled, and `make run-story` runs the same live check in its preflight. An attempt that has no stored target (it can only be an old local row) fails closed with `repository_target_missing`; file the Story again.
+There is no repository registry (ADR-020): a mapping only names a repository and never authorises it, and `make run-story` runs the same live check in its preflight. An attempt that has no stored target (it can only be an old local row) fails closed with `repository_target_missing`; file the Story again.
 
 ### Corporate CA and TLS inspection (Netskope and similar)
 
@@ -95,7 +84,7 @@ Not verified: a real Netskope-intercepted fetch (the tests use a throwaway CA an
 ## 1. Prerequisites
 
 - **Local tools:** Python 3.12, [uv](https://docs.astral.sh/uv/), Docker Desktop (`make doctor` checks them), ngrok only for the optional Jira Cloud webhook test. Optional debugging tools: [DOCKER-DEBUGGING.md](DOCKER-DEBUGGING.md).
-- **Accounts:** a Jira Cloud site, a GitHub fine-grained personal access token granted to the repositories you want to change ([SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md)), and an Anthropic API key (local) or AWS Bedrock access (staging and production).
+- **Accounts:** a Jira Cloud site, a GitHub personal access token (fine-grained recommended) granted to the repositories you want to change ([SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md)), and an Anthropic API key (local) or AWS Bedrock access (staging and production).
 
 ## 2. Install and configure
 
@@ -107,8 +96,8 @@ cp .env.example .env && chmod 600 .env      # fill in values; never commit .env;
 Minimum `.env` values:
 - **AWS (local Floci):** `ACCA_AWS_ENDPOINT_URL=http://127.0.0.1:4566` (required in development and test) and the `ACCA_*` table, queue and bucket names (the `.env.example` defaults match the bootstrap).
 - **Jira:** `JIRA_BASE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN`, `JIRA_WEBHOOK_SECRET`, `JIRA_PROJECT_KEYS`.
-- **GitHub:** `GITHUB_PAT_TOKENS` (one fine-grained PAT per repository owner, JSON `{"owner":"github_pat_..."}`; each: Metadata read, Contents read/write, Pull requests read/write), or the legacy `GITHUB_PAT_TOKEN` with `GITHUB_PAT_TOKEN_OWNER` (required with it; an old `.env` with only `GITHUB_PAT_TOKEN` fails at startup until the owner is set). Which to use, formats and three worked examples: [CONFIGURATION.md](CONFIGURATION.md#repository-field-and-github-tokens-how-to-configure).
-- **Repository field:** `JIRA_REPOSITORY_FIELD` (the "Target Repositories" multi-select id, `customfield_<number>`; required by the worker).
+- **GitHub:** `GITHUB_PAT_TOKENS` (one fine-grained PAT per repository owner, JSON `{"owner":"github_pat_..."}`; each: Metadata read, Contents read/write, Pull requests read/write), or the legacy `GITHUB_PAT_TOKEN` with `GITHUB_PAT_TOKEN_OWNER` (required with it; an old `.env` with only `GITHUB_PAT_TOKEN` fails at startup until the owner is set). Which to use, formats and three worked examples: [CONFIGURATION.md](CONFIGURATION.md#repository-mapping-and-github-tokens-how-to-configure).
+- **Commit identity:** `GIT_COMMIT_IDENTITY_NAME` and `GIT_COMMIT_IDENTITY_EMAIL`, the author and committer of every commit (the worker needs both when `GITHUB_PR_CREATE_ENABLED=true`).
 - **Model:** `LLM_PROVIDER=anthropic`, `LLM_MODEL=claude-haiku-5-5`, `ANTHROPIC_API_KEY`. For production use `LLM_PROVIDER=bedrock` with `BEDROCK_REGION` and AWS credentials.
 - **Workspaces:** `WORKSPACE_ROOT`, `ARTIFACT_ROOT` (absolute, `~/...` or `./...` in the checkout; the example ships `./var/workspaces` and `./var/artifacts`) and `WORKSPACE_IMAGE`.
 - **Delivery:** `CODE_CHANGE_DELIVERY_ENABLED=true`, `GITHUB_PR_CREATE_ENABLED=true`, `JIRA_REPORTING_ENABLED=true`.
@@ -149,7 +138,7 @@ Details are in [SETUP-JIRA-WEBHOOK.md](SETUP-JIRA-WEBHOOK.md).
 ## 5. Choose repositories (no registration)
 
 1. Create a fine-grained PAT **per repository owner** with **Only select repositories** and add the repository to it ([SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md)); put it in `GITHUB_PAT_TOKENS` under that owner. Granting it is the whole onboarding step.
-2. Add the repository as an `owner/repo` option of the Jira "Target Repositories" field and select it in each Story (see "Naming the repository in a Story" above). The built-in default Python profile is used (there are no per-repository profiles, test commands or limits).
+2. Map a keyword to it: `uv run ai-code-change mappings add <keyword> --repository <owner>/<repo> --role "<role>" --description "<what it does>"` (the table is created by `make infra-bootstrap`). The built-in default Python profile is used (there are no per-repository profiles, test commands or limits).
 3. Check the token read-only: `make github-verify`.
 
 ## 6. Run the worker
@@ -163,13 +152,14 @@ The worker refuses to start when the execution image is missing (`Run: make imag
 
 ## 7. Create a Story
 
-Single repository: select one `owner/repo` in the "Target Repositories" field and describe the change:
+Single repository: start the Summary with its keyword and describe the change:
 
 ```text
-Add a /health endpoint with a test.
+Summary: [shop] Add a health endpoint
+Description: Add a /health endpoint with a test.
 ```
 
-Several repositories ([MULTI-REPOSITORY.md](MULTI-REPOSITORY.md)): select each one in the field (selection order is kept); the description may annotate them:
+Several repositories ([MULTI-REPOSITORY.md](MULTI-REPOSITORY.md)): declare each keyword (`[backend, client] Title`; the order is kept); the description may annotate them:
 
 ```text
 Repositories:

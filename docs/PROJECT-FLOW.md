@@ -9,7 +9,7 @@ AI Code Change Agent turns a Jira Story into reviewed-ready **draft pull request
 | Webhook ingress | API Gateway HTTP API → native Python Lambda (`ingress/lambda_handler.py`); locally the same Lambda on Floci | Receives the Jira webhook, verifies its HMAC signature over the exact raw body, de-duplicates it and queues an intake job. Holds only the webhook secret ([ADR-016](decisions/ADR-016-native-lambda-webhook-ingress.md)) |
 | DynamoDB, SQS, S3 | AWS; locally the Floci container `acca-floci` | DynamoDB: requests, attempts, approvals, job state and outbox, parent/child executions, LLM usage ledger, LangGraph checkpoints. SQS (+ DLQ): job delivery. S3: artifacts and large checkpoint payloads ([ADR-015](decisions/ADR-015-dynamodb-sqs-s3-persistence.md)) |
 | Worker | `uv run ai-code-change worker` (host process; `make worker-start` / `make worker-stop`) | The trusted control plane: runs jobs, the workflow, Docker sandboxes, validation, GitHub delivery and Jira reporting. Holds the credentials |
-| Repository resolution | `application/repositories/live_resolver.py`, `application/multirepo/preflight.py` | The Story's Jira "Target Repositories" field (`JIRA_REPOSITORY_FIELD`; the description is never read), every repository checked live with its owner's PAT (`GITHUB_PAT_TOKENS`), all or nothing; the authorised target is stored on the request and attempt. No registry (ADR-020, ADR-021) |
+| Repository resolution | `application/repositories/summary_selection.py`, `live_resolver.py`, `application/multirepo/preflight.py` | Keywords at the start of the Jira Summary, looked up in the mapping table (the description is never a selection), then every repository checked live with its owner's PAT (`GITHUB_PAT_TOKENS`), all or nothing; the authorised target and a resolution snapshot are stored on the request. No registry (ADR-020, ADR-021, ADR-023) |
 | Coding agent | `agents/coding` (Deep Agents) | Plans (read-only sandbox), then implements (writable sandbox). Has no network and no credentials |
 | Validation engine | `validation/` | Rebuilds a fresh workspace from the pinned commit plus the changeset and checks paths, limits and secrets. Runs the profile's test command offline and decides PR eligibility |
 | Multi-repo coordinator | `application/multirepo` | One child per repository of a Story: ordering, contracts, aggregation |
@@ -17,10 +17,10 @@ AI Code Change Agent turns a Jira Story into reviewed-ready **draft pull request
 ## Single-repository Story
 
 ```
-Jira Story created ("Target Repositories" field: owner/repo, ...)
+Jira Story created (Summary: "[keyword] Title")
   -> webhook -> HTTP API -> Lambda: verify HMAC, dedupe, store, queue "intake" job
   -> worker intake: re-read the Story from Jira (payload is never trusted)
-       -> read `owner/repo` from the "Target Repositories" field, authorise it live with the PAT
+       -> look up the Summary keywords in the mapping table, authorise the repository live with the PAT
           (GET /repos/{owner}/{repo}); store the target (GitHub id, canonical name, default branch)
        -> create attempt -> start the LangGraph workflow (checkpointed in DynamoDB)
   1 prepare    pin the default branch to one commit (GitHub PAT; the repository is re-read first)
@@ -49,7 +49,7 @@ Jira Story created ("Target Repositories" field: owner/repo, ...)
 
 ## Multi-repository Story
 
-Several values in the "Target Repositories" field create a parent with one child per repository (description blocks only annotate them with `Role`, `Responsibility` and `Depends on`):
+Several repositories (`[backend, client] Title`) create a parent with one child per repository (description blocks only annotate them with `Role`, `Responsibility` and `Depends on`):
 - **Before anything runs:** every repository must resolve, and the dependency graph must have no cycle. Otherwise nothing runs and Jira gets one comment explaining why.
 - **Isolation:** each child runs the full single-repository flow above, in its own workspace, sandbox, agent thread and branch, with its own PR.
 - **Order:** children start in dependency order. An upstream child publishes its API contract (an immutable, hashed artifact), and its dependents receive it as read-only context.
@@ -59,7 +59,7 @@ Details: [MULTI-REPOSITORY.md](MULTI-REPOSITORY.md).
 
 ## Local run from a fresh clone
 
-`make doctor`, `make install`, `make infra-up infra-bootstrap`, `make image-build`, grant the repository to its owner's PAT (`GITHUB_PAT_TOKENS`) and select it in the Story's "Target Repositories" field (no registration, see [GETTING-STARTED.md](GETTING-STARTED.md#naming-the-repository-in-a-story)), then `make run-story ISSUE=KAN-n DRY_RUN=1` and `make run-story ISSUE=KAN-n`. The run needs no terminal prompt; if delivery and Jira reporting are enabled the worker makes real draft-PR and Jira writes. Exact commands, the repository error codes and the corporate-CA setup: [GETTING-STARTED.md](GETTING-STARTED.md#fresh-clone-checklist).
+`make doctor`, `make install`, `make infra-up infra-bootstrap`, `make image-build`, grant the repository to its owner's PAT (`GITHUB_PAT_TOKENS`), map a keyword to it (`ai-code-change mappings add`) and start the Story's Summary with `[keyword]` ( see [GETTING-STARTED.md](GETTING-STARTED.md#naming-the-repository-in-a-story)), then `make run-story ISSUE=KAN-n DRY_RUN=1` and `make run-story ISSUE=KAN-n`. The run needs no terminal prompt; if delivery and Jira reporting are enabled the worker makes real draft-PR and Jira writes. Exact commands, the repository error codes and the corporate-CA setup: [GETTING-STARTED.md](GETTING-STARTED.md#fresh-clone-checklist).
 
 ## Safety in one place
 

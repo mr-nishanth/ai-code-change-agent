@@ -186,7 +186,7 @@ def test_fetch_issue_reads_the_story_read_only_with_basic_auth() -> None:
         return httpx.Response(200, json=_issue())
 
     issue = cli.fetch_issue(
-        _settings(jira_repository_field="customfield_10050"),
+        _settings(),
         "KAN-35",
         transport=httpx.MockTransport(answer),
     )
@@ -194,7 +194,8 @@ def test_fetch_issue_reads_the_story_read_only_with_basic_auth() -> None:
     (request,) = seen
     assert request.method == "GET"
     assert request.url.path == "/rest/api/3/issue/KAN-35"
-    assert "customfield_10050" in request.url.params["fields"]
+    assert "summary" in request.url.params["fields"]  # the repository declaration
+    assert "customfield_" not in request.url.params["fields"]
     assert request.headers["Authorization"].startswith("Basic ")
 
 
@@ -225,13 +226,9 @@ def test_fetch_issue_also_reads_the_task_options_field() -> None:
         return httpx.Response(200, json=_issue())
 
     cli.fetch_issue(
-        _settings(
-            jira_repository_field="customfield_10050", jira_options_field="customfield_10099"
-        ),
+        _settings(jira_options_field="customfield_10099"),
         "KAN-35",
         transport=httpx.MockTransport(answer),
     )
     (request,) = seen
-    assert {"customfield_10050", "customfield_10099"} <= set(
-        request.url.params["fields"].split(",")
-    )
+    assert {"summary", "customfield_10099"} <= set(request.url.params["fields"].split(","))

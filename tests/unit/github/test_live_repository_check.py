@@ -190,7 +190,7 @@ async def test_no_or_several_references_never_reach_github() -> None:
     resolver, seen = rig(lambda _: httpx.Response(200, json=body()))
     none = await resolver.resolve(ResolutionRequest("SHOP-1", "SHOP", ()))
     two = await resolver.resolve(ResolutionRequest("SHOP-1", "SHOP", ("acme/a", "acme/b")))
-    assert none.failure_code == "repository_field_empty"
+    assert none.failure_code == "repository_selection_required"
     assert two.failure_code == "repository_selection_ambiguous"
     assert seen == []
 

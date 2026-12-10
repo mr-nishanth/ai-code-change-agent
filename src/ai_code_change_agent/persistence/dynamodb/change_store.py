@@ -29,6 +29,7 @@ Attempt numbers are allocated under the request's `row_version` (`add_attempt` b
 attempts of one request never share a number. Nothing but an ACTIVE guard is ever deleted (C11)."""
 
 import uuid
+from collections.abc import Mapping
 from datetime import datetime
 from typing import Any, Self
 
@@ -125,6 +126,7 @@ def _set_optional(item: Item, name: str, value: object) -> None:
         item[name] = str(value)
 
 
+RESOLUTION = "repository_resolution"  # map attribute on REQUEST items: written once
 TARGET = "repository_target"  # map attribute on REQUEST and ATTEMPT items (never a credential)
 _TARGET_FIELDS = ("provider", "owner", "name", "provider_repository_id", "default_branch")
 
@@ -175,7 +177,17 @@ def _request(item: Item) -> CodeChangeRequest:
         current_attempt_id=_opt_uuid(item, "current_attempt_id"),
         status=_str(item, "status"),
         target=_target(item),
+        resolution=_plain(item[RESOLUTION]) if RESOLUTION in item else None,
     )
+
+
+def _plain(value: Any) -> Any:
+    """A stored snapshot as plain dicts, lists and strings."""
+    if isinstance(value, Mapping):
+        return {str(k): _plain(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_plain(v) for v in value]
+    return value
 
 
 def _attempt(item: Item) -> CodeChangeAttempt:
@@ -262,6 +274,8 @@ def request_item(request: CodeChangeRequest, *, created_at: datetime) -> Item:
     _set_optional(item, "profile_version_id", request.profile_version_id)
     _set_optional(item, "current_attempt_id", request.current_attempt_id)
     _set_target(item, request.target)
+    if request.resolution is not None:
+        item[RESOLUTION] = dict(request.resolution)
     return item
 
 
@@ -342,6 +356,8 @@ class DynamoChangeStore:
         _set_optional(item, "profile_version_id", request.profile_version_id)
         _set_optional(item, "current_attempt_id", request.current_attempt_id)
         _set_target(item, request.target)
+        if request.resolution is not None:
+            item.setdefault(RESOLUTION, dict(request.resolution))
         item["status"] = request.status
         item["updated_at"] = self._now()
         self._u.replace(item)

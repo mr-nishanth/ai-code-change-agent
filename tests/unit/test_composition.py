@@ -49,6 +49,8 @@ from tests.support.jira import PROJECT, SECRET
 ROOT = Path(__file__).resolve().parents[2]
 LOCAL = "http://127.0.0.1:4566"
 TABLE = "s2116-composition"
+CHECKPOINTS = "s2116-composition-ckpt"
+MAPPINGS_TABLE = "s2116-composition-mappings"
 NOT_FOUND_TEXT = "Requested resource not found: Table: s2116-secret-name not found"
 
 
@@ -58,15 +60,21 @@ def floci_settings(**kw: object) -> Settings:
         "ACCA_AWS_ENDPOINT_URL": LOCAL,
         "ACCA_DYNAMODB_TABLE_NAME": TABLE,
         "ACCA_DYNAMODB_CHECKPOINT_TABLE_NAME": "s2116-composition-ckpt",
+        "ACCA_DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME": MAPPINGS_TABLE,
         "ACCA_SQS_JOB_QUEUE_NAME": "s2116-composition-jobs",
         "ACCA_S3_BUCKET_NAME": "s2116-composition",
-        "jira_repository_field": "customfield_10067",
     }
     return Settings(_env_file=None, **(base | kw))  # type: ignore[arg-type]
 
 
 def describe(status: str = "ACTIVE", name: str = TABLE) -> dict[str, Any]:
     return {"Table": {"TableName": name, "TableStatus": status}}
+
+
+def stub_tables(stub: Stubber) -> None:
+    """The three tables `require_tables` checks, in its order, all ACTIVE."""
+    for name in (TABLE, CHECKPOINTS, MAPPINGS_TABLE):
+        stub.add_response("describe_table", describe(name=name), {"TableName": name})
 
 
 def test_without_the_local_endpoint_composition_cannot_even_get_settings(
@@ -120,6 +128,12 @@ async def test_the_worker_refuses_to_start_without_its_tables() -> None:
     assert "s2116-composition-ckpt" in str(refused.value)
     assert "ResourceNotFoundException" in str(refused.value)
     assert "s2116-secret-name" not in str(refused.value)
+    with Stubber(aws.dynamodb) as stub:  # the repository mapping table is required too
+        stub.add_response("describe_table", describe(), {"TableName": TABLE})
+        stub.add_response("describe_table", describe(name=CHECKPOINTS), {"TableName": CHECKPOINTS})
+        stub.add_client_error("describe_table", "ResourceNotFoundException", NOT_FOUND_TEXT, 400)
+        with pytest.raises(ConfigurationError, match=MAPPINGS_TABLE):
+            await require_tables(s, aws)
     with Stubber(aws.dynamodb) as stub:
         stub.add_response("describe_table", describe("DELETING"), {"TableName": TABLE})
         with pytest.raises(ConfigurationError, match="DELETING"):
@@ -139,17 +153,6 @@ async def test_the_worker_fails_fast_on_missing_jira_or_github_configuration(
     }
     with pytest.raises(ConfigurationError, match=r"GITHUB_PAT_TOKENS \(or GITHUB_PAT_TOKEN\)"):
         async with worker_app(floci_settings(**jira)):
-            pass  # pragma: no cover - never entered
-    # the Jira repository field is the only repository selection: no field, no worker
-    with pytest.raises(ConfigurationError, match="JIRA_REPOSITORY_FIELD"):
-        async with worker_app(
-            floci_settings(
-                **jira,
-                jira_repository_field="",
-                github_pat_token=FAKE_PAT,
-                github_pat_token_owner="acme",
-            )
-        ):
             pass  # pragma: no cover - never entered
 
 
@@ -177,9 +180,7 @@ async def test_the_resume_handler_reports_through_the_cleanup_step_and_knows_the
     # the real checkpointer touches S3 on construction (lifecycle policy): no network here
     monkeypatch.setattr(composition, "dynamodb_checkpointer", lambda *_: MemorySaver())
     with Stubber(aws.dynamodb) as stub:
-        stub.add_response("describe_table", describe(), {"TableName": TABLE})
-        ckpt = "s2116-composition-ckpt"
-        stub.add_response("describe_table", describe(name=ckpt), {"TableName": ckpt})
+        stub_tables(stub)
         async with worker_app(s, aws) as app:
             handlers = app.worker._handlers
             on_dead = app.worker._on_dead
@@ -298,9 +299,7 @@ async def _worker_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reaper:
 
     monkeypatch.setattr(composition, "build_workspace_runtime", runtime)
     with Stubber(aws.dynamodb) as stub:
-        stub.add_response("describe_table", describe(), {"TableName": TABLE})
-        ckpt = "s2116-composition-ckpt"
-        stub.add_response("describe_table", describe(name=ckpt), {"TableName": ckpt})
+        stub_tables(stub)
         async with worker_app(s, aws):
             stub.assert_no_pending_responses()
 
@@ -340,13 +339,7 @@ def test_the_jira_reader_fetches_the_task_options_field_when_configured() -> Non
         "jira_email": "a@b.c",
         "jira_api_token": "t",
     }
-    plain = build_jira_reader(floci_settings(**jira, jira_repository_field="customfield_10067"))
-    assert plain is not None and plain.field_ids == ("customfield_10067",)
-    both = build_jira_reader(
-        floci_settings(
-            **jira,
-            jira_repository_field="customfield_10067",
-            jira_options_field="customfield_10099",
-        )
-    )
-    assert both is not None and both.field_ids == ("customfield_10067", "customfield_10099")
+    plain = build_jira_reader(floci_settings(**jira))
+    assert plain is not None and plain.field_ids == ()  # no repository field is read
+    options = build_jira_reader(floci_settings(**jira, jira_options_field="customfield_10099"))
+    assert options is not None and options.field_ids == ("customfield_10099",)

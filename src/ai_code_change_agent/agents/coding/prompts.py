@@ -268,10 +268,20 @@ def _story_block(story: StoryContext) -> str:
     )
 
 
+def _repository_block(story: StoryContext) -> str:
+    """What the one repository of a single-repository Story is for."""
+    part = [f"Role: {story.repository_role}"] if story.repository_role else []
+    if story.repository_description:
+        part.append(f"Description: {story.repository_description}")
+    if not part:
+        return ""
+    return "\n" + frame_untrusted("what this repository is for", "\n".join(part))
+
+
 def _multi_repo_block(story: StoryContext) -> str:
     brief = story.multi_repo
     if brief is None:
-        return ""
+        return _repository_block(story)
     lines = [
         "\nMULTI-REPOSITORY STORY. You work ONLY in this repository "
         f"({story.repository_key}); the other repositories ({', '.join(brief.siblings) or 'none'}) "
@@ -282,6 +292,16 @@ def _multi_repo_block(story: StoryContext) -> str:
         part.append(f"Responsibility: {brief.responsibility}")
     if part:
         lines.append(frame_untrusted("this repository's part (from the Story)", "\n".join(part)))
+    others = [
+        f"- {key}: " + "; ".join(text for text in (role, responsibility) if text)
+        for key, role, responsibility in brief.sibling_parts
+        if role or responsibility
+    ]
+    if others:
+        lines.append(
+            "What the other repositories are for (context only; their changes are not yours):\n"
+            + frame_untrusted("the other repositories", "\n".join(others))
+        )
     if brief.downstream:
         lines.append(
             "Repositories that depend on this one: "

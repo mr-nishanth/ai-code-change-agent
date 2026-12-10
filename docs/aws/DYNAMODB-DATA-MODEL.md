@@ -20,13 +20,27 @@ stays; no extra datastore or cache, no agent roles, no static repository allowli
 | SQS standard queue | `<job queue name>-dlq`; locally `acca-local-jobs-dlq` | Poison messages (`maxReceiveCount` 20) |
 | S3 bucket | locally `acca-local-artifacts` (`ACCA_S3_BUCKET_NAME`) | Prefix `artifacts/` (attempt artifacts), prefix `checkpoints/` (checkpoint payloads over 350 KB) |
 
-Both tables are on-demand (`PAY_PER_REQUEST`) in the local schema (`infra/floci/schema/*.json`).
+Both tables, and the [repository mappings table](#repository-mappings-table-adr-023), are on-demand (`PAY_PER_REQUEST`) in the local schema (`infra/floci/schema/*.json`).
 
 **Required for production, not implemented in the repository** (there is no production IaC, so none of
 this exists yet and production names are set only through the settings above): deletion protection on
 both tables; point-in-time recovery on `acca-app` (optional on `acca-checkpoints`, section 13);
 encryption at rest; for the bucket, Block Public Access on, SSE-S3 or SSE-KMS, versioning off (artifacts
 are write-once by `If-None-Match: *`). See [AWS-DEPLOYMENT-READINESS.md](AWS-DEPLOYMENT-READINESS.md).
+
+### Repository mappings table (ADR-023)
+
+A third, separate table maps Jira Summary keywords to repositories: name `ACCA_DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME` (default `acca-local-repository-mappings`), partition key `keyword` (String), no sort key, no index, no TTL, on demand (`infra/floci/schema/acca-repository-mappings.json`). Attributes: `repository` (`owner/repo`), `role`, `description`, `enabled`, `created_at`, `updated_at`.
+
+| Access | Call | Who |
+|---|---|---|
+| Resolve a Story's keywords | consistent `BatchGetItem`, 100 keys per request, `UnprocessedKeys` retried with bounded jittered backoff | worker, `make run-story` |
+| Start-up check | `DescribeTable` | worker |
+| `mappings add` | `PutItem`, condition `attribute_not_exists(keyword)` | operator |
+| `mappings update`, `enable`, `disable` | `BatchGetItem`, then `UpdateItem` conditional on `updated_at` | operator |
+| `mappings list` | consistent `Scan` | operator |
+
+The webhook Lambda has no access. The result of a resolution is stored once as the `repository_resolution` map on the REQUEST item of the application table.
 
 ## 2. Why two tables (not one, not ten)
 

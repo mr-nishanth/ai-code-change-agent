@@ -26,7 +26,7 @@ import base64
 import hashlib
 import re
 from datetime import UTC
-from typing import Any
+from typing import Any, NamedTuple
 
 import httpx
 
@@ -74,7 +74,6 @@ from ai_code_change_agent.integrations.github.http import (
 )
 
 PROVIDER_KEY = "github"
-AUTHOR = ("AI Code Change Agent", "noreply@ai-code-change-agent.invalid")  # as the local publisher
 _OWNER_NAME = re.compile(r"[A-Za-z0-9_.-]{1,100}")
 _SHA1 = re.compile(r"[0-9a-f]{40}")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
@@ -170,16 +169,25 @@ def _created_number(response: httpx.Response) -> int:
     return number
 
 
+class CommitIdentity(NamedTuple):
+    """The author and committer of every commit ACCA creates (GIT_COMMIT_IDENTITY_*)."""
+
+    name: str
+    email: str
+
+
 class GitHubPublisher:
     def __init__(
         self,
         *,
         credentials: CredentialProvider,
+        identity: CommitIdentity,
         transport: httpx.AsyncBaseTransport | None = None,
         timeout_seconds: float = 15.0,
         policy: GitHubRequestPolicy | None = None,
     ) -> None:
         self._credentials = credentials
+        self._identity = identity
         self._transport = transport
         self._timeout = httpx.Timeout(timeout_seconds, connect=5.0)
         self._policy = policy or GitHubRequestPolicy()
@@ -276,8 +284,8 @@ class GitHubPublisher:
         expected_commit = commit_sha(
             tree=expected_tree,
             parent=request.base_commit_sha,
-            name=AUTHOR[0],
-            email=AUTHOR[1],
+            name=self._identity.name,
+            email=self._identity.email,
             timestamp=int(request.commit_time.timestamp()),
             message=request.commit_message,
         )
@@ -447,8 +455,8 @@ class GitHubPublisher:
             raise DeliveryError("delivery_tree_mismatch")
         steps.append(DeliveryStep("tree", "CREATED", expected_tree))
         who = {
-            "name": AUTHOR[0],
-            "email": AUTHOR[1],
+            "name": self._identity.name,
+            "email": self._identity.email,
             "date": request.commit_time.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         }
         response = await self._write(
@@ -718,8 +726,8 @@ class GitHubPublisher:
         expected_commit = commit_sha(
             tree=expected_tree,
             parent=expected_head,
-            name=AUTHOR[0],
-            email=AUTHOR[1],
+            name=self._identity.name,
+            email=self._identity.email,
             timestamp=int(request.commit_time.timestamp()),
             message=request.commit_message,
         )

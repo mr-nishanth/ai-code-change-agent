@@ -26,7 +26,6 @@ from ai_code_change_agent.application.git_providers.delivery import (
     DeliveryRequest,
 )
 from ai_code_change_agent.application.jira.models import (
-    JiraCustomField,
     JiraIssue,
     JiraProject,
     JiraRichText,
@@ -196,35 +195,24 @@ class FakeJira:
 
 
 class NoRepositoryJira(FakeJira):
-    """A Story whose repository field selects nothing (`repository_field_empty`); its
+    """A Story whose Summary declares no repository (`repository_declaration_missing`); its
     description's 'Repository:' line is never a selection."""
 
     async def get_issue(self, issue_ref: str) -> JiraIssue:
         issue = await super().get_issue(issue_ref)
         text = "Repository: acme/shop-service\nAcceptance criteria:\n- greet returns Goodbye"
-        empty = JiraCustomField(
-            field_id="customfield_10067", kind="options", values=(), select_options=True
-        )
-        return issue.model_copy(
-            update={"description": JiraRichText(text=text), "custom_fields": {"repository": empty}}
-        )
+        return issue.model_copy(update={"description": JiraRichText(text=text)})
 
 
 class UnregisteredRepositoryJira(FakeJira):
-    """A Story whose field option is not `owner/repo` (`repository_reference_invalid`)."""
+    """A Story whose Summary names a keyword no mapping has (`repository_keyword_unknown`)."""
 
     async def get_issue(self, issue_ref: str) -> JiraIssue:
         issue = await super().get_issue(issue_ref)
-        bad = JiraCustomField(
-            field_id="customfield_10067",
-            kind="options",
-            values=("not-registered",),
-            select_options=True,
-        )
         return issue.model_copy(
             update={
+                "summary": "[not-registered] Say goodbye",
                 "description": JiraRichText(text="Say goodbye"),
-                "custom_fields": {"repository": bad},
             }
         )
 

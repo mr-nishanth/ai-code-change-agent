@@ -19,7 +19,6 @@ from ai_code_change_agent.agents.coding.prompts import planning_task
 from ai_code_change_agent.application.artifacts.redaction import redact_text
 from ai_code_change_agent.application.git_providers.ports import RepositoryAccessError
 from ai_code_change_agent.application.jira.story import story_of
-from ai_code_change_agent.application.repositories.live_resolver import field_references
 from ai_code_change_agent.application.workspaces.errors import BaselineError
 from ai_code_change_agent.cli.github import run_github
 from ai_code_change_agent.composition import build_github_credentials
@@ -30,7 +29,6 @@ from ai_code_change_agent.core.logging import (
     get_logger,
     redact_sensitive,
 )
-from ai_code_change_agent.domain.repositories.selection import RepositorySelectionError
 from ai_code_change_agent.integrations.github.authentication import (
     GitHubAuthError,
     GitHubCredentials,
@@ -48,7 +46,7 @@ from ai_code_change_agent.integrations.jira.mapper import map_issue
 from tests.support.fake_github import FAKE_PAT, later_policy
 from tests.support.github_owners import Hub, repo
 from tests.support.github_repos import reader_rig
-from tests.support.publishing import publish_rig
+from tests.support.publishing import IDENTITY, publish_rig
 
 TOKEN_A = "github_pat_" + "A1" * 20
 TOKEN_B = "github_pat_" + "B2" * 20
@@ -173,13 +171,6 @@ def test_the_legacy_token_owner_rules() -> None:
         )
 
 
-@pytest.mark.parametrize("value", ["10067", "summary", "customfield_", "customfield_10x", "cf_1"])
-def test_the_jira_repository_field_must_be_a_custom_field_id(value: str) -> None:
-    with pytest.raises(ValidationError, match="customfield_<number>"):
-        s(jira_repository_field=value)
-    assert s(jira_repository_field="customfield_10067").jira_repository_field == "customfield_10067"
-
-
 # ---- the adapters pick the owner's token -----------------------------------------------------
 async def test_the_live_check_uses_each_owners_own_token_and_refuses_an_unknown_owner() -> None:
     hub = Hub(
@@ -221,6 +212,7 @@ async def test_the_publisher_uses_the_targets_owner_token_or_publishes_nothing(
 ) -> None:
     rig = publish_rig(tmp_path)
     rig.publisher = GitHubPublisher(
+        identity=IDENTITY,
         credentials=GitHubCredentials({"globex": auth(TOKEN_B)}),
         transport=rig.hub.transport(),
         policy=later_policy(),
@@ -229,6 +221,7 @@ async def test_the_publisher_uses_the_targets_owner_token_or_publishes_nothing(
     assert receipt.failure_code == "github_owner_not_configured"
     assert receipt.branch is None and rig.hub.calls == [] and rig.hub.pulls == {}
     rig.publisher = GitHubPublisher(
+        identity=IDENTITY,
         credentials=GitHubCredentials({"globex": auth(TOKEN_B), "acme": auth(FAKE_PAT)}),
         transport=rig.hub.transport(),
         policy=later_policy(),
@@ -386,29 +379,6 @@ def test_the_logging_pipeline_redacts_after_formatting_the_traceback(
     assert TOKEN_A not in capsys.readouterr().out
 
 
-@pytest.mark.parametrize(
-    "value",
-    [
-        ["acme/api"],  # labels: plain strings
-        [{"accountId": "u1", "displayName": "acme/api"}],  # multi-user picker
-        [{"id": "1", "name": "acme/api"}],  # versions / components
-        {"name": "acme/api"},
-    ],
-)
-def test_a_non_select_jira_field_is_never_a_repository_selection(value: Any) -> None:
-    raw = {"id": "1", "key": "SHOP-1", "fields": {"customfield_10067": value}}
-    issue = map_issue(raw, {"repository": "customfield_10067"})
-    with pytest.raises(RepositorySelectionError) as raised:
-        field_references(issue, "repository")
-    assert raised.value.code == "repository_field_invalid_type"
-    option = {"self": "x", "value": "acme/api", "id": "10020"}
-    ok = map_issue(
-        {"id": "1", "key": "SHOP-1", "fields": {"customfield_10067": [option]}},
-        {"repository": "customfield_10067"},
-    )
-    assert [r.full_name for r in field_references(ok, "repository")] == ["acme/api"]
-
-
 def test_no_token_reaches_the_story_or_the_agent_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
     """The Story the agent sees and its task text are built from Jira data and platform ids only:
     a token in the worker environment (or in a Jira field) never reaches them."""
@@ -418,12 +388,10 @@ def test_no_token_reaches_the_story_or_the_agent_prompt(monkeypatch: pytest.Monk
         "id": "1",
         "key": "SHOP-1",
         "fields": {
-            "summary": "Cross-owner change",
-            "customfield_10067": [{"value": "acme/api", "id": "1"}, {"value": "globex/web"}],
+            "summary": "[api, web] Cross-owner change",
         },
     }
-    issue = map_issue(raw, {"repository": "customfield_10067"})
-    story = story_of(issue)
+    story = story_of(map_issue(raw, {}))
     context = StoryContext(
         story.issue_key, story.summary, story.description, story.acceptance_criteria,
         "globex/web", "c" * 40, ("python -m pytest -q",),

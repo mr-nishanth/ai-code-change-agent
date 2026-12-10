@@ -14,6 +14,10 @@ bounded by what the owner granted it on github.com (repository selection and per
 Metadata read, Contents read and write, Pull requests read and write); ACCA re-reads the
 repository live, by its immutable id, at the start of every operation.
 
+Classic tokens (`ghp_`) are accepted only with GITHUB_ALLOW_CLASSIC_TOKENS=true. They have scopes
+and no repository selection, so the live check requires the `repo` scope (`public_repo` for a
+public repository).
+
 Tokens live only in these objects' memory: never logged, rendered by repr, put in a URL, an
 exception, an artifact, a job payload, a prompt or a subprocess, and never handed to the sandbox.
 `CredentialProvider` is the small seam a future provider (for example GitHub App installation
@@ -26,7 +30,7 @@ from typing import NoReturn, Protocol
 import httpx
 from pydantic import SecretStr
 
-from ai_code_change_agent.core.config import GITHUB_PAT_RE
+from ai_code_change_agent.core.config import GITHUB_CLASSIC_TOKEN_RE, github_token_allowed
 from ai_code_change_agent.integrations.github.http import API_BASE, classify
 
 __all__ = [
@@ -74,8 +78,10 @@ def rate_limited(response: httpx.Response) -> bool:
     return classify(response, now=0.0) is not None
 
 
-def valid_token(token: SecretStr | None) -> bool:
-    return token is not None and GITHUB_PAT_RE.fullmatch(token.get_secret_value()) is not None
+def valid_token(token: SecretStr | None, *, allow_classic: bool = False) -> bool:
+    return token is not None and github_token_allowed(
+        token.get_secret_value(), allow_classic=allow_classic
+    )
 
 
 def owner_key(owner: str) -> str:
@@ -84,16 +90,16 @@ def owner_key(owner: str) -> str:
 
 
 class GitHubTokenAuth:
-    """One fine-grained PAT (one resource owner). Held by `GitHubCredentials`; never shared
-    across owners."""
+    """One personal access token. Held by `GitHubCredentials`. A fine-grained PAT reaches one
+    resource owner; a classic token (only with `allow_classic`) may be held for several."""
 
     __slots__ = ("_token",)
 
-    def __init__(self, token: SecretStr) -> None:
+    def __init__(self, token: SecretStr, *, allow_classic: bool = False) -> None:
         # Settings already validates GITHUB_PAT_TOKEN; re-checked here (defence in depth) because
         # this class is also built outside Settings (tests, future secret sources) and the value
-        # becomes an HTTP header: a newline or a classic token must never get that far.
-        if not valid_token(token):
+        # becomes an HTTP header: a newline or a disallowed token must never get that far.
+        if not valid_token(token, allow_classic=allow_classic):
             raise GitHubAuthError("github_token_config_invalid")
         self._token = token
 
@@ -102,6 +108,11 @@ class GitHubTokenAuth:
 
     def __reduce__(self) -> NoReturn:
         raise TypeError("GitHubTokenAuth is never serialised")  # no checkpoint, artifact or copy
+
+    @property
+    def classic(self) -> bool:
+        """A classic token: scopes instead of a repository selection."""
+        return GITHUB_CLASSIC_TOKEN_RE.fullmatch(self._token.get_secret_value()) is not None
 
     def headers(self) -> dict[str, str]:
         """The request headers for one api.github.com call. Never for any other host."""

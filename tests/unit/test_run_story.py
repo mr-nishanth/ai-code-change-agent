@@ -29,6 +29,7 @@ from ai_code_change_agent.core.config import Settings
 from ai_code_change_agent.domain.changes.states import AttemptStatus
 from ai_code_change_agent.persistence.dynamodb import keys
 from tests.support import jira
+from tests.support.mappings import FakeMappings, keyword_for, mapping_item, summary_for
 
 MAKEFILE = Path(__file__).resolve().parents[2] / "Makefile"
 
@@ -45,7 +46,6 @@ def _settings(**overrides: object) -> Settings:
         "jira_email": "bot@example.com",
         "jira_api_token": "jira-token-never-printed",
         "llm_model": "claude-haiku-5-5",
-        "jira_repository_field": FIELD_ID,
         **overrides,
     }
     return Settings(**values)  # type: ignore[arg-type]
@@ -61,11 +61,11 @@ def _adf(text: str | None) -> dict[str, Any] | None:
     }
 
 
-FIELD_ID = "customfield_10067"
+MAPPINGS = FakeMappings()  # the operator's mapping table: every Story below adds its keywords
 
 
 def _story(text: str | None) -> dict[str, Any]:
-    """A multi-repository case written as Story text: the field selects the repositories its
+    """A multi-repository case written as Story text: the Summary declares the repositories its
     'Repository:' lines name (explicitly, here in the test) and the text is the description."""
     return _raw(
         description=text, repositories=tuple(re.findall(r"Repository:\s*(\S+)", text or ""))
@@ -78,22 +78,21 @@ def _raw(
     description: str | None = "Add VIN checksum validation.\nRepository: evil/decoy-repo",
     repositories: tuple[str, ...] = ("MR-Nishanth/Automate_Connector",),
 ) -> dict[str, Any]:
-    """A Jira issue whose Target Repositories field selects `repositories`. The default
+    """A Jira issue whose Summary declares `repositories`, each mapped in `MAPPINGS`. The default
     description carries a decoy 'Repository:' line that must never be read."""
-    field = [{"value": r, "id": str(10020 + i)} for i, r in enumerate(repositories)] or None
+    MAPPINGS.items.update(FakeMappings.of(*repositories).items)
     return {
         "id": issue_id,
         "key": key,
         "self": f"https://example.atlassian.net/rest/api/3/issue/{issue_id}",
         "fields": {
-            "summary": "Add VIN checksum validation",
+            "summary": summary_for(*repositories, title="Add VIN checksum validation"),
             "description": _adf(description),
             "project": {"id": "1", "key": "KAN", "name": "KAN"},
             "issuetype": {"id": "1", "name": "Story"},
             "status": {"name": "To Do"},
             "labels": [],
             "components": [],
-            FIELD_ID: field,
         },
     }
 
@@ -132,7 +131,9 @@ class _Github:
 
 def _stores(table: _Table | None = None, github: _Github | None = None) -> Any:
     live = LiveRepositoryResolver(github or _Github())
-    return SimpleNamespace(table=table or _Table(), live_resolver=lambda: live)
+    return SimpleNamespace(
+        table=table or _Table(), live_resolver=lambda: live, repository_mappings=lambda: MAPPINGS
+    )
 
 
 def _spent(units: int) -> _Table:
@@ -227,13 +228,7 @@ def _denied(code: str) -> RepositoryAccessError:
 @pytest.mark.parametrize(
     ("selection", "github", "code", "fix"),
     [
-        (None, _Github(), "repository_field_empty", "Choose at least one repository"),
-        (
-            "Repository: a/b\nRepository: A/B",
-            _Github(),
-            "repository_reference_duplicate",
-            "same repository twice",
-        ),
+        (None, _Github(), "repository_declaration_missing", "Start the Story's Summary"),
         (
             "Repository: b/c",
             _Github(_denied("github_owner_not_configured")),
@@ -243,8 +238,8 @@ def _denied(code: str) -> RepositoryAccessError:
         (
             "Repository: https://github.com/a/b",
             _Github(),
-            "repository_reference_invalid",
-            "no URL",
+            "repository_mapping_invalid",
+            "mappings list",
         ),
         (
             "Repository: a/b",
@@ -296,28 +291,26 @@ async def test_preflight_resolves_an_unregistered_repository_read_only() -> None
     assert plan.repository == "mr-nishanth/automate_connector"  # the canonical name from GitHub
 
 
-async def test_preflight_reads_the_configured_repository_field() -> None:
-    raw = _raw(description="Repository: evil/stolen-repo", repositories=())
-    raw["fields"]["customfield_10050"] = [{"value": "acme/shop", "id": "1"}]
+async def test_preflight_reads_only_the_summary_declaration() -> None:
+    raw = _raw(description="Repository: evil/stolen-repo", repositories=("acme/shop",))
     github = _Github()
-    await run_story.preflight(
-        _settings(jira_repository_field="customfield_10050"), _stores(github=github), raw
-    )
+    await run_story.preflight(_settings(), _stores(github=github), raw)
     assert github.calls == [("acme", "shop")]  # the description's marker is never read
 
 
-async def test_preflight_refuses_without_the_field_setting_or_with_a_text_field() -> None:
+@pytest.mark.parametrize(
+    ("summary", "code"),
+    [
+        ("Say goodbye", "repository_declaration_missing"),
+        ("[no-such-keyword] Say goodbye", "repository_keyword_unknown"),
+        ("[unterminated Say goodbye", "repository_declaration_malformed"),
+    ],
+)
+async def test_preflight_refuses_a_bad_declaration_before_any_read(summary: str, code: str) -> None:
     github = _Github()
-    with pytest.raises(run_story.StopRun, match="JIRA_REPOSITORY_FIELD is not set"):
-        await run_story.preflight(
-            _settings(jira_repository_field=None), _stores(github=github), _raw()
-        )
     raw = _raw()
-    raw["fields"][FIELD_ID] = "acme/shop"  # a text field: wrong type, never parsed
-    with pytest.raises(run_story.StopRun, match="repository_field_invalid_type"):
-        await run_story.preflight(_settings(), _stores(github=github), raw)
-    raw["fields"].pop(FIELD_ID)
-    with pytest.raises(run_story.StopRun, match="repository_field_missing"):
+    raw["fields"]["summary"] = summary
+    with pytest.raises(run_story.StopRun, match=code):
         await run_story.preflight(_settings(), _stores(github=github), raw)
     assert github.calls == []
 
@@ -360,7 +353,9 @@ def _repo(number: int, branch: str = "main") -> dict[str, Any]:
 
 def _fleet_stores(fleet: _Fleet) -> Any:
     live = LiveRepositoryResolver(fleet)
-    return SimpleNamespace(table=_Table(), live_resolver=lambda: live)
+    return SimpleNamespace(
+        table=_Table(), live_resolver=lambda: live, repository_mappings=lambda: MAPPINGS
+    )
 
 
 KAN65 = "\n".join(f"Target Repository: mr-nishanth/{n}" for n in ("a", "b", "c", "d"))
@@ -421,12 +416,15 @@ async def test_one_inaccessible_repository_fails_the_whole_preflight_naming_it()
     assert "nothing was sent" in message
 
 
-async def test_a_repository_selected_twice_in_any_case_is_refused_before_any_read() -> None:
-    description = "Repository: Acme/API\nRepository: acme/api\nRepository: ACME/Web\n"
-    fleet = _Fleet({"acme/api": _repo(1), "acme/web": _repo(2)})
-    with pytest.raises(run_story.StopRun, match="repository_reference_duplicate"):
-        await run_story.preflight(_settings(), _fleet_stores(fleet), _story(description))
-    assert fleet.calls == []
+async def test_two_keywords_for_one_repository_are_a_single_repository_run() -> None:
+    fleet = _Fleet({"acme/api": _repo(1)})
+    raw = _raw(repositories=())
+    raw["fields"]["summary"] = "[alias-a, alias-b] Say goodbye"
+    MAPPINGS.items["alias-a"] = mapping_item("alias-a", "Acme/API")
+    MAPPINGS.items["alias-b"] = mapping_item("alias-b", "acme/api")
+    plan = await run_story.preflight(_settings(), _fleet_stores(fleet), raw)
+    assert plan.repository == "acme/api" and not plan.multi
+    assert fleet.calls == [("Acme", "API")]
 
 
 async def test_two_names_for_one_github_repository_are_refused() -> None:
@@ -480,12 +478,15 @@ async def test_an_unknown_dependency_edge_is_an_invalid_declaration() -> None:
     assert raised.value.code == run_story.EXIT_REFUSED
 
 
-async def test_an_invalid_reference_in_a_multi_story_is_named_by_position() -> None:
+async def test_an_invalid_mapping_in_a_multi_story_names_the_keyword_not_its_value() -> None:
     fleet = _Fleet({"o/a": _repo(1)})
     description = "Repository: o/a\nRepository: https://github.com/o/b"
-    with pytest.raises(run_story.StopRun, match="repository_reference_invalid") as raised:
+    with pytest.raises(run_story.StopRun, match="repository_mapping_invalid") as raised:
         await run_story.preflight(_settings(), _fleet_stores(fleet), _story(description))
-    assert "github.com" not in str(raised.value)  # the invalid text is never echoed
+    message = str(raised.value)
+    assert keyword_for("https://github.com/o/b") in message
+    assert "https://github.com/o/b" not in message  # the invalid value is never echoed
+    assert fleet.calls == []
 
 
 def test_single_repository_output_is_unchanged() -> None:

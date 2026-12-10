@@ -80,6 +80,10 @@ _SELECTION = (
     "'Repository access' must list this repository under 'Only select repositories', with "
     "Metadata read, Contents read and write, and Pull requests read and write"
 )
+_CLASSIC_SCOPE_ADVICE = (
+    "ACCA's classic GitHub token for this repository's owner lacks the 'repo' scope "
+    "('public_repo' is enough for a public repository). An operator must issue a token with it."
+)
 SSO_ADVICE = (
     "GitHub refused the token for this organisation: the organisation enforces SAML single "
     "sign-on or must approve fine-grained personal access tokens. An organisation owner must "
@@ -107,15 +111,15 @@ ADVICE = {
     GITHUB_REQUIRED_PERMISSION_MISSING: "GitHub answered 'Resource not accessible by personal "
     f"access token': the token lacks a repository permission. Check ACCA's {_SELECTION}.",
     REPOSITORY_NOT_ACCESSIBLE: "The repository does not exist under this name or is not "
-    f"granted to the owner's token (GitHub answers the same for both). Check the Story's Target "
-    f"Repositories field, then ACCA's {_SELECTION}.",
+    f"granted to the owner's token (GitHub answers the same for both). Check the keyword's "
+    f"repository mapping, then ACCA's {_SELECTION}.",
     GITHUB_RATE_LIMITED: "GitHub's API rate limit for ACCA's token was reached; the check is "
     "retried automatically after the limit resets.",
     GITHUB_UNAVAILABLE: "GitHub could not be reached (timeout, DNS, TLS or connection error) or "
     "answered with a server error; the check is retried automatically.",
     REPOSITORY_IDENTITY_CHANGED: "The repository was renamed or transferred: GitHub redirects "
-    "this name to another repository. ACCA never follows a redirect to another name; select the "
-    "repository's current owner/name in the Story's repository field and file it again.",
+    "this name to another repository. ACCA never follows a redirect to another name; update the "
+    "keyword's repository mapping to the current owner/name and file the Story again.",
     PROVIDER_RESPONSE_UNEXPECTED: "GitHub (or a proxy in between) answered with a response ACCA "
     "cannot use (an unexpected status, an HTML page, truncated JSON or missing fields). An "
     "operator should check the network path to api.github.com.",
@@ -248,6 +252,8 @@ class GitHubRepositoryClient:
             raise _error(PROVIDER_RESPONSE_UNEXPECTED)
         body = _body(response)
         state = _state(body)
+        if auth.classic:
+            _require_scope(response, public=state.private is False)
         if state.owner.lower() != owner.lower() or state.name.lower() != name.lower():
             # GitHub answered for another repository than the one asked for (never followed)
             raise _error(REPOSITORY_IDENTITY_CHANGED, hint=_safe_name(body.get("full_name")))
@@ -369,6 +375,14 @@ def _safe_name(value: object) -> str:
         return parse_reference(value).full_name
     except RepositorySelectionError:
         return ""
+
+
+def _require_scope(response: httpx.Response, *, public: bool) -> None:
+    """A classic token's scopes (`X-OAuth-Scopes`) must allow pushing and opening a pull request:
+    `repo`, or `public_repo` for a public repository. A missing header fails closed."""
+    scopes = {s.strip() for s in response.headers.get("x-oauth-scopes", "").split(",")}
+    if "repo" not in scopes and not (public and "public_repo" in scopes):
+        raise _error(GITHUB_REQUIRED_PERMISSION_MISSING, advice=_CLASSIC_SCOPE_ADVICE)
 
 
 def _forbidden(response: httpx.Response) -> RepositoryAccessError:

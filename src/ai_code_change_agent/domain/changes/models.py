@@ -15,10 +15,11 @@ Safety guarantees kept from the previous platform:
 
 import re
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
+from typing import Any
 
 from ai_code_change_agent.domain.changes.errors import (
     ApprovalRequiredError,
@@ -115,6 +116,9 @@ class CodeChangeRequest:
     # The live-resolved target (canonical identity, never a credential); None for
     # multi-repository parents (each child carries its own).
     target: RepositoryTarget | None = None
+    # The repository resolution snapshot (domain/repositories/mapping.py), written once after the
+    # live authorisation and never replaced.
+    resolution: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)

@@ -25,7 +25,7 @@ from ai_code_change_agent.integrations.github.authentication import single_owner
 from ai_code_change_agent.integrations.github.publisher import GitHubPublisher, _Api
 from tests.support.fake_github import Fault, later_policy, pat_auth
 from tests.support.github_repos import blob_bytes
-from tests.support.publishing import PublishRig, publish_rig
+from tests.support.publishing import IDENTITY, PublishRig, publish_rig
 
 FIX = (FileChange("src/app.py", ChangeOp.MODIFY, b"def greet():\n    return 'Bye'\n"),)
 
@@ -167,6 +167,7 @@ async def test_a_grant_removed_from_the_owner_token_stops_before_any_write(
 async def test_an_owner_without_a_credential_is_refused(tmp_path: Path) -> None:
     rig, number, head = await delivered(tmp_path)
     other = GitHubPublisher(
+        identity=IDENTITY,
         credentials=single_owner("someone-else", pat_auth()),
         transport=rig.hub.transport(),
         policy=later_policy(),

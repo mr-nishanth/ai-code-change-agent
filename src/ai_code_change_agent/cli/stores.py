@@ -22,6 +22,7 @@ from ai_code_change_agent.composition import (
     build_github_credentials,
     build_jira_reporter,
     build_live_repository_resolver,
+    build_repository_mappings,
 )
 from ai_code_change_agent.core.config import Settings
 from ai_code_change_agent.execution.s3_artifacts import S3ArtifactStore
@@ -31,6 +32,9 @@ from ai_code_change_agent.persistence.dynamodb.change_store import DynamoChangeU
 from ai_code_change_agent.persistence.dynamodb.jira_report_store import DynamoJiraReportStore
 from ai_code_change_agent.persistence.dynamodb.job_queue import DynamoSqsJobQueue
 from ai_code_change_agent.persistence.dynamodb.multirepo_store import DynamoMultiRepoStore
+from ai_code_change_agent.persistence.dynamodb.repository_mapping_store import (
+    DynamoRepositoryMappingStore,
+)
 from ai_code_change_agent.persistence.dynamodb.usage_store import DynamoUsageStore
 
 
@@ -55,8 +59,11 @@ class CliStores:
         self.changes = open_change_service(settings, lambda: DynamoChangeUnitOfWork(self.table))
         self.usage = DynamoUsageStore(self.table)
 
+    def repository_mappings(self) -> DynamoRepositoryMappingStore:
+        return build_repository_mappings(self.settings, self.aws)
+
     def live_resolver(self) -> LiveRepositoryResolver:
-        """The worker's own resolver (same field selection, same GET /repos/{owner}/{name} with the
+        """The worker's own resolver (same GET /repos/{owner}/{name} with the
         owner's PAT); read-only. Without a token every check is github_owner_not_configured."""
         auth = build_github_credentials(self.settings)
         return (

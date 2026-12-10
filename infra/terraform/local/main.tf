@@ -69,6 +69,10 @@ locals {
       schema        = jsondecode(file("${path.module}/../../floci/schema/acca-checkpoints.json"))
       ttl_attribute = "ttl"
     }
+    repository-mappings = {
+      schema        = jsondecode(file("${path.module}/../../floci/schema/acca-repository-mappings.json"))
+      ttl_attribute = null # mappings never expire
+    }
   }
 }
 
@@ -99,8 +103,11 @@ resource "aws_dynamodb_table" "local" {
     }
   }
 
-  ttl {
-    enabled        = true
-    attribute_name = each.value.ttl_attribute
+  dynamic "ttl" {
+    for_each = each.value.ttl_attribute == null ? [] : [each.value.ttl_attribute]
+    content {
+      enabled        = true
+      attribute_name = ttl.value
+    }
   }
 }

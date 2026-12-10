@@ -8,8 +8,9 @@ jitter; DYNAMODB-DATA-MODEL.md 5.1); genuine conflicts are not retried.
 
 import asyncio
 import uuid
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import replace
+from typing import Any
 
 from ai_code_change_agent.application.changes.ports import AttemptListing, ChangeUnitOfWork
 from ai_code_change_agent.application.retry import Sleep, retry_concurrent
@@ -104,6 +105,7 @@ class CodeChangeService:
         profile_version_id: uuid.UUID,
         *,
         target: RepositoryTarget | None = None,
+        resolution: Mapping[str, Any] | None = None,
     ) -> CodeChangeRequest:
         """Set from the resolver's result. Another repository is always refused; a different
         profile version of the same repository only when no attempt is active. A live-resolved
@@ -130,7 +132,24 @@ class CodeChangeService:
                 repository_id=repository_id,
                 profile_version_id=profile_version_id,
                 target=req.target or target,
+                resolution=req.resolution or resolution,
             )
+            await uow.store.update_request(req)
+            await uow.commit()
+            return req
+
+    @retry_concurrent
+    async def record_resolution(
+        self, request_id: uuid.UUID, resolution: Mapping[str, Any]
+    ) -> CodeChangeRequest:
+        """Store the resolution snapshot once; a stored one is never replaced."""
+        async with self._uow() as uow:
+            req = await uow.store.lock_request(request_id)
+            if req is None:
+                raise ChangeNotFoundError("request_not_found")
+            if req.resolution is not None:
+                return req
+            req = replace(req, resolution=resolution)
             await uow.store.update_request(req)
             await uow.commit()
             return req

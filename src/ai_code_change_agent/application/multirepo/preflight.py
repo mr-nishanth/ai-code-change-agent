@@ -1,7 +1,7 @@
 """The all-or-nothing repository preflight shared by the worker (`Coordinator.start`) and the
 read-only `make run-story` preflight (scripts/run_story.py), so both decide alike.
 
-For EVERY repository the Story's Jira field selected, before any parent, child, branch, clone,
+For EVERY repository the Story's keywords map to, before any parent, child, branch, clone,
 push, pull request or model call: the owner's credential is resolved (an owner without one fails
 before any request), the repository is read live with it (credential valid, repository visible,
 pull and push permission as the Git host reports them, organisation SSO/approval hints), the cap and

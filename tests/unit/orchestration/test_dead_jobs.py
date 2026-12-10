@@ -15,6 +15,7 @@ from ai_code_change_agent.orchestration.intake import IntakeHandler, intake_repo
 from tests.support.changes import MemoryChanges
 from tests.support.jira_reports import CommentJira, MemoryReportStore
 from tests.support.live_repos import live_resolver
+from tests.support.mappings import FakeMappings
 from tests.support.workflow import FakeJira
 
 S = AttemptStatus
@@ -171,6 +172,7 @@ def durable_intake(changes: MemoryChanges, jira: CommentJira, **kw: Any) -> Inta
     return IntakeHandler(
         changes=changes.service(),
         jira=FakeJira(),
+        mappings=FakeMappings(),
         resolver=live_resolver(),
         start=never,
         reporter=DurableJiraReporter(jira.reporter(), MemoryReportStore()),
@@ -263,6 +265,7 @@ async def test_a_report_store_failure_in_a_refusal_retries_the_job_and_reports_o
     handler = IntakeHandler(
         changes=changes.service(),
         jira=UnregisteredRepositoryJira(),
+        mappings=FakeMappings(),
         resolver=live_resolver(),
         start=lambda _: None,  # type: ignore[arg-type,return-value]
         reporter=DurableJiraReporter(jira.reporter(), FlakyStore()),
@@ -381,6 +384,7 @@ async def test_a_refusal_whose_request_got_an_attempt_meanwhile_posts_nothing() 
     handler = IntakeHandler(
         changes=service,
         jira=UnregisteredRepositoryJira(),
+        mappings=FakeMappings(),
         resolver=live_resolver(),
         start=lambda _: None,  # type: ignore[arg-type,return-value]
         reporter=DurableJiraReporter(jira.reporter(), MemoryReportStore()),

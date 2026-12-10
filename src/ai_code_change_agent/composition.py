@@ -107,7 +107,7 @@ from ai_code_change_agent.integrations.github.authentication import (
 from ai_code_change_agent.integrations.github.baseline import PROVIDER_KEY as GITHUB_KEY
 from ai_code_change_agent.integrations.github.baseline import GitHubBaselineReader
 from ai_code_change_agent.integrations.github.http import GitHubRequestPolicy, request_budget
-from ai_code_change_agent.integrations.github.publisher import GitHubPublisher
+from ai_code_change_agent.integrations.github.publisher import CommitIdentity, GitHubPublisher
 from ai_code_change_agent.integrations.github.repositories import GitHubRepositoryClient
 from ai_code_change_agent.integrations.jira.authentication import BasicAuthenticator
 from ai_code_change_agent.integrations.jira.client import JiraClientConfig, JiraHttpClient
@@ -141,6 +141,9 @@ from ai_code_change_agent.persistence.dynamodb.change_store import DynamoChangeU
 from ai_code_change_agent.persistence.dynamodb.jira_report_store import DynamoJiraReportStore
 from ai_code_change_agent.persistence.dynamodb.job_queue import DynamoSqsJobQueue
 from ai_code_change_agent.persistence.dynamodb.multirepo_store import DynamoMultiRepoStore
+from ai_code_change_agent.persistence.dynamodb.repository_mapping_store import (
+    DynamoRepositoryMappingStore,
+)
 from ai_code_change_agent.persistence.dynamodb.revision_store import DynamoRevisionStore
 from ai_code_change_agent.persistence.dynamodb.usage_store import DynamoUsageStore
 from ai_code_change_agent.providers.llm.factory import build_chat_model
@@ -151,7 +154,11 @@ _log = get_logger(__name__)
 # ---- storage --------------------------------------------------------------------------------
 async def require_tables(settings: Settings, aws: AwsClients) -> None:
     """Fail fast when the application or checkpoint table does not exist or is not ACTIVE."""
-    for name in (settings.dynamodb_table_name, settings.dynamodb_checkpoint_table_name):
+    for name in (
+        settings.dynamodb_table_name,
+        settings.dynamodb_checkpoint_table_name,
+        settings.dynamodb_repository_mappings_table_name,
+    ):
         try:
             status = await Table(aws.dynamodb, name).status()
         except PersistenceError as exc:
@@ -173,6 +180,12 @@ def build_job_queue(settings: Settings, aws: AwsClients) -> DynamoSqsJobQueue:
             aws.dynamodb_heartbeat, settings.dynamodb_table_name, retry=RetryPolicy(attempts=1)
         ),
         heartbeat_sqs=aws.sqs_heartbeat,
+    )
+
+
+def build_repository_mappings(settings: Settings, aws: AwsClients) -> DynamoRepositoryMappingStore:
+    return DynamoRepositoryMappingStore(
+        Table(aws.dynamodb, settings.dynamodb_repository_mappings_table_name)
     )
 
 
@@ -212,9 +225,7 @@ def build_jira_reader(settings: Settings) -> JiraCloudIssueReader | None:
         ),
         auth,
     )
-    field_map = (
-        {"repository": settings.jira_repository_field} if settings.jira_repository_field else {}
-    )
+    field_map: dict[str, str] = {}
     if settings.jira_options_field:
         field_map[TASK_OPTIONS_FIELD] = settings.jira_options_field
     return JiraCloudIssueReader(
@@ -442,8 +453,15 @@ def build_github_credentials(settings: Settings) -> GitHubCredentials | None:
     if not settings.github_configured:
         return None
     return GitHubCredentials(
-        {owner: GitHubTokenAuth(token) for owner, token in settings.github_owner_tokens.items()},
-        legacy=GitHubTokenAuth(settings.github_pat_token) if settings.github_pat_token else None,
+        {
+            owner: GitHubTokenAuth(token, allow_classic=settings.github_allow_classic_tokens)
+            for owner, token in settings.github_owner_tokens.items()
+        },
+        legacy=GitHubTokenAuth(
+            settings.github_pat_token, allow_classic=settings.github_allow_classic_tokens
+        )
+        if settings.github_pat_token
+        else None,
         legacy_owner=settings.github_pat_token_owner,
     )
 
@@ -457,6 +475,17 @@ def build_baseline_provider(
     return TargetBaselineProvider(readers)
 
 
+def commit_identity(settings: Settings) -> CommitIdentity:
+    """The configured author and committer of ACCA's commits. There is no default identity."""
+    name, email = settings.git_commit_identity_name, settings.git_commit_identity_email
+    if name is None or email is None:
+        msg = (
+            "GIT_COMMIT_IDENTITY_NAME and GIT_COMMIT_IDENTITY_EMAIL are required to create commits"
+        )
+        raise ConfigurationError(msg)
+    return CommitIdentity(name, email)
+
+
 def build_delivery_publishers(
     settings: Settings,
     credentials: GitHubCredentials | None,
@@ -465,7 +494,10 @@ def build_delivery_publishers(
     """The GitHub publisher is registered only with GITHUB_PR_CREATE_ENABLED (and a PAT)."""
     publishers = DeliveryPublishers()
     if settings.github_pr_create_enabled and credentials is not None:
-        publishers.register(GITHUB_KEY, GitHubPublisher(credentials=credentials, policy=policy))
+        publisher = GitHubPublisher(
+            credentials=credentials, identity=commit_identity(settings), policy=policy
+        )
+        publishers.register(GITHUB_KEY, publisher)
     return publishers
 
 
@@ -889,10 +921,6 @@ async def worker_app(settings: Settings, aws: AwsClients | None = None) -> Async
     if jira is None:
         msg = "JIRA_BASE_URL, JIRA_EMAIL and JIRA_API_TOKEN are required for the worker"
         raise ConfigurationError(msg)
-    if settings.jira_repository_field is None:
-        # the Story's repositories come only from this field: no field, no run (no fallback)
-        msg = "JIRA_REPOSITORY_FIELD (customfield_<number>) is required for the worker"
-        raise ConfigurationError(msg)
     auth = build_github_credentials(settings)
     if auth is None:
         msg = "GITHUB_PAT_TOKENS (or GITHUB_PAT_TOKEN) is required for the worker"
@@ -1014,6 +1042,7 @@ async def worker_app(settings: Settings, aws: AwsClients | None = None) -> Async
             changes=changes,
             jira=jira,
             resolver=resolver,
+            mappings=build_repository_mappings(settings, clients),
             start=costs.around(runner.start),
             reporter=deps.reporter,
             coordinator=coordinator,

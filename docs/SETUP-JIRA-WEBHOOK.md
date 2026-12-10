@@ -5,29 +5,18 @@ Configure one Jira webhook that sends issue creation events (every issue type) t
 | Item | Value |
 |---|---|
 | Jira site | `JIRA_BASE_URL` |
-| Project keys | `JIRA_PROJECT_KEYS` (comma-separated; there is no repository mapping: the Story names its repositories in the field below) |
+| Project keys | `JIRA_PROJECT_KEYS` (comma-separated; scope only: the Story names its repositories in its Summary, below) |
 | Issue types | **All**: Story, Bug, Task, Epic and custom types (for example Feature). Only `JIRA_PROJECT_KEYS` scopes; there is no issue-type setting |
 | Events | `jira:issue_created` (`JIRA_WEBHOOK_EVENT`); optionally **Comment: created** (`comment_created`, fixed; no setting) for review revisions ([below](#review-revisions-acca-revise)). Leave **Comment: updated / deleted** unticked (they are recorded and ignored anyway) |
 | Webhook name and JQL | Not visible to this project; check in Jira (Settings, System, WebHooks). Recommended JQL: `project in (<your keys>)` (every issue type is supported; add an `issuetype in (...)` clause only if you want to limit which types Jira sends; the same filter scopes comment events) |
 | Callback URL | AWS: the `webhook_url` output of `infra/terraform/webhook-ingress` (validate-only, not deployed). Locally: `https://<ngrok-host>/webhooks/jira` through `ngrok http 4566 --host-header=<apiId>.execute-api.localhost.floci.io:4566` (`<apiId>` is printed by `scripts/deploy_webhook_lambda_floci.py`; `make tunnel-start` starts this tunnel and `make tunnel-status` prints the resulting URL). Never a plain `ngrok http 4566`, which exposes all of Floci |
 | HMAC secret | `JIRA_WEBHOOK_SECRET` (the same secret value as before; configure the same value in the Jira webhook "Secret" field) |
 
-## Target Repositories field
+## Repository declaration in the Summary
 
-The Story's repositories come **only** from a Jira multi-value option field ([ADR-021](decisions/ADR-021-owner-scoped-credentials-and-jira-field-repository-selection.md)); the description is never read for a repository and there is no default. This is what `JIRA_REPOSITORY_FIELD` points at (the three related settings, with examples: [CONFIGURATION.md](CONFIGURATION.md#repository-field-and-github-tokens-how-to-configure)).
+No Jira custom field is needed. The Story's repositories come **only** from the keywords at the start of its Summary, for example `[billing] Fix invoice rounding` or `[automation, billing] Migrate the workflow` ([ADR-023](decisions/ADR-023-summary-keyword-repository-mapping.md)). Keywords are mapped to repositories by an operator. Format, mapping commands and refusal codes: [MULTI-REPOSITORY.md](MULTI-REPOSITORY.md#choosing-repositories-summary-keywords).
 
-1. A Jira administrator creates a **Checkboxes** (or **Select List (multiple choices)**) custom field named "Target Repositories" and adds it to the Story screen of every accepted project. Each option's **value is exactly `owner/repo`** (for example `acme/shop-api`), one option per repository. Option ids are never used, and renaming an option's value changes the target. Make the field **required** on the Story create screen (or the project's field configuration) so a Story is not filed without a repository; ACCA still refuses an empty field with `repository_field_empty`. An option's owner needs a token in `GITHUB_PAT_TOKENS` (or the legacy token's owner) before the option is useful.
-2. Find its id read-only (GET only, nothing is changed):
-   - `GET /rest/api/3/field/search?query=Target%20Repositories` (or `GET /rest/api/3/field`): the entry's `id` (for example `customfield_10067`) and its `schema`. Verified live shape: `schema.type: "array"`, `schema.items: "option"`, `schema.custom` `com.atlassian.jira.plugin.system.customfieldtypes:multicheckboxes` (a multi-select list ends in `:multiselect` and is read the same way);
-   - `GET /rest/api/3/issue/KAN-n?fields=customfield_10067`: the value shape is `[{"self": ".../customFieldOption/10020", "value": "owner/repo", "id": "10020"}, ...]`, and `null` when nothing is selected;
-   - `GET /rest/api/3/issue/KAN-n/editmeta` (Edit issues permission, no admin) lists the allowed options and proves the field is on the screen.
-3. Set `JIRA_REPOSITORY_FIELD=customfield_<number>` for the worker (required; validated at startup) and the local `make run-story`. The webhook Lambda does not need it. It is a plain, non-secret setting.
-
-**Live verification (read-only, 2026-12-04):** `customfield_10067` "Target Repositories" was read on KAN-64 and KAN-65 with GET requests only (nothing was created or changed). It has the `array` / `option` / `multicheckboxes` schema above and the `[{self, value, id}]` value shape, which is exactly what ACCA's mapper turns into repository references. Webhook delivery from real Jira is a separate check (see Verification procedure).
-
-Refusals (one Jira comment, nothing started): `repository_field_missing` (Jira did not return the field: wrong id, or not on the issue's screen/context), `repository_field_empty`, `repository_field_invalid_type` (not a select field), `repository_reference_invalid` (a value that is not exactly `owner/repo`), `repository_reference_duplicate`.
-
-**Migration:** existing Stories that named a repository with a `Repository: owner/repo` description line must select it in the field (file a new Story); the line is ignored.
+**Migration:** the former "Target Repositories" field and its setting are no longer read; remove the setting from `.env`. A Story without a declaration is refused with `repository_declaration_missing`; file a new Story.
 
 ## Request contract
 

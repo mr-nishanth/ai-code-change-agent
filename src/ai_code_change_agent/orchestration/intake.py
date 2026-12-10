@@ -1,18 +1,20 @@
 """Job handlers: intake of an accepted Jira Story, and resuming a paused workflow.
 
 Intake never trusts the webhook payload: it re-reads the Story from Jira and takes its repositories
-ONLY from the configured Jira repository field (one value: a single-repository run; several: the
-multi-repository fan-out in selection order; never from the description, never a default). Every
+ONLY from the Summary's leading `[keyword, ...]` declaration, looked up in the repository mapping
+table (one repository: a single-repository run; several: the multi-repository fan-out in declared
+order; never from the description, never a default). Every
 repository is authorised before anything starts by a live check with its owner's own credential
 (application/repositories/live_resolver.py, application/multirepo/preflight.py); the canonical
-target is stored on the request, the single active attempt is created (or re-used) and the
-workflow starts. A retried intake reuses the stored target (never re-extracts it from a possibly
-edited Story) and only re-checks it live."""
+target and the resolution snapshot are stored on the request, the single active attempt is created
+(or re-used) and the workflow starts. A retried intake reuses what is stored (never re-reads a
+possibly edited Summary or mapping) and only re-checks it live."""
 
 import contextlib
 import uuid
 from collections.abc import Awaitable, Callable
 from datetime import UTC
+from functools import partial
 from typing import Any
 
 from ai_code_change_agent.application.changes.service import CodeChangeService
@@ -35,15 +37,20 @@ from ai_code_change_agent.application.multirepo.models import ChildStatus, Repor
 from ai_code_change_agent.application.repositories.live_resolver import (
     SELECTION_ADVICE,
     LiveRepositoryResolver,
-    field_references,
     selection_failure,
     story_text,
+)
+from ai_code_change_agent.application.repositories.summary_selection import (
+    RepositoryMappingReader,
+    declarations_of,
+    resolve_summary,
 )
 from ai_code_change_agent.core.logging import get_logger
 from ai_code_change_agent.domain.changes.errors import ChangeNotFoundError, InvalidTransitionError
 from ai_code_change_agent.domain.changes.models import CodeChangeRequest
-from ai_code_change_agent.domain.changes.multirepo import DeclarationError, declarations_for
+from ai_code_change_agent.domain.changes.multirepo import DeclarationError
 from ai_code_change_agent.domain.changes.states import AttemptStatus
+from ai_code_change_agent.domain.repositories.mapping import RepositoryResolution
 from ai_code_change_agent.domain.repositories.resolution import ResolutionResult
 from ai_code_change_agent.domain.repositories.selection import (
     REPOSITORY_IDENTITY_CHANGED,
@@ -56,7 +63,6 @@ INTAKE = "code_change.intake"
 RESUME = "code_change.resume"
 CHILD = CHILD_JOB
 PARENT_REPORT = REPORT_JOB
-REPOSITORY_FIELD = "repository"  # logical name of the configured Jira custom field
 Launch = Callable[[uuid.UUID], Awaitable[Any]]
 # Responses the client treats as unusable that are usually transient (a proxy or maintenance page,
 # a truncated body, 408 Request Timeout, 425 Too Early): retried within the job's attempts.
@@ -78,6 +84,7 @@ class IntakeHandler:
         changes: CodeChangeService,
         jira: JiraIssueReader,
         resolver: LiveRepositoryResolver,
+        mappings: RepositoryMappingReader,
         start: Launch,
         reporter: Any = None,  # DurableJiraReporter: one comment when no attempt can start
         coordinator: Coordinator | None = None,  # multi-repository Stories
@@ -89,6 +96,7 @@ class IntakeHandler:
         self._changes = changes
         self._jira = jira
         self._resolver = resolver
+        self._mappings = mappings
         self._start = start
 
     async def __call__(self, job: Job) -> None:
@@ -127,15 +135,22 @@ class IntakeHandler:
             # and the Story is never read again to pick one
             raise await self._refused(request, "repository_target_missing", issue.key)
         if stored is None:
-            try:  # the Jira field is the only selection (ADR-021); the description never is
-                references = field_references(issue, REPOSITORY_FIELD)
+            try:  # the Summary declaration is the only selection (ADR-023)
+                # A snapshot stored by an earlier delivery of this job is final: the Summary and
+                # the mapping table are not read again.
+                resolution = (
+                    RepositoryResolution.from_document(request.resolution)
+                    if request.resolution is not None
+                    else await resolve_summary(issue.summary, self._mappings)
+                )
             except RepositorySelectionError as exc:
                 failed = selection_failure(exc)
                 text = _repository_text(issue.key, exc.code, failed.detail, failed.advice)
                 raise await self._refused(request, exc.code, issue.key, text) from None
+            references = [r.reference for r in resolution.repositories]
             if len(references) > 1:
-                # Two or more repositories selected: the multi-repository contract
-                # (docs/MULTI-REPOSITORY.md), in selection order; the description only annotates
+                # Two or more repositories declared: the multi-repository contract
+                # (docs/MULTI-REPOSITORY.md), in declared order; the description only annotates
                 # them (role, dependencies). Without a coordinator: ambiguous.
                 if self._coordinator is None:
                     text = _repository_text(
@@ -148,15 +163,17 @@ class IntakeHandler:
                         request, REPOSITORY_SELECTION_AMBIGUOUS, issue.key, text
                     )
                 try:
-                    declarations = declarations_for(
-                        [r.full_name for r in references], story_text(issue)
-                    )
+                    declarations = declarations_of(resolution, story_text(issue))
                 except DeclarationError as exc:
                     text = _not_started(issue.key, f"invalid repository dependencies: {exc}")
                     raise await self._refused(request, exc.code, issue.key, text) from None
                 try:
                     await self._coordinator.start(
-                        request_id, issue.key, request.jira_project_key, declarations
+                        request_id,
+                        issue.key,
+                        request.jira_project_key,
+                        declarations,
+                        on_authorised=partial(self._record, request_id, resolution),
                     )
                 except ResolutionRetryableError as exc:  # nothing was stored: retry the whole check
                     await self._unless_resolved(job, request, issue.key, exc.result)
@@ -169,7 +186,11 @@ class IntakeHandler:
             await self._unless_resolved(job, request, issue.key, result)
             assert result.repository_id and result.profile_version_id  # noqa: S101 - resolved
             await self._changes.assign_repository(
-                request_id, result.repository_id, result.profile_version_id, target=result.target
+                request_id,
+                result.repository_id,
+                result.profile_version_id,
+                target=result.target,
+                resolution=resolution.as_document(),
             )
         else:
             # A retry after the target was stored but before the attempt started: the stored
@@ -189,6 +210,15 @@ class IntakeHandler:
                 raise await self._refused(request, REPOSITORY_IDENTITY_CHANGED, issue.key, text)
         attempt = await self._changes.start_attempt(request_id)
         await self._start(attempt.id)
+
+    async def _record(self, request_id: uuid.UUID, resolution: RepositoryResolution) -> None:
+        """Store the snapshot before a multi-repository parent is created. When another worker
+        stored a different one first (an expired lease), this run stops and the retry uses it, so
+        the snapshot always names the repositories the children run on."""
+        mine = resolution.as_document()
+        stored = await self._changes.record_resolution(request_id, mine)
+        if stored.resolution is None or stored.resolution["repositories"] != mine["repositories"]:
+            raise JobRetryableError("repository_resolution_changed")
 
     async def _unless_resolved(
         self, job: Job, request: CodeChangeRequest, issue_key: str, result: ResolutionResult
@@ -323,7 +353,7 @@ def _repository_text(issue_key: str, code: str, detail: str, advice: str | None)
     reason = f"{code} ({detail})" if detail and detail != code else code
     return (
         f"AI Code Change Agent could not start {issue_key}.\nReason: {reason}.\n"
-        f"Fix: {advice or "select the target repositories in the Story's repository field"}\n"
+        f"Fix: {advice or 'start the Summary with [keyword], then the task title'}\n"
         "Retryable: no, the cause must be fixed first."
     )
 

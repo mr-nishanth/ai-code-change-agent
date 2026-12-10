@@ -29,25 +29,56 @@ Commands for running ACCA locally (Floci + Docker, no ngrok) and the reasons beh
 
 ### Picking the repository
 
-A Story selects its repositories ONLY in the Jira "Target Repositories" field (`JIRA_REPOSITORY_FIELD`, option values `owner/repo`; ADR-021). A description line (`Repository:`, `Target Repository:`) is ignored. ACCA verifies each one live with the fine-grained token of its owner (`GITHUB_PAT_TOKENS`, `GET /repos/{owner}/{name}`), all or nothing; there is no registry and no default. A bare option such as `my_repo` is rejected as `repository_reference_invalid` because it has no owner. The repository must be in its owner's token's selected repositories.
+A Story selects its repositories ONLY with the keywords at the start of its Jira Summary (`[billing] Title`; ADR-023). A description line (`Repository:`, `Target Repository:`) never selects one. Each keyword is looked up in the mapping table, and ACCA verifies each repository live with the token of its owner (`GITHUB_PAT_TOKENS`, `GET /repos/{owner}/{name}`), all or nothing; there is no default. Format and failure codes: [MULTI-REPOSITORY.md](MULTI-REPOSITORY.md#choosing-repositories-summary-keywords).
+
+### Repository mappings
+
+Local setup: `make infra-bootstrap` (or `sh infra/floci/init/bootstrap.sh`) creates the table `acca-local-repository-mappings`. The worker does not start without it.
+
+```bash
+uv run ai-code-change mappings list                       # keyword, repository, enabled, role, description
+uv run ai-code-change mappings add billing --repository acme/billing-api \
+  --role "Billing backend" --description "Invoices and payment status"
+uv run ai-code-change mappings add invoices --repository acme/billing-api \
+  --role "Billing backend" --description "Invoices and payment status"   # an alias: the repository still runs once
+uv run ai-code-change mappings update billing --repository acme/billing-service
+uv run ai-code-change mappings disable billing            # new Stories using it are refused
+uv run ai-code-change mappings enable billing             # re-enable
+```
+
+- Edits affect only jobs that are not yet resolved. A resolved request keeps its stored snapshot (`repository_resolution`) through retries; access is still checked live.
+- IAM: operators need `dynamodb:PutItem`, `UpdateItem`, `Scan` and `BatchGetItem` on the table; the worker needs `BatchGetItem` and `DescribeTable`; the webhook Lambda needs nothing. Restrict write access: whoever can write the table chooses which repositories Stories reach.
+- Token permissions (fine-grained, recommended): Metadata read, Contents read/write, Pull requests read/write ([SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md)).
+
+| Symptom | Check |
+|---|---|
+| `repository_declaration_*` or `repository_keyword_empty` / `_invalid` / `_limit` | the Summary's leading bracket group; file a new Story |
+| `repository_keyword_unknown` | `mappings list`; add the mapping or correct the keyword |
+| `repository_mapping_disabled` | `mappings enable <keyword>` |
+| `repository_mapping_invalid` | the item lacks or has a bad `repository`, `role`, `description` or `enabled`; fix with `mappings update` |
+| `mappings add` says the mapping exists | use `mappings update`; `add` never overwrites |
+| `error: storage: ...`, or the worker stops on the mapping table | Floci is up and bootstrapped; `ACCA_DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME` matches; IAM allows the calls above |
+| A Story still uses the old repository after a mapping change | its snapshot was already stored; file a new Story |
+
+### Commit identity
+
+Set `GIT_COMMIT_IDENTITY_NAME` and `GIT_COMMIT_IDENTITY_EMAIL` before `GITHUB_PR_CREATE_ENABLED=true`; they are the author and committer of every commit and the worker does not start without them. **Drain jobs before changing them:** a delivery retried with another identity computes another commit and ends with `branch_conflict`.
 
 Owner credentials:
 
 ```bash
 uv run ai-code-change github verify          # every owner's token: login, expiry, repositories (read-only)
-make run-story ISSUE=KAN-123 DRY_RUN=1       # the worker's own preflight: field, owner credential, visibility, pull/push
+make run-story ISSUE=KAN-123 DRY_RUN=1       # the worker's own preflight: declaration, mapping, owner credential, visibility, pull/push
 ```
 
 | Refusal | Operator action |
 |---|---|
-| `github_owner_not_configured` | the repository's owner has no token (the owner of an option in the field is missing from `GITHUB_PAT_TOKENS`, or does not match `GITHUB_PAT_TOKEN_OWNER`): add `{"<owner>": "github_pat_..."}` to `GITHUB_PAT_TOKENS` (a token created with that resource owner), restart the worker, file a new Story |
+| `github_owner_not_configured` | the repository's owner has no token (the owner of a mapped repository is missing from `GITHUB_PAT_TOKENS`, or does not match `GITHUB_PAT_TOKEN_OWNER`): add `{"<owner>": "github_pat_..."}` to `GITHUB_PAT_TOKENS` (a token created with that resource owner), restart the worker, file a new Story |
 | `github_credential_invalid` | that owner's token expired or was revoked: issue a new one, update the secret, restart |
 | `repository_not_accessible` | the repository is missing or not in that owner's token selection; an organisation may still have the token pending approval |
 | `github_push_permission_missing` | the token user has no write access to the repository |
 | `github_grant_unverifiable` | a public repository: the owner's token's repository list could not be read (403 pending approval/SSO, or more than 10,000 repositories) |
-| `repository_field_missing` | Jira did not return the field: wrong `JIRA_REPOSITORY_FIELD` id, or the field is not on the Story's screen or context; find the id read-only ([SETUP-JIRA-WEBHOOK.md](SETUP-JIRA-WEBHOOK.md#target-repositories-field)) |
-| `repository_field_empty` | the Story selects no repository in "Target Repositories"; select at least one (and make the field required in Jira) |
-| startup error `GITHUB_PAT_TOKEN needs GITHUB_PAT_TOKEN_OWNER (the owner it was created for)` | an old `.env` with only `GITHUB_PAT_TOKEN`: set `GITHUB_PAT_TOKEN_OWNER=<owner>` or move the token into `GITHUB_PAT_TOKENS`; also add `JIRA_REPOSITORY_FIELD` ([CONFIGURATION.md](CONFIGURATION.md#repository-field-and-github-tokens-how-to-configure)) |
+| startup error `GITHUB_PAT_TOKEN needs GITHUB_PAT_TOKEN_OWNER (the owner it was created for)` | an old `.env` with only `GITHUB_PAT_TOKEN`: set `GITHUB_PAT_TOKEN_OWNER=<owner>` or move the token into `GITHUB_PAT_TOKENS` ([CONFIGURATION.md](CONFIGURATION.md#repository-mapping-and-github-tokens-how-to-configure)) |
 
 A Story that is not accepted can be edited and a **new** Story filed: an attempt that has ended, and its Story, are never restarted.
 

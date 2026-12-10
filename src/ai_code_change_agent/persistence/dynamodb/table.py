@@ -14,7 +14,7 @@ HTTP request (timeouts, 5xx) keep the token, which makes them idempotent."""
 
 import asyncio
 import uuid
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
 from boto3.dynamodb.types import TypeDeserializer, TypeSerializer  # type: ignore[import-untyped]
@@ -206,11 +206,19 @@ class Table:
         consistent by default). `UnprocessedKeys` are re-sent with the retry policy's backoff; a
         batch still unprocessed when the attempts run out is `PersistenceError`."""
         unique = list(dict.fromkeys(item_keys))
-        found: dict[Key, Item] = {}
-        for start in range(0, len(unique), BATCH_GET_LIMIT):
-            chunk = unique[start : start + BATCH_GET_LIMIT]
+        items = await self.batch_get_items([key.as_dict() for key in unique], consistent=consistent)
+        return {Key.of(item): item for item in items}
+
+    async def batch_get_items(
+        self, item_keys: Sequence[Mapping[str, str]], *, consistent: bool = True
+    ) -> list[Item]:
+        """`batch_get` for a table with its own key schema: distinct key maps in, the items that
+        exist out, in no particular order."""
+        found: list[Item] = []
+        for start in range(0, len(item_keys), BATCH_GET_LIMIT):
+            chunk = item_keys[start : start + BATCH_GET_LIMIT]
             pending: dict[str, Any] = {
-                "Keys": [serialize_item(key.as_dict()) for key in chunk],
+                "Keys": [serialize_item(key) for key in chunk],
                 "ConsistentRead": consistent,
             }
             for retry in range(self.retry.attempts):
@@ -218,8 +226,7 @@ class Table:
                     "batch_get_item", {"RequestItems": {self.name: pending}}
                 )
                 for raw in response.get("Responses", {}).get(self.name, []):
-                    item = deserialize_item(raw) or {}
-                    found[Key.of(item)] = item
+                    found.append(deserialize_item(raw) or {})
                 unprocessed = response.get("UnprocessedKeys", {}).get(self.name)
                 if not unprocessed or not unprocessed.get("Keys"):
                     break
@@ -228,6 +235,18 @@ class Table:
                 await self.retry.sleep(self.retry.delay(retry))
                 pending = dict(unprocessed)
         return found
+
+    async def scan(self) -> list[Item]:
+        """Every item (follows `LastEvaluatedKey`). Only for small operator-maintained tables."""
+        request: dict[str, Any] = {"TableName": self.name, "ConsistentRead": True}
+        items: list[Item] = []
+        while True:
+            response = await self._call("scan", request)
+            items.extend(deserialize_item(raw) or {} for raw in response.get("Items", []))
+            last = response.get("LastEvaluatedKey")
+            if not last:
+                return items
+            request["ExclusiveStartKey"] = last
 
     async def fetch(self, index_rows: Iterable[Item], *, consistent: bool) -> list[Item]:
         """The base items behind index rows (GSI1 and GSI2 project keys only, DM 6), in the rows'

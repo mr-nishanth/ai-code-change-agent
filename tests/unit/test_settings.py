@@ -417,5 +417,3 @@ def test_the_task_options_field_and_the_unvalidated_delivery_switch() -> None:
     for bad in ("labels", "customfield_x", "summary", "customfield_1 "):
         with pytest.raises(ValidationError, match="JIRA_OPTIONS_FIELD must be a Jira custom field"):
             s(jira_options_field=bad)
-    with pytest.raises(ValidationError, match="JIRA_OPTIONS_FIELD must differ"):
-        s(jira_options_field="customfield_10067", jira_repository_field="customfield_10067")

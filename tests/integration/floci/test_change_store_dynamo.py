@@ -38,6 +38,7 @@ from ai_code_change_agent.persistence.dynamodb.change_store import (
 )
 from tests.support.changes import _default_target
 from tests.support.live_repos import live_resolver
+from tests.support.mappings import FakeMappings
 from tests.support.workflow import UnregisteredRepositoryJira
 
 pytestmark = [pytest.mark.floci, pytest.mark.integration]
@@ -191,6 +192,44 @@ async def test_assignment_of_another_repository_is_refused(app_table: Table) -> 
     assert (attempt.repository_id, attempt.profile_version_id) == (repo, version)
 
 
+async def test_the_resolution_snapshot_round_trips_and_is_never_overwritten(
+    app_table: Table,
+) -> None:
+    svc = service(app_table)
+    rid = await seed_request(app_table)
+    assert (await svc.get_request(rid)).resolution is None
+    snapshot = {
+        "status": "RESOLVED",
+        "summary": "[shop, store] Say goodbye",
+        "keywords": ["shop", "store"],
+        "repositories": [
+            {
+                "repository": "acme/shop-service",
+                "keywords": ["shop", "store"],
+                "description": "The shop",
+                "role": "backend",
+            }
+        ],
+        "resolved_at": "2026-12-10T00:00:00Z",
+    }
+    other = snapshot | {"summary": "[other] Edited", "keywords": ["other"]}
+    await svc.record_resolution(rid, snapshot)
+    assert (await svc.get_request(rid)).resolution == snapshot
+    assert (await svc.record_resolution(rid, other)).resolution == snapshot
+    target = _default_target()
+    await svc.assign_repository(
+        rid, target.repository_id, uuid.uuid4(), target=target, resolution=other
+    )
+    # not even a store write carrying another snapshot replaces it
+    async with uow(app_table) as unit:
+        request = await unit.store.lock_request(rid)
+        assert request is not None
+        await unit.store.update_request(replace(request, resolution=other))
+        await unit.commit()
+    await svc.start_attempt(rid)
+    assert (await svc.get_request(rid)).resolution == snapshot
+
+
 async def test_eight_concurrent_starts_create_one_attempt(app_table: Table) -> None:
     svc = service(app_table)
     rid = await seed_request(app_table, repository_id=uuid.uuid4())
@@ -266,8 +305,8 @@ async def test_a_rejection_reason_round_trips_and_an_old_item_without_one_reads_
 
 
 async def test_a_refused_intake_leaves_the_request_item_blocked(app_table: Table) -> None:
-    """Intake of a Story whose repository line is not owner/repo: the job is DEAD with
-    `repository_reference_invalid` and the request item is terminal, not RECEIVED forever."""
+    """Intake of a Story whose Summary names an unmapped keyword: the job is DEAD with
+    `repository_keyword_unknown` and the request item is terminal, not RECEIVED forever."""
     svc = service(app_table)
     rid = await seed_request(app_table)
 
@@ -277,12 +316,13 @@ async def test_a_refused_intake_leaves_the_request_item_blocked(app_table: Table
     handler = IntakeHandler(
         changes=svc,
         jira=UnregisteredRepositoryJira(),
+        mappings=FakeMappings(),
         resolver=live_resolver(),
         start=never,
     )
     intake = Job(uuid.uuid4(), "code_change.intake", {"code_change_request_id": str(rid)}, 1, 3)
     for _ in range(2):  # the second run is a redelivery: same outcome, no further write
-        with pytest.raises(JobFailedError, match=r"^repository_reference_invalid$"):
+        with pytest.raises(JobFailedError, match=r"^repository_keyword_unknown$"):
             await handler(intake)
         item = await app_table.get(keys.request(rid), consistent=True)
         assert item is not None

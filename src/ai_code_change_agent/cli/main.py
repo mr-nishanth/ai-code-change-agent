@@ -19,6 +19,7 @@ from ai_code_change_agent.application.multirepo.coordinator import MultiRepoBloc
 from ai_code_change_agent.cli import operations
 from ai_code_change_agent.cli.acceptance import add_acceptance_parser, run_acceptance
 from ai_code_change_agent.cli.github import add_github_parser, run_github
+from ai_code_change_agent.cli.mappings import add_mappings_parser, run_mappings
 from ai_code_change_agent.core.errors import ConfigurationError
 from ai_code_change_agent.domain.changes.errors import ChangeError
 from ai_code_change_agent.domain.webhooks.models import PersistenceError
@@ -34,6 +35,7 @@ def build_parser() -> argparse.ArgumentParser:
     operations.add_parsers(top)
     add_acceptance_parser(top)
     add_github_parser(top)
+    add_mappings_parser(top)
     return parser
 
 
@@ -52,6 +54,8 @@ def main(
         return run_acceptance(args, out, err_out)
     if args.area == "github":
         return run_github(args, out, err_out)
+    if args.area == "mappings":
+        return run_mappings(args, out, err_out)
     try:
         return operations.run(args, out)
     except (

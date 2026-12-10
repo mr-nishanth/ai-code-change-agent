@@ -72,8 +72,6 @@ def fetch_issue(
     if not (base_url and email and token):
         raise DeployError("JIRA_BASE_URL, JIRA_EMAIL and JIRA_API_TOKEN must be set (in .env)")
     fields = [*BASE_FIELDS]
-    if settings.jira_repository_field:
-        fields.append(settings.jira_repository_field)
     if settings.jira_options_field:
         fields.append(settings.jira_options_field)
     config = JiraClientConfig(

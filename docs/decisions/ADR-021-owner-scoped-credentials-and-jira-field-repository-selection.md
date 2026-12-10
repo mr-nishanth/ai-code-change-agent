@@ -1,6 +1,8 @@
 # ADR-021: Owner-scoped credentials and Jira-field-authoritative repository selection
 
 Status: accepted (2026-12-03). Amends ADR-019 (live PAT resolution) and ADR-013 (multi-repository fan-out); ADR-020 unchanged.
+
+> **Partially superseded by [ADR-023](ADR-023-summary-keyword-repository-mapping.md) (2026-12-10).** The Jira repository field and `JIRA_REPOSITORY_FIELD` no longer exist: repositories are selected by the Jira Summary's keywords through a mapping table. Classic tokens can be allowed with `GITHUB_ALLOW_CLASSIC_TOKENS=true`. The owner-scoped credentials and the all-or-nothing preflight below still apply. The text is kept as history.
 Details: [SETUP-GITHUB-PAT.md](../SETUP-GITHUB-PAT.md), [SETUP-JIRA-WEBHOOK.md](../SETUP-JIRA-WEBHOOK.md),
 [MULTI-REPOSITORY.md](../MULTI-REPOSITORY.md), [SECURITY.md](../SECURITY.md).
 

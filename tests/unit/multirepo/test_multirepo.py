@@ -16,7 +16,6 @@ from langgraph.checkpoint.memory import MemorySaver
 from ai_code_change_agent.application.artifacts.models import ArtifactKind, ArtifactScope
 from ai_code_change_agent.application.artifacts.service import ArtifactService
 from ai_code_change_agent.application.errors import ArtifactIntegrityError
-from ai_code_change_agent.application.jira.models import JiraRichText
 from ai_code_change_agent.application.jira.reports import DurableJiraReporter
 from ai_code_change_agent.application.jobs.queue import Job, JobFailedError, JobRetryableError
 from ai_code_change_agent.application.multirepo.coordinator import (
@@ -64,7 +63,7 @@ from ai_code_change_agent.orchestration.langgraph.runner import (
 from ai_code_change_agent.orchestration.steps import CodeChangeSteps
 from tests.support.changes import MemoryChanges
 from tests.support.jira_reports import MemoryReportStore
-from tests.support.live_repos import ScriptedAccess, declare, repo_state, selected
+from tests.support.live_repos import ScriptedAccess, declare, mappings_of, repo_state, selected
 from tests.support.local_artifact_store import LocalFilesystemArtifactStore
 from tests.support.workflow import FakeJira, make_rig
 
@@ -130,7 +129,7 @@ def test_dependency_order_detects_cycles_and_unknown_nodes() -> None:
         "api",
         "web",
         "mobile",
-    ]  # fmt: skip  (ties keep the given order: the Jira field's selection order)
+    ]  # fmt: skip  (ties keep the given order: the declared order)
     with pytest.raises(DeclarationError, match="dependency_cycle"):
         dependency_order(["a", "b"], {"a": ["b"], "b": ["a"]})
     with pytest.raises(DeclarationError, match="dependency_cycle"):
@@ -429,9 +428,7 @@ async def test_a_blocked_multi_repository_intake_is_reported_once() -> None:
     class StoryJira(FakeJira):
         async def get_issue(self, issue_ref: str) -> Any:
             issue = await super().get_issue(issue_ref)
-            return issue.model_copy(
-                update={"description": JiraRichText(text=STORY), "custom_fields": selected(STORY)}
-            )
+            return issue.model_copy(update=selected(STORY))
 
     class Comments:
         def __init__(self) -> None:
@@ -449,7 +446,7 @@ async def test_a_blocked_multi_repository_intake_is_reported_once() -> None:
             with pytest.raises(MultiRepoBlockedError):
                 await coordinator.start(req.id, "SHOP-1", "SHOP", declare(STORY))
         handler = IntakeHandler(
-            changes=changes.service(), jira=StoryJira(), resolver=Resolver(),  # type: ignore[arg-type]
+            changes=changes.service(), jira=StoryJira(), mappings=mappings_of(STORY), resolver=Resolver(),  # type: ignore[arg-type]
             start=_never, reporter=comments,
             coordinator=coordinator,
         )  # fmt: skip
@@ -1927,9 +1924,7 @@ async def test_a_rate_limited_reference_stores_nothing_and_retries_the_intake_jo
     class StoryJira(FakeJira):
         async def get_issue(self, issue_ref: str) -> Any:
             issue = await super().get_issue(issue_ref)
-            return issue.model_copy(
-                update={"description": JiraRichText(text=story), "custom_fields": selected(story)}
-            )
+            return issue.model_copy(update=selected(story))
 
     class Comments:
         def __init__(self) -> None:
@@ -1942,7 +1937,7 @@ async def test_a_rate_limited_reference_stores_nothing_and_retries_the_intake_jo
     changes, comments = MemoryChanges(), Comments()
     req = changes.add_request()
     handler = IntakeHandler(
-        changes=changes.service(), jira=StoryJira(), resolver=Resolver(),  # type: ignore[arg-type]
+        changes=changes.service(), jira=StoryJira(), mappings=mappings_of(story), resolver=Resolver(),  # type: ignore[arg-type]
         start=_never, reporter=comments,
         coordinator=coordinator,
     )  # fmt: skip
@@ -1978,12 +1973,7 @@ async def test_without_multi_repository_support_two_repositories_are_ambiguous()
     class StoryJira(FakeJira):
         async def get_issue(self, issue_ref: str) -> Any:
             issue = await super().get_issue(issue_ref)
-            return issue.model_copy(
-                update={
-                    "description": JiraRichText(text=LIVE_TWO),
-                    "custom_fields": selected(LIVE_TWO),
-                }
-            )
+            return issue.model_copy(update=selected(LIVE_TWO))
 
     class Comments:
         def __init__(self) -> None:
@@ -1996,7 +1986,7 @@ async def test_without_multi_repository_support_two_repositories_are_ambiguous()
     changes, comments = MemoryChanges(), Comments()
     req = changes.add_request()
     handler = IntakeHandler(
-        changes=changes.service(), jira=StoryJira(), resolver=Resolver(),  # type: ignore[arg-type]
+        changes=changes.service(), jira=StoryJira(), mappings=mappings_of(LIVE_TWO), resolver=Resolver(),  # type: ignore[arg-type]
         start=_never, reporter=comments, coordinator=None,
     )  # fmt: skip
     payload = {"code_change_request_id": str(req.id)}
@@ -2005,7 +1995,7 @@ async def test_without_multi_repository_support_two_repositories_are_ambiguous()
     assert "repository_selection_ambiguous" in comments.texts[0]
 
 
-async def test_children_follow_dependencies_then_the_field_selection_order() -> None:
+async def test_children_follow_dependencies_then_the_declared_order() -> None:
     access = ScriptedAccess(
         repo_state("acme", "a-lib", repo_id=1), repo_state("acme", "b-api", repo_id=2),
         repo_state("acme", "c-web", repo_id=3),
@@ -2021,7 +2011,7 @@ async def test_children_follow_dependencies_then_the_field_selection_order() -> 
         orders.append(
             [c.repository_key for c in sorted(store.children.values(), key=lambda c: c.position)]
         )
-    # dependencies first, ties in the order the Jira field selected them (deterministic)
+    # dependencies first, ties in the order the Summary declared them (deterministic)
     assert orders == [
         ["acme/a-lib", "acme/b-api", "acme/c-web"],
         ["acme/b-api", "acme/a-lib", "acme/c-web"],

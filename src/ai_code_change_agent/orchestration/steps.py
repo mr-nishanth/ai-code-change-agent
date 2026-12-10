@@ -140,6 +140,10 @@ from ai_code_change_agent.domain.dependencies.policy import (
     DependencyRequest,
 )
 from ai_code_change_agent.domain.repositories.command_policy import CommandKind
+from ai_code_change_agent.domain.repositories.mapping import (
+    MappedRepository,
+    RepositoryResolution,
+)
 from ai_code_change_agent.domain.repositories.profile import RepositoryProfile
 from ai_code_change_agent.domain.repositories.toolchains import single_toolchain
 from ai_code_change_agent.domain.webhooks.models import PersistenceError
@@ -221,6 +225,14 @@ async def drain_teardowns(wait_seconds: float) -> bool:
         return True
     _, still = await asyncio.wait(pending, timeout=wait_seconds)
     return not still
+
+
+def _single_repository(resolution: Mapping[str, Any] | None) -> MappedRepository | None:
+    """The mapped repository of a single-repository snapshot (never read from the live table)."""
+    if resolution is None:
+        return None
+    repositories = RepositoryResolution.from_document(resolution).repositories
+    return repositories[0] if len(repositories) == 1 else None
 
 
 class SandboxStarter(Protocol):
@@ -970,7 +982,9 @@ class CodeChangeSteps:
                     unvalidated_upstreams=tuple(
                         c.repository_key for c in ctx.upstream_contracts if not c.validated
                     ),
+                    sibling_parts=ctx.sibling_parts,
                 )
+        mapped = _single_repository(request.resolution) if brief is None else None
         return with_browser_targets(
             StoryContext(
                 issue_key=request.jira_issue_key,  # regex-validated, unlike the key Jira returned
@@ -978,6 +992,8 @@ class CodeChangeSteps:
                 description=story.description,
                 acceptance_criteria=story.acceptance_criteria,
                 environment=story.environment,
+                repository_role=mapped.role if mapped else None,
+                repository_description=mapped.description if mapped else None,
                 # the authorised target's canonical owner/name (a label only: the agent cannot
                 # choose or change the repository); the profile key for a legacy attempt
                 repository_key=a.target.full_name if a.target else loaded.profile.repository_key,

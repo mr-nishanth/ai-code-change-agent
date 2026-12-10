@@ -7,13 +7,14 @@ from ai_code_change_agent.application.git_providers.ports import (
     ProviderRepositoryState,
     RepositoryAccessError,
 )
-from ai_code_change_agent.application.jira.models import JiraCustomField, JiraIssue, JiraRichText
+from ai_code_change_agent.application.jira.models import JiraIssue, JiraRichText
 from ai_code_change_agent.application.repositories.live_resolver import LiveRepositoryResolver
 from ai_code_change_agent.domain.changes.multirepo import (
     RepositoryDeclaration,
     annotations,
     declarations_for,
 )
+from tests.support.mappings import FakeMappings, summary_for
 from tests.support.workflow import FakeJira
 
 
@@ -65,35 +66,31 @@ def live_resolver(*answers: ProviderRepositoryState) -> LiveRepositoryResolver:
 
 
 def declare(story: str) -> list[RepositoryDeclaration]:
-    """Test convenience: a Story whose Jira field selects exactly the repositories its
-    description annotates, in that order (the worker reads the field; see declarations_for)."""
+    """Test convenience: a Story whose Summary selects exactly the repositories its description
+    annotates, in that order (see declarations_for)."""
     return declarations_for([a.reference for a in annotations(story)], story)
 
 
-def selected(story: str) -> dict[str, JiraCustomField]:
-    """Test convenience: the mapped field selecting the repositories `story` annotates."""
-    return repository_field(*[a.reference for a in annotations(story)])
-
-
-FIELD_ID = "customfield_10067"  # the synthetic "Target Repositories" multi-select
-
-
-def repository_field(*values: str) -> dict[str, JiraCustomField]:
-    """The mapped Jira field (logical name `repository`) selecting these option values."""
+def selected(story: str) -> dict[str, Any]:
+    """Issue fields of a Story with description `story` whose Summary declares the repositories
+    it annotates; `mappings_of(story)` is the table that resolves them."""
     return {
-        "repository": JiraCustomField(
-            field_id=FIELD_ID, kind="options", values=values, select_options=True
-        )
+        "summary": summary_for(*[a.reference for a in annotations(story)]),
+        "description": JiraRichText(text=story),
     }
 
 
+def mappings_of(story: str) -> FakeMappings:
+    return FakeMappings.of(*[a.reference for a in annotations(story)])
+
+
 class RepositoryJira(FakeJira):
-    """The workflow Story whose Target Repositories field selects its repository
-    (`acme/shop-service` by default; several values make a multi-repository Story)."""
+    """The workflow Story whose Summary declares its repository (`acme/shop-service` by default;
+    several make a multi-repository Story). `mappings` resolves the declared keywords."""
 
     def __init__(self, reference: str = "acme/shop-service", *more: str, text: str = "") -> None:
-        self.reference = reference
         self.references = (reference, *more)
+        self.mappings = FakeMappings.of(*self.references)
         # a decoy description line that must never be read as a repository
         self.text = text or (
             "Repository: evil/decoy-repo\nAcceptance criteria:\n- greet returns Goodbye"
@@ -103,8 +100,8 @@ class RepositoryJira(FakeJira):
         issue = await super().get_issue(issue_ref)
         return issue.model_copy(
             update={
+                "summary": summary_for(*self.references),
                 "description": JiraRichText(text=self.text),
-                "custom_fields": repository_field(*self.references),
             }
         )
 

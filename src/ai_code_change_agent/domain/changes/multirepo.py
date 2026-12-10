@@ -1,8 +1,8 @@
 """Multi-repository Stories: the declarations of the selected repositories and their order.
 
-The repositories come ONLY from the Jira repository field (domain/repositories/selection.py
-`select_from_field`), in selection order. The description may annotate a selected repository
-with a block (free text is never read):
+The repositories come ONLY from the Summary declaration and the mapping table
+(domain/repositories/mapping.py), in declared order. The description may annotate a
+selected repository with a block (free text is never read):
 
     Repositories:
     - Repository: <owner>/backend-api
@@ -135,7 +135,7 @@ def annotations(text: str) -> list[RepositoryDeclaration]:
 
 
 def declarations_for(references: Sequence[str], text: str) -> list[RepositoryDeclaration]:
-    """One declaration per repository the Jira field selected, in selection order, annotated from
+    """One declaration per selected repository, in selection order, annotated from
     the description (blocks and the Dependencies section). Blocks naming another repository are
     ignored; an edge whose source is not a selected repository is `dependency_unknown_repository`
     (a dependency on an unselected repository is reported by the coordinator's plan)."""
@@ -192,7 +192,7 @@ def dependency_order(nodes: Sequence[str], edges: Mapping[str, Sequence[str]]) -
     remaining = {n: set(edges.get(n, ())) for n in nodes}
     order: list[str] = []
     while remaining:
-        # ties keep the given order (the Jira field's selection order): deterministic
+        # ties keep the given order (the Summary's declared order): deterministic
         ready = [n for n in remaining if not remaining[n]]
         if not ready:
             raise DeclarationError("dependency_cycle", ", ".join(sorted(remaining)))

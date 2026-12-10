@@ -6,7 +6,7 @@ An Ops user creates a Jira Story that names a repository. The platform plans, pr
 
 ```
 Jira issue_created ─► webhook Lambda (HMAC, dedupe) ─► intake job (DynamoDB + SQS)
-   ─► Jira GET issue ─► "Target Repositories" field (JIRA_REPOSITORY_FIELD) ─► live GET per repository
+   ─► Jira GET issue ─► Summary [keyword, ...] ─► mapping table ─► live GET per repository
       with its owner's PAT (GITHUB_PAT_TOKENS; selected repositories are the authority; all or
       nothing; active, writable Python repo; built-in profile)
       └─ not resolvable ─► Jira comment "could not start" (no attempt)
@@ -103,15 +103,15 @@ Keep delivery and reporting **false** when evaluating a new model or repository.
 
 ## Onboarding a repository (no registration, no redeploy)
 
-The **Only select repositories** list of the fine-grained PAT of the repository's owner is the one authority ([ADR-019](decisions/ADR-019-live-pat-repository-resolution.md), [ADR-021](decisions/ADR-021-owner-scoped-credentials-and-jira-field-repository-selection.md)). To onboard a repository:
+The token of the repository's owner is the authority ([ADR-019](decisions/ADR-019-live-pat-repository-resolution.md), [ADR-021](decisions/ADR-021-owner-scoped-credentials-and-jira-field-repository-selection.md)); a keyword mapping only names the repository ([ADR-023](decisions/ADR-023-summary-keyword-repository-mapping.md)). To onboard a repository:
 
 1. Add it to its owner's PAT selected repositories (Metadata read, Contents read and write, Pull requests read and write); a new owner needs its own token in `GITHUB_PAT_TOKENS`.
-2. Add `<owner>/<repo>` as an option of the Jira "Target Repositories" field and select it in the Story.
+2. Map a keyword to it (`uv run ai-code-change mappings add <keyword> --repository <owner>/<repo> --role "<role>" --description "<what it does>"`) and start the Story's Summary with `[keyword]`.
 
-The worker reads it live (`GET /repos/{owner}/{name}` with the owner's PAT), refuses an archived, read-only or non-Python repository and uses the built-in Python profile (default test command `python -m pytest -q`). Nothing is registered, mapped or enabled, and there is no redeploy. `make run-story ISSUE=KAN-123 [DRY_RUN=1]` runs the same field selection and the same read-only preflight and prints the canonical `owner/repo`, the default branch and, on refusal, the fix per code (`repository_field_empty`: select a repository; `github_owner_not_configured`: add the owner's token; `repository_not_accessible`: add the repository to that token's selected repositories; `github_credential_invalid`: replace that owner's token).
+The worker reads it live (`GET /repos/{owner}/{name}` with the owner's PAT), refuses an archived, read-only or non-Python repository and uses the built-in Python profile (default test command `python -m pytest -q`). There is no redeploy. `make run-story ISSUE=KAN-123 [DRY_RUN=1]` runs the same keyword resolution and the same read-only preflight and prints the canonical `owner/repo`, the default branch and, on refusal, the fix per code (`repository_keyword_unknown`: add the mapping; `github_owner_not_configured`: add the owner's token; `repository_not_accessible`: add the repository to that token's selected repositories; `github_credential_invalid`: replace that owner's token).
 
 There is no repository registry (removed, ADR-020). The PLAN gate still rejects a plan when the effective profile has no test command (`profile_defines_no_test_command`).
 
 ## Several repositories in one Story
 
-Select several values in the "Target Repositories" field; they create a parent. Description blocks only annotate them (`Role:`, `Responsibility:`, `Depends on:`). The worker runs one isolated child per repository in dependency order, hands upstream contracts to dependents and posts one aggregated Jira comment. See [MULTI-REPOSITORY.md](MULTI-REPOSITORY.md).
+Declare several keywords (`[backend, client] Title`); they create a parent. Description blocks only annotate them (`Role:`, `Responsibility:`, `Depends on:`). The worker runs one isolated child per repository in dependency order, hands upstream contracts to dependents and posts one aggregated Jira comment. See [MULTI-REPOSITORY.md](MULTI-REPOSITORY.md).

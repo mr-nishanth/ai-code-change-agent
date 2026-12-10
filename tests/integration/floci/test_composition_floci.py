@@ -89,6 +89,7 @@ def worker_settings(
 ) -> Iterator[Settings]:
     aws = local_clients(floci)
     checkpoints = create_table(aws.dynamodb, "acca-checkpoints")
+    mappings = create_table(aws.dynamodb, "acca-repository-mappings")
     bucket = unique_name("s2116")
     aws.s3.create_bucket(Bucket=bucket)
     try:
@@ -96,6 +97,7 @@ def worker_settings(
             floci,
             ACCA_DYNAMODB_TABLE_NAME=app_table.name,
             ACCA_DYNAMODB_CHECKPOINT_TABLE_NAME=checkpoints,
+            ACCA_DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME=mappings,
             ACCA_SQS_JOB_QUEUE_NAME=job_queues.url.rstrip("/").rsplit("/", 1)[-1],
             ACCA_S3_BUCKET_NAME=bucket,
             jira_base_url="https://jira.invalid",
@@ -103,7 +105,6 @@ def worker_settings(
             jira_api_token="t",
             github_pat_token=FAKE_PAT,
             github_pat_token_owner="acme",
-            jira_repository_field="customfield_10067",
             workspace_root=str(tmp_path / "ws"),
             artifact_root=str(tmp_path / "artifacts"),
             workspace_image="img:1",
@@ -117,6 +118,7 @@ def worker_settings(
                 aws.s3.delete_object(Bucket=bucket, Key=obj["Key"])
         aws.s3.delete_bucket(Bucket=bucket)
         aws.dynamodb.delete_table(TableName=checkpoints)
+        aws.dynamodb.delete_table(TableName=mappings)
 
 
 async def test_the_worker_app_enters_and_exits_cleanly_against_floci(

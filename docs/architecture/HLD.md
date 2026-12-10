@@ -13,10 +13,10 @@ The system turns a Jira Story into a draft GitHub pull request for one Python re
 In scope (implemented on `main`):
 
 - Jira Cloud webhook intake for newly created issues of every type (Story, Bug, Task, Epic, custom types such as Feature) in configured projects; there is no issue-type filter.
-- Deterministic repository selection from the Jira "Target Repositories" multi-select field only (`JIRA_REPOSITORY_FIELD`; one value single, several fan-out; the description is never a selection) and live, all-or-nothing authorisation by the repository selection of each owner's fine-grained PAT; no registration, no repository registry and no static allowlist (ADR-020, ADR-021).
+- Deterministic repository selection from the keywords at the start of the Jira Summary only, mapped to repositories in a DynamoDB table (one repository single, several fan-out; the description is never a selection), and live, all-or-nothing authorisation with each owner's token (fine-grained recommended); no repository registry and no static allowlist (ADR-020, ADR-021, ADR-023).
 - One LangGraph workflow per attempt, with one Deep Agent used in two phases (planning, implementation) and a bounded repair loop.
 - Independent validation in fresh, network-less containers.
-- Delivery as a draft pull request through the GitHub REST API with a fine-grained personal access token (create-only branch, never merge).
+- Delivery as a draft pull request through the GitHub REST API with a personal access token (create-only branch, never merge).
 - Durable Jira outcome comments (optional, off by default).
 - Same-PR review revisions (ADR-022): an authorised `/acca revise <feedback>` Jira comment on a delivered single-repository Story runs a new attempt from the draft PR's head and fast-forwards the same branch (no second PR, never a force push), bounded by `AGENT_MAX_REVIEW_REVISIONS`.
 - Multi-repository Stories (up to `MULTI_REPO_MAX_REPOSITORIES`, default 5) as a parent with one child attempt per repository.
@@ -32,7 +32,7 @@ Out of scope: non-Python toolchains, automatic merging, Jira transitions or fiel
 | Inputs | The Story (re-read from Jira REST by the worker; the webhook payload is not trusted), the repository named in the Story (checked live against the PAT) with the built-in default Python profile, the repository's default-branch commit read through the GitHub API |
 | Processing | Intake job, then the LangGraph workflow: prepare, plan, plan gate, implement, validate (with repair), final gate, deliver, report, cleanup |
 | Outputs | A draft pull request on a new `aica/...` branch; write-once artifacts in S3 (plan, changeset, reports, manifest); one Jira comment per outcome; an LLM cost ledger in DynamoDB |
-| External dependencies | Jira Cloud (webhook + REST), GitHub (REST API with a fine-grained PAT, codeload tarball), the model provider (Anthropic API locally or AWS Bedrock), optional LangSmith tracing, the Python package index (dependency resolution only), allow-listed documentation hosts (reference fetch/search) |
+| External dependencies | Jira Cloud (webhook + REST), GitHub (REST API with a PAT, codeload tarball), the model provider (Anthropic API locally or AWS Bedrock), optional LangSmith tracing, the Python package index (dependency resolution only), allow-listed documentation hosts (reference fetch/search) |
 | Managed services | AWS DynamoDB (two tables), SQS (job queue + DLQ), S3 (artifacts and checkpoint offload) |
 
 ## 4. System context
@@ -76,7 +76,7 @@ Source: [diagrams/end-to-end-workflow.html](diagrams/end-to-end-workflow.html)
 2. **Record.** In one DynamoDB transaction the Lambda writes the delivery record, a permanent per-issue guard, the request (`RECEIVED`), a job dedupe guard and an intake job in the outbox. It answers 200 at once. Duplicate deliveries and duplicate Stories are detected by the conditional writes.
 3. **Relay.** The worker queries the outbox and sends `{"job_id": ...}` to SQS. DynamoDB holds the job's state; SQS only delivers the id.
 4. **Claim.** A worker receives the message and claims the job with a conditional update (lease, attempt count). A heartbeat extends the lease.
-5. **Intake.** The worker re-reads the Story from Jira, takes its repositories only from the "Target Repositories" field and preflights every one, all or nothing, with its owner's PAT (credential, visibility, pull/push; stored on the request and attempt; retries keep that identity). One repository starts one attempt; several start a multi-repository parent with child jobs (selection order for ties).
+5. **Intake.** The worker re-reads the Story from Jira, takes its repositories only from the Summary keywords through the mapping table and preflights every one, all or nothing, with its owner's PAT (credential, visibility, pull/push; stored on the request and attempt with a one-time resolution snapshot; retries keep them). One repository starts one attempt; several start a multi-repository parent with child jobs (declared order for ties).
 6. **Prepare.** Checks that the profile's toolchain has an execution image and needs no network; pins the default-branch commit.
 7. **Plan.** The Deep Agent runs in a read-only sandbox and returns a structured implementation plan. The plan is stored as an artifact and its hash recorded.
 8. **Plan gate.** Automatic mode (default) decides by deterministic policy; manual mode pauses the workflow until an operator approves the exact plan hash.
@@ -179,7 +179,7 @@ Source: [diagrams/docker-execution-security.html](diagrams/docker-execution-secu
 ## 9. Operational considerations
 
 - **Processes:** the webhook Lambda (built with `scripts/build_lambda_package.py`, deployed behind the HTTP API) and one or more workers. `MAX_CONCURRENT_JOBS` (default 2) bounds jobs per worker. The worker needs a local Docker daemon and the execution image built in advance (`--pull never`).
-- **Startup checks:** the worker fails fast without Jira REST, `JIRA_REPOSITORY_FIELD`, a GitHub token (`GITHUB_PAT_TOKENS` or `GITHUB_PAT_TOKEN`; malformed owner maps are refused by Settings), workspace configuration, or ACTIVE DynamoDB tables. The webhook Lambda has no health or readiness endpoint; it builds its Settings, clients and service on the first invocation of an execution environment. When automatic mode cannot approve FINAL, startup logs `manual_final_approval_required` (6.1).
+- **Startup checks:** the worker fails fast without Jira REST, a GitHub token (`GITHUB_PAT_TOKENS` or `GITHUB_PAT_TOKEN`; malformed owner maps are refused by Settings), workspace configuration, a commit identity when pull requests are enabled, or ACTIVE DynamoDB tables (application, checkpoint, repository mappings). The webhook Lambda has no health or readiness endpoint; it builds its Settings, clients and service on the first invocation of an execution environment. When automatic mode cannot approve FINAL, startup logs `manual_final_approval_required` (6.1).
 - **Shutdown:** the first SIGINT/SIGTERM stops claiming and gives a running job 30 s before releasing its lease (attempt refunded); a second signal cancels; a third or a 90 s deadline exits.
 - **Background work in the worker:** outbox relay every 30 s, lost-message sweep every 300 s, maintenance (dead hooks and Jira report retries) on the sweep cadence.
 - **Observability:** structured JSON logs to stdout with request ids; optional LangSmith tracing (worker only); per-attempt and per-session LLM cost reports. No metrics or alarms are defined in code.

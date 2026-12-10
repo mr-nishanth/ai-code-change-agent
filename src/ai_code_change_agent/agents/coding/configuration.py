@@ -50,6 +50,8 @@ class MultiRepoBrief:
     upstream_contracts: tuple[tuple[str, str, str], ...] = ()  # (repository key, sha256, text)
     # upstream repositories whose run skipped validation on the Story's request (NOT VALIDATED)
     unvalidated_upstreams: tuple[str, ...] = ()
+    # (repository key, role, responsibility) of the other repositories: what is NOT this run's part
+    sibling_parts: tuple[tuple[str, str | None, str | None], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -95,6 +97,10 @@ class StoryContext:
     base_commit_sha: str
     validation_commands: tuple[str, ...] = ()
     multi_repo: MultiRepoBrief | None = None
+    # A single-repository Story: what the repository is for, from its mapping (context only; a
+    # multi-repository run carries the same in `multi_repo`).
+    repository_role: str | None = None
+    repository_description: str | None = None
     repository_dependencies: tuple[str, ...] = ()
     # Jira's Environment field: read for browser targets only.
     environment: str | None = None

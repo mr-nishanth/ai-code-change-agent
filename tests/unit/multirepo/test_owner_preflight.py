@@ -36,6 +36,7 @@ from tests.support.fake_github import later_policy
 from tests.support.github_owners import TOKEN_ACME, TOKEN_GLOBEX, TOKEN_INITECH, Hub, repo
 from tests.support.github_repos import reader_rig
 from tests.support.live_repos import RepositoryJira
+from tests.support.mappings import FakeMappings
 from tests.support.publishing import publish_rig
 from tests.unit.multirepo.test_multirepo import Changes, MemStore, Queue, Reporter, durable
 
@@ -202,6 +203,7 @@ async def test_a_single_repository_without_its_owners_credential_never_starts() 
     handler = IntakeHandler(
         changes=changes.service(),
         jira=RepositoryJira("initech/cli"),
+        mappings=FakeMappings.of("initech/cli"),
         resolver=resolver(h, credentials("acme")),
         start=start,
         reporter=comments,
@@ -227,6 +229,7 @@ async def test_a_description_marker_never_overrides_the_single_selected_reposito
     handler = IntakeHandler(
         changes=changes.service(),
         jira=RepositoryJira("acme/api", text="Repository: evil/stolen\nTarget Repository: evil/x"),
+        mappings=FakeMappings.of("acme/api"),
         resolver=resolver(h, credentials("acme")),
         start=start,
     )
@@ -327,7 +330,7 @@ async def test_dependency_text_reaches_jira_only_sanitised() -> None:
 
 
 async def test_a_multi_repository_intake_never_reads_a_description_repository() -> None:
-    """The field selects acme/api and globex/web; the description also declares evil/stolen (with
+    """The Summary selects acme/api and globex/web; the description also declares evil/stolen (with
     a role) and a Dependencies edge: evil/stolen is never read, never a child."""
     h = hub("acme/api", "globex/web", "evil/stolen")
     creds = credentials("acme", "globex")
@@ -346,6 +349,7 @@ async def test_a_multi_repository_intake_never_reads_a_description_repository() 
     handler = IntakeHandler(
         changes=changes.service(),
         jira=RepositoryJira("acme/api", "globex/web", text=text),
+        mappings=FakeMappings.of("acme/api", "globex/web"),
         resolver=resolver(h, creds),
         start=start,
         coordinator=c,
