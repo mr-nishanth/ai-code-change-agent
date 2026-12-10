@@ -3,7 +3,7 @@
 Follow [AGENTS.md](AGENTS.md). Before changing behaviour, read the authoritative architecture: [docs/architecture/HLD.md](docs/architecture/HLD.md) and [docs/architecture/LLD.md](docs/architecture/LLD.md), plus [docs/ARCHITECTURE-DECISIONS.md](docs/ARCHITECTURE-DECISIONS.md) and [docs/SECURITY.md](docs/SECURITY.md). [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) is a short summary of those documents.
 
 ```bash
-make help                                                 # all local targets; `make local-prepare`, `make run-story ISSUE=..`, `make local-status`
+make help                                                 # all local targets; `make local-prepare`, `make run-issue ISSUE=..`, `make local-status`
 uv sync
 uv run pytest                                             # needs Floci up and bootstrapped
 uv run ruff check . && uv run ruff format --check .
@@ -14,7 +14,7 @@ uv run pytest tests/unit/ingress                          # the Lambda webhook h
 uv run python scripts/build_lambda_package.py --output dist/webhook-lambda.zip   # reproducible Lambda ZIP
 uv run python scripts/deploy_webhook_lambda_floci.py      # Floci only: HTTP API -> webhook Lambda
 uv run python scripts/send_test_webhook.py                # signed synthetic webhook to the local invoke URL
-make run-story ISSUE=KAN-123 [DRY_RUN=1]                 # one real Story end to end locally, no key retyping; DRY_RUN=1 sends nothing, no ngrok (docs/LOCAL-POC.md)
+make run-issue ISSUE=KAN-123 [DRY_RUN=1]                 # one real Jira issue end to end locally, no key retyping; DRY_RUN=1 sends nothing, no ngrok (docs/LOCAL-POC.md)
 uv run ai-code-change worker
 uv run ai-code-change mappings list                       # keyword -> repository table (add|update|enable|disable)
 uv run pytest tests/unit/browser                           # browser targets and destination policy
