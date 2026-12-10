@@ -1,10 +1,9 @@
 """The environment contract: Settings, `.env.example` and `docs/CONFIGURATION.md` agree.
 
 Every Settings field is read from one environment variable (its `validation_alias`, or its name in
-upper case). `.env.example` must assign exactly those variables, once each, each under a comment
-block that says what it does and a metadata line (who reads it, default, secret, required).
-`docs/CONFIGURATION.md` must list exactly the same variables in its settings tables, with the same
-secret flag.
+upper case). `.env.example` is short: it holds what a person must set or realistically changes,
+each key under a plain-language comment, including every required one. `docs/CONFIGURATION.md`
+lists every variable once, with its secret and required flags.
 """
 
 import re
@@ -20,10 +19,13 @@ ENV_EXAMPLE = (ROOT / ".env.example").read_text()
 CONFIGURATION = (ROOT / "docs" / "CONFIGURATION.md").read_text()
 SETTINGS_TABLE_HEADER = "| Variable | Default | Secret | Read by | Purpose |"
 _ASSIGNMENT = re.compile(r"^([A-Z][A-Z0-9_]*)=", flags=re.MULTILINE)
-_META = re.compile(
-    r"^# Read by: (?P<read_by>[^|]+?) \| Default: (?P<default>[^|]+?) \| Secret: (?P<secret>yes|no)"
-    r"(?: \([^)]*\))? \| Required: (?P<required>.+)$"
-)
+_REQUIRED = "Required: yes"
+OPTIONAL = {
+    "CORPORATE_CA_FILE",
+    "DEPENDENCY_INDEX_URL",
+    "BROWSER_CREDENTIALS_FILE",
+    "BROWSER_DENY_CIDRS",
+}
 
 
 def env_name(name: str) -> str:
@@ -85,32 +87,23 @@ def test_the_contract_is_found() -> None:
     assert {"JIRA_API_TOKEN", "JIRA_WEBHOOK_SECRET", "APPROVAL_SIGNING_KEY"} <= secret_names()
 
 
-def test_env_example_assigns_exactly_the_settings_once_each() -> None:
+def test_env_example_assigns_a_short_list_of_settings_once_each() -> None:
     assigned = _ASSIGNMENT.findall(ENV_EXAMPLE)
     duplicates = sorted({name for name in assigned if assigned.count(name) > 1})
     assert not duplicates, duplicates
-    assert set(assigned) == setting_names(), (
-        sorted(set(assigned) - setting_names()),
-        sorted(setting_names() - set(assigned)),
-    )
+    assert not set(assigned) - setting_names(), sorted(set(assigned) - setting_names())
+    assert len(assigned) <= 30, "the example is for what a person sets; the rest is advanced"
 
 
-def test_every_env_example_key_says_what_it_does_and_who_reads_it() -> None:
-    incomplete = []
+def test_env_example_offers_the_optional_settings_commented_out() -> None:
+    offered = set(re.findall(r"^# ([A-Z][A-Z0-9_]*)=", ENV_EXAMPLE, flags=re.MULTILINE))
+    assert offered == OPTIONAL and offered <= setting_names()
+
+
+def test_every_env_example_key_has_a_short_comment() -> None:
     for name, block in example_blocks().items():
-        purpose = [line for line in block if not line.startswith(("# Read by:", "# ----"))]
-        if not purpose or not block or not _META.match(block[-1]):
-            incomplete.append(name)
-    assert not incomplete, incomplete
-
-
-def test_env_example_marks_exactly_the_secret_settings_as_secret() -> None:
-    marked = set()
-    for name, block in example_blocks().items():
-        match = _META.match(block[-1]) if block else None
-        if match and match.group("secret") == "yes":
-            marked.add(name)
-    assert marked == secret_names()
+        comment = [line for line in block if not line.startswith("# ----")]
+        assert 1 <= len(comment) <= 2, name
 
 
 def test_the_configuration_doc_lists_exactly_the_settings_once_each() -> None:
@@ -128,17 +121,15 @@ def test_the_configuration_doc_marks_exactly_the_secret_settings_as_secret() -> 
     assert marked == secret_names()
 
 
-def test_required_markers_agree_between_env_example_and_the_doc() -> None:
+def test_every_required_setting_is_in_env_example_and_marked_the_same_in_the_doc() -> None:
     doc_required = {
         cells[0].strip("`")
         for cells in configuration_rows()
         if "**Required" in cells[4] or "**required" in cells[4]
     }
-    example_required = set()
-    for name, block in example_blocks().items():
-        match = _META.match(block[-1]) if block else None
-        if match and match.group("required").startswith("yes"):
-            example_required.add(name)
+    example_required = {
+        name for name, block in example_blocks().items() if _REQUIRED in "\n".join(block)
+    }
     assert example_required, "no required key marked in .env.example"
     assert doc_required == example_required, (doc_required, example_required)
 

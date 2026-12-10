@@ -2,10 +2,10 @@
 
 Settings are defined in `src/ai_code_change_agent/core/config.py` (Pydantic Settings) and read from the process environment or `.env`. Every field is read from one variable: its name in upper case, except the AWS region and endpoint, `APP_AWS_REGION` and `APP_AWS_ENDPOINT_URL` ([AWS services](#aws-services-dynamodb-sqs-s3)). Private attributes (`_reference_hosts`, `_reference_secondary_hosts`) are not settings.
 
-[`.env.example`](../.env.example) and this page list exactly the same variables, grouped the same way. In `.env.example` every key has a comment saying what it does and one metadata line: who reads it, its default, whether it is a secret, and whether it is required. `tests/unit/test_settings_docs.py` fails when Settings, `.env.example` and the tables below disagree on the set of variables, on which are secrets, or on which are required.
+[`.env.example`](../.env.example) holds only what you must set or realistically change; this page lists every variable. The ones in the example come first, under [Settings you set](#settings-you-set); the rest are under [Advanced: the default is fine](#advanced-the-default-is-fine). `tests/unit/test_settings_docs.py` fails when an example key is not a setting, a setting is missing here, a required key is missing from the example, or the secret flags are wrong.
 
 - **Read by:** `worker` (`uv run ai-code-change worker`), `Lambda` (the Jira webhook intake handler, `ingress/lambda_handler.py`), `CLI` (the other `ai-code-change` commands), `all` (all three). Every process builds the whole `Settings` at start-up, so every process validates the value of every variable, even one it never uses. Process-specific staging and production requirements are checked by that process only (least privilege): the worker requires `LLM_PROVIDER=bedrock` (`composition.require_worker_environment`), the Lambda requires `JIRA_WEBHOOK_SECRET` and `JIRA_PROJECT_KEYS` (`WebhookHandler.from_settings`); neither needs the other's variables.
-- **Required:** a bold **Required** in the Purpose column means the local worker refuses to start without it; other conditions are spelled out as `Required: <condition>`. `--deployed` (both scripts; for a staging or production worker env file) skips the keys whose marker is conditional (`Required: yes (development/test ...)`, that is `APP_AWS_ENDPOINT_URL`) and reports the keys marked `must be unset in staging/production` (`APP_AWS_ENDPOINT_URL`, `BEDROCK_ENDPOINT_URL`) when they are set; `check_env_keys.py` then exits with status 1. The requirements are the worker's: a Lambda-only env file will list worker keys as missing; the Lambda needs only the keys marked "Read by: Lambda" (or `all`).
+- **Required:** a bold **Required** in the Purpose column means the local worker refuses to start without it; other conditions are spelled out as `Required: <condition>`. `--deployed` (both scripts; for a staging or production worker env file) skips the conditional requirement of `APP_AWS_ENDPOINT_URL` and reports the local-only keys (`APP_AWS_ENDPOINT_URL`, `BEDROCK_ENDPOINT_URL`) when they are set; `check_env_keys.py` then exits with status 1. The requirements are the worker's: a Lambda-only env file will list worker keys as missing; the Lambda needs only the keys marked "Read by: Lambda" (or `all`).
 - **Secrets** are `SecretStr` and never logged. Validation errors never echo setting values (`hide_input_in_errors`).
 - **GitHub** is reached with one personal access token, `APP_GITHUB_TOKEN`, worker and CLI only. A fine-grained token is recommended; a classic one also works ([SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md)).
 - **Repositories** come only from the keywords at the start of the Jira Summary (`[billing] Title`), looked up in the mapping table `DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME` ([MULTI-REPOSITORY.md](MULTI-REPOSITORY.md#choosing-repositories-summary-keywords), [ADR-023](decisions/ADR-023-summary-keyword-repository-mapping.md)). The issue description never selects one.
@@ -30,7 +30,7 @@ make env-sync APPLY=1         # writes .env.bak first, then rewrites .env (... -
 uv run python scripts/check_env_keys.py staging.env --deployed  # staging/production worker file
 ```
 
-`sync_env_comments.py --apply` refuses to run when `.env.bak` exists (add `--overwrite-backup`). It rewrites the file in `.env.example` order with each key's comment block above it, copies every value and line ending byte for byte (lines are split on `\n` only, as python-dotenv does), drops keys Settings does not read (listing their names) and does not carry over the file's own comments (the backup keeps them). A quoted value that is never closed makes the following lines unreadable (reported by line number only) up to the next line that assigns a Settings key; both scripts then exit with status 2 and `--apply` writes nothing. A file that is not valid UTF-8 is reported as `<path>: not valid UTF-8` (no byte or position) with exit status 2. Like Settings, both scripts treat an empty or whitespace-only value (also `""` or `''`) of an empty-is-unset key as unset: such a required key is listed as missing, and such a must-be-unset key passes `--deployed`.
+`sync_env_comments.py --apply` refuses to run when `.env.bak` exists (add `--overwrite-backup`). It rewrites the file in `.env.example` order with each key's comment block above it, copies every value and line ending byte for byte (lines are split on `\n` only, as python-dotenv does), keeps every setting you added (one the example does not list goes at the end), drops keys Settings does not read (listing their names) and does not carry over the file's own comments (the backup keeps them). A quoted value that is never closed makes the following lines unreadable (reported by line number only) up to the next line that assigns a Settings key; both scripts then exit with status 2 and `--apply` writes nothing. A file that is not valid UTF-8 is reported as `<path>: not valid UTF-8` (no byte or position) with exit status 2. Like Settings, both scripts treat an empty or whitespace-only value (also `""` or `''`) of an empty-is-unset key as unset: such a required key is listed as missing, and such a must-be-unset key passes `--deployed`.
 
 
 ## Repository mapping and the GitHub token
@@ -55,29 +55,67 @@ Changing them while a delivery is being retried causes `branch_conflict`, so dra
 
 Full per-variable reference: [Jira REST](#jira-rest) and [GitHub](#github) below. Declaring repositories in an issue: [MULTI-REPOSITORY.md](MULTI-REPOSITORY.md#choosing-repositories-summary-keywords). Token creation and rotation: [SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md).
 
-## Common (all processes)
+## Settings you set
+
+These are the keys of [`.env.example`](../.env.example); the last four are optional and commented out there.
 
 | Variable | Default | Secret | Read by | Purpose |
 |---|---|---|---|---|
 | `APP_ENV` | `development` |  | all | Deployment environment: development, test, staging, production. development/test need the local Floci endpoint; staging/production refuse every local endpoint override, the worker there needs LLM_PROVIDER=bedrock and the Lambda the webhook secret and project keys. |
 | `LOG_LEVEL` | `INFO` |  | all | Log level: DEBUG, INFO, WARNING, ERROR. |
+| `JIRA_BASE_URL` | - |  | worker, CLI | **Required**. Jira Cloud site origin (https, no path). |
+| `JIRA_EMAIL` | - |  | worker, CLI | **Required**. Account email for the API token. |
+| `JIRA_API_TOKEN` | - | **yes** | worker, CLI | **Required**. Atlassian API token: reads the issue and writes the one outcome comment. |
+| `JIRA_WEBHOOK_SECRET` | - | **yes** | Lambda | Required: for the Lambda (in staging/production it refuses to start without it); never by the worker or CLI. HMAC secret configured on the Jira webhook; without it (or JIRA_PROJECT_KEYS) the Lambda answers 503 webhook_not_configured. The Lambda holds only this secret. |
+| `JIRA_PROJECT_KEYS` | (empty) |  | Lambda | Required: for the Lambda (in staging/production it refuses to start without it); never by the worker or CLI. Comma-separated Jira project keys the webhook accepts (the only Jira-side scope: there is no Jira-project guard on repositories; the PAT's selected repositories authorise them). |
+| `APP_GITHUB_TOKEN` | - | **yes** | worker, CLI | **Required**. The one GitHub token, used for every repository: fine-grained (`github_pat_...`, recommended; resource owner = your organisation; "Only select repositories"; Metadata read, Contents and Pull requests read and write) or classic (`ghp_...`, `repo` scope; needed for repositories under several owners). Check with `uv run ai-code-change github verify`. Never given to the Lambda or any container ([SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md)). |
+| `GIT_COMMIT_IDENTITY_NAME` | - |  | worker | **Required**. Name of the author and committer of every commit (1-100 printable characters, no `<` or `>`). No default. The worker needs it to start. Changing it while a delivery is being retried causes `branch_conflict`; drain jobs first. |
+| `GIT_COMMIT_IDENTITY_EMAIL` | - |  | worker | **Required**. Email of the same commit identity. No default. The worker needs it to start. |
+| `LLM_PROVIDER` | `anthropic` |  | worker (validated by all) | Required: bedrock for the worker in staging/production. anthropic (Claude API: local development and tests), bedrock (AWS Bedrock: the worker refuses to start in staging/production with any other provider; the Lambda needs no provider). |
+| `LLM_MODEL` | - |  | worker | **Required**. Model id, e.g. claude-haiku-5-5 (anthropic) or a Bedrock model or inference-profile id. Never hard-coded. Haiku 5.5, Sonnet 5.5 and Opus 5.5 are priced; any other id is reported as unknown cost until `LLM_PRICING_FILE` prices it. |
+| `LLM_FALLBACK_MODEL` | - |  | worker | Optional second model of the same provider, asked only when a call to `LLM_MODEL` fails after `LLM_MAX_RETRIES` (LangChain `ModelFallbackMiddleware`, [Deep Agents fault tolerance](https://docs.langchain.com/oss/python/deepagents/fault-tolerance)). Same endpoint, credentials, timeout and retries. Its cost counts against `LLM_MAX_COST_PER_PHASE_USD` and is recorded under its own model id; a fallback answer is one model call of `DEEP_AGENT_MAX_MODEL_CALLS`. It needs a price (built in for `claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-opus-5-5`; any other id, including a Bedrock id, needs an `LLM_PRICING_FILE` entry) or the worker does not start. Empty: no fallback. |
+| `ANTHROPIC_API_KEY` | - | **yes** | worker | Required: when LLM_PROVIDER=anthropic. Claude API key. |
+| `BEDROCK_REGION` | - |  | worker | Required: when LLM_PROVIDER=bedrock. AWS region of Bedrock, e.g. us-east-1. |
+| `LLM_MAX_COST_PER_PHASE_USD` | `2.0` |  | worker | USD per agent phase run; Bedrock ids use the matching Claude list price. |
+| `APPROVAL_SIGNING_KEY` | - | **yes** | worker, CLI | **Required**. Required: staging/production, and whenever GitHub credentials are configured. HMAC key (at least 32 bytes of random data) that seals and verifies approvals; never written to DynamoDB. The worker refuses to start without it in those cases. `actor_verified` is still only attribution. |
+| `APP_AWS_REGION` | `us-east-1` |  | all | AWS region of DynamoDB, SQS and S3. |
+| `APP_AWS_ENDPOINT_URL` | - |  | all | **Required** (development/test; must be unset in staging/production). The local Floci endpoint: http on a loopback host or a single-label Docker host only; unset means real AWS. Host processes use `http://127.0.0.1:4566`, containers on the `acca-floci` network `http://acca-floci:4566`. Dotted names (for example `*.amazonaws.com`) are refused, so development and tests never fall through to real AWS. With it set, the clients use the static credentials `test`/`test` and never read the default credential chain, `AWS_PROFILE` or the AWS config files. Violations raise `ConfigurationError`. |
+| `DYNAMODB_TABLE_NAME` | `acca-local-app` |  | all | Application table. See [DYNAMODB-DATA-MODEL.md](aws/DYNAMODB-DATA-MODEL.md). |
+| `DYNAMODB_CHECKPOINT_TABLE_NAME` | `acca-local-checkpoints` |  | worker | LangGraph checkpoint table. Used through `DynamoDBSaver`. |
+| `DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME` | `acca-local-repository-mappings` |  | worker, CLI | Repository mapping table (partition key `keyword`). Worker IAM: `dynamodb:BatchGetItem`, `dynamodb:DescribeTable`. Operators (`ai-code-change mappings`): `PutItem`, `UpdateItem`, `Scan`, `BatchGetItem`. The webhook Lambda needs no access. |
+| `SQS_JOB_QUEUE_NAME` | `acca-local-jobs` |  | worker, CLI | Job queue (standard queue with a DLQ). Its URL is resolved once with `GetQueueUrl`. |
+| `S3_BUCKET_NAME` | `acca-local-artifacts` |  | worker, CLI | Artifact bucket (`artifacts/` and offloaded `checkpoints/`). `checkpoints/` holds checkpoint payloads over 358,400 bytes. |
+| `WORKSPACE_ROOT` | - |  | worker | **Required**. Absolute path, `~/...` or `./...` (relative to the repository checkout, not the current directory; `.env.example` ships `./var/workspaces`) of the directory for per-attempt repository workspaces. |
+| `ARTIFACT_ROOT` | - |  | worker | **Required**. Absolute path, `~/...` or `./...` (checkout-relative; example `./var/artifacts`; bare `var/x`, `..` and `~user` are refused; the checkout path must have no spaces or non-ASCII characters) of the directory for local files such as dependency bundles (artifacts themselves go to S3). |
+| `WORKSPACE_IMAGE` | - |  | worker | **Required**. The Python execution image (the only toolchain). Must be 0.3.0 or later (`ai-code-change-agent/execution-python:0.3.0`): validation runs test commands through the image's result launcher; the worker refuses to start unless the image's `ai-code-change-agent.test-result-protocol` label is `v4` (`make image-build` rebuilds an outdated tag), and an older image that reaches validation ends BLOCKED (`execution_image_outdated`) (ADR-024). |
+| `CORPORATE_CA_FILE` | (none) |  | worker | Absolute or ~/ path to your organisation's root CA PEM (TLS inspection, e.g. Netskope). Certificates only are added to the resolver container's default trust store for that run (private 0600 temp file, mounted read-only, PIP_CERT/SSL_CERT_FILE); verification stays on; never commit the PEM. `make image-build` also passes it as the BuildKit secret `corporate_ca` when it is a readable file. See [GETTING-STARTED.md](GETTING-STARTED.md#corporate-ca-and-tls-inspection-netskope-and-similar). |
+| `DEPENDENCY_INDEX_URL` | `https://pypi.org/simple` |  | worker | The only package index the dependency resolver may use (https, no credentials). |
+| `BROWSER_CREDENTIALS_FILE` | (none) |  | worker | Local JSON file of host-bound website credentials: mode `0600`, a regular file (one hard link) owned by you in a directory only you can use, usernames and passwords of at least 3 characters (for example `.secrets/browser-credentials.json`, git-ignored; shape in `config/browser-credentials.example.json`). Each reference names a username, a password and the host names it may be used on; the agent only sees reference names for the issue's own hosts. Unset: no login. An untrustworthy file stops the worker at start-up. |
+| `BROWSER_DENY_CIDRS` | (none) |  | worker | Extra IP networks (CIDR) the browser may never reach, comma-separated (for example a management subnet); added to the built-in rules. Names in `BROWSER_DENY_HOSTS` also deny their subdomains. |
+
+## Advanced: the default is fine
+
+Every setting below has a code default and is not in `.env.example`. Add one to `.env`, or export it, only to change it.
+
+### Common (all processes)
+
+| Variable | Default | Secret | Read by | Purpose |
+|---|---|---|---|---|
 | `LOG_JSON` | `true` |  | all | true: JSON log lines (structlog); false: console format. |
 
 
-## Lambda webhook intake
+### Lambda webhook intake
 
 The Lambda builds its webhook service from these variables plus `APP_ENV`, `LOG_LEVEL`, `LOG_JSON`, `JOB_MAX_ATTEMPTS`, `APP_AWS_REGION`, `APP_AWS_ENDPOINT_URL` and `DYNAMODB_TABLE_NAME`; it uses only the application table. Without `JIRA_WEBHOOK_SECRET` or `JIRA_PROJECT_KEYS` it answers `503 webhook_not_configured` (in staging and production it refuses to start and answers 503 until a cold start succeeds). It reads no `LLM_PROVIDER`. The Terraform root (`infra/terraform/webhook-ingress`) and `scripts/deploy_webhook_lambda_floci.py` pass every variable of this table.
 
 | Variable | Default | Secret | Read by | Purpose |
 |---|---|---|---|---|
-| `JIRA_WEBHOOK_SECRET` | - | **yes** | Lambda | Required: for the Lambda (in staging/production it refuses to start without it); never by the worker or CLI. HMAC secret configured on the Jira webhook; without it (or JIRA_PROJECT_KEYS) the Lambda answers 503 webhook_not_configured. The Lambda holds only this secret. |
-| `JIRA_PROJECT_KEYS` | (empty) |  | Lambda | Required: for the Lambda (in staging/production it refuses to start without it); never by the worker or CLI. Comma-separated Jira project keys the webhook accepts (the only Jira-side scope: there is no Jira-project guard on repositories; the PAT's selected repositories authorise them). |
 | `JIRA_WEBHOOK_EVENT` | `jira:issue_created` |  | Lambda | The issue-created event that creates a change request, for **every issue type** (Story, Bug, Task, Epic, custom types such as Feature; only `JIRA_PROJECT_KEYS` scopes). Other events are ignored, except `comment_created`, which may carry `/revise` (ADR-022; fixed, not a setting). |
 | `JIRA_WEBHOOK_MAX_BODY_BYTES` | `1048576` |  | Lambda | Largest webhook body (1024..10485760); larger is 413 payload_too_large. |
 | `JIRA_DELIVERY_RETENTION_DAYS` | `30` |  | Lambda | Days a Jira delivery dedupe record lives (DynamoDB TTL, 1..365); the issue guard is permanent. |
 
 
-## Worker: jobs, workflow and approvals
+### Worker: jobs, workflow and approvals
 
 | Variable | Default | Secret | Read by | Purpose |
 |---|---|---|---|---|
@@ -90,12 +128,11 @@ The Lambda builds its webhook service from these variables plus `APP_ENV`, `LOG_
 | `AGENT_MAX_REPAIR_CYCLES` | `3` |  | worker, CLI | Validated implementation cycles per attempt, the first one included (1..5): `3` is the first run plus at most two repair runs. Only a `FAILED` validation with actionable feedback spends a cycle; a `BLOCKED` validation (infrastructure, workspace limits, a missing tool, runner, plugin or module, nothing collected) and provider, credential and approval failures never do. A repair that repeats the same failure with the same change stops early with `repair_no_progress`. See [Agent loop semantics](#agent-loop-semantics). |
 | `MULTI_REPO_MAX_REPOSITORIES` | `5` |  | worker, CLI | Repositories per issue (2..20). |
 | `WORKFLOW_APPROVAL_MODE` | `automatic` |  | worker | automatic: policy decides the PLAN and FINAL gates; manual: an operator approves with the CLI. staging/production with GitHub credentials configured keep a manual FINAL gate either way. Not a bypass of the production FINAL gate: `manual_final_approval_required()` forces a person there, and there is no variable to override it. Start-up logs `manual_final_approval_required` when automatic mode cannot approve FINAL. See [architecture/HLD.md](architecture/HLD.md#61-approval-gates). |
-| `APPROVAL_SIGNING_KEY` | - | **yes** | worker, CLI | Required: staging/production, and whenever GitHub credentials are configured. HMAC key (at least 32 bytes of random data) that seals and verifies approvals; never written to DynamoDB. The worker refuses to start without it in those cases. `actor_verified` is still only attribution. |
 | `APPROVAL_TTL_SECONDS` | `86400` |  | worker, CLI | Lifetime of a sealed approval (60..604800). A later delivery of an expired seal fails closed. |
 | `APPROVAL_AUTHORIZED_ACTORS` | (empty) |  | worker, CLI | Comma-separated extra approver names besides `cli:<name>` and `policy:automatic`. Any other actor is rejected when a signing key is configured. |
 | `ALLOW_UNVALIDATED_DELIVERY` | `false` |  | worker | Second key of the "Skip validation" task option (`JIRA_OPTIONS_FIELD`). Off: such an issue is BLOCKED (`validation_opt_out_not_enabled`). On: no validation commands run, every static check still must pass, and delivery is a Draft PR marked NOT VALIDATED; checked again at every delivery step. Read at worker start: restart the workers to revoke. |
 
-### What `APPROVAL_SIGNING_KEY` is for
+#### What `APPROVAL_SIGNING_KEY` is for
 
 It signs every "this change is approved" record that ACCA saves in DynamoDB. The signature is checked just before ACCA pushes to GitHub, so someone who can write to the database cannot fake an approval and get code pushed. The key itself is never stored in the database.
 
@@ -104,7 +141,7 @@ Example of the attack it stops: someone who can write to the table adds a record
 Create it once with `make approval-key` (it runs `openssl rand -hex 32` and writes nothing; at least 32 bytes), keep it secret and never commit it. If you change it, approvals still waiting for delivery stop being accepted.
 
 
-## Worker: execution sandbox, artifacts and dependencies
+### Worker: execution sandbox, artifacts and dependencies
 
 Sandbox network is `--network none` in code (there is no `WORKSPACE_NETWORK_POLICY`).
 
@@ -122,9 +159,6 @@ unless the host provides one (docs/OPERATIONS-RUNBOOK.md, optional xfs project q
 
 | Variable | Default | Secret | Read by | Purpose |
 |---|---|---|---|---|
-| `WORKSPACE_ROOT` | - |  | worker | **Required**. Absolute path, `~/...` or `./...` (relative to the repository checkout, not the current directory; `.env.example` ships `./var/workspaces`) of the directory for per-attempt repository workspaces. |
-| `ARTIFACT_ROOT` | - |  | worker | **Required**. Absolute path, `~/...` or `./...` (checkout-relative; example `./var/artifacts`; bare `var/x`, `..` and `~user` are refused; the checkout path must have no spaces or non-ASCII characters) of the directory for local files such as dependency bundles (artifacts themselves go to S3). |
-| `WORKSPACE_IMAGE` | - |  | worker | **Required**. The Python execution image (the only toolchain). Must be 0.3.0 or later (`ai-code-change-agent/execution-python:0.3.0`): validation runs test commands through the image's result launcher; the worker refuses to start unless the image's `ai-code-change-agent.test-result-protocol` label is `v4` (`make image-build` rebuilds an outdated tag), and an older image that reaches validation ends BLOCKED (`execution_image_outdated`) (ADR-024). |
 | `WORKSPACE_IMAGE_ID` | - |  | worker | Pin of the execution image: its full id (`sha256:<64 hex>`, from `docker image inspect --format '{{.Id}}' <image>`). The worker refuses to start when no local image has this id (nothing is pulled, no fallback) and every container runs by the id, so a moved tag cannot change what runs. Required in staging and production. A `name@sha256:<digest>` `WORKSPACE_IMAGE` is verified against the local repo digests instead (LLD 7.8.1). In staging and production `WORKSPACE_IMAGE` must be exactly the `repository@digest` in `release/execution-image.json` and `WORKSPACE_IMAGE_ID`, if set, its `image_id`; the worker refuses to start otherwise (no setting bypasses this). |
 | `REQUIRE_PINNED_EXECUTION_IMAGE` | `false` |  | worker | Refuse to start unless the execution image is pinned (an id or a digest reference). Always on when `APP_ENV` is `staging` or `production`. |
 | `WORKSPACE_CPU_LIMIT` | `1.0` |  | worker | CPUs per sandbox container, and per dependency resolver and installer container. |
@@ -141,16 +175,14 @@ unless the host provides one (docs/OPERATIONS-RUNBOOK.md, optional xfs project q
 | `WORKSPACE_QUARANTINE_RETENTION_SECONDS` | `604800` |  | worker | How long a quarantined workspace is kept; at least the reaper grace. |
 | `ARTIFACT_MAX_BYTES` | `5242880` |  | worker, CLI | Largest single artifact (5 MiB). |
 | `ARTIFACT_MAX_ATTEMPT_BYTES` | `104857600` |  | worker, CLI | All artifacts of one attempt (100 MiB). |
-| `DEPENDENCY_INDEX_URL` | `https://pypi.org/simple` |  | worker | The only package index the dependency resolver may use (https, no credentials). |
 | `DEPENDENCY_MAX_PACKAGES` | `60` |  | worker | Resolved wheels per dependency bundle. |
 | `DEPENDENCY_MAX_BYTES` | `314572800` |  | worker | Size of one dependency bundle (300 MiB). |
 | `DEPENDENCY_TIMEOUT_SECONDS` | `600` |  | worker | Time limit for preparing one bundle. |
 | `DEPENDENCY_ALLOW_UNVERIFIED_INDEX` | `false` |  | worker | Accept wheels whose sha256 the index does not publish (recorded as unverified). A hash mismatch always fails. |
 | `DEPENDENCY_RESOLVER_NETWORK` | `aica-dep-resolver` |  | worker | --internal Docker network of the resolver (created if missing); its only exit is the allow-list proxy. Refused if routable. |
-| `CORPORATE_CA_FILE` | (none) |  | worker | Absolute or ~/ path to your organisation's root CA PEM (TLS inspection, e.g. Netskope). Certificates only are added to the resolver container's default trust store for that run (private 0600 temp file, mounted read-only, PIP_CERT/SSL_CERT_FILE); verification stays on; never commit the PEM. `make image-build` also passes it as the BuildKit secret `corporate_ca` when it is a readable file. See [GETTING-STARTED.md](GETTING-STARTED.md#corporate-ca-and-tls-inspection-netskope-and-similar). |
 
 
-## Worker: research tools
+### Worker: research tools
 
 | Variable | Default | Secret | Read by | Purpose |
 |---|---|---|---|---|
@@ -163,8 +195,8 @@ unless the host provides one (docs/OPERATIONS-RUNBOOK.md, optional xfs project q
 | `REFERENCE_MAX_REDIRECTS` | `3` |  | worker | Redirects `fetch_reference` follows (0..10), each hop re-checked. |
 | `REFERENCE_MAX_BYTES` | `1048576` |  | worker | Largest `fetch_reference` response (1 MiB). |
 | `REFERENCE_TIMEOUT_SECONDS` | `20` |  | worker | Time limit of one `fetch_reference` request. |
-| `BROWSER_ENABLED` | `false` |  | worker | Browser tools for issues that name a website (S2138). Off: no browser is ever started. There is no list of permitted sites; the issue names the target. A Jira issue of any type names it in the description, acceptance criteria or Environment field. Private addresses are reachable only for the host:port pairs that issue names (a second internal host must be listed too); no CIDR or hostname setting exists. |
-| `BROWSER_IMAGE` | (built-in image) |  | worker | Browser image, a plain image reference; empty uses the image built from `docker/browser` in development. In staging and production (with `BROWSER_ENABLED`) it must be exactly the `repository@digest` in `release/browser-image.json`; unset or any other value stops the worker (`browser_image_not_approved`), and sessions run by the manifest's image id. |
+| `BROWSER_ENABLED` | `true` |  | worker | Browser tools for issues that name a website (S2138). A browser starts only for such an issue; any other issue is unaffected, and if the browser cannot start (for example the image is not built: `make image-build-browser`) the agent continues without it. `false`: no browser is ever started. There is no list of permitted sites; the issue names the target. A Jira issue of any type names it in the description, acceptance criteria or Environment field. Private addresses are reachable only for the host:port pairs that issue names (a second internal host must be listed too); no CIDR or hostname setting exists. In staging and production, with neither this nor `BROWSER_IMAGE` set, the worker starts without a browser (`browser_off_no_reviewed_image`). |
+| `BROWSER_IMAGE` | (built-in image) |  | worker | Browser image, a plain image reference; empty uses the image built from `docker/browser` in development. In staging and production it must be exactly the `repository@digest` in `release/browser-image.json`: any other value, or `BROWSER_ENABLED=true` without it, stops the worker (`browser_image_not_approved`), and sessions run by the manifest's image id. |
 | `BROWSER_SESSION_TIMEOUT_SECONDS` | `1800` |  | worker | Longest life of one browser session (60..3600). |
 | `BROWSER_NAVIGATION_TIMEOUT_MS` | `20000` |  | worker | Page navigation timeout in milliseconds (1000..60000). |
 | `BROWSER_ACTION_TIMEOUT_MS` | `8000` |  | worker | Click, fill and select timeout in milliseconds (500..60000). |
@@ -172,20 +204,15 @@ unless the host provides one (docs/OPERATIONS-RUNBOOK.md, optional xfs project q
 | `BROWSER_IGNORE_HTTPS_ERRORS` | `false` |  | worker | Accept untrusted TLS certificates (internal sites with a private CA). |
 | `BROWSER_DENY_HOSTS` | (none) |  | worker | Extra host names or IPs the browser may never reach, comma-separated; added to the built-in deny rules (metadata, loopback, link-local, Docker gateways, Floci, Docker daemon). |
 | `BROWSER_DENY_PORTS` | (none) |  | worker | Extra destination ports the browser may never reach, comma-separated; added to the built-in ones. |
-| `BROWSER_DENY_CIDRS` | (none) |  | worker | Extra IP networks (CIDR) the browser may never reach, comma-separated (for example a management subnet); added to the built-in rules. Names in `BROWSER_DENY_HOSTS` also deny their subdomains. |
-| `BROWSER_CREDENTIALS_FILE` | (none) |  | worker | Local JSON file of host-bound website credentials: mode `0600`, a regular file (one hard link) owned by you in a directory only you can use, usernames and passwords of at least 3 characters (for example `.secrets/browser-credentials.json`, git-ignored; shape in `config/browser-credentials.example.json`). Each reference names a username, a password and the host names it may be used on; the agent only sees reference names for the issue's own hosts. Unset: no login. An untrustworthy file stops the worker at start-up. |
 | `BROWSER_SCREENSHOT_ENABLED` | `true` |  | worker | `browser_screenshot` returns the page as an image the model can see and saves it as a `browser_screenshot` artifact with a `browser_evidence` record. |
 | `BROWSER_SCREENSHOT_MAX_BYTES` | `3750000` |  | worker | Largest screenshot (10000..3750000, the model input limit of one image); larger or malformed ones are refused. |
 | `BROWSER_MAX_SCREENSHOTS_PER_ATTEMPT` | `10` |  | worker | Distinct screenshots saved per attempt and shown to the model per agent phase run (1..50); an identical image is stored and sent once. |
 
 
-## Jira REST
+### Jira REST
 
 | Variable | Default | Secret | Read by | Purpose |
 |---|---|---|---|---|
-| `JIRA_BASE_URL` | - |  | worker, CLI | **Required**. Jira Cloud site origin (https, no path). |
-| `JIRA_EMAIL` | - |  | worker, CLI | **Required**. Account email for the API token. |
-| `JIRA_API_TOKEN` | - | **yes** | worker, CLI | **Required**. Atlassian API token: reads the issue and writes the one outcome comment. |
 | `JIRA_OPTIONS_FIELD` | - |  | worker, CLI | Optional. Id of the Jira multi-checkbox field (`customfield_<number>`) of the issue's task options: "Skip validation", "No new tests", "No new test files", "No test file changes" (exact labels, case-insensitive). Unset, absent, null or empty = no options (unchanged behaviour). An unknown label or a value that is not a checkbox list BLOCKs the issue (`task_option_unrecognised`). The options are snapshotted on the attempt before the first agent run; later Jira edits do not change that attempt. The description is never read for an option. |
 | `JIRA_CONNECT_TIMEOUT_SECONDS` | `5` |  | worker | REST connect timeout. |
 | `JIRA_READ_TIMEOUT_SECONDS` | `20` |  | worker, CLI | REST read timeout (also the outcome-comment timeout). |
@@ -200,28 +227,20 @@ unless the host provides one (docs/OPERATIONS-RUNBOOK.md, optional xfs project q
 | `JIRA_ATTACHMENT_MAX_COUNT` | `5` |  | worker | Most attachments per issue (1..20); the rest are listed to the agent as skipped. |
 
 
-## GitHub
+### GitHub
 
 | Variable | Default | Secret | Read by | Purpose |
 |---|---|---|---|---|
-| `APP_GITHUB_TOKEN` | - | **yes** | worker, CLI | **Required**. The one GitHub token, used for every repository: fine-grained (`github_pat_...`, recommended; resource owner = your organisation; "Only select repositories"; Metadata read, Contents and Pull requests read and write) or classic (`ghp_...`, `repo` scope; needed for repositories under several owners). Check with `uv run ai-code-change github verify`. Never given to the Lambda or any container ([SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md)). |
-| `GIT_COMMIT_IDENTITY_NAME` | - |  | worker | Name of the author and committer of every commit (1-100 printable characters, no `<` or `>`). No default. The worker needs it to start. Changing it while a delivery is being retried causes `branch_conflict`; drain jobs first. |
-| `GIT_COMMIT_IDENTITY_EMAIL` | - |  | worker | Email of the same commit identity. No default. The worker needs it to start. |
 | `GITHUB_RATE_LIMIT_INLINE_WAIT_SECONDS` | `30` |  | worker | A GitHub rate limit (primary or secondary) whose wait is at most this (0..120 s) is waited out inline, once; a longer wait reschedules the job through the queue's retry path (the worker slot is freed, the wait is GitHub's Retry-After or reset time plus jitter) within `JOB_MAX_ATTEMPTS`, after which the issue fails with `github_rate_limited` and a Jira note saying when the limit resets. |
 | `GITHUB_MAX_REQUESTS_PER_JOB` | `300` |  | worker | GitHub requests one job may send (10..5000), so a multi-repository fan-out or a loop cannot drain the token's hourly quota; exceeding it fails with `github_request_budget_exceeded` (terminal). |
 
 
-## Model provider and Deep Agent
+### Model provider and Deep Agent
 
 Two providers only: `anthropic` (Claude API, local development and tests) and `bedrock` (AWS Bedrock; in staging and production the worker refuses `anthropic`). Bedrock credentials come from the worker's standard AWS chain (IAM role, profile or environment) and are never read from `.env` by Settings; the Lambda and the sandboxes receive none. The model is never hard-coded.
 
 | Variable | Default | Secret | Read by | Purpose |
 |---|---|---|---|---|
-| `LLM_PROVIDER` | `anthropic` |  | worker (validated by all) | Required: bedrock for the worker in staging/production. anthropic (Claude API: local development and tests), bedrock (AWS Bedrock: the worker refuses to start in staging/production with any other provider; the Lambda needs no provider). |
-| `LLM_MODEL` | - |  | worker | **Required**. Model id, e.g. claude-haiku-5-5 (anthropic) or a Bedrock model or inference-profile id. Never hard-coded. Haiku 5.5, Sonnet 5.5 and Opus 5.5 are priced; any other id is reported as unknown cost until `LLM_PRICING_FILE` prices it. |
-| `LLM_FALLBACK_MODEL` | - |  | worker | Optional second model of the same provider, asked only when a call to `LLM_MODEL` fails after `LLM_MAX_RETRIES` (LangChain `ModelFallbackMiddleware`, [Deep Agents fault tolerance](https://docs.langchain.com/oss/python/deepagents/fault-tolerance)). Same endpoint, credentials, timeout and retries. Its cost counts against `LLM_MAX_COST_PER_PHASE_USD` and is recorded under its own model id; a fallback answer is one model call of `DEEP_AGENT_MAX_MODEL_CALLS`. It needs a price (built in for `claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-opus-5-5`; any other id, including a Bedrock id, needs an `LLM_PRICING_FILE` entry) or the worker does not start. Empty: no fallback. |
-| `ANTHROPIC_API_KEY` | - | **yes** | worker | Required: when LLM_PROVIDER=anthropic. Claude API key. |
-| `BEDROCK_REGION` | - |  | worker | Required: when LLM_PROVIDER=bedrock. AWS region of Bedrock, e.g. us-east-1. |
 | `BEDROCK_CREDENTIALS_PROFILE` | - |  | worker | Optional AWS profile for Bedrock; credentials come from the worker's standard AWS chain, never from this file. Refused together with BEDROCK_ENDPOINT_URL. |
 | `BEDROCK_ENDPOINT_URL` | - |  | worker | Must be unset in staging/production. development/test only: Bedrock through the local Floci proxy (e.g. http://127.0.0.1:4566), needs LLM_PROVIDER=bedrock; unset = real Bedrock. A proxied call is a real, paid model call. Floci's `proxy` backend forwards Converse to an OpenAI-compatible endpoint; the client uses the dummy credentials `test`/`test` and usage rows are recorded as provider `bedrock-floci`. Same guard as `APP_AWS_ENDPOINT_URL`. Owner authorisation needed. |
 | `LLM_REQUEST_TIMEOUT_SECONDS` | `180` |  | worker | Time limit of one model request. |
@@ -232,7 +251,7 @@ Two providers only: `anthropic` (Claude API, local development and tests) and `b
 | `LLM_PRICING_FILE` | (built-in table) |  | worker, CLI | Optional JSON price list (absolute, `~/` or checkout-relative; empty = unset) that replaces the built-in table. Leave empty for `claude-haiku-5-5`, `claude-sonnet-5-5` and `claude-opus-5-5`. See [Price file](#price-file-llm_pricing_file). Built-in table: `application/costs/pricing.py`, version `anthropic-api-2026-11-25`. |
 | `DEEP_AGENT_RECURSION_LIMIT` | `250` |  | worker | LangGraph recursion limit of one agent run. |
 
-### Price file (`LLM_PRICING_FILE`)
+#### Price file (`LLM_PRICING_FILE`)
 
 Leave it empty for `claude-haiku-5-5`, `claude-sonnet-5-5` and `claude-opus-5-5`: their prices are built in. Their Bedrock ids (for example `us.anthropic.claude-sonnet-5-5-v1:0`) need no file for the cost cap, which uses the same list price, but reports show their cost as unknown, and such an id cannot be `LLM_FALLBACK_MODEL` until a file prices it. Set a file only for that, for another model, or when your prices differ.
 
@@ -260,23 +279,16 @@ The file **replaces** the built-in table; it is not merged with it. List every m
 ```
 
 
-## AWS services (DynamoDB, SQS, S3)
+### AWS services (DynamoDB, SQS, S3)
 
 The region and endpoint are `APP_AWS_REGION` and `APP_AWS_ENDPOINT_URL`, so the standard `AWS_*` variables of a shell (`AWS_PROFILE`, `AWS_REGION`, `AWS_ENDPOINT_URL*`) never configure the application. Clients are built only in `integrations/aws/clients.py` (`AwsClients`: one `boto3` session, clients `dynamodb`, `sqs`, `s3` and `sts` created on first use, `connect_timeout` 5 s, `read_timeout` 60 s, standard retry mode, `ignore_configured_endpoint_urls=True`). STS uses that same session, region and endpoint for `GetCallerIdentity` when the CLI records an approval. The Lambda uses only DynamoDB (the application table); the worker and the CLI use the others ([ADR-015](decisions/ADR-015-dynamodb-sqs-s3-persistence.md)). Create the local resources with `sh infra/floci/init/bootstrap.sh` (`make floci-bootstrap`). The bootstrap reads resource names from the shell environment only, never from `.env`: if you rename a table, queue or bucket in `.env`, export the same variable when you run it (for example `DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME=my-mappings make infra-bootstrap`), or the worker will not find it. Without an endpoint (staging and production) the clients use the process's default AWS credential chain (for example an IAM role). `JOB_LEASE_SECONDS` is capped at 3,600 s, below the SQS visibility-timeout limit of 43,200 s.
 
 | Variable | Default | Secret | Read by | Purpose |
 |---|---|---|---|---|
-| `APP_AWS_REGION` | `us-east-1` |  | all | AWS region of DynamoDB, SQS and S3. |
-| `APP_AWS_ENDPOINT_URL` | - |  | all | **Required** (development/test; must be unset in staging/production). The local Floci endpoint: http on a loopback host or a single-label Docker host only; unset means real AWS. Host processes use `http://127.0.0.1:4566`, containers on the `acca-floci` network `http://acca-floci:4566`. Dotted names (for example `*.amazonaws.com`) are refused, so development and tests never fall through to real AWS. With it set, the clients use the static credentials `test`/`test` and never read the default credential chain, `AWS_PROFILE` or the AWS config files. Violations raise `ConfigurationError`. |
-| `DYNAMODB_TABLE_NAME` | `acca-local-app` |  | all | Application table. See [DYNAMODB-DATA-MODEL.md](aws/DYNAMODB-DATA-MODEL.md). |
-| `DYNAMODB_CHECKPOINT_TABLE_NAME` | `acca-local-checkpoints` |  | worker | LangGraph checkpoint table. Used through `DynamoDBSaver`. |
-| `DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME` | `acca-local-repository-mappings` |  | worker, CLI | Repository mapping table (partition key `keyword`). Worker IAM: `dynamodb:BatchGetItem`, `dynamodb:DescribeTable`. Operators (`ai-code-change mappings`): `PutItem`, `UpdateItem`, `Scan`, `BatchGetItem`. The webhook Lambda needs no access. |
-| `SQS_JOB_QUEUE_NAME` | `acca-local-jobs` |  | worker, CLI | Job queue (standard queue with a DLQ). Its URL is resolved once with `GetQueueUrl`. |
-| `S3_BUCKET_NAME` | `acca-local-artifacts` |  | worker, CLI | Artifact bucket (`artifacts/` and offloaded `checkpoints/`). `checkpoints/` holds checkpoint payloads over 358,400 bytes. |
 | `CHECKPOINT_TTL_DAYS` | `30` |  | worker | Workflow checkpoint retention (DynamoDB TTL and S3 lifecycle, 1..365); the coding agent itself is not checkpointed, so screenshots and attachment images never land here. An attempt left at an approval gate longer than this cannot resume: approving it fails the attempt with `checkpoint_expired` (job DEAD, active guard released, one Jira failure comment; a multi-repository child is reported in its parent's comment instead), so start a new attempt. |
 
 
-## Budgets and limits
+### Budgets and limits
 
 Cost guards apply to every model. Usage is always recorded to the usage ledger in the DynamoDB application table (append-only items with uniqueness guards); reports are printed by the worker and by `ai-code-change costs` ([LLM-COST-TRACKING.md](LLM-COST-TRACKING.md)). There is no automatic escalation to a stronger model; `LLM_FALLBACK_MODEL` is used only when a call fails.
 
@@ -285,7 +297,6 @@ Cost guards apply to every model. Usage is always recorded to the usage ledger i
 | `DEEP_AGENT_MAX_MODEL_CALLS` | `80` |  | worker | Model calls per agent phase run. |
 | `AGENT_MAX_TOOL_CALLS_PER_RUN` | `200` |  | worker | Tool calls per agent phase run (10..5000; LangChain `ToolCallLimitMiddleware`, exit behaviour `error`). A run past it ends with `agent_tool_call_limit`; never disabled. |
 | `AGENT_MAX_REVIEW_REVISIONS` | `3` |  | worker | Same-PR review revisions per pull request (1..10, ADR-022), counted durably from revision slots (no comment wording resets it); a slot is consumed only when the agent starts. Reaching it refuses further `/revise` comments with `REVISION_LIMIT_REACHED`; the PR is left untouched. |
-| `LLM_MAX_COST_PER_PHASE_USD` | `2.0` |  | worker | USD per agent phase run; Bedrock ids use the matching Claude list price. |
 | `DEEP_AGENT_RUN_TIMEOUT_SECONDS` | `5400` |  | worker | Wall-clock budget per agent phase. |
 | `DEEP_AGENT_EXECUTE_TIMEOUT_SECONDS` | `300` |  | worker | Time limit of one sandbox command. |
 
@@ -296,7 +307,7 @@ Agent harness (from the Deep Agents docs review):
 - Every phase run gets a fresh agent thread, so a crash re-run never appends to stale history.
 
 
-## Agent loop semantics
+### Agent loop semantics
 
 Five counters bound one issue; none of them resets another, and none is a substitute for another.
 
@@ -318,7 +329,7 @@ Five counters bound one issue; none of them resets another, and none is a substi
 
 ## Local only: not settings
 
-Shell or Compose variables, never read by `Settings` (commented out at the end of `.env.example`). Never export `AWS_ENDPOINT_URL` in the shell that runs the worker (the real-Bedrock client follows it), and never put real AWS credentials or `AWS_ENDPOINT_URL` in `.env`.
+Shell or Compose variables, never read by `Settings`. Never export `AWS_ENDPOINT_URL` in the shell that runs the worker (the real-Bedrock client follows it), and never put real AWS credentials or `AWS_ENDPOINT_URL` in `.env`.
 
 | Variable | Default | Used by |
 |---|---|---|

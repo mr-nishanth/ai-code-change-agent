@@ -2,7 +2,8 @@
 
 The contract is the set of environment variables Settings reads (core/config.py: each field's
 `validation_alias`, or its name in upper case). Required keys and the comment block of every key
-come from .env.example (its metadata line `# Read by: ... | Required: yes ...`).
+come from .env.example (`Required: yes` in a key's comment). Settings that are not in
+.env.example are still part of the contract: the default is fine, and a file may set them.
 
 A dotenv file is split into entries without interpreting any value: an entry is the original text
 of one assignment (several lines when a quoted value spans lines). Files are read and written with
@@ -27,8 +28,10 @@ _LEADING_WS = re.compile(rf"^{_WS}*")
 # string of whitespace (double quotes may spell it with escapes) optionally followed by a comment.
 _EMPTY_VALUE = re.compile(rf"(?:(?:\"(?:\s|\\[fnrtv])*\"|'\s*'){_WS}*(?:#[^\r\n]*)?)?{_WS}*\r?\n?")
 _SECTION = "# ----"
-_REQUIRED = re.compile(r"^# Read by: .*\| Required: (?P<marker>.+)$")
+_REQUIRED = re.compile(r"^#.*\bRequired: (?P<marker>yes.*)$")
 _FORBIDDEN_DEPLOYED = "must be unset in staging/production"
+# Local-only overrides that .env.example does not list.
+_LOCAL_ONLY = frozenset({"BEDROCK_ENDPOINT_URL"})
 
 
 class EnvFileError(Exception):
@@ -205,7 +208,7 @@ def read_example(path: Path) -> list[Section]:
 
 
 def required_keys(sections: list[Section], *, deployed: bool = False) -> frozenset[str]:
-    """Keys whose metadata line says `Required: yes`: the local development worker refuses to
+    """Keys whose comment says `Required: yes`: the local development worker refuses to
     start without them. `deployed` skips the conditional ones (`Required: yes (...)`, such as
     the development/test-only Floci endpoint), for staging and production env files."""
     return frozenset(
@@ -216,17 +219,17 @@ def required_keys(sections: list[Section], *, deployed: bool = False) -> frozens
 
 
 def _markers(sections: list[Section]) -> dict[str, str]:
-    """Each documented key's Required marker (the text after `Required: `)."""
+    """Each documented key's Required marker (the text after `Required: `; "" if none)."""
     markers = {}
     for section in sections:
         for key, block in section.blocks.items():
-            match = _REQUIRED.match(block[-1]) if block else None
-            markers[key] = match.group("marker") if match else ""
+            found = (m.group("marker") for m in map(_REQUIRED.match, block) if m)
+            markers[key] = next(found, "")
     return markers
 
 
 def forbidden_when_deployed(sections: list[Section]) -> frozenset[str]:
-    """Keys whose Required marker says they must be unset in staging/production."""
-    return frozenset(
+    """Keys that must be unset in staging/production."""
+    return _LOCAL_ONLY | {
         key for key, marker in _markers(sections).items() if _FORBIDDEN_DEPLOYED in marker
-    )
+    }

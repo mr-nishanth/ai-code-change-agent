@@ -356,10 +356,10 @@ class Settings(BaseSettings):
     reference_max_bytes: int = Field(default=1_048_576, ge=1024, le=16 * 1024 * 1024)
     reference_timeout_seconds: float = Field(default=20.0, gt=0, le=120)
 
-    # ---- dynamic browser access (S2138; worker only; off by default) ---------------------------
+    # ---- dynamic browser access (S2138; worker only; on by default) ----------------------------
     # There is no list of permitted websites: the Jira Story names the target. These settings only
     # add infrastructure to the platform's hard-deny policy and bound the session.
-    browser_enabled: bool = False
+    browser_enabled: bool = True  # still starts only for an issue that names a website
     browser_image: str | None = None  # default: the image shipped in docker/browser
     browser_session_timeout_seconds: int = Field(default=1800, ge=60, le=3600)
     browser_navigation_timeout_ms: int = Field(default=20_000, ge=1000, le=60_000)

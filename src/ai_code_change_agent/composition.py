@@ -233,10 +233,10 @@ def build_jira_reader(settings: Settings) -> JiraCloudIssueReader | None:
 def build_browser_provider(
     settings: Settings, artifacts: ScopedArtifacts | None = None
 ) -> BrowserProvider | None:
-    """The disposable-browser provider, or None when BROWSER_ENABLED is off (then no Story ever
-    starts a browser). The hard-deny policy is the platform's plus the owner's additions plus ACCA's
-    own configured endpoints; there is no list of permitted websites."""
-    if not settings.browser_enabled:
+    """The disposable-browser provider, or None when this process runs without a browser (then no
+    Story ever starts one). The hard-deny policy is the platform's plus the owner's additions plus
+    ACCA's own configured endpoints; there is no list of permitted websites."""
+    if not browser_in_use(settings):
         return None
     own_hosts, own_ports, own_ips = endpoint_denials(
         [settings.aws_endpoint_url or "", settings.bedrock_endpoint_url or ""]
@@ -270,6 +270,16 @@ def build_browser_provider(
         screenshot_max_bytes=settings.browser_screenshot_max_bytes,
         max_screenshots=settings.browser_max_screenshots_per_attempt,
     )
+
+
+def browser_in_use(settings: Settings) -> bool:
+    """BROWSER_ENABLED (on by default), except in staging and production when neither it nor
+    BROWSER_IMAGE was set: only the reviewed image may run there, so a deployment that configured
+    none starts without a browser instead of not starting at all."""
+    unconfigured = (
+        settings.browser_image is None and "browser_enabled" not in settings.model_fields_set
+    )
+    return settings.browser_enabled and not (_release_enforced(settings) and unconfigured)
 
 
 def _browser_policy(
@@ -318,7 +328,7 @@ def require_browser_image(
     `repository@digest` as BROWSER_IMAGE (an unset one never falls back to the default tag), the
     local image with its id, platform and repo digest, and the Playwright version the client in
     this checkout speaks. Nothing is pulled; no other image is tried. Development is unchanged."""
-    if not settings.browser_enabled or not _release_enforced(settings):
+    if not browser_in_use(settings) or not _release_enforced(settings):
         return
     manifest = _browser_manifest()
     _require_browser_reference(settings, manifest)
@@ -937,6 +947,8 @@ async def worker_app(settings: Settings, aws: AwsClients | None = None) -> Async
         browser = build_browser_provider(settings, artifacts)
         if browser is not None:
             await _reap_browser_orphans()
+        elif settings.browser_enabled:
+            _log.warning("browser_off_no_reviewed_image", app_env=settings.app_env)
         deps = StepDependencies(
             changes=changes,
             profiles=ProfileReader(),

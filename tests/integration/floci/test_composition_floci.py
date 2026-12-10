@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from ai_code_change_agent.composition import worker_app
+from ai_code_change_agent.composition import require_execution_image, worker_app
 from ai_code_change_agent.core.config import Settings
 from ai_code_change_agent.core.errors import ConfigurationError
 from ai_code_change_agent.ingress.lambda_handler import WebhookHandler
@@ -22,6 +22,7 @@ from tests.support.floci import FLOCI_ENDPOINT, unique_name
 from tests.support.jira import EVENT, PROJECT, SECRET, body_bytes, headers
 
 pytestmark = [pytest.mark.floci, pytest.mark.integration]
+ENV_EXAMPLE = (Path(__file__).resolve().parents[3] / ".env.example").read_text()
 
 
 def _settings(floci: str, **kw: Any) -> Settings:
@@ -132,6 +133,43 @@ async def test_the_worker_app_enters_and_exits_cleanly_against_floci(
         assert app.costs.session_id is not None
     async with worker_app(worker_settings):  # a second process start on the same resources
         pass
+
+
+async def test_a_filled_copy_of_env_example_starts_a_worker(
+    worker_settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """.env.example is all a new user copies: filling in what it marks as needed is enough."""
+    filled = {
+        "JIRA_API_TOKEN": "jira-token",
+        "APP_GITHUB_TOKEN": FAKE_PAT,
+        "GIT_COMMIT_IDENTITY_NAME": "Example Committer",
+        "GIT_COMMIT_IDENTITY_EMAIL": "committer@example.invalid",
+        "ANTHROPIC_API_KEY": "sk-test",
+        "APPROVAL_SIGNING_KEY": "k" * 64,
+    }
+    lines = [
+        f"{key}={filled[key]}" if (key := line.split("=", 1)[0]) in filled else line
+        for line in ENV_EXAMPLE.splitlines()
+    ]
+    env = tmp_path / "copied.env"
+    env.write_text("\n".join(lines) + "\n")
+    # this test's own Floci resources and folders, never the developer's
+    for name, value in {
+        "DYNAMODB_TABLE_NAME": worker_settings.dynamodb_table_name,
+        "DYNAMODB_CHECKPOINT_TABLE_NAME": worker_settings.dynamodb_checkpoint_table_name,
+        "DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME": (
+            worker_settings.dynamodb_repository_mappings_table_name
+        ),
+        "SQS_JOB_QUEUE_NAME": worker_settings.sqs_job_queue_name,
+        "S3_BUCKET_NAME": worker_settings.s3_bucket_name,
+        "WORKSPACE_ROOT": str(tmp_path / "ws"),
+        "ARTIFACT_ROOT": str(tmp_path / "artifacts"),
+    }.items():
+        monkeypatch.setenv(name, value)
+    settings = Settings(_env_file=env)
+    require_execution_image(settings, check=lambda _image: "present")
+    async with worker_app(settings) as app:
+        assert app.worker is not None
 
 
 async def test_the_worker_refuses_to_start_on_a_missing_checkpoint_table(

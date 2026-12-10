@@ -263,6 +263,19 @@ def test_check_knows_every_settings_key_of_the_real_example(tmp_path: Path) -> N
     assert "unknown" not in result.stdout
 
 
+def test_an_advanced_setting_is_known_and_survives_a_sync(tmp_path: Path) -> None:
+    """.env.example lists only the usual keys; any other setting a person added is not called
+    unknown and is never dropped."""
+    env = tmp_path / "local.env"
+    env.write_text("DEEP_AGENT_MAX_MODEL_CALLS=40\nBROWSER_ENABLED=false\nAPP_ENV=development\n")
+    checked = run(CHECK, str(env))
+    assert "unknown" not in checked.stdout
+    synced = run(SYNC, str(env), "--apply")
+    assert synced.returncode == 0, synced.stdout + synced.stderr
+    values = dotenv_values(env)
+    assert values["DEEP_AGENT_MAX_MODEL_CALLS"] == "40" and values["BROWSER_ENABLED"] == "false"
+
+
 def test_dry_run_prints_key_names_and_actions_only_and_changes_nothing(tmp_path: Path) -> None:
     example, env = files(tmp_path)
     result = run(SYNC, str(env), "--example", str(example))

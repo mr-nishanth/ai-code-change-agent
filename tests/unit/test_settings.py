@@ -387,15 +387,16 @@ def test_the_task_options_field_and_the_unvalidated_delivery_switch() -> None:
 def test_every_line_the_env_example_leaves_empty_means_unset(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """.env.example ships optional settings as `NAME=`: leaving them empty must not be an error."""
+    """.env.example ships values to fill in as `NAME=`, and a .env may hold any optional setting
+    that way: leaving them empty must not be an error."""
     example = Path(__file__).resolve().parents[2] / ".env.example"
-    empty = []
+    empty = ["BROWSER_IMAGE", "LLM_REQUESTS_PER_MINUTE"]
     for line in example.read_text().splitlines():
         name, separator, value = line.partition("=")
         if separator and not value and name.replace("_", "").isalnum() and name.isupper():
             empty.append(name)
-            monkeypatch.setenv(name, "")
-    assert {"BROWSER_IMAGE", "LLM_REQUESTS_PER_MINUTE"} <= set(empty)
+    for name in empty:
+        monkeypatch.setenv(name, "")
 
     settings = Settings(
         _env_file=None, app_env="test", APP_AWS_ENDPOINT_URL="http://127.0.0.1:4566"

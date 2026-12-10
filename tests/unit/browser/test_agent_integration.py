@@ -168,8 +168,8 @@ def settings(**env: str) -> Settings:
     return Settings(_env_file=None, **env)  # type: ignore[arg-type]
 
 
-def test_browser_is_off_by_default_and_has_no_website_allowlist() -> None:
-    s = settings()
+def test_a_disabled_browser_builds_nothing_and_there_is_no_website_allowlist() -> None:
+    s = settings(browser_enabled="false")
     assert s.browser_enabled is False and build_browser_provider(s) is None
     # no list of permitted websites or networks: the Jira issue is the only source of targets
     assert not [f for f in Settings.model_fields if f.startswith("browser_") and "allow" in f]
