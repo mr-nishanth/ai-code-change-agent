@@ -66,6 +66,8 @@ _LANGUAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 +#.'-]{0,39}")
 _IMAGE = re.compile(r"[a-z0-9][a-z0-9._/-]{0,199}(:[A-Za-z0-9._-]{1,128})?(@sha256:[0-9a-f]{64})?")
 _EMPTY_IS_UNSET = (
     "legacy_max_repair_attempts",
+    "browser_image",
+    "llm_requests_per_minute",
     "jira_base_url",
     "browser_credentials_file",
     "corporate_ca_file",

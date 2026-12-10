@@ -440,3 +440,24 @@ def test_the_task_options_field_and_the_unvalidated_delivery_switch() -> None:
     for bad in ("labels", "customfield_x", "summary", "customfield_1 "):
         with pytest.raises(ValidationError, match="JIRA_OPTIONS_FIELD must be a Jira custom field"):
             s(jira_options_field=bad)
+
+
+def test_every_line_the_env_example_leaves_empty_means_unset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """.env.example ships optional settings as `NAME=`: leaving them empty must not be an error."""
+    example = Path(__file__).resolve().parents[2] / ".env.example"
+    empty = []
+    for line in example.read_text().splitlines():
+        name, separator, value = line.partition("=")
+        if separator and not value and name.replace("_", "").isalnum() and name.isupper():
+            empty.append(name)
+            monkeypatch.setenv(name, "")
+    assert {"BROWSER_IMAGE", "LLM_REQUESTS_PER_MINUTE"} <= set(empty)
+
+    settings = Settings(
+        _env_file=None, app_env="test", ACCA_AWS_ENDPOINT_URL="http://127.0.0.1:4566"
+    )
+
+    assert settings.browser_image is None
+    assert settings.llm_requests_per_minute is None
