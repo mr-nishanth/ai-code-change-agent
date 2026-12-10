@@ -1,0 +1,11 @@
+# Floci's external EC2 image catalog (docs/services/ec2.md "External image catalog"). It replaces
+# the bundled one while compose.yaml here is in use.
+defaultDockerImage: public.ecr.aws/amazonlinux/amazonlinux:2023
+images:
+  - imageId: ami-acca-ubuntu2404
+    dockerImage: acca-floci-ec2:ubuntu24.04
+    name: acca-ubuntu2404
+    description: Ubuntu 24.04 with systemd for make aws-local-test
+    architecture: arm64
+    creationDate: '2026-01-01T00:00:00.000Z'
+    guestRuntime: systemd

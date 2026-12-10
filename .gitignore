@@ -24,6 +24,8 @@ node_modules/
 *.tfstate
 *.tfstate.*
 *.tfplan
+terraform.tfvars
+*.auto.tfvars
 crash.log
 
 # Graphify: only the three shared artifacts are committed (docs/GRAPHIFY.md)

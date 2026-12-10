@@ -3,6 +3,11 @@ output "webhook_url" {
   value       = "${trimsuffix(aws_apigatewayv2_stage.default.invoke_url, "/")}/webhooks/jira"
 }
 
+output "api_id" {
+  description = "Id of the HTTP API."
+  value       = aws_apigatewayv2_api.webhook.id
+}
+
 output "function_name" {
   description = "Name of the webhook Lambda function."
   value       = aws_lambda_function.webhook.function_name

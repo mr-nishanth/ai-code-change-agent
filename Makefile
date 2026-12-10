@@ -141,6 +141,10 @@ lambda-build: ## build the reproducible Lambda ZIP into dist/webhook-lambda.zip
 lambda-deploy-local: ## build and deploy (or update) the webhook Lambda + HTTP API on Floci (idempotent)
 	$(UV) run python scripts/deploy_webhook_lambda_floci.py
 lambda-deploy: lambda-deploy-local
+aws-local-test: ## apply the AWS stack to Floci (EC2 worker included), test it, destroy it; restarts Floci (docs/aws/DEPLOY.md)
+	docker build -t acca-floci-ec2:ubuntu24.04 infra/floci/ec2
+	$(COMPOSE) -f infra/floci/ec2/compose.yaml up -d --wait
+	$(UV) run python scripts/aws_local_test.py
 lambda-delete: ## remove the webhook Lambda, HTTP API and role from Floci
 	$(UV) run python scripts/deploy_webhook_lambda_floci.py --delete
 lambda-status: ## webhook function state, HTTP API id, route, invoke URL (read-only)

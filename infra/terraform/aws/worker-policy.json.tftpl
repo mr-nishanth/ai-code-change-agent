@@ -1,0 +1,126 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AppTable",
+      "Effect": "Allow",
+      "Action": [
+        "dynamodb:GetItem",
+        "dynamodb:PutItem",
+        "dynamodb:UpdateItem",
+        "dynamodb:ConditionCheckItem",
+        "dynamodb:Query",
+        "dynamodb:BatchGetItem",
+        "dynamodb:DescribeTable"
+      ],
+      "Resource": ["${app_table_arn}", "${app_table_arn}/index/*"]
+    },
+    {
+      "Sid": "DeleteOnlyGuardPartitions",
+      "Effect": "Allow",
+      "Action": "dynamodb:DeleteItem",
+      "Resource": "${app_table_arn}",
+      "Condition": {
+        "ForAllValues:StringLike": {
+          "dynamodb:LeadingKeys": ["REQ#*", "CHILDATT#*"]
+        }
+      }
+    },
+    {
+      "Sid": "DenyApprovalControlDeletes",
+      "Effect": "Deny",
+      "Action": "dynamodb:DeleteItem",
+      "Resource": "${app_table_arn}",
+      "Condition": {
+        "ForAnyValue:StringLike": {
+          "dynamodb:LeadingKeys": ["APRX#*", "APRU#*"]
+        }
+      }
+    },
+    {
+      "Sid": "CheckpointTable",
+      "Effect": "Allow",
+      "Action": [
+        "dynamodb:GetItem",
+        "dynamodb:PutItem",
+        "dynamodb:Query",
+        "dynamodb:BatchGetItem",
+        "dynamodb:BatchWriteItem",
+        "dynamodb:DeleteItem",
+        "dynamodb:DescribeTable"
+      ],
+      "Resource": "${checkpoint_table_arn}"
+    },
+    {
+      "Sid": "RepositoryMappingsRead",
+      "Effect": "Allow",
+      "Action": ["dynamodb:BatchGetItem", "dynamodb:DescribeTable"],
+      "Resource": "${mappings_table_arn}"
+    },
+    {
+      "Sid": "JobQueue",
+      "Effect": "Allow",
+      "Action": [
+        "sqs:GetQueueUrl",
+        "sqs:SendMessage",
+        "sqs:ReceiveMessage",
+        "sqs:ChangeMessageVisibility",
+        "sqs:DeleteMessage"
+      ],
+      "Resource": "${queue_arn}"
+    },
+    {
+      "Sid": "Artifacts",
+      "Effect": "Allow",
+      "Action": ["s3:PutObject", "s3:GetObject"],
+      "Resource": "${bucket_arn}/artifacts/*"
+    },
+    {
+      "Sid": "ListArtifacts",
+      "Effect": "Allow",
+      "Action": "s3:ListBucket",
+      "Resource": "${bucket_arn}",
+      "Condition": {
+        "StringLike": {
+          "s3:prefix": "artifacts/*"
+        }
+      }
+    },
+    {
+      "Sid": "Checkpoints",
+      "Effect": "Allow",
+      "Action": ["s3:PutObject", "s3:PutObjectTagging", "s3:GetObject", "s3:DeleteObject"],
+      "Resource": "${bucket_arn}/checkpoints/*"
+    },
+    {
+      "Sid": "CheckpointLifecycleRead",
+      "Effect": "Allow",
+      "Action": "s3:GetLifecycleConfiguration",
+      "Resource": "${bucket_arn}"
+    },
+    {
+      "Sid": "WorkerCode",
+      "Effect": "Allow",
+      "Action": "s3:GetObject",
+      "Resource": "${bucket_arn}/releases/*"
+    },
+    {
+      "Sid": "WorkerSecret",
+      "Effect": "Allow",
+      "Action": "secretsmanager:GetSecretValue",
+      "Resource": "${secret_arn}"
+    },
+    {
+      "Sid": "ConfiguredModelsOnly",
+      "Effect": "Allow",
+      "Action": "bedrock:InvokeModel",
+      "Resource": ${bedrock_model_arns}
+    },
+    {
+      "Sid": "WorkerLogs",
+      "Effect": "Allow",
+      "Action": ["logs:CreateLogStream", "logs:PutLogEvents", "logs:DescribeLogStreams"],
+      "Resource": "${log_group_arn}:*"
+    }
+  ]
+}
