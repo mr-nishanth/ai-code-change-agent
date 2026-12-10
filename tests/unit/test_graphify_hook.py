@@ -84,7 +84,13 @@ def repo(tmp_path: Path) -> Repo:
     work.mkdir()
     r = Repo(work, env)
     r.git("init", "-q", "-b", "main")
-    for name in ("scripts/graphify.sh", ".githooks/pre-commit", ".gitignore", ".gitattributes"):
+    for name in (
+        "scripts/graphify.sh",
+        "scripts/graphify_site/sitecustomize.py",
+        ".githooks/pre-commit",
+        ".gitignore",
+        ".gitattributes",
+    ):
         (work / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(ROOT / name, work / name)
     r.write("app.py", "one\n")

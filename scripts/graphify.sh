@@ -38,6 +38,8 @@ build() {
   work=$(mktemp -d "${TMPDIR:-/tmp}/graphify.XXXXXX")
   trap 'rm -rf "$work"' EXIT
   trap 'exit 130' INT TERM
+  work=$(cd "$work" && pwd -P) # macOS: /var is a symlink; the exact-case root must be real
+  site="$PWD/scripts/graphify_site"
   mkdir "$work/repo"
   # The old graph is left out, so every build starts clean: deletes and renames need no care.
   git ls-files -z -- . ":(exclude)$OUT" | git checkout-index -z --stdin --prefix="$work/repo/"
@@ -45,7 +47,9 @@ build() {
     # shellcheck disable=SC2046
     unset $(git rev-parse --local-env-vars) $(env | sed -n 's/^\(GRAPHIFY_[A-Z_]*\)=.*/\1/p')
     cd "$work/repo"
-    GRAPHIFY_BACKEND=none GRAPHIFY_NO_AUTO_REFRESH=1 GRAPHIFY_NO_TIPS=1 PYTHONHASHSEED=0 \
+    # See graphify_site/sitecustomize.py: makes macOS resolve file names the way Linux does.
+    PYTHONPATH="$site" GRAPHIFY_EXACT_CASE_ROOT="$work/repo" \
+      GRAPHIFY_BACKEND=none GRAPHIFY_NO_AUTO_REFRESH=1 GRAPHIFY_NO_TIPS=1 PYTHONHASHSEED=0 \
       graphify --offline --from "graphifyy[terraform]==$VERSION" graphify update .
   ) >"$work/log" 2>&1 || {
     cat "$work/log" >&2

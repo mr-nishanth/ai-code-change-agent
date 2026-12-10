@@ -43,6 +43,12 @@ make graphify-refresh   # rebuild from the staged files and stage the result
 make graphify-check     # fail if the staged graph is stale; changes nothing
 ```
 
+## What is indexed
+
+The hook indexes tracked files only. `.gitignore` applies, and [`.graphifyignore`](../.graphifyignore) (same syntax) leaves out files that Git should track but the graph should not. See [ignoring files](https://docs.graphify.com/open-source/configuration/ignoring-files).
+
+There is no [`.graphifyrc`](https://docs.graphify.com/open-source/configuration/graphifyrc): it only sets language overrides and the HTML size limit, and the defaults fit this repository. The hosted [Graphify platform](https://docs.graphify.com/platform/overview) is not used.
+
 ## Merge conflicts
 
 `graph.json` is one long line, so two branches that both change code conflict on it. Do not merge it by hand:
@@ -81,7 +87,13 @@ To block merging a stale graph, add `graphify-validation` as a required status c
 
 Edit `VERSION` and `RESOLVED_BEFORE` in `scripts/graphify.sh` (the only place; hook and CI both use it), run `make graphify-setup graphify-refresh`, and commit.
 
-`RESOLVED_BEFORE` freezes the versions of Graphify's own dependencies, which is what makes macOS and Linux produce identical bytes.
+`RESOLVED_BEFORE` freezes the versions of Graphify's own dependencies.
+
+Then confirm that macOS and Linux still agree: push the branch with CI validation on. A new version can introduce a new platform difference, and only a Linux build of a Mac-made graph shows it.
+
+## Why macOS and Linux agree
+
+macOS ignores letter case in file names and Linux does not. Graphify resolves imports by asking whether a file exists, so on a Mac `from x import Table` also matched `table.py`, producing wrong edges and a graph CI could not reproduce. `scripts/graphify_site/sitecustomize.py` makes lookups inside the build case-exact. It applies to the build only, not to your own `graphify` commands.
 
 ## Limits
 

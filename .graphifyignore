@@ -1,0 +1,7 @@
+# Left out of the knowledge graph (gitignore syntax; .gitignore applies as well).
+# The committed graph is built from tracked files only. These rules also keep local tool
+# folders out when someone runs `graphify` by hand in a working tree.
+graphify-out/
+.claude/
+.superpowers/
+.work/
