@@ -9,10 +9,9 @@
 #   ACCA_FLOCI_ENDPOINT_URL=http://127.0.0.1:4577 sh infra/floci/init/bootstrap.sh
 #   docker compose -p acca-verify ... down -v    # removes only this project
 #
-# Differences from the development stack: container acca-verify-floci on 127.0.0.1:4577 only (no
-# RDS proxy ports), volume acca_verify_floci_data, network acca-verify, NO Docker socket and no web
-# console sidecar, so it cannot start, see or remove any container (ECR/RDS/ECS/Lambda that need
-# Docker are unavailable).
+# Differences from the development stack: container acca-verify-floci on 127.0.0.1:4577 only,
+# volume acca_verify_floci_data, network acca-verify, NO Docker socket and no web
+# console sidecar, so it cannot start, see or remove any container (Lambda is unavailable).
 # `!override` replaces the lists and maps of the base file instead of merging them.
 services:
   floci:

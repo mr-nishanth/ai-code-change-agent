@@ -1,4 +1,4 @@
-"""Floci API-level coverage for STS/IAM, S3, SQS (DLQ redrive), Secrets Manager and CloudWatch.
+"""Floci API-level coverage for STS/IAM, S3 and SQS (DLQ redrive).
 
 Every test creates uniquely named resources against the local emulator and deletes them in `finally`.
 IAM enforcement is off by default in Floci, so only the IAM API surface is asserted, never authorisation."""
@@ -6,7 +6,6 @@ IAM enforcement is off by default in Floci, so only the IAM API surface is asser
 import json
 import time
 import uuid
-from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import unquote
 
@@ -148,122 +147,3 @@ def test_sqs_dead_letter_redrive_and_move_back(floci: str) -> None:
                 sqs.delete_queue(QueueUrl=main_url)
         finally:
             sqs.delete_queue(QueueUrl=dlq_url)
-
-
-def test_secrets_manager_versions(floci: str) -> None:
-    sm = floci_client("secretsmanager")
-    name = unique_name("acca/secret")
-    created = sm.create_secret(Name=name, SecretString="first-value")
-    try:
-        first = sm.get_secret_value(SecretId=name)
-        assert first["SecretString"] == "first-value"
-        assert first["VersionId"] == created["VersionId"]
-        assert "AWSCURRENT" in first["VersionStages"]
-
-        updated = sm.put_secret_value(SecretId=name, SecretString="second-value")
-        assert updated["VersionId"] != created["VersionId"]
-        assert "AWSCURRENT" in updated["VersionStages"]
-        current = sm.get_secret_value(SecretId=name)
-        assert current["SecretString"] == "second-value"
-        assert current["VersionId"] == updated["VersionId"]
-
-        described = sm.describe_secret(SecretId=name)
-        assert described["Name"] == name
-        assert described["ARN"] == created["ARN"]
-        assert "AWSCURRENT" in described["VersionIdsToStages"][updated["VersionId"]]
-    finally:
-        sm.delete_secret(SecretId=name, ForceDeleteWithoutRecovery=True)
-
-
-def test_cloudwatch_logs_put_get_and_filter(floci: str) -> None:
-    logs = floci_client("logs")
-    group = f"/acca/s2115/{uuid.uuid4().hex}"
-    stream = "worker-1"
-    logs.create_log_group(logGroupName=group)
-    try:
-        logs.create_log_stream(logGroupName=group, logStreamName=stream)
-        now_ms = int(time.time() * 1000)
-        logs.put_log_events(
-            logGroupName=group,
-            logStreamName=stream,
-            logEvents=[
-                {"timestamp": now_ms, "message": "job started"},
-                {"timestamp": now_ms + 1, "message": "job failed: timeout"},
-            ],
-        )
-        events = logs.get_log_events(logGroupName=group, logStreamName=stream, startFromHead=True)[
-            "events"
-        ]
-        assert [event["message"] for event in events] == ["job started", "job failed: timeout"]
-
-        filtered = wait_until(
-            lambda: logs.filter_log_events(logGroupName=group, filterPattern="failed")["events"],
-            timeout=15,
-        )
-        assert [event["message"] for event in filtered] == ["job failed: timeout"]
-    finally:
-        logs.delete_log_group(logGroupName=group)
-
-
-def test_cloudwatch_metrics_put_query_and_list(floci: str) -> None:
-    cw = floci_client("cloudwatch")
-    namespace = f"ACCA/S2115/{uuid.uuid4().hex}"
-    metric = "JobsCompleted"
-    dimensions = [{"Name": "Queue", "Value": "default"}]
-    now = datetime.now(UTC).replace(microsecond=0)
-    cw.put_metric_data(
-        Namespace=namespace,
-        MetricData=[
-            {
-                "MetricName": metric,
-                "Dimensions": dimensions,
-                "Timestamp": now - timedelta(seconds=offset),
-                "Value": value,
-                "Unit": "Count",
-            }
-            for offset, value in ((0, 1.0), (1, 2.0), (2, 3.0))
-        ],
-    )
-    start, end = now - timedelta(minutes=5), now + timedelta(minutes=5)
-
-    def statistics_sum() -> float | None:
-        points = cw.get_metric_statistics(
-            Namespace=namespace,
-            MetricName=metric,
-            Dimensions=dimensions,
-            StartTime=start,
-            EndTime=end,
-            Period=600,
-            Statistics=["Sum"],
-        )["Datapoints"]
-        total = sum(point["Sum"] for point in points)
-        return total if total == 6.0 else None
-
-    assert wait_until(statistics_sum, timeout=20) == 6.0
-
-    def data_sum() -> float | None:
-        results = cw.get_metric_data(
-            MetricDataQueries=[
-                {
-                    "Id": "jobs",
-                    "MetricStat": {
-                        "Metric": {
-                            "Namespace": namespace,
-                            "MetricName": metric,
-                            "Dimensions": dimensions,
-                        },
-                        "Period": 600,
-                        "Stat": "Sum",
-                    },
-                }
-            ],
-            StartTime=start,
-            EndTime=end,
-        )["MetricDataResults"]
-        total = sum(results[0]["Values"]) if results else 0.0
-        return total if total == 6.0 else None
-
-    assert wait_until(data_sum, timeout=20) == 6.0
-
-    listed = cw.list_metrics(Namespace=namespace)["Metrics"]
-    assert [(item["MetricName"], item["Dimensions"]) for item in listed] == [(metric, dimensions)]

@@ -1096,7 +1096,7 @@ Program `ai-code-change`, global `--json` (`cli/main.py:65-73`). There is no HTT
 - **Health:** none. FastAPI, its `/health/live` and `/health/ready` routes and the API container were removed (ADR-016).
 - **Tracing:** LangSmith, worker only (6.7).
 - **Costs:** per-attempt and session reports (6.6), `ai-code-change costs`.
-- **Metrics and alarms:** none in code. CloudWatch log groups exist only in the Floci bootstrap; no log shipping in code (UNVERIFIED for production).
+- **Metrics and alarms:** none in code. No log shipping in code (UNVERIFIED for production).
 
 ## 15. Known code findings
 
@@ -1113,8 +1113,8 @@ Program `ai-code-change`, global `--json` (`cli/main.py:65-73`). There is no HTT
 | F7 | SQS `maxReceiveCount` 20 vs `JOB_MAX_ATTEMPTS` 3: a valid job's message can be dead-lettered after 20 receives (for example repeated not-due visibility changes); recovery relies on the sweep; no DLQ redrive in code | `infra/floci/init/10-sqs.sh:15`; `persistence/dynamodb/job_queue.py:9-11`, `:511-526` |
 | F8 | Corrected: FastAPI (and with it `/docs` and `/openapi.json`) was removed; the webhook is a native Lambda behind an HTTP API route for `POST /webhooks/jira` only | ADR-016 |
 | F9 | Corrected: the API readiness probe was removed; only the worker fails fast on both tables | `composition.py` `require_tables` |
-| F10 | The Floci bootstrap creates ECR, Secrets Manager, CloudWatch Logs and a scratch bucket that the application never uses | `infra/floci/init/20-s3.sh:8`, `30-ecr.sh`, `40-secrets.sh`, `50-logs.sh` |
-| F11 | No applied production IaC; `infra/terraform/local` is validate-only against Floci and `infra/terraform/webhook-ingress` (HTTP API, webhook Lambda, its role) is validate-only and never applied. Worker topology, IAM, PITR, deletion protection and artifact lifecycle are UNVERIFIED | `infra/terraform/local/versions.tf:1-3`, `main.tf:59`; `infra/terraform/webhook-ingress/versions.tf` |
+| F10 | Corrected: the Floci bootstrap no longer creates ECR, Secrets Manager, CloudWatch Logs or a scratch bucket; it creates only what the application uses | `infra/floci/init/` |
+| F11 | No applied production IaC; `infra/terraform/local` is validate-only against Floci and `infra/terraform/webhook-ingress` (HTTP API, webhook Lambda, its role) is validate-only and never applied. Worker topology, IAM, PITR, deletion protection and artifact lifecycle are UNVERIFIED | `infra/terraform/local/versions.tf:1-3`, `main.tf:53`; `infra/terraform/webhook-ingress/versions.tf` |
 | F12 | No S3 lifecycle rule for `artifacts/` (only the checkpoint saver's rule) | `orchestration/langgraph/checkpointer.py:61` |
 | F13 | Stale docstring: `application/jira/reports.py` says the worker's dispatcher calls `retry_due` on its relay tick; it runs as the periodic `jira_report_retry` step of the maintenance task on the sweep cadence | `application/jira/reports.py:19`; `application/jobs/worker.py:167-180`; `composition.py:658` |
 

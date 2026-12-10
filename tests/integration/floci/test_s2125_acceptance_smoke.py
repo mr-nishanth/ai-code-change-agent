@@ -31,7 +31,6 @@ APP_TABLE = "acca-local-app"
 CHECKPOINT_TABLE = "acca-local-checkpoints"
 JOB_QUEUE = "acca-local-jobs"
 ARTIFACT_BUCKET = "acca-local-artifacts"
-SCRATCH_BUCKET = "acca-local-scratch"
 
 
 def _require_floci() -> str:
@@ -159,8 +158,7 @@ def test_bootstrapped_floci_stays_on_loopback_and_round_trips(
     finally:
         aws.sqs.delete_queue(QueueUrl=probe_url)
 
-    for bucket in (ARTIFACT_BUCKET, SCRATCH_BUCKET):
-        aws.s3.head_bucket(Bucket=bucket)
+    aws.s3.head_bucket(Bucket=ARTIFACT_BUCKET)
     body = token.encode()
     key = f"s2125-smoke/{token}.bin"
     aws.s3.put_object(Bucket=ARTIFACT_BUCKET, Key=key, Body=body)

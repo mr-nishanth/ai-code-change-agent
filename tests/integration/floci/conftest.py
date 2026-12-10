@@ -28,7 +28,7 @@ def _docker(*args: str) -> subprocess.CompletedProcess[str]:
 
 @pytest.fixture(scope="session")
 def docker_ready() -> None:
-    """For tests whose Floci resources run as containers (Lambda, ECS, RDS)."""
+    """For tests whose Floci resources run as containers (the Lambda, the Bedrock proxy)."""
     if shutil.which("docker") is None:
         pytest.skip("docker CLI not found")
     if _docker("version", "--format", "{{.Server.Version}}").returncode != 0:

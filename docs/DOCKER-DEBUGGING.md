@@ -9,7 +9,7 @@ added to `infra/docker-compose.yml`.
 | Compose project | File | Containers | Network |
 |---|---|---|---|
 | `acca-floci` | `infra/docker-compose.yml` | `acca-floci` (DynamoDB, SQS, S3, Bedrock Runtime on `127.0.0.1:4566`) | `acca-floci` |
-| none (started by Floci) | - | the web console sidecar (`127.0.0.1:4500`), the ECR registry sidecar, the webhook Lambda deployed by `scripts/deploy_webhook_lambda_floci.py` (`floci-aws-<function>-<id>`, created on the first invocation, removed after 300 s idle), RDS/ECS/Lambda containers of the Floci emulator tests (`tests/integration/floci/test_floci_containers.py`); all labelled `floci=true` | `acca-floci` |
+| none (started by Floci) | - | the web console sidecar (`127.0.0.1:4500`), the webhook Lambda deployed by `scripts/deploy_webhook_lambda_floci.py` (`floci-aws-<function>-<id>`, created on the first invocation, removed after 300 s idle); all labelled `floci=true` | `acca-floci` |
 | none (started by the worker) | - | sandboxes `aica-sbx-*`, validation and command containers `aica-<attempt>-*`, dependency `aica-resolver-*` / `aica-installer-*`, the allow-list proxy `aica-egress-*`; all labelled `aica.managed=true` | `none`, or the `--internal` `aica-dep-resolver` network |
 
 The worker itself is a host process (`uv run ai-code-change worker`; `make worker-start` runs it in the background and `make logs` follows `var/log/worker.log`), not a container. There is no application Compose project any more: the FastAPI API container (`acca-api`, `compose.yaml`) was removed in favour of the webhook Lambda (ADR-016).

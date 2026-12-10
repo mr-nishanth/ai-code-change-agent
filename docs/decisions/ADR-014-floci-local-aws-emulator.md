@@ -24,10 +24,8 @@ without a real AWS account, real credentials or a path to real AWS.
   `floci` pytest marker (`tests/integration/floci/`, helper `tests/support/floci.py`), the idempotent
   bootstrap (`infra/floci/init/`) and the validate-only Terraform. Sandboxes never reach it
   (`--network none`).
-- **Separate project and network.** Floci and every container it spawns (Lambda runtimes, ECS tasks, RDS
-  instances, the ECR `registry:2` sidecar) sit on the `acca-floci` network and are labelled `floci=true`.
-- **Loopback ports only.** `127.0.0.1:4566` (AWS APIs and the ECR registry) and
-  `127.0.0.1:7001-7005` (RDS proxies of the emulator tests). The Floci entrypoint listens on `0.0.0.0`
+- **Separate project and network.** Floci and every container it spawns (Lambda runtimes, the web console) sit on the `acca-floci` network and are labelled `floci=true`.
+- **Loopback ports only.** `127.0.0.1:4566` (AWS APIs) only. The Floci entrypoint listens on `0.0.0.0`
   inside the container, so the loopback host binding is the exposure control.
 - **Dummy credentials only.** `test`/`test`, region `us-east-1`. Tests build an explicit boto3
   Session; scripts unset `AWS_PROFILE` and session variables and point `AWS_CONFIG_FILE` and
@@ -36,18 +34,19 @@ without a real AWS account, real credentials or a path to real AWS.
   credentials configured.
 - **Explicit Docker-socket exception.** [ARCHITECTURE.md](../ARCHITECTURE.md#future-worker-deployment-proposed-not-implemented)
   says: *"Do not mount the Docker socket into a general-purpose container, and never into a sandbox."*
-  Floci needs `/var/run/docker.sock` to run Lambda, ECS, RDS and ECR as sibling containers. It is
+  Floci needs `/var/run/docker.sock` to run the webhook Lambda and the web console as sibling containers. It is
   granted to **this one container only**, on these terms:
   - Floci is a single-purpose local emulator, not a general-purpose container, and runs only on a
     developer machine; never in CI against shared daemons, never in staging or production;
   - the socket is never mounted into the sandboxes, the dependency resolver or any
-    container Floci spawns (Floci itself rejects the socket as an ECS host volume);
+    container Floci spawns;
   - the socket gives Floci root-equivalent control of the host Docker daemon (it can start, stop and
     remove any container, including live sandboxes). Floci's own reconciliation only touches containers
     labelled `floci=true`; heavy Floci tests are run only when no agent run or live sandbox is active;
   - stop Floci (`docker compose -f infra/docker-compose.yml down`, or `make floci-down`, which stops it and keeps its volume) when it is not in use.
-- **Storage:** `FLOCI_STORAGE_MODE=persistent` in the dedicated volume, with
-  `FLOCI_STORAGE_PRUNE_VOLUMES_ON_DELETE=true` so emulator volumes go with their resource.
+- **Storage:** `FLOCI_STORAGE_MODE=persistent` in the dedicated volume.
+- **Only the services the application uses.** The ECR, ECS, RDS, Secrets Manager and CloudWatch resources,
+  ports and emulator tests of the first version were removed; nothing in the application called them.
 - **Only documented Floci 2.5.0 settings** in `infra/docker-compose.yml`.
 
 ## Consequences
