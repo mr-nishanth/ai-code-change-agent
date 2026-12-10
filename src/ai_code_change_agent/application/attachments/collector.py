@@ -54,10 +54,6 @@ class AttachmentInput:
     sha256: str
     content: bytes
 
-    @property
-    def is_image(self) -> bool:
-        return self.mime_type in rules.IMAGE_TYPES
-
 
 @dataclass(frozen=True)
 class AttachmentNote:

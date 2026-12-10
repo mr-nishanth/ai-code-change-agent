@@ -21,7 +21,6 @@ from ai_code_change_agent.composition import (
     build_sandbox_manager,
     build_workspace_runtime,
     execution_adapters,
-    execution_images,
     validation_engine,
 )
 from ai_code_change_agent.core.config import Settings
@@ -433,7 +432,7 @@ def test_one_mapping_provides_every_part(tmp_path: Path) -> None:
     assert python.dependencies.preparer is preparer
     assert python.dependencies.max_packages == settings.dependency_max_packages
     assert python.dependencies.index_url == settings.dependency_index_url
-    assert execution_images(settings) == {"python": "img:1"}
+    assert {f: a.image for f, a in execution_adapters(settings).items()} == {"python": "img:1"}
     runtime = build_workspace_runtime(settings)
     assert runtime._images == {"python": "img:1"}
     assert runtime._container_toolchains == {"python": PYTHON_CONTAINER}

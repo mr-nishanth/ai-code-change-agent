@@ -997,12 +997,6 @@ class Settings(BaseSettings):
             return "bedrock-floci"
         return self.llm_provider
 
-    @property
-    def llm_configured(self) -> bool:
-        if self.llm_provider == "bedrock":
-            return self.llm_model is not None and self.bedrock_region is not None
-        return self.llm_model is not None and self.anthropic_api_key is not None
-
 
 def _local_endpoint(url: str) -> bool:
     try:

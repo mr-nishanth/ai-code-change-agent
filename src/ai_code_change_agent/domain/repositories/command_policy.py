@@ -117,16 +117,6 @@ class CommandPolicy:
         self.version = version
         self._toolchains = {t.family: t for t in toolchains}
 
-    @property
-    def families(self) -> tuple[str, ...]:
-        return tuple(sorted(self._toolchains))
-
-    def describe(self) -> dict[str, tuple[str, ...]]:
-        return {f: tuple(sorted(t.executables)) for f, t in sorted(self._toolchains.items())}
-
-    def has_family(self, family: str) -> bool:
-        return family in self._toolchains
-
     def check(
         self,
         *,

@@ -6,7 +6,6 @@ The reservation is replaced by the priced cost when usage arrives. Missing usage
 keeps the reservation. A failed store call refuses the model call.
 """
 
-import asyncio
 import uuid
 from decimal import Decimal
 from typing import Protocol
@@ -53,48 +52,3 @@ def maximum_call_usd(
     if worst is None:
         raise CampaignAccountingError("no price is configured for a campaign reservation")
     return worst.total * US_GEO_MULTIPLIER
-
-
-class MemoryCampaignLedger:
-    """In-process ledger. Tests and a single process. Dynamo is the shared one."""
-
-    def __init__(self, ceiling_usd: Decimal) -> None:
-        if ceiling_usd <= 0:
-            raise CampaignAccountingError("campaign ceiling must be positive")
-        self.ceiling = ceiling_usd
-        self.spent = Decimal(0)
-        self._holds: dict[uuid.UUID, tuple[Decimal, Decimal | None]] = {}
-        self._lock = asyncio.Lock()
-
-    async def authorize(self, call_id: uuid.UUID, estimate_usd: Decimal) -> None:
-        if estimate_usd <= 0:
-            raise CampaignAccountingError("campaign reservation must be positive")
-        async with self._lock:
-            if call_id in self._holds:
-                return
-            if self.spent + estimate_usd > self.ceiling:
-                raise CampaignBudgetExceededError(
-                    f"campaign cost {self.spent + estimate_usd:.4f} USD > {self.ceiling} USD"
-                )
-            self._holds[call_id] = (estimate_usd, None)
-            self.spent += estimate_usd
-
-    async def settle(self, call_id: uuid.UUID, actual_usd: Decimal | None) -> None:
-        async with self._lock:
-            hold = self._holds.get(call_id)
-            if hold is None:
-                raise CampaignAccountingError("campaign reservation is missing")
-            reserved, settled = hold
-            if settled is not None:
-                return
-            charge = reserved if actual_usd is None else actual_usd
-            if charge < 0:
-                raise CampaignAccountingError("campaign charge must not be negative")
-            updated = self.spent - reserved + charge
-            if updated > self.ceiling:
-                self._holds[call_id] = (reserved, reserved)
-                raise CampaignBudgetExceededError(
-                    f"campaign cost {updated:.4f} USD > {self.ceiling} USD"
-                )
-            self.spent = updated
-            self._holds[call_id] = (reserved, charge)

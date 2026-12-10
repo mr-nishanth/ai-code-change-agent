@@ -261,7 +261,6 @@ async def test_the_gateway_helper_has_a_name_and_small_limits() -> None:
     assert _value(helper, "--pids-limit") == [str(session._NETFIX_PIDS)]
     assert _value(helper, "--memory") == [f"{session._NETFIX_MEMORY_MB}m"]
     assert _value(helper, "--memory-swap") == [f"{session._NETFIX_MEMORY_MB}m"]
-    assert "browser-netfix" in session._ROLES
     rm = docker.sub("rm", "-f")[-1]
     assert s.netfix_container not in rm  # it ran and removed itself (--rm)
 

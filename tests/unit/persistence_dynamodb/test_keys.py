@@ -37,8 +37,6 @@ R, A, P, OID = str(RID), str(AID), str(REPO), str(OTHER)
         (keys.child(RID, OTHER), f"REQ#{R}", f"CHILD#{OID}"),
         (keys.child_pointer(OTHER), f"CHILD#{OID}", "PTR"),
         (keys.child_attempt_link(AID), f"CHILDATT#{A}", "PTR"),
-        (keys.usage_attempt_copy(AID, TS, "run-1"), f"USAGE#ATT#{A}", f"{T}#run-1"),
-        (keys.usage_session_copy("ses-9", TS, "run-1"), "USAGE#SES#ses-9", f"{T}#run-1"),
         (keys.llm_call_guard("run-1"), "LLMCALL#run-1", "GUARD"),
         (keys.provider_message_guard("msg_01"), "LLMMSG#msg_01", "GUARD"),
         (keys.job(OTHER), f"JOB#{OID}", "JOB"),

@@ -35,9 +35,6 @@ class ScopePolicy:
             return EventKind.COMMENT_IGNORED
         return EventKind.UNSUPPORTED
 
-    def check_event(self, event: str) -> IgnoreReason | None:
-        return None if event == self.supported_event else IgnoreReason.EVENT_NOT_SUPPORTED
-
     def check_issue(self, issue: IssueRef) -> IgnoreReason | None:
         """Only the project is scoped; any issue type is accepted."""
         return self.check_project(issue.project_key)

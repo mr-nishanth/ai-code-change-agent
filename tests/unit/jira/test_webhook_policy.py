@@ -13,14 +13,6 @@ def issue(project: str = "AAA", itype: str = "Story") -> IssueRef:
     return IssueRef(issue_id="1", issue_key=f"{project}-1", project_key=project, issue_type=itype)
 
 
-def test_supported_event_passes() -> None:
-    assert POLICY.check_event("evt:created") is None
-
-
-def test_other_event_is_ignored() -> None:
-    assert POLICY.check_event("evt:updated") is IgnoreReason.EVENT_NOT_SUPPORTED
-
-
 @pytest.mark.parametrize("project", ["AAA", "BBB"])
 def test_allowed_projects_pass(project: str) -> None:
     assert POLICY.check_issue(issue(project)) is None

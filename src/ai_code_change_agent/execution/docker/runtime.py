@@ -1163,16 +1163,6 @@ class DockerWorkspaceRuntime:
             await self._docker_call("rm", "-f", *ids)
         return len(ids), True
 
-    async def check_ready(self) -> dict[str, bool]:
-        """Docker reachable, and each configured image present locally (nothing is pulled)."""
-        status = {
-            "docker": (await self._docker_call("version", "--format", "{{.Server.Version}}"))[0]
-            == 0
-        }
-        for family, image in sorted(self._images.items()):
-            status[f"image:{family}"] = (await self._docker_call("image", "inspect", image))[0] == 0
-        return status
-
 
 IMAGE_BUILD_HINT = "Run: make image-build"  # the one remedy; the sandbox never pulls an image
 

@@ -94,8 +94,8 @@ async def test_one_image_is_validated_stored_and_returned(
 ) -> None:
     bundle = await _collector(_Reader(CONTENT), artifacts).collect(_issue(PNG), scope)
     (item,) = bundle.inputs
-    assert (item.attachment_id, item.name, item.mime_type, item.is_image) == (
-        "10001", "layout.png", "image/png", True,
+    assert (item.attachment_id, item.name, item.mime_type) == (
+        "10001", "layout.png", "image/png",
     )  # fmt: skip
     assert item.content == files.png() and item.sha256 == rules.sha256(files.png())
     kinds = sorted(m.kind for m in await artifacts.list(scope))
@@ -109,7 +109,7 @@ async def test_multiple_images_and_a_pdf_keep_jira_order(
     artifacts: ArtifactService, scope: ArtifactScope
 ) -> None:
     bundle = await _collector(_Reader(CONTENT), artifacts).collect(_issue(PNG, JPG, PDF), scope)
-    assert [(i.attachment_id, i.is_image) for i in bundle.inputs] == [
+    assert [(i.attachment_id, i.mime_type.startswith("image/")) for i in bundle.inputs] == [
         ("10001", True), ("10002", True), ("10003", False),
     ]  # fmt: skip
 

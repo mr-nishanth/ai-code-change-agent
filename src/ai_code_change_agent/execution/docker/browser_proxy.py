@@ -610,12 +610,6 @@ def _policy_parser() -> argparse.ArgumentParser:
     return p
 
 
-def parse_policy_args(argv: list[str]) -> destinations.DestinationPolicy:
-    """The destination policy the command line describes (exits on a malformed network)."""
-    a = _policy_parser().parse_args(argv)
-    return _policy(a)
-
-
 def _policy(a: argparse.Namespace) -> destinations.DestinationPolicy:
     sites: list[tuple[str, int]] = []
     for value in a.target:

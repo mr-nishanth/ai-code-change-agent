@@ -180,7 +180,7 @@ def test_manifest_limits(base: Path) -> None:
     with pytest.raises(e.WorkspaceLimitError):
         fs.manifest(base, max_entries=10, max_bytes=8)
     usage = fs.measure_tree(base)  # bytes on disk (blocks), not apparent sizes
-    assert usage.entries == 3 and usage.bytes >= 12 and fs.tree_size(base) == usage.bytes
+    assert usage.entries == 3 and usage.bytes >= 12
 
 
 async def test_directory_baseline_streams_files_and_skips_git(tmp_path: Path) -> None:

@@ -11,7 +11,7 @@ from ai_code_change_agent.application.jira.models import JiraIssue, JiraRichText
 from ai_code_change_agent.application.repositories.live_resolver import LiveRepositoryResolver
 from ai_code_change_agent.domain.changes.multirepo import (
     RepositoryDeclaration,
-    annotations,
+    _parse,
     declarations_for,
 )
 from tests.support.mappings import FakeMappings, summary_for
@@ -63,6 +63,11 @@ class ScriptedAccess:
 
 def live_resolver(*answers: ProviderRepositoryState) -> LiveRepositoryResolver:
     return LiveRepositoryResolver(ScriptedAccess(*answers))
+
+
+def annotations(story: str) -> list[RepositoryDeclaration]:
+    """The description's annotation blocks, one per annotated repository."""
+    return _parse(story)[0]
 
 
 def declare(story: str) -> list[RepositoryDeclaration]:

@@ -23,13 +23,12 @@ from ai_code_change_agent.domain.dependencies.inventory import (
 )
 from ai_code_change_agent.domain.dependencies.manifests import (
     MAX_MANIFEST_BYTES,
-    _MappingRepoReader,
-    discover_dependencies_from_files,
     discover_repository_dependencies,
     inventory_repository_tree,
 )
 from ai_code_change_agent.domain.dependencies.paths import toml_keys_too_deep
 from ai_code_change_agent.domain.dependencies.policy import TargetEnvironment
+from tests.support.dependencies import MappingRepoReader, discover_dependencies_from_files
 
 LINUX_X86 = TargetEnvironment(platform_machine="x86_64")
 Files = Mapping[str, str | bytes]
@@ -42,7 +41,7 @@ def _bytes(files: Files) -> dict[str, bytes]:
 
 def inventory_dependency_files(files: Mapping[str, bytes]) -> RepositoryInventory:
     """The inventory of an in-memory file map (the reader planning uses on stored baselines)."""
-    return inv.scan_repository(_MappingRepoReader(files), LINUX_X86)
+    return inv.scan_repository(MappingRepoReader(files), LINUX_X86)
 
 
 def _write(root: Path, files: Files) -> None:

@@ -45,7 +45,6 @@ _SECCOMP_PROFILE = Path(__file__).with_name("seccomp_profile.json").resolve()
 
 _PROXY_READY = "browser-proxy ready"
 _NAME_PREFIX = "aica-browser-"
-_ROLES = ("browser-net", "browser-proxy", "browser", "browser-netfix")
 _NETFIX_PIDS = 16  # the gateway helper runs one "ip route" command
 _NETFIX_MEMORY_MB = 32
 _POLL_SECONDS = 0.2  # proxy readiness polling

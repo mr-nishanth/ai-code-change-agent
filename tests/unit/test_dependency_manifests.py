@@ -7,7 +7,6 @@ import pytest
 
 from ai_code_change_agent.domain.dependencies.manifests import (
     MAX_INCLUDE_DEPTH,
-    discover_dependencies_from_files,
     discover_repository_dependencies,
     merge_dependency_requests,
 )
@@ -16,6 +15,7 @@ from ai_code_change_agent.domain.dependencies.policy import (
     DependencyRequest,
     TargetEnvironment,
 )
+from tests.support.dependencies import discover_dependencies_from_files
 
 H1 = "1" * 64
 H2 = "2" * 64

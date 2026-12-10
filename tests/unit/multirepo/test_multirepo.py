@@ -23,7 +23,6 @@ from ai_code_change_agent.application.multirepo.coordinator import (
     REPORT_JOB,
     Coordinator,
     MultiRepoBlockedError,
-    report_marker,
 )
 from ai_code_change_agent.application.multirepo.models import (
     Child,
@@ -531,7 +530,7 @@ async def test_success_posts_once_to_the_parent_story_and_persists_the_comment_i
     _, _store, _, reporter, parent = await finished_parent()
     assert [k for k, _ in reporter.texts] == ["SHOP-100"]
     text = reporter.texts[0][1]
-    assert report_marker(parent.id, parent.report_round) in text
+    assert f"aica-report-{parent.id}-r{parent.report_round}" in text
     assert parent.jira_report == "SUCCEEDED" and parent.jira_comment_id == "10001"
     assert reporter.lookups == 0  # a first attempt never needs reconciliation
 

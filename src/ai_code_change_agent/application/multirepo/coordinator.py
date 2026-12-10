@@ -73,7 +73,7 @@ class ReportRetryableError(Exception):
 
 
 def parent_report_id(parent_id: uuid.UUID, report_round: int) -> str:
-    """The durable report of one aggregated round; its marker is `report_marker` (unchanged)."""
+    """The durable report of one aggregated round; its marker is `aica-report-<pid>-r<round>`."""
     return f"parent-{parent_id}-r{report_round}"
 
 
@@ -82,12 +82,6 @@ _PROJECTION = {
     "DISABLED": ReportState.DISABLED,
     "PERMANENT_FAILURE": ReportState.PERMANENT_FAILURE,
 }
-
-
-def report_marker(parent_id: uuid.UUID, report_round: int) -> str:
-    """Stable identity of one aggregated report: written into the comment, searched for
-    before any re-post, so an uncertain POST is never blindly repeated."""
-    return f"aica-report-{parent_id}-r{report_round}"
 
 
 _DONE = frozenset({ChildStatus.COMPLETED})

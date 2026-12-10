@@ -68,9 +68,6 @@ class DependencyPolicyError(Exception):
         self.detail = detail
 
 
-DependencyError = DependencyPolicyError
-
-
 @dataclass(frozen=True)
 class TargetEnvironment:
     """Execution sandbox target environment for PEP 508 marker and compatibility checks."""

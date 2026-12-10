@@ -27,7 +27,7 @@ def test_anthropic_builds_the_claude_api_model_without_a_network_call() -> None:
     settings = s(
         llm_model="claude-haiku-5-5", anthropic_api_key="sk-test", llm_max_output_tokens=512
     )
-    assert settings.llm_provider == "anthropic" and settings.llm_configured
+    assert settings.llm_provider == "anthropic"
     model = build_chat_model(settings)
     assert model.__class__.__name__ == "ChatAnthropic"
     assert model.model == "claude-haiku-5-5"  # type: ignore[attr-defined]
@@ -70,7 +70,6 @@ def test_only_anthropic_and_bedrock_exist(provider: str) -> None:
 
 def test_anthropic_still_requires_its_key() -> None:
     settings = s(llm_model="claude-test")
-    assert not settings.llm_configured
     with pytest.raises(ConfigurationError):
         build_chat_model(settings)
 
@@ -88,7 +87,7 @@ def test_bedrock_builds_a_converse_model_from_the_aws_credential_chain() -> None
     settings = bedrock(
         llm_max_output_tokens=1024, llm_request_timeout_seconds=90, llm_max_retries=2
     )
-    assert settings.llm_configured and settings.anthropic_api_key is None
+    assert settings.anthropic_api_key is None
     model = build_chat_model(settings)
     assert model.__class__.__name__ == "ChatBedrockConverse"
     assert model.model_id == "anthropic.claude-test-v1:0"  # type: ignore[attr-defined]
@@ -122,12 +121,11 @@ def test_bedrock_is_allowed_in_beta_and_production(
         jira_webhook_secret="s" * 32,
         jira_project_keys="SHOP",
     )
-    assert settings.llm_configured
+    assert (settings.app_env, settings.llm_provider) == (env, "bedrock")
 
 
 def test_bedrock_needs_a_model_and_a_region() -> None:
     for settings in (bedrock(llm_model=None), bedrock(bedrock_region=None)):
-        assert not settings.llm_configured
         with pytest.raises(ConfigurationError):
             build_chat_model(settings)
 

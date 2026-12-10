@@ -20,13 +20,12 @@ from ai_code_change_agent.domain.repositories.resolution import (
 from ai_code_change_agent.domain.repositories.selection import exact_reference
 from ai_code_change_agent.domain.repositories.target import repository_uuid
 from ai_code_change_agent.domain.repositories.templates import BUILTIN_PROFILE_VERSION_ID
-from ai_code_change_agent.integrations.github.authentication import single_owner
 from ai_code_change_agent.integrations.github.http import GitHubRequestPolicy
 from ai_code_change_agent.integrations.github.repositories import (
     GitHubRepositoryClient,
     retry_after_seconds,
 )
-from tests.support.fake_github import FAKE_PAT, pat_auth
+from tests.support.fake_github import FAKE_PAT, pat_auth, single_owner
 
 NOW = datetime(2026, 12, 2, 12, 0, tzinfo=UTC)
 

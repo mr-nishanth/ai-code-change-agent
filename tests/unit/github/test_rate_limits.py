@@ -14,7 +14,6 @@ import httpx
 import pytest
 
 from ai_code_change_agent.application.git_providers.ports import RepositoryAccessError
-from ai_code_change_agent.integrations.github.authentication import single_owner
 from ai_code_change_agent.integrations.github.http import (
     GitHubRateLimitedError,
     GitHubRequestBudgetError,
@@ -24,7 +23,7 @@ from ai_code_change_agent.integrations.github.http import (
     requests_left,
 )
 from ai_code_change_agent.integrations.github.repositories import GitHubRepositoryClient
-from tests.support.fake_github import FAKE_PAT, pat_auth
+from tests.support.fake_github import FAKE_PAT, pat_auth, single_owner
 
 NOW = 1_800_000_000.0  # the fake wall clock (epoch seconds)
 

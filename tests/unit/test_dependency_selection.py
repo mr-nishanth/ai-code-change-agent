@@ -9,7 +9,6 @@ import pytest
 
 from ai_code_change_agent.domain.dependencies.manifests import (
     ManifestDiscoveryResult,
-    discover_dependencies_from_files,
     discover_repository_dependencies,
     safe_policy_detail,
 )
@@ -17,6 +16,7 @@ from ai_code_change_agent.domain.dependencies.policy import (
     DependencyPolicyError,
     TargetEnvironment,
 )
+from tests.support.dependencies import discover_dependencies_from_files
 
 LINUX_X86 = TargetEnvironment(platform_machine="x86_64")
 H1 = "1" * 64

@@ -10,9 +10,9 @@ from pathlib import Path
 from typing import Any
 
 from ai_code_change_agent.application.git_providers.baseline import ProviderRepository
-from ai_code_change_agent.integrations.github.authentication import GitHubTokenAuth, single_owner
+from ai_code_change_agent.integrations.github.authentication import GitHubTokenAuth
 from ai_code_change_agent.integrations.github.baseline import GitHubBaselineReader
-from tests.support.fake_github import FakeGitHub, pat_auth
+from tests.support.fake_github import FakeGitHub, pat_auth, single_owner
 
 REPO_ID = 424242
 IDENTITY = ProviderRepository("github", str(REPO_ID), "acme", "shop-service", "main")

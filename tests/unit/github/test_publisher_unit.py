@@ -18,10 +18,9 @@ from ai_code_change_agent.application.git_providers.delivery import (
     PullRequestSpec,
 )
 from ai_code_change_agent.application.workspaces.models import ChangeOp, FileChange
-from ai_code_change_agent.integrations.github.authentication import single_owner
 from ai_code_change_agent.integrations.github.publisher import GitHubPublisher
 from ai_code_change_agent.orchestration.transient import transient_cause
-from tests.support.fake_github import FAKE_PAT, Fault, later_policy, pat_auth
+from tests.support.fake_github import FAKE_PAT, Fault, later_policy, pat_auth, single_owner
 from tests.support.publishing import IDENTITY, publish_rig
 
 

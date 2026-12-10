@@ -15,7 +15,7 @@ from ai_code_change_agent.application.workspaces.models import (
     ResultCapture,
     WorkspaceHandle,
 )
-from ai_code_change_agent.composition import execution_images
+from ai_code_change_agent.composition import execution_adapters
 from ai_code_change_agent.core.config import Settings
 from ai_code_change_agent.domain.repositories.command_policy import CommandKind
 from ai_code_change_agent.domain.repositories.templates import (
@@ -97,7 +97,7 @@ def test_the_builtin_profile_identity_is_pinned() -> None:
 
 def test_the_composition_image_map_is_python_only() -> None:
     settings = Settings(_env_file=None, workspace_root="/var/acca-test", workspace_image="img:1")
-    assert execution_images(settings) == {"python": "img:1"}
+    assert {f: a.image for f, a in execution_adapters(settings).items()} == {"python": "img:1"}
 
 
 async def test_golden_validation_container_argv(tmp_path: Path) -> None:

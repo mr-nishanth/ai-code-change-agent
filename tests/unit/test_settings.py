@@ -53,7 +53,7 @@ def test_defaults_are_safe() -> None:
     assert not (
         d.github_pr_create_enabled or d.code_change_delivery_enabled or d.jira_reporting_enabled
     )
-    assert not d.github_configured and not d.jira_rest_configured and not d.llm_configured
+    assert not d.github_configured and not d.jira_rest_configured and d.llm_model is None
 
 
 def test_repair_cycles_and_tool_calls_are_bounded() -> None:

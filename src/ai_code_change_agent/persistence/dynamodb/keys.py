@@ -210,14 +210,6 @@ def usage_session_pk(session_id: str) -> str:
     return _join("USAGE", "SES", _last(session_id))
 
 
-def usage_attempt_copy(attempt_id: Id, created_at: datetime, call_id: str) -> Key:
-    return Key(usage_attempt_pk(attempt_id), _join(_ts(created_at), _last(call_id)))
-
-
-def usage_session_copy(session_id: str, created_at: datetime, call_id: str) -> Key:
-    return Key(usage_session_pk(session_id), _join(_ts(created_at), _last(call_id)))
-
-
 def llm_call_guard(call_id: str) -> Key:
     return Key(_join("LLMCALL", _last(call_id)), SK_GUARD)
 

@@ -257,11 +257,6 @@ def measure_tree(base: Path, *, stop_after_entries: int | None = None) -> TreeUs
     return TreeUsage(total, entries)
 
 
-def tree_size(base: Path) -> int:
-    """Bytes on disk of a tree (`measure_tree`)."""
-    return measure_tree(base).bytes
-
-
 def free_bytes(path: Path) -> int:
     """Space available to an unprivileged writer on the filesystem holding `path`."""
     info = os.statvfs(path)

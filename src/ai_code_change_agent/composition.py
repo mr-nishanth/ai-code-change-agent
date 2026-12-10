@@ -714,11 +714,6 @@ def execution_adapters(
     }
 
 
-def execution_images(settings: Settings) -> dict[str, str]:
-    """Toolchain family -> execution image (from `execution_adapters`)."""
-    return {family: a.image for family, a in execution_adapters(settings).items()}
-
-
 def build_sandbox_manager(settings: Settings) -> SandboxManager:
     adapters = execution_adapters(settings)
     return SandboxManager(

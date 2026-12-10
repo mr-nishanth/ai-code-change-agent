@@ -11,12 +11,12 @@ from langchain_core.outputs import ChatGeneration, LLMResult
 from ai_code_change_agent.application.costs.campaign import (
     CampaignAccountingError,
     CampaignBudgetExceededError,
-    MemoryCampaignLedger,
     maximum_call_usd,
 )
 from ai_code_change_agent.application.costs.pricing import PriceTable
 from ai_code_change_agent.application.costs.usage import CampaignGuard
 from ai_code_change_agent.core.config import Settings
+from tests.support.campaign import MemoryCampaignLedger
 
 HAIKU = "claude-haiku-5-5"
 

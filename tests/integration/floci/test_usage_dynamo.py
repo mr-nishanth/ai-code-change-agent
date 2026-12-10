@@ -7,6 +7,7 @@ with `golden/usage_reports.txt`, built from the same fixture (`tests/support/cos
 import asyncio
 import dataclasses
 import uuid
+from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 
@@ -22,11 +23,20 @@ from ai_code_change_agent.persistence.dynamodb.change_store import (
     DynamoChangeUnitOfWork,
     request_item,
 )
+from ai_code_change_agent.persistence.dynamodb.codec import encode_timestamp
 from ai_code_change_agent.persistence.dynamodb.usage_store import DynamoUsageStore
 from tests.support import cost_ledger as fx
 
 pytestmark = [pytest.mark.floci, pytest.mark.integration]
 GOLDEN = Path(__file__).parent / "golden" / "usage_reports.txt"
+
+
+def usage_attempt_copy(attempt_id: uuid.UUID, created_at: datetime, call_id: str) -> keys.Key:
+    return keys.Key(keys.usage_attempt_pk(attempt_id), f"{encode_timestamp(created_at)}#{call_id}")
+
+
+def usage_session_copy(session_id: str, created_at: datetime, call_id: str) -> keys.Key:
+    return keys.Key(keys.usage_session_pk(session_id), f"{encode_timestamp(created_at)}#{call_id}")
 
 
 def target(key: str) -> RepositoryTarget:
@@ -150,25 +160,25 @@ async def test_one_transaction_writes_exact_decimal_strings(app_table: Table) ->
     assert writes == ["TransactWriteItems"]
     created = "2026-11-20T10:01:40.123456Z"
     copy = await app_table.get(
-        keys.usage_attempt_copy(fx.A12.id, record.created_at, str(record.call_id))
+        usage_attempt_copy(fx.A12.id, record.created_at, str(record.call_id))
     )
     assert copy is not None and copy["SK"] == f"{created}#{record.call_id}"
     assert copy["cost_usd"] == "0.0000000002"  # 1.5e-10 rounded half-up to ten places
     assert copy["input_tokens"] == Decimal(1500) and copy["cache_read_tokens"] == Decimal(1000)
     session_copy = await app_table.get(
-        keys.usage_session_copy(str(fx.SESSION_NOW), record.created_at, str(record.call_id))
+        usage_session_copy(str(fx.SESSION_NOW), record.created_at, str(record.call_id))
     )
     assert session_copy == copy | {"PK": keys.usage_session_pk(str(fx.SESSION_NOW))}
     big = next(r for r in fx.RECORDS if r.provider_message_id == "msg_a12_3")
     assert await store.add(big)
     stored = await app_table.get(
-        keys.usage_session_copy(str(fx.SESSION_NOW), big.created_at, str(big.call_id))
+        usage_session_copy(str(fx.SESSION_NOW), big.created_at, str(big.call_id))
     )
     assert stored is not None and stored["cost_usd"] == "1.2345678901"
     unpriced = next(r for r in fx.RECORDS if r.model == "mystery-model-1")
     assert await store.add(unpriced)
     raw = await app_table.get(
-        keys.usage_session_copy(str(fx.SESSION_NOW), unpriced.created_at, str(unpriced.call_id))
+        usage_session_copy(str(fx.SESSION_NOW), unpriced.created_at, str(unpriced.call_id))
     )
     assert raw is not None and "cost_usd" not in raw and raw["input_tokens"] == Decimal(2000)
     assert await app_table.get(keys.llm_call_guard(str(record.call_id))) is not None

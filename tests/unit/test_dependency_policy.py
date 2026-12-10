@@ -3,7 +3,6 @@
 import pytest
 
 from ai_code_change_agent.domain.dependencies.policy import (
-    DependencyError,
     DependencyFailureCode,
     DependencyPolicyError,
     DependencyRequest,
@@ -100,7 +99,7 @@ def test_dependency_request_extras_and_cache_token() -> None:
     assert req.cache_token() == f"uvicorn[standard]>=0.30#sha256:{'a' * 64},{'b' * 64}"
     plain = DependencyRequest("flask", ("==3.1.0",))
     assert plain.cache_token() == plain.requirement() == "flask==3.1.0"
-    err = DependencyError(DependencyFailureCode.MANIFEST_INVALID, detail="bad")
+    err = DependencyPolicyError(DependencyFailureCode.MANIFEST_INVALID, detail="bad")
     assert isinstance(err, DependencyPolicyError)
     assert str(err) == "dependency_manifest_invalid"
     assert err.code == "dependency_manifest_invalid"

@@ -24,8 +24,7 @@ from ai_code_change_agent.application.git_providers.baseline import (
 from ai_code_change_agent.application.workspaces.errors import BaselineError
 from ai_code_change_agent.application.workspaces.paths import tree_hash
 from ai_code_change_agent.integrations.github import baseline as reader_module
-from ai_code_change_agent.integrations.github.authentication import single_owner
-from tests.support.fake_github import FAKE_PAT, Fault
+from tests.support.fake_github import FAKE_PAT, Fault, single_owner
 from tests.support.github_repos import FILES, IDENTITY, ReaderRig, blob_bytes, git, reader_rig
 
 

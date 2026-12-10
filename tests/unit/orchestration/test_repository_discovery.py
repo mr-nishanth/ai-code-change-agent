@@ -18,7 +18,6 @@ from ai_code_change_agent.domain.dependencies.inventory import (
 )
 from ai_code_change_agent.domain.dependencies.manifests import (
     ManifestDiscoveryResult,
-    discover_dependencies_from_files,
 )
 from ai_code_change_agent.execution.docker.dependencies import DockerDependencyPreparer
 from ai_code_change_agent.orchestration.steps import (
@@ -26,6 +25,7 @@ from ai_code_change_agent.orchestration.steps import (
     CodeChangeSteps,
     RepositoryDependenciesDoc,
 )
+from tests.support.dependencies import discover_dependencies_from_files
 from tests.support.dependency_fakes import PublishedVerifier, StaticEgress
 from tests.support.workflow import make_rig
 from tests.unit.execution.test_dependency_preparer import FakeDocker

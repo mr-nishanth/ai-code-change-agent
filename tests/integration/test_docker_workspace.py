@@ -345,7 +345,3 @@ async def test_destroy_removes_files_and_containers(
     result = await rt.destroy(h)
     assert result.clean and not workspace_dir.exists() and leftovers() == []
     assert (await rt.destroy(h)).clean  # idempotent
-
-
-async def test_check_ready_sees_the_image(rt: DockerWorkspaceRuntime) -> None:
-    assert await rt.check_ready() == {"docker": True, "image:python": True}

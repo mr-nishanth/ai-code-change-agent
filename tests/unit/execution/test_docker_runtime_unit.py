@@ -527,13 +527,6 @@ async def test_a_symlink_in_place_of_the_workspace_directory_is_unlinked_not_fol
     assert (victim / "keep.txt").read_text() == "keep" and not ws.exists()
 
 
-async def test_check_ready_reports_docker_and_images(tmp_path: Path) -> None:
-    runtime, fake, _ = await created(tmp_path)
-    assert await runtime.check_ready() == {"docker": True, "image:python": True}
-    fake.run = FakeRunner().run  # type: ignore[method-assign]
-    assert "image:python" in await runtime.check_ready()
-
-
 # ---- construction
 def test_the_runtime_refuses_to_run_as_root_or_with_unsafe_configuration(tmp_path: Path) -> None:
     from ai_code_change_agent.domain.repositories.command_policy import CommandPolicy

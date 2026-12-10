@@ -11,12 +11,9 @@ from pydantic import SecretStr, ValidationError
 from ai_code_change_agent.application.git_providers.ports import RepositoryAccessError
 from ai_code_change_agent.composition import build_github_credentials
 from ai_code_change_agent.core.config import Settings
-from ai_code_change_agent.integrations.github.authentication import (
-    GitHubTokenAuth,
-    single_owner,
-)
+from ai_code_change_agent.integrations.github.authentication import GitHubTokenAuth
 from ai_code_change_agent.integrations.github.repositories import GitHubRepositoryClient
-from tests.support.fake_github import later_policy
+from tests.support.fake_github import later_policy, single_owner
 from tests.support.github_owners import TOKEN_ACME, repo
 
 CLASSIC = "ghp_" + "a1B2" * 9

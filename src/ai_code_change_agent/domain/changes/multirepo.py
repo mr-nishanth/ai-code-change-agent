@@ -128,12 +128,6 @@ def _parse(text: str) -> tuple[list[RepositoryDeclaration], list[tuple[str, list
     return list(merged.values()), edges
 
 
-def annotations(text: str) -> list[RepositoryDeclaration]:
-    """The description's annotation blocks (Role, Responsibility, Depends on, Requirements), one
-    per annotated repository. Metadata only: never a repository selection."""
-    return _parse(text)[0]
-
-
 def declarations_for(references: Sequence[str], text: str) -> list[RepositoryDeclaration]:
     """One declaration per selected repository, in selection order, annotated from
     the description (blocks and the Dependencies section). Blocks naming another repository are

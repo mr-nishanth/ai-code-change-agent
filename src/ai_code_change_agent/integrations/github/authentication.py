@@ -179,8 +179,3 @@ class GitHubCredentials:
         if found is None:
             raise GitHubAuthError(GITHUB_OWNER_NOT_CONFIGURED)
         return found
-
-
-def single_owner(owner: str, auth: GitHubTokenAuth) -> GitHubCredentials:
-    """Credentials holding one owner's token (tests and one-owner tools)."""
-    return GitHubCredentials({owner: auth})

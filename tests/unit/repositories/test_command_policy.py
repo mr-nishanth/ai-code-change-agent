@@ -2,6 +2,7 @@ import pytest
 
 from ai_code_change_agent.domain.repositories.command_policy import (
     ALLOWED_ENV_NAMES,
+    DEFAULT_TOOLCHAINS,
     CommandKind,
     CommandPolicy,
     CommandRule,
@@ -53,7 +54,7 @@ def test_allowed_commands(family: str, kind: CommandKind, argv: tuple[str, ...])
 @pytest.mark.parametrize("family", ["node", "jvm", "dotnet", "go", "rust"])
 def test_only_python_is_an_execution_toolchain(family: str) -> None:
     """Repository execution is Python only: every other family fails closed."""
-    assert POLICY.families == ("python",)
+    assert [t.family for t in DEFAULT_TOOLCHAINS] == ["python"]
     assert check(family, K.TEST, "pytest") == {"unknown_toolchain"}
 
 
@@ -97,7 +98,6 @@ def test_denied_commands(family: str, argv: tuple[str, ...], code: str) -> None:
 
 def test_unknown_toolchain_fails_closed() -> None:
     assert check("cobol", K.TEST, "pytest") == {"unknown_toolchain"}
-    assert not POLICY.has_family("cobol")
 
 
 def test_cross_family_executables_are_rejected() -> None:
@@ -141,6 +141,19 @@ def test_policy_is_extensible_by_catalog_not_by_profile() -> None:
         policy_id="custom",
         version="9",
     )
-    assert custom.families == ("ruby",)
-    assert custom.describe() == {"ruby": ("rspec",)}
-    assert not CommandPolicy().has_family("ruby")
+
+    def codes(policy: CommandPolicy) -> set[str]:
+        found = policy.check(
+            field_path="c",
+            family="ruby",
+            kind=K.TEST,
+            argv=("rspec",),
+            cwd=".",
+            timeout_seconds=60,
+            env={},
+            network_requested=False,
+        )
+        return {f.code for f in found}
+
+    assert codes(custom) == set()
+    assert codes(CommandPolicy()) == {"unknown_toolchain"}

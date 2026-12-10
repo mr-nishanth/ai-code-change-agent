@@ -11,7 +11,6 @@ from ai_code_change_agent.domain.dependencies.inventory import (
 from ai_code_change_agent.domain.dependencies.manifests import (
     CategorizedDependencies,
     ManifestDiscoveryResult,
-    discover_dependencies_from_files,
     discover_repository_dependencies,
     inventory_repository_tree,
     merge_dependency_requests,
@@ -19,7 +18,6 @@ from ai_code_change_agent.domain.dependencies.manifests import (
 from ai_code_change_agent.domain.dependencies.policy import (
     MAX_MANIFEST_REQUEST_LENGTH,
     MAX_REQUEST_LENGTH,
-    DependencyError,
     DependencyFailureCode,
     DependencyPolicyError,
     DependencyRequest,
@@ -39,7 +37,6 @@ __all__ = [
     "MAX_MANIFEST_REQUEST_LENGTH",
     "MAX_REQUEST_LENGTH",
     "CategorizedDependencies",
-    "DependencyError",
     "DependencyFailureCode",
     "DependencyPolicyError",
     "DependencyRequest",
@@ -52,7 +49,6 @@ __all__ = [
     "TargetEnvironment",
     "TestConfigRecord",
     "default_target_environment",
-    "discover_dependencies_from_files",
     "discover_repository_dependencies",
     "inventory_repository_tree",
     "merge_dependency_requests",

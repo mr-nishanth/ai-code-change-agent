@@ -149,14 +149,18 @@ async def test_the_proxy_refuses_a_public_target_that_rebinds_to_a_private_addre
     assert codes == [None, "private_address"]
 
 
+def parse_policy(argv: list[str]) -> Any:
+    return proxy._policy(proxy._policy_parser().parse_args(argv))
+
+
 def test_the_proxy_builds_the_same_policy_from_its_arguments() -> None:
-    policy = proxy.parse_policy_args(["--target", "app.corp:8080", "--target", "[fd00::25]:80"])
+    policy = parse_policy(["--target", "app.corp:8080", "--target", "[fd00::25]:80"])
     assert policy.check("app.corp", 8080, ["10.0.0.5"]) is None
     assert policy.check("fd00::25", 80, ["fd00::25"]) is None
     assert policy.check("other.corp", 8080, ["10.0.0.5"]) == "private_address"
-    assert proxy.parse_policy_args([]).check("app.corp", 80, ["10.0.0.5"]) == "private_address"
+    assert parse_policy([]).check("app.corp", 80, ["10.0.0.5"]) == "private_address"
     with pytest.raises(SystemExit):
-        proxy.parse_policy_args(["--target", "no-port"])
+        parse_policy(["--target", "no-port"])
 
 
 async def test_the_session_passes_only_this_jobs_targets_to_the_proxy_container() -> None:
