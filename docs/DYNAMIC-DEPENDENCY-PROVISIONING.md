@@ -51,6 +51,6 @@ Sandbox network is `--network none` in code. The removed name `WORKSPACE_NETWORK
 
 ## Supply chain
 
-Manifests (`uv.lock`, then `pyproject.toml`, then requirements files; a `pyproject.toml` without `[project].dependencies` leaves runtime dependencies to a runtime requirements file, never to dev-only ones) are parsed as data. They are not executed. Exact rules, the repository inventory and its limits: [ADR-010, amendment on manifest discovery](decisions/ADR-010-dynamic-dependency-provisioning.md#amendment-manifest-discovery-2026-12-04). The resolver has no application credentials. The sandbox never receives the index URL as a network route. Bundles are content-addressed and re-hashed on reuse.
+Manifests (`uv.lock`, then `pyproject.toml`, then requirements files; a `pyproject.toml` with missing or empty `[project].dependencies` leaves runtime dependencies to a runtime requirements file, never to dev-only ones) are parsed as data. They are not executed. Exact rules, the repository inventory and its limits: [ADR-010, amendment on manifest discovery](decisions/ADR-010-dynamic-dependency-provisioning.md#amendment-manifest-discovery-2026-12-04). The resolver has no application credentials. The sandbox never receives the index URL as a network route. Bundles are content-addressed and re-hashed on reuse.
 
 What this repository does not do: a per-attempt image digest pin beyond the cache key's image id, and an offline vulnerability audit. Those are not implemented. Do not describe them as running.

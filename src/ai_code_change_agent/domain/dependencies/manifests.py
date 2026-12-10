@@ -1497,8 +1497,9 @@ def _select(
 
     pyproject_result: ManifestDiscoveryResult | None = None
     pyproject_name: str | None = None
-    # a pyproject.toml without a [project].dependencies key leaves the runtime dependencies to
-    # requirements files when the repository has them (its test/dev groups are still merged in)
+    # a pyproject.toml with missing or empty [project].dependencies (`uv init` writes `[]`) leaves
+    # the runtime dependencies to requirements files when the repository has them (its test/dev
+    # groups are still merged in)
     defer_to_requirements = False
     if _is_manifest_pyproject(pyproject):
         pyproject_result, pyproject_name = _parse_pyproject_data(
@@ -1506,7 +1507,7 @@ def _select(
         )
         defer_to_requirements = (
             not has_uv_lock
-            and "dependencies" not in pyproject.get("project", {})
+            and not pyproject.get("project", {}).get("dependencies")
             and _has_runtime_requirements(reader)
         )
         if uses_poetry and "project" not in pyproject and not defer_to_requirements:

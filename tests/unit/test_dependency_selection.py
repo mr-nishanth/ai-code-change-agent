@@ -82,8 +82,9 @@ def _refused(discover: Discover, files: Files) -> DependencyPolicyError:
         '[project]\nname = "demo-app"\nversion = "0.1.0"\n',
         '[project]\nname = "demo-app"\ndynamic = ["dependencies"]\n',
         "[dependency-groups]\n",
+        '[project]\nname = "demo-app"\ndependencies = []\n',  # what `uv init` writes
     ],
-    ids=["build-system", "tool-uv", "metadata", "dynamic", "empty-groups"],
+    ids=["build-system", "tool-uv", "metadata", "dynamic", "empty-groups", "empty-list"],
 )
 def test_a_pyproject_without_dependencies_does_not_shadow_requirements(
     discover: Discover, pyproject: str
@@ -152,11 +153,10 @@ def test_only_groups_without_requirements_is_unchanged(discover: Discover) -> No
 # --- S3: explicit [project].dependencies stays authoritative -----------------------------------
 
 
-@pytest.mark.parametrize("declared", ['["flask>=3.0"]', "[]"])
-def test_explicit_project_dependencies_are_authoritative(discover: Discover, declared: str) -> None:
+def test_explicit_project_dependencies_are_authoritative(discover: Discover) -> None:
     result = discover(
         {
-            "pyproject.toml": f'[project]\nname = "x"\ndependencies = {declared}\n',
+            "pyproject.toml": '[project]\nname = "x"\ndependencies = ["flask>=3.0"]\n',
             "requirements-dev.txt": "pytest\n",
             **REQS,
         }
@@ -164,6 +164,11 @@ def test_explicit_project_dependencies_are_authoritative(discover: Discover, dec
     assert (result.source_kind, result.sources) == ("pyproject.toml", ("pyproject.toml",))
     assert "click" not in " ".join(_names(result)) and "pytest" not in _names(result)
     assert result.warnings == ("requirements_files_not_selected",)
+
+
+def test_empty_project_dependencies_without_requirements_mean_none(discover: Discover) -> None:
+    result = discover({"pyproject.toml": '[project]\nname = "x"\ndependencies = []\n'})
+    assert (result.source_kind, _names(result), result.warnings) == ("pyproject.toml", [], ())
 
 
 # --- S4: setup.cfg ------------------------------------------------------------------------------
