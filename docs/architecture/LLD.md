@@ -468,7 +468,7 @@ Optional fallback (`LLM_FALLBACK_MODEL`, same provider): `composition.build_fall
 
 ### 6.7 Tracing
 
-None. LangChain would export every run to LangSmith if the process environment asked for it, and prompts carry Jira and repository content, so importing the package turns that off (`src/ai_code_change_agent/__init__.py`).
+ACCA sets up no tracing. Observability will use AWS services; none is built yet.
 
 ## 7. Docker execution
 
