@@ -46,7 +46,7 @@ _S3_BUCKET = re.compile(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]")
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _DOCKER_HOST = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")
 # A fine-grained personal access token. A classic token (ghp_) carries account-wide scopes and no
-# repository selection, so it is refused unless GITHUB_ALLOW_CLASSIC_TOKENS=true.
+# repository selection; GITHUB_ALLOW_CLASSIC_TOKENS=false refuses it.
 GITHUB_PAT_RE = re.compile(r"github_pat_[A-Za-z0-9_]{20,250}")
 GITHUB_CLASSIC_TOKEN_RE = re.compile(r"ghp_[A-Za-z0-9]{36,251}")
 _EMAIL = re.compile(
@@ -237,7 +237,7 @@ def _owner_tokens(raw: SecretStr | None, allow_classic: bool = False) -> dict[st
         ):
             msg = (
                 "GITHUB_PAT_TOKENS values must be fine-grained personal access tokens "
-                "(classic tokens need GITHUB_ALLOW_CLASSIC_TOKENS=true)"
+                "(classic tokens are refused by GITHUB_ALLOW_CLASSIC_TOKENS=false)"
             )
             raise ValueError(msg)
         if token in seen and GITHUB_PAT_RE.fullmatch(token):
@@ -336,9 +336,9 @@ class Settings(BaseSettings):
     github_pat_tokens: SecretStr | None = None
     github_pat_token: SecretStr | None = None
     github_pat_token_owner: str | None = None
-    # Accept classic tokens (ghp_). Off by default: a classic token reaches every repository its
-    # user can, so only the mapping table limits which repositories ACCA works on.
-    github_allow_classic_tokens: bool = False
+    # Accept classic tokens (ghp_). On by default; false refuses them. A classic token reaches every
+    # repository its user can, so only the mapping table limits which repositories ACCA works on.
+    github_allow_classic_tokens: bool = True
     # The approved author AND committer of every commit ACCA creates (the worker requires both
     # when GITHUB_PR_CREATE_ENABLED=true).
     git_commit_identity_name: str | None = None
@@ -814,7 +814,7 @@ class Settings(BaseSettings):
         ):
             msg = (
                 "GITHUB_PAT_TOKEN must be a fine-grained personal access token (github_pat_...); "
-                "classic tokens need GITHUB_ALLOW_CLASSIC_TOKENS=true"
+                "classic tokens are refused by GITHUB_ALLOW_CLASSIC_TOKENS=false"
             )
             raise ValueError(msg)  # the value itself is never part of the message
         owners = _owner_tokens(self.github_pat_tokens, allow_classic)  # never echoes a value

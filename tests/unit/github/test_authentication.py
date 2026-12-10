@@ -72,7 +72,7 @@ def test_pr_creation_needs_the_pat() -> None:
 @pytest.mark.parametrize(
     "token",
     [
-        "ghp_" + "a" * 36,  # classic token: account-wide scopes, refused
+        "ghp_" + "a" * 36,  # classic token, refused when the switch is off
         "github_pat_short",
         "github_pat_" + "a" * 40 + "\nX-Injected: 1",  # header injection
         "Bearer github_pat_" + "a" * 40,
@@ -81,7 +81,7 @@ def test_pr_creation_needs_the_pat() -> None:
 )
 def test_a_malformed_or_classic_token_is_refused_without_echoing_it(token: str) -> None:
     with pytest.raises(ValidationError) as err:
-        s(github_pat_token=token)
+        s(github_pat_token=token, github_allow_classic_tokens=False)
     assert "fine-grained personal access token" in str(err.value)
     assert token not in str(err.value) and token.strip() not in str(err.value)
     assert not valid_token(SecretStr(token))

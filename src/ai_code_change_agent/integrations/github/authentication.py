@@ -14,7 +14,7 @@ bounded by what the owner granted it on github.com (repository selection and per
 Metadata read, Contents read and write, Pull requests read and write); ACCA re-reads the
 repository live, by its immutable id, at the start of every operation.
 
-Classic tokens (`ghp_`) are accepted only with GITHUB_ALLOW_CLASSIC_TOKENS=true. They have scopes
+Classic tokens (`ghp_`) are accepted unless GITHUB_ALLOW_CLASSIC_TOKENS=false. They have scopes
 and no repository selection, so the live check requires the `repo` scope (`public_repo` for a
 public repository).
 

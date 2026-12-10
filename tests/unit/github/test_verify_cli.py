@@ -25,9 +25,14 @@ def hub(tmp_path: Path) -> FakeGitHub:
     return FakeGitHub(bare)
 
 
-def settings(token: str | None = FAKE_PAT) -> Settings:
+def settings(token: str | None = FAKE_PAT, *, allow_classic: bool = True) -> Settings:
     owner = "acme" if token is not None else None
-    return Settings(_env_file=None, github_pat_token=token, github_pat_token_owner=owner)
+    return Settings(
+        _env_file=None,
+        github_pat_token=token,
+        github_pat_token_owner=owner,
+        github_allow_classic_tokens=allow_classic,
+    )
 
 
 def run(
@@ -137,7 +142,9 @@ def test_a_missing_or_invalid_pat_fails_without_echoing_it(tmp_path: Path) -> No
 
     classic = "ghp_" + "q" * 36
     out, err_io = io.StringIO(), io.StringIO()
-    code = run_github(ARGS, out, err_io, load_settings=lambda _p: settings(classic))
+    code = run_github(
+        ARGS, out, err_io, load_settings=lambda _p: settings(classic, allow_classic=False)
+    )
     assert code == 1 and classic not in err_io.getvalue()
     assert "fine-grained personal access token" in err_io.getvalue()
 

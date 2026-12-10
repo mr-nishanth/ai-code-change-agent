@@ -1,4 +1,4 @@
-"""Classic personal access tokens (`ghp_`): refused unless GITHUB_ALLOW_CLASSIC_TOKENS, then
+"""Classic personal access tokens (`ghp_`): accepted unless GITHUB_ALLOW_CLASSIC_TOKENS=false, then
 usable only with the scope that allows pushing and opening a pull request."""
 
 import json
@@ -35,14 +35,14 @@ def settings(**kw: object) -> Settings:
     ],
     ids=["single", "per-owner"],
 )
-def test_a_classic_token_is_refused_by_default_and_accepted_with_the_switch(
+def test_a_classic_token_is_accepted_by_default_and_refused_with_the_switch_off(
     kw: dict[str, str],
 ) -> None:
-    assert settings().github_allow_classic_tokens is False
+    assert settings().github_allow_classic_tokens is True
     with pytest.raises(ValidationError, match="GITHUB_ALLOW_CLASSIC_TOKENS") as raised:
-        settings(**kw)
+        settings(**kw, github_allow_classic_tokens=False)
     assert CLASSIC not in str(raised.value.errors(include_input=False))
-    allowed = settings(**kw, github_allow_classic_tokens=True)
+    allowed = settings(**kw)
     credentials = build_github_credentials(allowed)
     assert credentials is not None and credentials.owners == ("acme",)
 

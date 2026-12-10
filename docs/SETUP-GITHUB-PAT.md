@@ -1,6 +1,6 @@
 # GitHub setup (personal access tokens)
 
-The worker reaches GitHub with **fine-grained personal access tokens** (PATs), **one per repository owner** ([ADR-021](decisions/ADR-021-owner-scoped-credentials-and-jira-field-repository-selection.md)). GitHub limits a fine-grained PAT to a single resource owner (one user or one organisation; multi-organisation access is not supported), so a Story whose repositories belong to several owners needs a token for each owner. Tokens replaced the GitHub App on 2026-12-01; there is no App code, no App setting and no fallback. Fine-grained tokens are recommended. Classic tokens (`ghp_...`) are refused at startup unless `GITHUB_ALLOW_CLASSIC_TOKENS=true` ([below](#classic-tokens-opt-in)).
+The worker reaches GitHub with **fine-grained personal access tokens** (PATs), **one per repository owner** ([ADR-021](decisions/ADR-021-owner-scoped-credentials-and-jira-field-repository-selection.md)). GitHub limits a fine-grained PAT to a single resource owner (one user or one organisation; multi-organisation access is not supported), so a Story whose repositories belong to several owners needs a token for each owner. Tokens replaced the GitHub App on 2026-12-01; there is no App code, no App setting and no fallback. Fine-grained tokens are recommended. Classic tokens (`ghp_...`) also work with no extra setting ([below](#classic-tokens)).
 
 | Setting | What it is | Why it exists / when to use it | Format (placeholders only) | Required |
 |---|---|---|---|---|
@@ -10,7 +10,7 @@ The worker reaches GitHub with **fine-grained personal access tokens** (PATs), *
 
 Which to use: **one owner** -> legacy `GITHUB_PAT_TOKEN` + `GITHUB_PAT_TOKEN_OWNER` (example A) or a one-entry `GITHUB_PAT_TOKENS`; **two or more owners** -> `GITHUB_PAT_TOKENS` (example B); **staging/production** -> the same JSON held in AWS Secrets Manager and injected into the worker environment (example C). A repository whose owner has no token is refused with `github_owner_not_configured` before any request; another owner's token is never tried. Tokens are read by the worker and the CLI only, never by the webhook Lambda or a sandbox. Never put a real token in a document, a ticket or a commit; `.env` is git-ignored.
 
-**Classic tokens (`ghp_...`)** are refused unless `GITHUB_ALLOW_CLASSIC_TOKENS=true`. They need the `repo` scope (`public_repo` is enough for a public repository), and one classic token may serve several owners. **Security trade-off:** a classic token reaches every repository its user can, so the mapping table, and who can write it, becomes the practical boundary. Fine-grained tokens remain recommended.
+**Classic tokens (`ghp_...`)** work by default; `GITHUB_ALLOW_CLASSIC_TOKENS=false` refuses them. They need the `repo` scope (`public_repo` is enough for a public repository), and one classic token may serve several owners. **Security trade-off:** a classic token reaches every repository its user can, so the mapping table, and who can write it, becomes the practical boundary. Fine-grained tokens remain recommended.
 
 **Commit identity** (needed to open pull requests): set both before `GITHUB_PR_CREATE_ENABLED=true`. They are the author and committer of every commit ACCA creates.
 
@@ -81,9 +81,9 @@ Why each permission is needed (GitHub REST docs, "Permissions required for fine-
 
 `POST git/refs` additionally needs Workflows write only for commits that touch `.github/workflows/`; ACCA refuses those paths (protected paths), so Workflows is not granted.
 
-## Classic tokens (opt-in)
+## Classic tokens
 
-Set `GITHUB_ALLOW_CLASSIC_TOKENS=true` to use a classic token (`ghp_...`) in `GITHUB_PAT_TOKENS` or `GITHUB_PAT_TOKEN`.
+A classic token (`ghp_...`) works in `GITHUB_PAT_TOKENS` or `GITHUB_PAT_TOKEN` with no extra setting. To refuse classic tokens, set `GITHUB_ALLOW_CLASSIC_TOKENS=false`.
 
 - Scope `repo`; `public_repo` is enough when the repositories are public. The live check reads the token's scopes and refuses a missing one with `github_required_permission_missing`.
 - One classic token may serve several owners: repeat it under each owner key.

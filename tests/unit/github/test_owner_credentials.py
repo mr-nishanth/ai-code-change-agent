@@ -144,7 +144,7 @@ def test_a_malformed_github_pat_tokens_is_refused_without_echoing_it(
     value: str, message: str
 ) -> None:
     with pytest.raises(ValidationError) as raised:
-        s(github_pat_tokens=value)
+        s(github_pat_tokens=value, github_allow_classic_tokens=False)
     text = str(raised.value)
     assert message in text
     assert TOKEN_A not in text and TOKEN_B not in text and "ghp_" not in text

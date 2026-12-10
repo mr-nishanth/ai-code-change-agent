@@ -1,7 +1,7 @@
 # Graph Report - ai-code-change-agent
 
 ## Corpus Check
-- 678 files · ~643,927 words
+- 678 files · ~643,971 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 17 file(s) not represented in the graph (top: (none) 10, .in 2, .fixture 2)
 
@@ -903,7 +903,7 @@ Nodes (24): Amendments (2026-11-25, owner-approved), Worker: research tools, ADR
 
 ### Community 135 - "pytest"
 Cohesion: 0.08
-Nodes (22): test_application_clients_list_tables_on_floci(), _clients(), _require_floci(), test_bootstrapped_floci_stays_on_loopback_and_round_trips(), _ttl(), settings(), test_a_classic_token_is_refused_by_default_and_accepted_with_the_switch(), test_a_classic_token_with_the_needed_scope_passes() (+14 more)
+Nodes (22): test_application_clients_list_tables_on_floci(), _clients(), _require_floci(), test_bootstrapped_floci_stays_on_loopback_and_round_trips(), _ttl(), settings(), test_a_classic_token_is_accepted_by_default_and_refused_with_the_switch_off(), test_a_classic_token_with_the_needed_scope_passes() (+14 more)
 
 ### Community 136 - "ArtifactStore"
 Cohesion: 0.12
@@ -1431,7 +1431,7 @@ Nodes (10): Automated Jira-to-draft-PR pipeline, Automatic policy gates, Configu
 
 ### Community 275 - "GitHub setup (personal access tokens)"
 Cohesion: 0.20
-Nodes (10): Classic tokens (opt-in), Create the token, Diagnosing GitHub permission errors, GitHub setup (personal access tokens), Give it to the worker, How the platform uses the token, Limitations, Live authorisation (how a repository becomes allowed) (+2 more)
+Nodes (10): Classic tokens, Create the token, Diagnosing GitHub permission errors, GitHub setup (personal access tokens), Give it to the worker, How the platform uses the token, Limitations, Live authorisation (how a repository becomes allowed) (+2 more)
 
 ### Community 277 - "build_attachment_collector"
 Cohesion: 0.29
