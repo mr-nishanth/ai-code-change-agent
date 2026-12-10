@@ -42,6 +42,8 @@ uv run ai-code-change mappings disable billing
 uv run ai-code-change mappings enable billing
 ```
 
+Shortcuts: `make repo-list`, `repo-add`, `repo-update`, `repo-disable`, `repo-enable` ([LOCAL-POC.md](LOCAL-POC.md#register-list-update-unregister)).
+
 `add` creates an enabled mapping and never overwrites one. `update` changes only the fields given (`--repository`, `--role`, `--description`). There is no delete command; disable instead.
 
 **Aliases:** several keywords may name the same repository (compared case-insensitively). `[billing, invoices]` then runs that repository **once**, with the role and description of the first declared keyword.

@@ -130,6 +130,14 @@ The Lambda builds its webhook service from these variables plus `APP_ENV`, `LOG_
 | `APPROVAL_AUTHORIZED_ACTORS` | (empty) |  | worker, CLI | Comma-separated extra approver names besides `cli:<name>` and `policy:automatic`. Any other actor is rejected when a signing key is configured. |
 | `ALLOW_UNVALIDATED_DELIVERY` | `false` |  | worker | Second key of the "Skip validation" task option (`JIRA_OPTIONS_FIELD`). Off: such a Story is BLOCKED (`validation_opt_out_not_enabled`). On: no validation commands run, every static check still must pass, and delivery is a Draft PR marked NOT VALIDATED; checked again at every delivery step. Read at worker start: restart the workers to revoke. |
 
+### What `APPROVAL_SIGNING_KEY` is for
+
+It signs every "this change is approved" record that ACCA saves in DynamoDB. The signature is checked just before ACCA pushes to GitHub, so someone who can write to the database cannot fake an approval and get code pushed. The key itself is never stored in the database.
+
+Example of the attack it stops: someone who can write to the table adds a record saying "`cli:alice` approved this change". Without the key they cannot compute a matching signature, so the worker ignores the record and pushes nothing.
+
+Create it once with `openssl rand -hex 32` (at least 32 bytes), keep it secret and never commit it. If you change it, approvals still waiting for delivery stop being accepted.
+
 
 ## Worker: execution sandbox, artifacts and dependencies
 

@@ -4,6 +4,72 @@ Everything runs on this machine without real AWS or ngrok. First time on a new m
 SQS, S3, Lambda and API Gateway. Run every command from the repository root. `make help` lists every
 target.
 
+## Register repositories and make a real run
+
+### Register, list, update, unregister
+
+A Story names its repositories with keywords at the start of its Jira Summary. Register each keyword once
+(Floci must be up and bootstrapped: `make infra-up infra-bootstrap`):
+
+```bash
+make repo-add KEY=shop REPO=owner/shop-service ROLE="Shop backend" DESC="Orders API and checkout logic"
+make repo-add KEY=web  REPO=owner/shop-web     ROLE="Web app"      DESC="Server-rendered storefront"
+make repo-list                                    # keyword, repository, enabled, role, description
+make repo-update KEY=shop DESC="Orders API, checkout and refunds"   # any of REPO=, ROLE=, DESC=
+make repo-disable KEY=shop                        # unregister: Stories naming it are refused
+make repo-enable KEY=shop                         # register it again
+```
+
+There is no delete. `repo-add` never overwrites a keyword; use `repo-update`. These are wrappers around
+`ai-code-change mappings` ([MULTI-REPOSITORY.md](MULTI-REPOSITORY.md#mappings)). Values are taken literally;
+your own shell still expands `$` inside double quotes, so use single quotes for it. Registering grants no
+access: the repository owner's GitHub token must allow the repository (`make github-verify` checks it,
+read-only).
+
+### `.env` settings for a real run
+
+Names only; [CONFIGURATION.md](CONFIGURATION.md) describes each one. `make env-check` lists missing and
+obsolete names without printing values.
+
+| Setting | For |
+|---|---|
+| `ACCA_AWS_ENDPOINT_URL`, `WORKSPACE_ROOT`, `ARTIFACT_ROOT`, `WORKSPACE_IMAGE` | the local stack (the values in `.env.example` work; build the image with `make image-build`) |
+| `JIRA_BASE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN` | Jira REST: reading the Story, commenting on it |
+| `JIRA_WEBHOOK_SECRET`, `JIRA_PROJECT_KEYS` | webhook signature and accepted projects. The Lambda gets them at deploy: after a change run `make lambda-deploy-local` |
+| `GITHUB_PAT_TOKENS` | one token per repository owner (or `GITHUB_PAT_TOKEN` with `GITHUB_PAT_TOKEN_OWNER`) |
+| `GIT_COMMIT_IDENTITY_NAME`, `GIT_COMMIT_IDENTITY_EMAIL` | author of the commits |
+| `APPROVAL_SIGNING_KEY` | signs approvals, see below |
+| `LLM_PROVIDER`, `LLM_MODEL` | the model |
+| `ANTHROPIC_API_KEY` (`anthropic`) or `BEDROCK_REGION` (`bedrock`) | model access |
+
+`APPROVAL_SIGNING_KEY` signs every "this change is approved" record that ACCA saves in DynamoDB. The
+signature is checked just before ACCA pushes to GitHub, so someone who can write to the database cannot
+fake an approval and get code pushed. For example, a record added by hand that says "`cli:alice` approved
+this change" has no valid signature, so the worker ignores it and pushes nothing. The key itself is never
+stored in the database. Create it once with `openssl rand -hex 32`, keep it secret and never commit it. If
+you change it, approvals still waiting for delivery stop being accepted.
+
+### Story Summary
+
+```text
+[shop] Reject orders with a negative quantity          one repository
+[shop, web] Show the order total including tax         two repositories
+```
+
+### Dry run, then the real run
+
+```bash
+make local-prepare                       # Floci, tables, queue, webhook Lambda
+make local-status                        # check for queued jobs: a worker runs whatever is waiting
+make run-story ISSUE=KAN-123 DRY_RUN=1   # checks and read-only preflight; sends nothing
+make run-story ISSUE=KAN-123             # the real run
+```
+
+**The real run makes paid model calls, opens real draft pull requests on GitHub and comments on the Jira
+issue.** Model spend is capped per agent phase (`LLM_MAX_COST_PER_PHASE_USD`), not per Story. Before you
+start a worker (`make worker-start`, `make worker`), check `make local-status`: queued jobs from earlier
+runs start at once and cost money too.
+
 ## The normal workflow
 
 1. **Prepare the local stack:** `make local-prepare`. It starts Floci, creates the tables, the queue and
@@ -12,7 +78,7 @@ target.
 2. **Create a Story in Jira yourself:** use project KAN (any key in `JIRA_PROJECT_KEYS`) and issue type
    Story.
 3. **Name the repository:** map a keyword to it once
-   (`uv run ai-code-change mappings add <keyword> --repository <owner>/<repo> --role "<role>" --description "<what it does>"`),
+   ([`make repo-add`](#register-list-update-unregister)),
    then start the Story's Summary with it: `[keyword] Title`. A description line never selects a
    repository. The repository must be granted to its owner's GitHub token (`GITHUB_PAT_TOKENS`, or the
    legacy `GITHUB_PAT_TOKEN` with `GITHUB_PAT_TOKEN_OWNER`; see
@@ -120,6 +186,8 @@ worker, as configured, within the budget); **Confirm** says whether it asks firs
 | `run-story ISSUE=..` | the whole local E2E for one Story (see above) | ensures | yes | yes, if delivery and reporting are enabled (real writes) | none; use `DRY_RUN=1` first | Ctrl-C stops watching; `worker-stop` |
 | `run-story ISSUE=.. DRY_RUN=1` | checks + read-only preflight | ensures | | | | |
 | `story-status ISSUE=..` | request and attempt state (read-only) | | | | | |
+| `repo-list` | registered repositories (read-only) | | | | | |
+| `repo-add`, `repo-update`, `repo-disable`, `repo-enable` | change the keyword to repository table (see above) | local table | | | | `repo-enable` undoes `repo-disable` |
 | `infra-up` / `infra-down` | start (wait for healthy) / stop Floci; data stays in volume `acca_floci_data` | yes | | | | |
 | `infra-bootstrap` | tables, queue + DLQ, buckets (idempotent) | yes | | | | |
 | `infra-status`, `infra-logs` | resources / follow the Floci log | | | | | Ctrl-C |

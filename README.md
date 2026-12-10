@@ -41,10 +41,11 @@ Turns a Jira Story into **draft pull requests**, for one repository or several. 
 
 ## Quick start
 
-New machine: [fresh-clone checklist](docs/GETTING-STARTED.md#fresh-clone-checklist) (`make doctor`, `make install`, `make infra-up infra-bootstrap`, `make image-build`; grant the repository to its owner's token, map a keyword to it with `ai-code-change mappings add`, and start the Story's Summary with `[keyword]`). One command per service (see `make help`):
+New machine: [fresh-clone checklist](docs/GETTING-STARTED.md#fresh-clone-checklist) (`make doctor`, `make install`, `make infra-up infra-bootstrap`, `make image-build`; grant the repository to its owner's token, map a keyword to it with `make repo-add`, and start the Story's Summary with `[keyword]`). [Register repositories and make a real run](docs/LOCAL-POC.md#register-repositories-and-make-a-real-run) lists the commands and the `.env` settings. One command per service (see `make help`):
 
 ```bash
 make local-prepare                     # Floci + bootstrap + webhook Lambda/HTTP API (no worker, no ngrok)
+make repo-add KEY=shop REPO=owner/shop-service ROLE="Shop backend" DESC="Orders API"  # once per repository
 make run-story ISSUE=KAN-123 DRY_RUN=1 # checks + read-only preflight of a Story you created in Jira
 make run-story ISSUE=KAN-123           # no prompt: webhook -> worker -> draft PR -> Jira report (real writes if enabled; use DRY_RUN=1 first)
 make story-status ISSUE=KAN-123        # where that Story is now

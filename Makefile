@@ -7,6 +7,8 @@
 #                                   DRY_RUN=1 sends nothing)
 #   make run-story ISSUE=KAN-123 DRY_RUN=1   checks + read-only preflight only
 #   make local-status               Floci resources, Lambda/API, queue depth, worker
+#   make repo-add KEY=shop REPO=owner/shop-service ROLE="..." DESC="..."   register a repository
+#                                   (repo-list, repo-update, repo-disable, repo-enable)
 #
 # Local E2E needs no ngrok: the simulator posts straight to the Floci HTTP API on 127.0.0.1.
 # ngrok (tunnel-start) is only for the separate, optional test of real Jira Cloud delivery.
@@ -30,6 +32,10 @@ ISSUE       ?=
 ISSUE_KEY   ?=
 DRY_RUN     ?=
 FORCE       ?=
+KEY         ?=
+REPO        ?=
+ROLE        ?=
+DESC        ?=
 RUN_DIR     := var/run
 LOG_DIR     := var/log
 WORKER_LOG  := $(LOG_DIR)/worker.log
@@ -51,7 +57,8 @@ uv-guard:
 # order-only so the guard never forces a rebuild; recipes of these targets are unchanged
 install lint typecheck test env-check github-verify acceptance infra-status lambda-build \
 	lambda-deploy-local lambda-delete lambda-status webhook-synthetic jira-sim worker worker-start \
-	queue-status run-story story-status tunnel-status local-up: | uv-guard
+	queue-status run-story story-status tunnel-status local-up repo-list repo-add repo-update repo-disable \
+	repo-enable: | uv-guard
 
 .PHONY: help
 help: ## list targets
@@ -184,6 +191,37 @@ queue-status: ## job queue and DLQ depth, waiting and in flight (read-only)
 	@$(UV) run python scripts/local_status.py queue
 logs: ## follow the worker log (Ctrl-C stops following)
 	tail -f $(WORKER_LOG)
+
+# ---- repositories: which [keyword] in a Story's Summary means which repository -------------------
+# KEY, REPO, ROLE and DESC reach the shell only as environment variables, taken verbatim with
+# $(value ...): quotes, $ and ; in them are text and run nothing. unexport matters: make would
+# otherwise expand them while building the recipe's environment.
+
+unexport KEY REPO ROLE DESC
+export ACCA_MAP_KEY  = $(value KEY)
+export ACCA_MAP_REPO = $(value REPO)
+export ACCA_MAP_ROLE = $(value ROLE)
+export ACCA_MAP_DESC = $(value DESC)
+MAPPINGS = $(UV) run ai-code-change mappings
+
+.PHONY: repo-list repo-add repo-update repo-disable repo-enable
+repo-list: ## list registered repositories: keyword, repository, enabled, role, description (read-only)
+	@$(MAPPINGS) list
+repo-add: ## register: KEY=shop REPO=owner/name ROLE="Shop backend" DESC="what it does"
+	@if [ -z "$$ACCA_MAP_KEY" ] || [ -z "$$ACCA_MAP_REPO" ] || [ -z "$$ACCA_MAP_ROLE" ] || [ -z "$$ACCA_MAP_DESC" ]; then \
+		echo 'usage: make repo-add KEY=shop REPO=owner/shop-service ROLE="Shop backend" DESC="Orders API and checkout logic"'; exit 2; fi
+	@$(MAPPINGS) add --repository="$$ACCA_MAP_REPO" --role="$$ACCA_MAP_ROLE" --description="$$ACCA_MAP_DESC" -- "$$ACCA_MAP_KEY"
+repo-update: ## change a registration: KEY=shop plus any of REPO=, ROLE=, DESC=
+	@if [ -z "$$ACCA_MAP_KEY" ] || [ -z "$$ACCA_MAP_REPO$$ACCA_MAP_ROLE$$ACCA_MAP_DESC" ]; then \
+		echo 'usage: make repo-update KEY=shop [REPO=owner/name] [ROLE="..."] [DESC="..."]  (at least one of the three)'; exit 2; fi
+	@$(MAPPINGS) update $${ACCA_MAP_REPO:+"--repository=$$ACCA_MAP_REPO"} $${ACCA_MAP_ROLE:+"--role=$$ACCA_MAP_ROLE"} \
+		$${ACCA_MAP_DESC:+"--description=$$ACCA_MAP_DESC"} -- "$$ACCA_MAP_KEY"
+repo-disable: ## unregister: KEY=shop (Stories naming it are refused; repo-enable undoes it)
+	@if [ -z "$$ACCA_MAP_KEY" ]; then echo "usage: make repo-disable KEY=shop"; exit 2; fi
+	@$(MAPPINGS) disable -- "$$ACCA_MAP_KEY"
+repo-enable: ## register again a disabled keyword: KEY=shop
+	@if [ -z "$$ACCA_MAP_KEY" ]; then echo "usage: make repo-enable KEY=shop"; exit 2; fi
+	@$(MAPPINGS) enable -- "$$ACCA_MAP_KEY"
 
 # ---- end to end: one real Story, one command -----------------------------------------------------
 

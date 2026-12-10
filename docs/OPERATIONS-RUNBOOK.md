@@ -36,7 +36,7 @@ A Story selects its repositories ONLY with the keywords at the start of its Jira
 Local setup: `make infra-bootstrap` (or `sh infra/floci/init/bootstrap.sh`) creates the table `acca-local-repository-mappings`. The worker does not start without it.
 
 ```bash
-uv run ai-code-change mappings list                       # keyword, repository, enabled, role, description
+uv run ai-code-change mappings list                       # keyword, repository, enabled, role, description (= make repo-list)
 uv run ai-code-change mappings add billing --repository acme/billing-api \
   --role "Billing backend" --description "Invoices and payment status"
 uv run ai-code-change mappings add invoices --repository acme/billing-api \

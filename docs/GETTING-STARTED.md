@@ -13,7 +13,7 @@ make graphify-setup                      # pre-commit hook that keeps the commit
 cp .env.example .env && chmod 600 .env   # fill in values (section 2); never commit .env
 make infra-up infra-bootstrap            # Floci, then tables, queue + DLQ, bucket (idempotent); `make local-prepare` also deploys the webhook Lambda
 make image-build                         # execution image; skipped when the tag exists, FORCE=1 rebuilds; behind TLS inspection see "Corporate CA" below
-uv run ai-code-change mappings add <keyword> --repository <owner>/<repo> --role "<role>" --description "<what it does>"   # once per repository; its owner's token must grant it
+make repo-add KEY=<keyword> REPO=<owner>/<repo> ROLE="<role>" DESC="<what it does>"   # once per repository; its owner's token must grant it
 make worker-start                        # optional: make run-story starts the worker itself when none runs
 make run-story ISSUE=KAN-123 DRY_RUN=1   # checks + read-only preflight; sends nothing
 make run-story ISSUE=KAN-123             # sends the signed event; no terminal prompt, no retyped key

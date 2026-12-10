@@ -1,5 +1,6 @@
 """The Makefile's local POC contract: required targets exist and are phony, safe cleanup, guards."""
 
+import argparse
 import os
 import re
 import shutil
@@ -7,6 +8,8 @@ import subprocess
 from pathlib import Path
 
 import pytest
+
+from ai_code_change_agent.cli.mappings import add_mappings_parser
 
 MAKEFILE = Path(__file__).resolve().parents[2] / "Makefile"
 TEXT = MAKEFILE.read_text()
@@ -18,6 +21,7 @@ REQUIRED = {
     "webhook-synthetic", "jira-sim", "run-story", "story-status",
     "worker", "worker-start", "worker-stop", "worker-status", "queue-status", "github-verify",
     "clean", "clean-floci-data",
+    "repo-list", "repo-add", "repo-update", "repo-disable", "repo-enable",
 }  # fmt: skip
 
 
@@ -147,3 +151,118 @@ def test_run_story_dry_run_passes_the_flag() -> None:
         check=True,
     )
     assert "scripts/run_story.py --issue KAN-123 --dry-run" in result.stdout
+
+
+# ---- repository mappings: thin wrappers over `ai-code-change mappings` ---------------------------
+
+# quotes, $, ;, a backtick and make's own functions: all of it is text, none of it runs
+HOSTILE = (
+    """it's "quoted"; touch pwned1 $(touch pwned2) `touch pwned3` $(shell touch pwned4) $HOME"""
+)
+
+
+def _repo_make(
+    tmp_path: Path, target: str, *assignments: str
+) -> tuple[subprocess.CompletedProcess[str], list[str] | None]:
+    """Run the target with a stand-in for uv that records its arguments."""
+    record = tmp_path / "argv"
+    fake = tmp_path / "uv"
+    fake.write_text(f'#!/bin/sh\nprintf "%s\\0" "$@" > "{record}"\n')
+    fake.chmod(0o755)
+    env = {k: v for k, v in os.environ.items() if k not in ("KEY", "REPO", "ROLE", "DESC")}
+    env.pop("MAKEFLAGS", None)
+    result = subprocess.run(  # noqa: S603
+        ["make", "-s", "-f", str(MAKEFILE), target, f"UV={fake}", *assignments],  # noqa: S607
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=tmp_path,  # anything a value managed to run would leave its file here
+        env=env,
+    )
+    argv = record.read_text().split("\0")[:-1] if record.exists() else None
+    return result, argv
+
+
+def _parsed(argv: list[str]) -> argparse.Namespace:
+    assert argv[:3] == ["run", "ai-code-change", "mappings"]
+    parser = argparse.ArgumentParser()
+    add_mappings_parser(parser.add_subparsers(dest="area"))
+    return parser.parse_args(argv[2:])
+
+
+@pytest.mark.skipif(shutil.which("make") is None, reason="make not installed")
+def test_repo_add_passes_hostile_values_through_verbatim(tmp_path: Path) -> None:
+    result, argv = _repo_make(
+        tmp_path,
+        "repo-add",
+        "KEY=shop",
+        "REPO=owner/shop-service",
+        f"ROLE=-Shop {HOSTILE}",
+        f"DESC={HOSTILE}",
+    )
+    assert result.returncode == 0, result.stderr
+    assert argv is not None
+    args = _parsed(argv)
+    assert (args.command, args.keyword, args.repository) == ("add", "shop", "owner/shop-service")
+    assert (args.role, args.description) == (f"-Shop {HOSTILE}", HOSTILE)
+    assert not list(tmp_path.glob("pwned*"))
+
+
+@pytest.mark.skipif(shutil.which("make") is None, reason="make not installed")
+@pytest.mark.parametrize("name", ["KEY", "REPO"])
+def test_repo_add_never_runs_a_hostile_keyword_or_repository(tmp_path: Path, name: str) -> None:
+    values = {"KEY": "shop", "REPO": "o/r", "ROLE": "r", "DESC": "d", name: HOSTILE}
+    result, argv = _repo_make(tmp_path, "repo-add", *(f"{k}={v}" for k, v in values.items()))
+    assert result.returncode == 0, result.stderr
+    assert argv is not None and HOSTILE in " ".join(argv)
+    assert not list(tmp_path.glob("pwned*"))
+
+
+@pytest.mark.skipif(shutil.which("make") is None, reason="make not installed")
+def test_repo_update_sends_only_the_given_fields(tmp_path: Path) -> None:
+    result, argv = _repo_make(tmp_path, "repo-update", "KEY=shop", "DESC=Orders, refunds")
+    assert result.returncode == 0, result.stderr
+    assert argv is not None
+    args = _parsed(argv)
+    assert (args.command, args.keyword) == ("update", "shop")
+    assert (args.repository, args.role, args.description) == (None, None, "Orders, refunds")
+
+
+@pytest.mark.skipif(shutil.which("make") is None, reason="make not installed")
+@pytest.mark.parametrize("command", ["disable", "enable"])
+def test_repo_disable_and_enable_pass_the_keyword(tmp_path: Path, command: str) -> None:
+    result, argv = _repo_make(tmp_path, f"repo-{command}", "KEY=shop")
+    assert result.returncode == 0, result.stderr
+    assert argv is not None
+    assert (_parsed(argv).command, _parsed(argv).keyword) == (command, "shop")
+
+
+@pytest.mark.skipif(shutil.which("make") is None, reason="make not installed")
+def test_repo_list_runs_the_list_command(tmp_path: Path) -> None:
+    result, argv = _repo_make(tmp_path, "repo-list")
+    assert result.returncode == 0, result.stderr
+    assert argv == ["run", "ai-code-change", "mappings", "list"]
+
+
+@pytest.mark.skipif(shutil.which("make") is None, reason="make not installed")
+@pytest.mark.parametrize(
+    ("target", "assignments"),
+    [
+        ("repo-add", []),
+        ("repo-add", ["KEY=shop", "REPO=o/r", "ROLE=r"]),
+        ("repo-add", ["KEY=shop", "REPO=o/r", "DESC=d"]),
+        ("repo-add", ["KEY=shop", "ROLE=r", "DESC=d"]),
+        ("repo-add", ["REPO=o/r", "ROLE=r", "DESC=d"]),
+        ("repo-update", ["KEY=shop"]),
+        ("repo-update", ["DESC=d"]),
+        ("repo-disable", []),
+        ("repo-enable", ["KEY="]),
+    ],
+)
+def test_repo_targets_print_usage_when_a_value_is_missing(
+    tmp_path: Path, target: str, assignments: list[str]
+) -> None:
+    result, argv = _repo_make(tmp_path, target, *assignments)
+    assert result.returncode == 2
+    assert f"usage: make {target} KEY=" in result.stdout
+    assert argv is None
