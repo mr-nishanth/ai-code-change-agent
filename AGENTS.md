@@ -42,6 +42,12 @@ Rules for any coding agent working in this repository. Product: **AI Code Change
 - **Jira writes:** only `integrations/jira/reporting.py` (one outcome comment), off unless `JIRA_REPORTING_ENABLED`.
 - **SDK confinement:** `deepagents`, `langgraph`, `langchain_anthropic`, `langchain_aws`, `langgraph_checkpoint_aws`, `boto3`/`botocore` stay in their packages; `jwt` and `cryptography` are not used by the application. `tests/unit/test_architecture.py` guards this.
 
+## Code graph
+- `graphify-out/` (`graph.json`, `GRAPH_REPORT.md`, `graph.html`) is a committed knowledge graph of this repository. For architecture questions, query it first (`graphify query "..."`), then confirm in the source.
+- It is generated: never edit it by hand. The pre-commit hook (`make graphify-setup`, once per clone) rebuilds it from the staged files into the same commit. Do not bypass the hook with `--no-verify`, and do not run `graphify hook install`.
+- The hook does not run on a clean merge or rebase, and `graph.json` conflicts are never resolved by hand: resolve the source, run `make graphify-refresh`, then continue.
+- The CI check is opt-in (repository variable `GRAPHIFY_CI_ENABLED=true`; off by default). Details: `docs/GRAPHIFY.md`.
+
 ## Engineering
 - Python 3.12 and `uv` only (`uv sync`, `uv add`, `uv run`). Commit `uv.lock`.
 - Pydantic v2, boto3 (DynamoDB, SQS and S3 clients only from `integrations/aws/clients.py`), `langgraph-checkpoint-aws==1.3.0` (exact pin), structlog. There are no migrations: table schemas live in `infra/floci/schema/` and every invariant is a condition expression or transaction.

@@ -9,6 +9,7 @@ git clone <repository-url> ~/code/ai-code-change-agent && cd ~/code/ai-code-chan
 make doctor                              # read-only: uv, Python 3.12, Docker CLI and daemon, CPU architecture, CA variables; needs only python3
 sh scripts/install-uv-macos.sh           # only if doctor reports uv missing: asks "brew install uv? [y/N]"; refuses without a terminal unless --yes
 make install                             # uv sync --locked
+make graphify-setup                      # pre-commit hook that keeps the committed code graph current (GRAPHIFY.md)
 cp .env.example .env && chmod 600 .env   # fill in values (section 2); never commit .env
 make infra-up infra-bootstrap            # Floci, then tables, queue + DLQ, bucket (idempotent); `make local-prepare` also deploys the webhook Lambda
 make image-build                         # execution image; skipped when the tag exists, FORCE=1 rebuilds; behind TLS inspection see "Corporate CA" below

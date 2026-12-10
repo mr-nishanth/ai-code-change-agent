@@ -16,6 +16,8 @@ uv run python scripts/deploy_webhook_lambda_floci.py      # Floci only: HTTP API
 uv run python scripts/send_test_webhook.py                # signed synthetic webhook to the local invoke URL
 make run-story ISSUE=KAN-123 [DRY_RUN=1]                 # one real Story end to end locally, no key retyping; DRY_RUN=1 sends nothing, no ngrok (docs/LOCAL-POC.md)
 uv run ai-code-change worker
+make graphify-setup                                       # once per clone: pre-commit hook for the committed code graph (docs/GRAPHIFY.md)
+make graphify-refresh                                     # after a merge or rebase, or on a graph.json conflict; `make graphify-check` only verifies
 ```
 
 Do not:
