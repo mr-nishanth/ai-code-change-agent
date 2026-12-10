@@ -124,13 +124,13 @@ def test_the_function_environment_passes_every_lambda_setting_it_needs() -> None
     env = re.search(r"variables = \{(.*?)\n    \}", (STACK / "main.tf").read_text(), re.S)
     assert env
     names = set(re.findall(r"^\s+([A-Z][A-Z0-9_]+)\s+=", env.group(1), re.M))
-    assert {"JIRA_WEBHOOK_MAX_BODY_BYTES", "ACCA_JIRA_DELIVERY_RETENTION_DAYS"} <= names
+    assert {"JIRA_WEBHOOK_MAX_BODY_BYTES", "JIRA_DELIVERY_RETENTION_DAYS"} <= names
     assert not {n for n in names if n.startswith("JIRA_REVISION_") or "ISSUE_TYPES" in n}
     assert "LLM_PROVIDER" not in names  # a worker-side requirement; the Lambda calls no model
     assert "JIRA_WEBHOOK_MAX_BODY_BYTES       = tostring(var.jira_webhook_max_body_bytes)" in (
         env.group(1)
     )
-    assert "ACCA_JIRA_DELIVERY_RETENTION_DAYS = tostring(var.jira_delivery_retention_days)" in (
+    assert "JIRA_DELIVERY_RETENTION_DAYS = tostring(var.jira_delivery_retention_days)" in (
         env.group(1)
     )
 

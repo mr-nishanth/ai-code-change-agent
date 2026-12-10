@@ -68,7 +68,7 @@ Behind a TLS-inspecting proxy the Python wheel index and the base-image build fa
 
 1. Ask IT for your organisation's **root CA PEM** and keep it outside the repository, for example `~/certs/corp-root.pem`. It is never committed.
 2. For `uv` on your machine: `export UV_NATIVE_TLS=1` (use the macOS keychain) or `export SSL_CERT_FILE=~/certs/corp-root.pem`.
-3. For the project's containers: set `ACCA_CORPORATE_CA_FILE=~/certs/corp-root.pem` (absolute or `~/`; relative paths are refused) in `.env` and in the shell that runs `make image-build`.
+3. For the project's containers: set `CORPORATE_CA_FILE=~/certs/corp-root.pem` (absolute or `~/`; relative paths are refused) in `.env` and in the shell that runs `make image-build`.
    - **Image build:** the PEM is passed as the BuildKit secret `corporate_ca` and exists only inside the dependency-install step, as a temporary bundle (system bundle plus your CA) deleted in the same step. It is not in any layer, `/tmp` or environment of the image, and `update-ca-certificates` is not used. Hash checking stays on.
    - **Dependency resolver:** certificate blocks only are taken from the PEM (keys and other text dropped, at most 1 MiB), added to the resolver container's default trust store in a private 0600 temporary file, mounted read-only with `PIP_CERT` and `SSL_CERT_FILE`, and removed afterwards. The installer, the coding sandbox and the egress proxy are unchanged.
 
@@ -76,7 +76,7 @@ Troubleshooting dependency failures:
 
 | Code | Meaning | What to do |
 |---|---|---|
-| `dependency_tls_certificate_error` (TLS_CERTIFICATE_ERROR) | the resolver rejected the index certificate | set `ACCA_CORPORATE_CA_FILE` to the root PEM of the inspecting proxy (if it is already set, it is the wrong or incomplete root) |
+| `dependency_tls_certificate_error` (TLS_CERTIFICATE_ERROR) | the resolver rejected the index certificate | set `CORPORATE_CA_FILE` to the root PEM of the inspecting proxy (if it is already set, it is the wrong or incomplete root) |
 | `dependency_wheel_unavailable` (WHEEL_UNAVAILABLE) | no matching wheel, and no TLS or network marker | the package has no wheel for this platform or version; not a certificate problem |
 | `dependency_network_error` (DEPENDENCY_NETWORK_ERROR) | the detail is a reason token such as `proxy_denied`, `name_resolution`, `connection_refused`, `timeout` | check network, VPN and the proxy allow-list for the index host |
 
@@ -95,7 +95,7 @@ cp .env.example .env && chmod 600 .env      # fill in values; never commit .env;
 ```
 
 Minimum `.env` values:
-- **AWS (local Floci):** `ACCA_AWS_ENDPOINT_URL=http://127.0.0.1:4566` (required in development and test) and the `ACCA_*` table, queue and bucket names (the `.env.example` defaults match the bootstrap).
+- **AWS (local Floci):** `APP_AWS_ENDPOINT_URL=http://127.0.0.1:4566` (required in development and test) and the table, queue and bucket names (the `.env.example` defaults match the bootstrap).
 - **Jira:** `JIRA_BASE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN`, `JIRA_WEBHOOK_SECRET`, `JIRA_PROJECT_KEYS`.
 - **GitHub:** `APP_GITHUB_TOKEN`, one token for every repository: a fine-grained token whose resource owner is your organisation (Metadata read, Contents read/write, Pull requests read/write), or a classic token when repositories sit under several owners. Details: [CONFIGURATION.md](CONFIGURATION.md#repository-mapping-and-the-github-token).
 - **Commit identity:** `GIT_COMMIT_IDENTITY_NAME` and `GIT_COMMIT_IDENTITY_EMAIL`, the author and committer of every commit (the worker does not start without both).
@@ -245,7 +245,7 @@ The whole flow runs locally with no real AWS: Jira → ngrok → Floci HTTP API 
    - the function `acca-local-jira-webhook` (python3.12, 256 MB, 10 s). It reaches DynamoDB at `http://acca-floci:4566` from its container on the `acca-floci` network;
    - the HTTP API `acca-local-webhook`: `POST /webhooks/jira`, AWS_PROXY payload 2.0, auto-deploy `$default` stage.
 
-   The function's `JIRA_WEBHOOK_SECRET`, `JIRA_PROJECT_KEYS`, `JIRA_WEBHOOK_EVENT`, `JOB_MAX_ATTEMPTS`, `LOG_LEVEL` and `ACCA_DYNAMODB_TABLE_NAME` come from your Settings (`.env`). The secret is never printed. The script prints the function ARN, the API id, the local invoke URLs and the ngrok command:
+   The function's `JIRA_WEBHOOK_SECRET`, `JIRA_PROJECT_KEYS`, `JIRA_WEBHOOK_EVENT`, `JOB_MAX_ATTEMPTS`, `LOG_LEVEL` and `DYNAMODB_TABLE_NAME` come from your Settings (`.env`). The secret is never printed. The script prints the function ARN, the API id, the local invoke URLs and the ngrok command:
 
    ```text
    invoke URL (path form): POST http://127.0.0.1:4566/execute-api/<apiId>/$default/webhooks/jira

@@ -449,7 +449,7 @@ _CODE_ADVICE = {
     ),
     "dependency_tls_certificate_error": (
         "no, fix the cause first: the package index certificate is not trusted (TLS inspection); "
-        "set ACCA_CORPORATE_CA_FILE to the corporate root PEM. " + _NEW_STORY
+        "set CORPORATE_CA_FILE to the corporate root PEM. " + _NEW_STORY
     ),
     "dependency_network_error": (
         "no, fix the cause first: the package index was not reachable; check the proxy and "
@@ -557,11 +557,11 @@ _CODE_ADVICE.update(
             f"not automatically: GitHub's API rate limit for {_PAT} stayed exhausted through every "
             "automatic retry (JOB_MAX_ATTEMPTS). The primary limit resets within an hour of being "
             "reached (GitHub's x-ratelimit-reset); fewer concurrent issues, or a lower "
-            "ACCA_GITHUB_MAX_REQUESTS_PER_JOB, keep the token within its quota. " + _NEW_STORY
+            "GITHUB_MAX_REQUESTS_PER_JOB, keep the token within its quota. " + _NEW_STORY
         ),
         GITHUB_REQUEST_BUDGET_EXCEEDED: (
             "no, an operator must check why this job sent so many GitHub requests "
-            "(ACCA_GITHUB_MAX_REQUESTS_PER_JOB) before raising the limit. " + _NEW_STORY
+            "(GITHUB_MAX_REQUESTS_PER_JOB) before raising the limit. " + _NEW_STORY
         ),
         "provider_response_unexpected": (
             "no, an operator must check the network path to api.github.com: GitHub (or a proxy) "

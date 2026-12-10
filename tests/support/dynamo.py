@@ -27,7 +27,7 @@ def schema(name: str) -> dict[str, Any]:
 
 
 def local_clients(endpoint: str) -> AwsClients:
-    return AwsClients(Settings(_env_file=None, app_env="test", ACCA_AWS_ENDPOINT_URL=endpoint))
+    return AwsClients(Settings(_env_file=None, app_env="test", APP_AWS_ENDPOINT_URL=endpoint))
 
 
 def create_table(client: Any, schema_name: str = "acca-app") -> str:

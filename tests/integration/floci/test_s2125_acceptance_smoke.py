@@ -53,12 +53,12 @@ def _clients(monkeypatch: pytest.MonkeyPatch, endpoint: str) -> AwsClients:
     settings = Settings(
         _env_file=None,
         app_env="development",
-        ACCA_AWS_ENDPOINT_URL=endpoint,
-        ACCA_AWS_REGION="us-east-1",
-        ACCA_DYNAMODB_TABLE_NAME=APP_TABLE,
-        ACCA_DYNAMODB_CHECKPOINT_TABLE_NAME=CHECKPOINT_TABLE,
-        ACCA_SQS_JOB_QUEUE_NAME=JOB_QUEUE,
-        ACCA_S3_BUCKET_NAME=ARTIFACT_BUCKET,
+        APP_AWS_ENDPOINT_URL=endpoint,
+        APP_AWS_REGION="us-east-1",
+        DYNAMODB_TABLE_NAME=APP_TABLE,
+        DYNAMODB_CHECKPOINT_TABLE_NAME=CHECKPOINT_TABLE,
+        SQS_JOB_QUEUE_NAME=JOB_QUEUE,
+        S3_BUCKET_NAME=ARTIFACT_BUCKET,
     )
     aws = AwsClients(settings)
     for client in (aws.dynamodb, aws.sqs, aws.s3, aws.sts):

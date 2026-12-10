@@ -13,7 +13,7 @@ is read, nothing is printed), else the default.
 
 Nothing is ever pulled: the sandbox starts containers with --pull never. `build` is the only step
 that uses the network, and only at build time. Behind a TLS-inspecting proxy, set
-ACCA_CORPORATE_CA_FILE to a PEM file you hold (optional, never committed, never copied into the
+CORPORATE_CA_FILE to a PEM file you hold (optional, never committed, never copied into the
 image): it is handed to BuildKit as the secret "corporate_ca", visible to the dependency-install
 RUN step only. Verification is never disabled.
 """
@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any, TextIO
 
 ROOT = Path(__file__).resolve().parent.parent
-CA_ENV = "ACCA_CORPORATE_CA_FILE"
+CA_ENV = "CORPORATE_CA_FILE"
 CA_SECRET_ID = "corporate_ca"  # noqa: S105 - a BuildKit secret id, not a secret
 _IMAGE = re.compile(r"[a-z0-9][a-z0-9._/-]*(:[A-Za-z0-9._-]{1,128})?(@sha256:[0-9a-f]{64})?")
 
@@ -133,7 +133,7 @@ def image_protocol(image: str, run: Run = subprocess.run) -> str | None:
 
 
 def ca_file(env: Mapping[str, str]) -> Path | None:
-    """The CA bundle named by ACCA_CORPORATE_CA_FILE if readable (never opened here)."""
+    """The CA bundle named by CORPORATE_CA_FILE if readable (never opened here)."""
     raw = env.get(CA_ENV)
     if not raw:
         return None

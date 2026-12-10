@@ -16,7 +16,7 @@ KEYWORD_EMPTY = "repository_keyword_empty"
 KEYWORD_INVALID = "repository_keyword_invalid"
 KEYWORD_LIMIT = "repository_keyword_limit"
 
-MAX_KEYWORDS = 20  # far above ACCA_MULTI_REPO_MAX_REPOSITORIES; the coordinator caps further
+MAX_KEYWORDS = 20  # far above MULTI_REPO_MAX_REPOSITORIES; the coordinator caps further
 KEYWORD = re.compile(r"[a-z0-9](?:[a-z0-9_-]{0,62}[a-z0-9])?")
 
 

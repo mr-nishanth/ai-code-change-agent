@@ -1,4 +1,4 @@
-"""An approval that arrives after the attempt's LangGraph checkpoint expired (ACCA_CHECKPOINT_TTL_DAYS)
+"""An approval that arrives after the attempt's LangGraph checkpoint expired (CHECKPOINT_TTL_DAYS)
 ends the attempt as FAILED with `checkpoint_expired` instead of a generic dead job."""
 
 import uuid

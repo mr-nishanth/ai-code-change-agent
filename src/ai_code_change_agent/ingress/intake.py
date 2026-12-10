@@ -14,7 +14,7 @@ from ai_code_change_agent.persistence.dynamodb.webhook_repository import DynamoW
 
 
 def app_table(settings: Settings, aws: AwsClients) -> Table:
-    """The application table (ACCA_DYNAMODB_TABLE_NAME)."""
+    """The application table (DYNAMODB_TABLE_NAME)."""
     return Table(aws.dynamodb, settings.dynamodb_table_name)
 
 

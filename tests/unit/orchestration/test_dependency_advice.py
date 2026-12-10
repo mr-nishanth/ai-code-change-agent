@@ -15,7 +15,7 @@ from tests.unit.orchestration.test_automatic_workflow import FakePreparer, plan_
     [
         (
             "dependency_tls_certificate_error",
-            "set ACCA_CORPORATE_CA_FILE to the corporate root PEM",
+            "set CORPORATE_CA_FILE to the corporate root PEM",
         ),
         ("dependency_network_error", "check the proxy and network"),
     ],

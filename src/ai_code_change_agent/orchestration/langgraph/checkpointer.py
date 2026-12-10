@@ -57,7 +57,7 @@ def dynamodb_checkpointer(clients: AwsClients, settings: Settings) -> BaseCheckp
 
     The S3 client gets an explicit endpoint only with the local override (Floci); otherwise it
     resolves real S3 for the region like every other client. Retention is
-    `ACCA_CHECKPOINT_TTL_DAYS` (default 30): the saver writes it as the items' `ttl` attribute and
+    `CHECKPOINT_TTL_DAYS` (default 30): the saver writes it as the items' `ttl` attribute and
     installs the matching S3 lifecycle rule for offloaded payloads (whole days, DM 9.4)."""
     s3_offload: dict[str, str] = {
         "bucket_name": settings.s3_bucket_name,

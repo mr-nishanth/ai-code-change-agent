@@ -189,7 +189,7 @@ def test_browser_credentials_stay_absolute_only(checkout: Path) -> None:
 @pytest.mark.parametrize("value", ["/etc/ca.pem,env=FOO", "/etc/ca.pem\nx", "~/a,b.pem"])
 def test_corporate_ca_file_refuses_a_comma_or_newline(checkout: Path, value: str) -> None:
     with pytest.raises(ValidationError, match="comma or a newline"):
-        settings(ACCA_CORPORATE_CA_FILE=value)
+        settings(CORPORATE_CA_FILE=value)
 
 
 def test_an_existing_env_file_is_read_and_never_rewritten(checkout: Path) -> None:

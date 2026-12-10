@@ -15,15 +15,15 @@ _AMBIENT_AWS = (
     "AWS_DEFAULT_REGION",
     "AWS_ENDPOINT_URL",
     "AWS_BEARER_TOKEN_BEDROCK",
-    "ACCA_BEDROCK_ENDPOINT_URL",
+    "BEDROCK_ENDPOINT_URL",
     "AWS_CONFIG_FILE",
     "AWS_SHARED_CREDENTIALS_FILE",
-    "ACCA_AWS_REGION",
-    "ACCA_DYNAMODB_TABLE_NAME",
-    "ACCA_DYNAMODB_CHECKPOINT_TABLE_NAME",
-    "ACCA_DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME",
-    "ACCA_SQS_JOB_QUEUE_NAME",
-    "ACCA_S3_BUCKET_NAME",
+    "APP_AWS_REGION",
+    "DYNAMODB_TABLE_NAME",
+    "DYNAMODB_CHECKPOINT_TABLE_NAME",
+    "DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME",
+    "SQS_JOB_QUEUE_NAME",
+    "S3_BUCKET_NAME",
 )
 # GitHub settings Settings reads: a token exported in the shell must never leak into, or change
 # the outcome of, a test.
@@ -47,7 +47,7 @@ def _isolated_cwd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)
     for name in (*_AMBIENT_AWS, *_AMBIENT_GITHUB, *_AMBIENT_JIRA):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("ACCA_AWS_ENDPOINT_URL", LOCAL_AWS_ENDPOINT)
+    monkeypatch.setenv("APP_AWS_ENDPOINT_URL", LOCAL_AWS_ENDPOINT)
 
 
 def _refuse_vendors(request: httpx.Request) -> None:

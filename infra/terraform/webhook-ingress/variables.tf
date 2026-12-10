@@ -108,7 +108,7 @@ variable "jira_webhook_max_body_bytes" {
 }
 
 variable "jira_delivery_retention_days" {
-  description = "ACCA_JIRA_DELIVERY_RETENTION_DAYS: days a delivery dedupe record lives (DynamoDB TTL)."
+  description = "JIRA_DELIVERY_RETENTION_DAYS: days a delivery dedupe record lives (DynamoDB TTL)."
   type        = number
   default     = 30
 
@@ -125,6 +125,6 @@ variable "job_max_attempts" {
 }
 
 variable "dynamodb_table_name" {
-  description = "ACCA_DYNAMODB_TABLE_NAME: the application table (created outside this root)."
+  description = "DYNAMODB_TABLE_NAME: the application table (created outside this root)."
   type        = string
 }

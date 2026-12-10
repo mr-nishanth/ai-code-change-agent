@@ -28,8 +28,8 @@ def _settings(**overrides: object) -> Settings:
     values: dict[str, object] = {
         "_env_file": None,
         "app_env": "test",
-        "ACCA_AWS_ENDPOINT_URL": "http://127.0.0.1:4566",
-        "ACCA_DYNAMODB_TABLE_NAME": "acca-local-app",
+        "APP_AWS_ENDPOINT_URL": "http://127.0.0.1:4566",
+        "DYNAMODB_TABLE_NAME": "acca-local-app",
         "jira_webhook_secret": jira.SECRET,
         "jira_project_keys": "KAN,ABC",
         **overrides,
@@ -66,24 +66,24 @@ def test_function_environment_targets_floci_from_the_docker_network() -> None:
         "APP_ENV": "development",
         "LOG_LEVEL": "INFO",
         "LOG_JSON": "true",
-        "ACCA_AWS_ENDPOINT_URL": "http://acca-floci:4566",
-        "ACCA_AWS_REGION": "us-east-1",
-        "ACCA_DYNAMODB_TABLE_NAME": "acca-local-app",
+        "APP_AWS_ENDPOINT_URL": "http://acca-floci:4566",
+        "APP_AWS_REGION": "us-east-1",
+        "DYNAMODB_TABLE_NAME": "acca-local-app",
         "JIRA_WEBHOOK_SECRET": jira.SECRET,
         "JIRA_WEBHOOK_EVENT": "jira:issue_created",
         "JIRA_PROJECT_KEYS": "ABC,KAN",
         "JIRA_WEBHOOK_MAX_BODY_BYTES": "1048576",
-        "ACCA_JIRA_DELIVERY_RETENTION_DAYS": "30",
+        "JIRA_DELIVERY_RETENTION_DAYS": "30",
         "JOB_MAX_ATTEMPTS": "3",
     }
 
 
 def test_function_environment_passes_the_body_limit_and_retention_from_settings() -> None:
     env = lambda_environment(
-        _settings(jira_webhook_max_body_bytes=4096, ACCA_JIRA_DELIVERY_RETENTION_DAYS=7)
+        _settings(jira_webhook_max_body_bytes=4096, JIRA_DELIVERY_RETENTION_DAYS=7)
     )
     assert env["JIRA_WEBHOOK_MAX_BODY_BYTES"] == "4096"
-    assert env["ACCA_JIRA_DELIVERY_RETENTION_DAYS"] == "7"
+    assert env["JIRA_DELIVERY_RETENTION_DAYS"] == "7"
     assert "LLM_PROVIDER" not in env  # the Lambda never calls a model
 
 
@@ -141,7 +141,7 @@ def test_settings_errors_never_echo_input_values(
     monkeypatch.chdir(tmp_path)  # no .env here
     monkeypatch.setenv("JIRA_WEBHOOK_SECRET", "do-not-print-this-secret")
     monkeypatch.setenv("JIRA_PROJECT_KEYS", "not a key")
-    monkeypatch.setenv("ACCA_AWS_ENDPOINT_URL", "http://127.0.0.1:4566")
+    monkeypatch.setenv("APP_AWS_ENDPOINT_URL", "http://127.0.0.1:4566")
     with pytest.raises(DeployError) as raised:
         load_settings()
     assert "do-not-print-this-secret" not in str(raised.value)

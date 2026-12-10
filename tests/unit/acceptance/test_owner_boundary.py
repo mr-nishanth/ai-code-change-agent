@@ -85,8 +85,8 @@ def test_a_marked_checkbox_is_still_not_granted_by_the_pipeline(tmp_path: Path) 
 
 
 def test_production_delivery_still_requires_a_person(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("ACCA_AWS_ENDPOINT_URL", raising=False)
-    monkeypatch.delenv("ACCA_BEDROCK_ENDPOINT_URL", raising=False)
+    monkeypatch.delenv("APP_AWS_ENDPOINT_URL", raising=False)
+    monkeypatch.delenv("BEDROCK_ENDPOINT_URL", raising=False)
     loaded = Settings(
         _env_file=None,
         app_env="production",

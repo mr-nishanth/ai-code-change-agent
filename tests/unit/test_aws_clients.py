@@ -56,7 +56,7 @@ def capture(client: Any, body: bytes = b'{"TableNames": []}') -> list[Any]:
 
 
 def test_local_clients_use_the_endpoint_region_and_static_credentials() -> None:
-    aws = AwsClients(local_settings(ACCA_AWS_REGION="eu-west-1"))
+    aws = AwsClients(local_settings(APP_AWS_REGION="eu-west-1"))
     for client in (aws.dynamodb, aws.sqs, aws.s3):
         assert client.meta.endpoint_url == LOCAL
         assert client.meta.region_name == "eu-west-1"
@@ -120,7 +120,7 @@ def test_ambient_aws_profile_and_endpoint_are_ignored(
 def test_deployed_clients_use_real_aws_and_ignore_ambient_endpoints(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv("ACCA_AWS_ENDPOINT_URL")
+    monkeypatch.delenv("APP_AWS_ENDPOINT_URL")
     monkeypatch.setenv("AWS_ENDPOINT_URL", "http://203.0.113.1:1")
     aws = AwsClients(Settings(_env_file=None, **PROD))  # type: ignore[arg-type]
     assert aws.endpoint_url is None
@@ -154,7 +154,7 @@ def test_sts_uses_the_configured_endpoint_and_only_an_arn_is_a_caller() -> None:
 
 
 def test_queue_url_is_looked_up_once_by_name() -> None:
-    aws = AwsClients(local_settings(ACCA_SQS_JOB_QUEUE_NAME="s2116-jobs"))
+    aws = AwsClients(local_settings(SQS_JOB_QUEUE_NAME="s2116-jobs"))
     url = "http://127.0.0.1:4566/000000000000/s2116-jobs"
     with Stubber(aws.sqs) as stub:
         stub.add_response("get_queue_url", {"QueueUrl": url}, {"QueueName": "s2116-jobs"})

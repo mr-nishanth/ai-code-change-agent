@@ -23,7 +23,7 @@ Each keyword names a repository in the mapping table. The description never sele
 
 ### Mappings
 
-One item per keyword in DynamoDB (`ACCA_DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME`, default `acca-local-repository-mappings`; locally `sh infra/floci/init/bootstrap.sh` creates it):
+One item per keyword in DynamoDB (`DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME`, default `acca-local-repository-mappings`; locally `sh infra/floci/init/bootstrap.sh` creates it):
 
 | Attribute | Meaning |
 |---|---|
@@ -136,7 +136,7 @@ parent: when every child is final -> COMPLETED | PARTIALLY_COMPLETED | FAILED
 
 ## Failures, retries and idempotency
 
-- **GitHub rate limits:** see [SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md#rate-limits-and-edge-cases). The token has one per-process rate-limit gate, and each job has its own request budget (`ACCA_GITHUB_MAX_REQUESTS_PER_JOB`).
+- **GitHub rate limits:** see [SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md#rate-limits-and-edge-cases). The token has one per-process rate-limit gate, and each job has its own request budget (`GITHUB_MAX_REQUESTS_PER_JOB`).
 
 - **Review revisions:** `/acca revise` is not supported for multi-repository issues ([ADR-022](decisions/ADR-022-same-pr-review-revision.md)).
 - **Failed child:** its dependents are BLOCKED (`upstream_failed:<repository>`). Siblings that completed keep their PRs.

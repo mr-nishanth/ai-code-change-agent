@@ -25,7 +25,7 @@ from pathlib import Path
 MIN_UV = (0, 9, 0)  # lowest uv that reads the "version = 1, revision = 3" uv.lock
 PYTHON_WANTED = (3, 12)
 UV_DOCS = "https://docs.astral.sh/uv/getting-started/installation/"
-CA_ENV_NAMES = ("SSL_CERT_FILE", "ACCA_CORPORATE_CA_FILE")
+CA_ENV_NAMES = ("SSL_CERT_FILE", "CORPORATE_CA_FILE")
 USER_LOCAL_DIRS = (Path("~/.local/bin"), Path("~/.cargo/bin"))
 
 Which = Callable[[str], str | None]

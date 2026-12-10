@@ -42,10 +42,10 @@ resource "aws_lambda_function" "webhook" {
       JIRA_PROJECT_KEYS                 = join(",", var.jira_project_keys)
       JIRA_WEBHOOK_EVENT                = var.jira_webhook_event
       JIRA_WEBHOOK_MAX_BODY_BYTES       = tostring(var.jira_webhook_max_body_bytes)
-      ACCA_JIRA_DELIVERY_RETENTION_DAYS = tostring(var.jira_delivery_retention_days)
+      JIRA_DELIVERY_RETENTION_DAYS = tostring(var.jira_delivery_retention_days)
       JOB_MAX_ATTEMPTS                  = tostring(var.job_max_attempts)
-      ACCA_AWS_REGION                   = var.aws_region
-      ACCA_DYNAMODB_TABLE_NAME          = var.dynamodb_table_name
+      APP_AWS_REGION                   = var.aws_region
+      DYNAMODB_TABLE_NAME          = var.dynamodb_table_name
     }
   }
 

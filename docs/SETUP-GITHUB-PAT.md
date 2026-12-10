@@ -137,11 +137,11 @@ Every `api.github.com` request of the worker goes through one request policy per
   3. otherwise, 60 seconds.
 
   Malformed headers are ignored. Each wait is capped at one hour and gets random jitter.
-- **Short waits.** A read whose wait is within `ACCA_GITHUB_RATE_LIMIT_INLINE_WAIT_SECONDS` (default 30) waits once, inline.
+- **Short waits.** A read whose wait is within `GITHUB_RATE_LIMIT_INLINE_WAIT_SECONDS` (default 30) waits once, inline.
 - **Longer waits.** A longer wait raises a transient error that carries the delay. The job is rescheduled through the queue's retry path, and the worker slot is free in the meantime.
 - **Retries exhausted.** After `JOB_MAX_ATTEMPTS` attempts, the issue fails with `github_rate_limited`. The Jira note says when the limit resets.
 - **No thundering herd.** A rate limit closes a gate for the token until the reset. No job sends a request into it.
-- **Request budget.** Each job may send at most `ACCA_GITHUB_MAX_REQUESTS_PER_JOB` requests (default 300). Going over gives `github_request_budget_exceeded`, which is terminal.
+- **Request budget.** Each job may send at most `GITHUB_MAX_REQUESTS_PER_JOB` requests (default 300). Going over gives `github_request_budget_exceeded`, which is terminal.
 
 **Writes**
 

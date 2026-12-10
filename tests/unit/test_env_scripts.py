@@ -38,7 +38,7 @@ JIRA_BASE_URL=https://your-site.atlassian.net
 # ---- AWS ----
 # The local Floci endpoint.
 # Read by: all | Default: (none) | Secret: no | Required: yes (development/test; must be unset in staging/production)
-ACCA_AWS_ENDPOINT_URL=http://127.0.0.1:4566
+APP_AWS_ENDPOINT_URL=http://127.0.0.1:4566
 """
 
 # Values a careless implementation would print or mangle: quotes, spaces, '#' and '=' inside.
@@ -50,7 +50,7 @@ MULTILINE = 'JIRA_BASE_URL="SENTINEL-first\nSENTINEL-second # inside"\n'
 TARGET = "# my own note SENTINEL-comment\n" + TOKEN_LINE + "\n" + UNKNOWN_LINE + LOG_LINE + ENV_LINE
 
 
-ENDPOINT_LINE = "ACCA_AWS_ENDPOINT_URL=http://127.0.0.1:4566\n"
+ENDPOINT_LINE = "APP_AWS_ENDPOINT_URL=http://127.0.0.1:4566\n"
 
 
 def run(script: Path | str, *args: str) -> subprocess.CompletedProcess[str]:
@@ -101,7 +101,7 @@ def test_check_labels_the_local_worker_requirements(tmp_path: Path) -> None:
     assert "missing keys the local development worker requires:" in result.stdout
     deployed = run(CHECK, str(env), "--example", str(example), "--deployed")
     assert "missing keys a deployed worker requires:" not in deployed.stdout  # endpoint skipped
-    assert "ACCA_AWS_ENDPOINT_URL" in result.stdout
+    assert "APP_AWS_ENDPOINT_URL" in result.stdout
     assert_no_values(result)
 
 
@@ -109,13 +109,13 @@ def test_check_deployed_skips_conditionally_required_keys(tmp_path: Path) -> Non
     example, env = files(tmp_path, TOKEN_LINE + MULTILINE)
     result = run(CHECK, str(env), "--example", str(example), "--deployed")
     assert result.returncode == 0, result.stdout
-    assert "ACCA_AWS_ENDPOINT_URL" not in result.stdout
+    assert "APP_AWS_ENDPOINT_URL" not in result.stdout
     example, env = files(tmp_path, TOKEN_LINE)
     missing = run(CHECK, str(env), "--example", str(example), "--deployed")
     assert missing.returncode == 1
     assert "missing keys a deployed worker requires:" in missing.stdout
     assert "JIRA_BASE_URL" in missing.stdout  # unconditionally required, still reported
-    assert "ACCA_AWS_ENDPOINT_URL" not in missing.stdout
+    assert "APP_AWS_ENDPOINT_URL" not in missing.stdout
     assert_no_values(missing)
 
 
@@ -150,12 +150,12 @@ def test_deployed_reports_keys_that_must_be_unset(tmp_path: Path) -> None:
     checked = run(CHECK, str(env), "--example", str(example), "--deployed")
     assert checked.returncode == 1
     assert "keys that must not be set in a deployed environment:" in checked.stdout
-    assert "ACCA_AWS_ENDPOINT_URL" in checked.stdout
+    assert "APP_AWS_ENDPOINT_URL" in checked.stdout
     assert_no_values(checked)
     local = run(CHECK, str(env), "--example", str(example))
     assert local.returncode == 0, local.stdout  # fine for the local worker
     synced = run(SYNC, str(env), "--example", str(example), "--deployed")
-    assert "ACCA_AWS_ENDPOINT_URL: must not be set in a deployed environment" in synced.stdout
+    assert "APP_AWS_ENDPOINT_URL: must not be set in a deployed environment" in synced.stdout
     assert "missing (required)" not in synced.stdout
     assert_no_values(synced)
     synced_local = run(SYNC, str(env), "--example", str(example))
@@ -165,19 +165,19 @@ def test_deployed_reports_keys_that_must_be_unset(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "line",
     [
-        "ACCA_AWS_ENDPOINT_URL=\n",
-        "ACCA_AWS_ENDPOINT_URL=   \n",
-        "ACCA_AWS_ENDPOINT_URL=\x0c\t\n",
-        'ACCA_AWS_ENDPOINT_URL=""\n',
-        "ACCA_AWS_ENDPOINT_URL=''  # none\n",
-        'export ACCA_AWS_ENDPOINT_URL = ""#none\n',
-        "ACCA_AWS_ENDPOINT_URL=",
-        "ACCA_AWS_ENDPOINT_URL=#SENTINEL-not-a-comment\n",
-        'ACCA_AWS_ENDPOINT_URL=" "\n',
-        'ACCA_AWS_ENDPOINT_URL="\\t\\n"  # escapes\n',
-        "ACCA_AWS_ENDPOINT_URL=' \t'\n",
-        'ACCA_AWS_ENDPOINT_URL=" SENTINEL "\n',
-        "ACCA_AWS_ENDPOINT_URL=SENTINEL-set\n",
+        "APP_AWS_ENDPOINT_URL=\n",
+        "APP_AWS_ENDPOINT_URL=   \n",
+        "APP_AWS_ENDPOINT_URL=\x0c\t\n",
+        'APP_AWS_ENDPOINT_URL=""\n',
+        "APP_AWS_ENDPOINT_URL=''  # none\n",
+        'export APP_AWS_ENDPOINT_URL = ""#none\n',
+        "APP_AWS_ENDPOINT_URL=",
+        "APP_AWS_ENDPOINT_URL=#SENTINEL-not-a-comment\n",
+        'APP_AWS_ENDPOINT_URL=" "\n',
+        'APP_AWS_ENDPOINT_URL="\\t\\n"  # escapes\n',
+        "APP_AWS_ENDPOINT_URL=' \t'\n",
+        'APP_AWS_ENDPOINT_URL=" SENTINEL "\n',
+        "APP_AWS_ENDPOINT_URL=SENTINEL-set\n",
     ],
 )
 def test_deployed_treats_an_empty_forbidden_key_as_unset_like_settings(
@@ -185,7 +185,7 @@ def test_deployed_treats_an_empty_forbidden_key_as_unset_like_settings(
 ) -> None:
     example, env = files(tmp_path, TOKEN_LINE + MULTILINE + line)
     # Settings strips the value and treats an empty result as unset (_EMPTY_IS_UNSET)
-    unset = not (dotenv_values(env)["ACCA_AWS_ENDPOINT_URL"] or "").strip()
+    unset = not (dotenv_values(env)["APP_AWS_ENDPOINT_URL"] or "").strip()
     checked = run(CHECK, str(env), "--example", str(example), "--deployed")
     assert checked.returncode == (0 if unset else 1), checked.stdout
     synced = run(SYNC, str(env), "--example", str(example), "--deployed")
@@ -215,9 +215,9 @@ def test_sync_deployed_skips_development_only_requirements(tmp_path: Path) -> No
     example, env = files(tmp_path, TOKEN_LINE)
     deployed = run(SYNC, str(env), "--example", str(example), "--deployed")
     assert "JIRA_BASE_URL: missing (required)" in deployed.stdout
-    assert "ACCA_AWS_ENDPOINT_URL" not in deployed.stdout
+    assert "APP_AWS_ENDPOINT_URL" not in deployed.stdout
     local = run(SYNC, str(env), "--example", str(example))
-    assert "ACCA_AWS_ENDPOINT_URL: missing (required)" in local.stdout
+    assert "APP_AWS_ENDPOINT_URL: missing (required)" in local.stdout
 
 
 def test_an_unclosed_quote_never_turns_value_lines_into_key_names(tmp_path: Path) -> None:

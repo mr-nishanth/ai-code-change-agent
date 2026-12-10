@@ -47,7 +47,7 @@ def _keys(s3: Any, bucket: str) -> list[str]:
 def aws(floci: str, monkeypatch: pytest.MonkeyPatch) -> AwsClients:
     monkeypatch.setenv("AWS_PROFILE", "does-not-exist")
     monkeypatch.setenv("AWS_ENDPOINT_URL", "http://203.0.113.1:1")
-    return AwsClients(Settings(_env_file=None, app_env="test", ACCA_AWS_ENDPOINT_URL=floci))
+    return AwsClients(Settings(_env_file=None, app_env="test", APP_AWS_ENDPOINT_URL=floci))
 
 
 @pytest.fixture

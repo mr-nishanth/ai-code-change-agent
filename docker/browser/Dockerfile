@@ -2,7 +2,7 @@
 #
 # Built once by an operator (network at BUILD time only):
 #   make image-build-browser   (docker build -t ai-code-change-agent/browser:0.2.0 docker/browser)
-# On a TLS-inspecting network export ACCA_CORPORATE_CA_FILE=/path/to/ca.pem first: the file is passed
+# On a TLS-inspecting network export CORPORATE_CA_FILE=/path/to/ca.pem first: the file is passed
 # as the BuildKit secret "corporate_ca" and never reaches an image layer.
 # At RUN time the application starts it on a Docker --internal network whose only peer is the policy
 # proxy, as a non-root user, with a read-only root filesystem, all capabilities dropped,
@@ -22,7 +22,7 @@ ENV PIP_NO_CACHE_DIR=1 \
 COPY requirements.txt /tmp/requirements.txt
 # --break-system-packages: Ubuntu 24.04 marks its Python as externally managed; this image holds
 # nothing else, so installing into it is the point.
-# Optional corporate CA (BuildKit secret "corporate_ca", ACCA_CORPORATE_CA_FILE): visible only to the
+# Optional corporate CA (BuildKit secret "corporate_ca", CORPORATE_CA_FILE): visible only to the
 # RUN steps that reach the network, appended to a temporary copy of the system bundle that is deleted
 # in the same step; never COPYed, never ENV/ARG, update-ca-certificates is not run.
 RUN --mount=type=secret,id=corporate_ca,required=false \

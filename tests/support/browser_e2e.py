@@ -61,8 +61,8 @@ def docker(*args: str, check: bool = True) -> str:
 
 
 def record_acceptance(key: str, value: dict[str, Any]) -> None:
-    """Add one record to the acceptance harness's evidence file (ACCA_ACCEPTANCE_EVIDENCE)."""
-    path = Path(os.environ["ACCA_ACCEPTANCE_EVIDENCE"])
+    """Add one record to the acceptance harness's evidence file (ACCEPTANCE_EVIDENCE)."""
+    path = Path(os.environ["ACCEPTANCE_EVIDENCE"])
     data = json.loads(path.read_text()) if path.exists() else {}
     data[key] = value
     path.write_text(json.dumps(data, indent=2, sort_keys=True))
@@ -115,9 +115,9 @@ class Site:
 async def site(password: str | None = None) -> AsyncIterator[Site]:
     """The test website in a fresh container, also served on OTHER_PORT; removed on exit."""
     name = f"aica-btest-app-{uuid.uuid4().hex[:8]}"
-    env = ["-e", f"ACCA_OTHER_PORT={OTHER_PORT}"]
+    env = ["-e", f"OTHER_PORT={OTHER_PORT}"]
     if password is not None:
-        env += ["-e", f"ACCA_TEST_PASSWORD={password}"]
+        env += ["-e", f"TEST_PASSWORD={password}"]
     docker(
         "run", "-d", "--rm", "--pull", "never", "--name", name, "--label", "aica.managed=true",
         *env, "--mount", f"type=bind,src={APP_SCRIPT},dst=/app/browser_app.py,readonly",

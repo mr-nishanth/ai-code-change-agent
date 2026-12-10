@@ -26,7 +26,7 @@ pytestmark = [pytest.mark.floci, pytest.mark.integration]
 
 def _settings(floci: str, **kw: Any) -> Settings:
     return Settings.model_validate(
-        {"app_env": "test", "log_json": True, "ACCA_AWS_ENDPOINT_URL": floci} | kw
+        {"app_env": "test", "log_json": True, "APP_AWS_ENDPOINT_URL": floci} | kw
     )
 
 
@@ -50,7 +50,7 @@ def _count(items: list[dict[str, Any]], prefix: str) -> int:
 def handler(floci: str, app_table: Table) -> Iterator[WebhookHandler]:
     cfg = _settings(
         floci,
-        ACCA_DYNAMODB_TABLE_NAME=app_table.name,
+        DYNAMODB_TABLE_NAME=app_table.name,
         jira_webhook_secret=SECRET,
         jira_project_keys=PROJECT,
         jira_webhook_event=EVENT,
@@ -95,11 +95,11 @@ def worker_settings(
     try:
         yield _settings(
             floci,
-            ACCA_DYNAMODB_TABLE_NAME=app_table.name,
-            ACCA_DYNAMODB_CHECKPOINT_TABLE_NAME=checkpoints,
-            ACCA_DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME=mappings,
-            ACCA_SQS_JOB_QUEUE_NAME=job_queues.url.rstrip("/").rsplit("/", 1)[-1],
-            ACCA_S3_BUCKET_NAME=bucket,
+            DYNAMODB_TABLE_NAME=app_table.name,
+            DYNAMODB_CHECKPOINT_TABLE_NAME=checkpoints,
+            DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME=mappings,
+            SQS_JOB_QUEUE_NAME=job_queues.url.rstrip("/").rsplit("/", 1)[-1],
+            S3_BUCKET_NAME=bucket,
             jira_base_url="https://jira.invalid",
             jira_email="a@b.c",
             jira_api_token="t",

@@ -4,7 +4,7 @@ A throwaway Floci 2.5.0 (the pinned digest of infra/docker-compose.yml, no Docke
 disabled, in-memory storage) shares the network namespace of a sidecar that runs the fake
 OpenAI-compatible upstream (tests/support/fake_openai_upstream.py) on 127.0.0.1, so the proxy URL
 is loopback and no request can leave the machine. Floci is published on 127.0.0.1:4577 only; both
-containers are removed afterwards. The application's own factory (ACCA_BEDROCK_ENDPOINT_URL)
+containers are removed afterwards. The application's own factory (BEDROCK_ENDPOINT_URL)
 builds the ChatBedrockConverse model.
 
 Floci variables, all from the 2.5.0 docs: docs/services/bedrock-runtime.md:34-41
@@ -138,7 +138,7 @@ def settings(proxy: Proxy, monkeypatch: pytest.MonkeyPatch) -> Settings:
         llm_model=BEDROCK_MODEL,
         bedrock_region="us-east-1",
         llm_max_output_tokens=256,
-        ACCA_BEDROCK_ENDPOINT_URL=proxy.endpoint,
+        BEDROCK_ENDPOINT_URL=proxy.endpoint,
     )
 
 

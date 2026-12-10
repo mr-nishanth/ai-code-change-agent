@@ -44,7 +44,7 @@ def _script_env(tmp_path: Path, **extra: str) -> dict[str, str]:
         "HOME": str(home),
         "AWS_PROFILE": "does-not-exist",
         "AWS_ENDPOINT_URL": "http://203.0.113.1:1",
-        "ACCA_FLOCI_ENDPOINT_URL": FLOCI_ENDPOINT,
+        "FLOCI_ENDPOINT_URL": FLOCI_ENDPOINT,
         **extra,
     }
 
@@ -59,7 +59,7 @@ def test_scripts_refuse_non_loopback_endpoints(tmp_path: Path, script: str, endp
         fake = fake_bin / tool
         fake.write_text(f"#!/bin/sh\necho {tool} >> '{marker}'\n")
         fake.chmod(0o755)
-    env = _script_env(tmp_path, ACCA_FLOCI_ENDPOINT_URL=endpoint)
+    env = _script_env(tmp_path, FLOCI_ENDPOINT_URL=endpoint)
     env["PATH"] = f"{fake_bin}:{env['PATH']}"
 
     result = _run(["sh", str(INIT_DIR / script)], env)
@@ -159,10 +159,10 @@ def test_bootstrap_creates_tables_queues_and_bucket_idempotently(
     )
     env = _script_env(
         tmp_path,
-        ACCA_DYNAMODB_TABLE_NAME=app,
-        ACCA_DYNAMODB_CHECKPOINT_TABLE_NAME=checkpoints,
-        ACCA_SQS_JOB_QUEUE_NAME=queue,
-        ACCA_S3_BUCKET_NAME=bucket,
+        DYNAMODB_TABLE_NAME=app,
+        DYNAMODB_CHECKPOINT_TABLE_NAME=checkpoints,
+        SQS_JOB_QUEUE_NAME=queue,
+        S3_BUCKET_NAME=bucket,
     )
     scripts = ["10-sqs.sh", "20-s3.sh", "60-dynamodb.sh"]
     try:
@@ -218,7 +218,7 @@ def test_dynamodb_script_refuses_index_drift_and_recreates_on_request(
     floci: str, tmp_path: Path
 ) -> None:
     """A table with an old GSI layout (projection ALL) is refused with the recreate command, then
-    recreated from the schema when ACCA_DYNAMODB_RECREATE_ON_DRIFT=1 (local data only)."""
+    recreated from the schema when DYNAMODB_RECREATE_ON_DRIFT=1 (local data only)."""
     if shutil.which("aws") is None:
         pytest.skip("aws CLI not found (the bootstrap scripts use it)")
     prefix = f"s2116-{uuid.uuid4().hex[:12]}"
@@ -228,16 +228,14 @@ def test_dynamodb_script_refuses_index_drift_and_recreates_on_request(
         index["Projection"] = {"ProjectionType": "ALL"}
     ddb = floci_client("dynamodb")
     ddb.create_table(TableName=app, **old)
-    env = _script_env(
-        tmp_path, ACCA_DYNAMODB_TABLE_NAME=app, ACCA_DYNAMODB_CHECKPOINT_TABLE_NAME=checkpoints
-    )
+    env = _script_env(tmp_path, DYNAMODB_TABLE_NAME=app, DYNAMODB_CHECKPOINT_TABLE_NAME=checkpoints)
     try:
         refused = _run(["sh", str(INIT_DIR / "60-dynamodb.sh")], env)
         assert refused.returncode == 5, refused.stdout + refused.stderr
-        assert "ACCA_DYNAMODB_RECREATE_ON_DRIFT=1" in refused.stderr
+        assert "DYNAMODB_RECREATE_ON_DRIFT=1" in refused.stderr
         recreated = _run(
             ["sh", str(INIT_DIR / "60-dynamodb.sh")],
-            {**env, "ACCA_DYNAMODB_RECREATE_ON_DRIFT": "1"},
+            {**env, "DYNAMODB_RECREATE_ON_DRIFT": "1"},
         )
         assert recreated.returncode == 0, recreated.stdout + recreated.stderr
         assert "recreated" in recreated.stdout
@@ -265,7 +263,7 @@ def test_sqs_script_updates_an_existing_queue(floci: str, tmp_path: Path) -> Non
     try:
         result = _run(
             ["sh", str(INIT_DIR / "10-sqs.sh")],
-            _script_env(tmp_path, ACCA_SQS_JOB_QUEUE_NAME=queue),
+            _script_env(tmp_path, SQS_JOB_QUEUE_NAME=queue),
         )
         assert result.returncode == 0, result.stdout + result.stderr
         attributes = _queue_attributes(queue)

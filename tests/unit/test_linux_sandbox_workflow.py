@@ -58,12 +58,12 @@ def test_it_runs_the_existing_harness_for_both_runtimes_and_requires_linux() -> 
 
 def test_the_evidence_says_the_images_were_pulled_by_digest() -> None:
     for step in HARNESS:
-        assert step["env"] == {"ACCA_IMAGE_PIN_SOURCE": "pulled-by-digest"}
+        assert step["env"] == {"IMAGE_PIN_SOURCE": "pulled-by-digest"}
 
 
 def test_it_checks_the_boundary_between_the_two_runtimes() -> None:
     step = next(s for s in STEPS if "test_cross_runtime_docker.py" in s.get("run", ""))
-    assert step["env"] == {"ACCA_REQUIRE_DOCKER": "1"}  # it cannot skip there
+    assert step["env"] == {"REQUIRE_DOCKER": "1"}  # it cannot skip there
 
 
 def test_the_harness_exit_code_is_the_step_exit_code() -> None:

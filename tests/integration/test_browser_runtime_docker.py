@@ -324,7 +324,7 @@ async def test_container_hardening_is_actually_applied() -> None:
                 break
             await asyncio.sleep(0.2)
         assert filters and all(n >= 2 for n in filters), filters
-        if os.environ.get("ACCA_ACCEPTANCE_EVIDENCE"):
+        if os.environ.get("ACCEPTANCE_EVIDENCE"):
             status = {
                 k: v.strip()
                 for k, v in (

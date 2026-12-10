@@ -80,7 +80,7 @@ def documented_names() -> list[str]:
 
 def test_the_contract_is_found() -> None:
     names = setting_names()
-    assert {"ACCA_AWS_REGION", "ACCA_AWS_ENDPOINT_URL", "APP_ENV", "JIRA_WEBHOOK_SECRET"} <= names
+    assert {"APP_AWS_REGION", "APP_AWS_ENDPOINT_URL", "APP_ENV", "JIRA_WEBHOOK_SECRET"} <= names
     assert len(names) == len(Settings.model_fields) >= 90
     assert {"JIRA_API_TOKEN", "JIRA_WEBHOOK_SECRET", "APPROVAL_SIGNING_KEY"} <= secret_names()
 

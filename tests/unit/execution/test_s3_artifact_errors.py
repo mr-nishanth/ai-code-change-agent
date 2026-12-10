@@ -37,7 +37,7 @@ SECRET_DETAIL = "arn:aws:iam::123456789012:user/someone RequestId=ABC123 bucket=
 @pytest.fixture
 def s3() -> Any:
     settings = Settings(
-        _env_file=None, app_env="test", ACCA_AWS_ENDPOINT_URL="http://127.0.0.1:4566"
+        _env_file=None, app_env="test", APP_AWS_ENDPOINT_URL="http://127.0.0.1:4566"
     )
     return AwsClients(settings).s3
 

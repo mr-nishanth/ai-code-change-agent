@@ -1,12 +1,12 @@
 # Isolated verification stack (S2116 Task 19): a second Floci on its own port, network and volume,
 # next to (and never touching) a running local stack. Webhook intake is the Lambda handler
 # (`ingress/lambda_handler.py`), not a container; point it, the worker and the tests at this Floci
-# with ACCA_AWS_ENDPOINT_URL / ACCA_FLOCI_ENDPOINT_URL=http://127.0.0.1:4577. Always use the fixed
+# with APP_AWS_ENDPOINT_URL / FLOCI_ENDPOINT_URL=http://127.0.0.1:4577. Always use the fixed
 # project name and both files, from the repository root:
 #
 #   docker compose -p acca-verify --project-directory . \
 #     -f infra/docker-compose.yml -f infra/verify/docker-compose.override.yml up -d --wait floci
-#   ACCA_FLOCI_ENDPOINT_URL=http://127.0.0.1:4577 sh infra/floci/init/bootstrap.sh
+#   FLOCI_ENDPOINT_URL=http://127.0.0.1:4577 sh infra/floci/init/bootstrap.sh
 #   docker compose -p acca-verify ... down -v    # removes only this project
 #
 # Differences from the development stack: container acca-verify-floci on 127.0.0.1:4577 only,

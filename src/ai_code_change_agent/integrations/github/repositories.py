@@ -115,7 +115,7 @@ ADVICE = {
     "cannot use (an unexpected status, an HTML page, truncated JSON or missing fields). An "
     "operator should check the network path to api.github.com.",
     GITHUB_REQUEST_BUDGET_EXCEEDED: "This job sent as many GitHub requests as one job may "
-    "(ACCA_GITHUB_MAX_REQUESTS_PER_JOB). An operator should check why, or raise the limit.",
+    "(GITHUB_MAX_REQUESTS_PER_JOB). An operator should check why, or raise the limit.",
     REPOSITORY_EMPTY: "The repository is empty (no default branch or no commit). Push an initial "
     "commit to its default branch, then file the issue again.",
 }

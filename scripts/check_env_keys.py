@@ -5,7 +5,7 @@
 Prints the keys that Settings does not read (unknown: delete them) and the required
 keys that are missing (`Required: yes` in .env.example: the local development worker refuses to
 start without them). --deployed is for a staging or production worker env file: it skips the
-conditional ones (`Required: yes (...)`, such as the development/test-only ACCA_AWS_ENDPOINT_URL)
+conditional ones (`Required: yes (...)`, such as the development/test-only APP_AWS_ENDPOINT_URL)
 and reports the keys that must be unset there. Exit status 0 when all is well, 1 for unknown,
 missing or forbidden keys, 2 for unreadable lines or a file that is not valid UTF-8.
 """

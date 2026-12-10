@@ -139,7 +139,7 @@ Source: [diagrams/infrastructure.html](diagrams/infrastructure.html)
 - **Floci** (`infra/docker-compose.yml`, image `floci/floci:2.5.0` pinned by digest) emulates DynamoDB, SQS and S3 on `127.0.0.1:4566`. It is local emulation only and is never a production component.
 - `infra/floci/init/bootstrap.sh` creates the two tables (from `infra/floci/schema/*.json`), the queue and its DLQ, and the bucket.
 - There is no application container. The webhook Lambda runs on Floci for local end-to-end runs: `scripts/deploy_webhook_lambda_floci.py` creates the function (Floci runs it as a sibling container on the `acca-floci` network, endpoint `http://acca-floci:4566`), the HTTP API and its `$default` stage; the local invoke URL for `scripts/send_test_webhook.py` is `http://127.0.0.1:4566/execute-api/<apiId>/$default/webhooks/jira`. Jira reaches it through `ngrok http 4566 --host-header=<apiId>.execute-api.localhost.floci.io:4566` at `https://<ngrok-host>/webhooks/jira`; the host header pins the tunnel to this API. A plain `ngrok http 4566` would publish every Floci service, unauthenticated, and must not be used. Floci does not enforce IAM. The worker runs on the host (`uv run ai-code-change worker`). The `Makefile` wraps these steps (`make up`, `make status`, `make down`, `make help`; `make tunnel-start` uses the host-header form); `make up` does not configure Jira, whose webhook URL is copied from `make status`.
-- Settings require `ACCA_AWS_ENDPOINT_URL` (a loopback or single-label Docker host) in `development`/`test` and use dummy credentials.
+- Settings require `APP_AWS_ENDPOINT_URL` (a loopback or single-label Docker host) in `development`/`test` and use dummy credentials.
 - `infra/terraform/local` is a validate-only mirror of the Floci bootstrap, pinned to the loopback endpoint; it is never applied to real AWS.
 
 ### 7.2 Staging and production
@@ -148,7 +148,7 @@ What the code enforces for `APP_ENV=staging|production`:
 
 - The worker requires `LLM_PROVIDER=bedrock` (Anthropic API is refused; `composition.require_worker_environment`).
 - The webhook Lambda requires `JIRA_WEBHOOK_SECRET` and `JIRA_PROJECT_KEYS`: it refuses to start without them and answers 503 `webhook_not_configured` (`WebhookHandler.from_settings`). Settings itself requires neither, so the worker and CLI do not hold the webhook secret and the Lambda holds no provider setting.
-- `ACCA_AWS_ENDPOINT_URL` must not be set; AWS clients use the default credential chain of the process.
+- `APP_AWS_ENDPOINT_URL` must not be set; AWS clients use the default credential chain of the process.
 
 Webhook ingress target: `infra/terraform/webhook-ingress` defines the HTTP API (`POST /webhooks/jira` only, `$default` stage with throttling), the Lambda (python3.12, arm64, 256 MB, 10 s, environment from Settings names) and a least-privilege role (`dynamodb:PutItem` and `dynamodb:GetItem` on the application table with a `dynamodb:LeadingKeys` condition, which also authorises the `TransactWriteItems` Put items; logs on its own log group). It is **validate-only** and has never been applied.
 

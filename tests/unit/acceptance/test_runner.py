@@ -51,7 +51,7 @@ def test_child_processes_see_no_vendor_credentials(
     for name, value in configured.items():
         monkeypatch.setenv(name, value)
     (tmp_path / ".env").write_text("".join(f"{n}={v}\n" for n, v in configured.items()))
-    monkeypatch.setenv("ACCA_AWS_ENDPOINT_URL", "http://127.0.0.1:4566")
+    monkeypatch.setenv("APP_AWS_ENDPOINT_URL", "http://127.0.0.1:4566")
     result = SubprocessRunner().run(
         [
             sys.executable,

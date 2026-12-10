@@ -1,7 +1,7 @@
 """The operator CLI on DynamoDB, SQS and S3 against Floci (default composition, no injection).
 
 Each test points the CLI's Settings at its own
-`s2116-<uuid>` table and job queue (+ DLQ) through `ACCA_*` variables with an explicit loopback
+`s2116-<uuid>` table and job queue (+ DLQ) through the settings variables with an explicit loopback
 endpoint; `AWS_PROFILE` and `AWS_ENDPOINT_URL` are set to unusable values (by `app_table`) to prove the
 CLI never reads them."""
 
@@ -34,7 +34,7 @@ def test_floci_sts_get_caller_identity(floci: str) -> None:
     settings = Settings(
         _env_file=None,
         app_env="test",
-        ACCA_AWS_ENDPOINT_URL=floci,
+        APP_AWS_ENDPOINT_URL=floci,
     )
     try:
         arn = caller_arn(AwsClients(settings).sts)
@@ -45,9 +45,9 @@ def test_floci_sts_get_caller_identity(floci: str) -> None:
 
 def _env(monkeypatch: pytest.MonkeyPatch, floci: str, table: str, queue: str) -> None:
     monkeypatch.setenv("APP_ENV", "test")
-    monkeypatch.setenv("ACCA_AWS_ENDPOINT_URL", floci)
-    monkeypatch.setenv("ACCA_DYNAMODB_TABLE_NAME", table)
-    monkeypatch.setenv("ACCA_SQS_JOB_QUEUE_NAME", queue)
+    monkeypatch.setenv("APP_AWS_ENDPOINT_URL", floci)
+    monkeypatch.setenv("DYNAMODB_TABLE_NAME", table)
+    monkeypatch.setenv("SQS_JOB_QUEUE_NAME", queue)
     monkeypatch.delenv("DATABASE_URL", raising=False)
     get_settings.cache_clear()
 

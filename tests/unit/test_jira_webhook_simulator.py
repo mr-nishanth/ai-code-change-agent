@@ -25,8 +25,8 @@ def _settings(**overrides: object) -> Settings:
     values: dict[str, object] = {
         "_env_file": None,
         "app_env": "test",
-        "ACCA_AWS_ENDPOINT_URL": "http://127.0.0.1:4566",
-        "ACCA_DYNAMODB_TABLE_NAME": "acca-local-app",
+        "APP_AWS_ENDPOINT_URL": "http://127.0.0.1:4566",
+        "DYNAMODB_TABLE_NAME": "acca-local-app",
         "jira_webhook_secret": jira.SECRET,
         "jira_project_keys": "KAN",
         "jira_base_url": "https://example.atlassian.net",

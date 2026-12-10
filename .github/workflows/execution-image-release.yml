@@ -124,7 +124,7 @@ jobs:
 
       - name: Linux sandbox acceptance on the pulled artifact (the existing harness)
         env:
-          ACCA_IMAGE_PIN_SOURCE: pulled-by-digest
+          IMAGE_PIN_SOURCE: pulled-by-digest
         run: |
           uv run --frozen python scripts/linux_sandbox_acceptance.py --require-linux \
             --evidence var/linux-sandbox-evidence.json 2>&1 | tee var/linux-sandbox-output.log

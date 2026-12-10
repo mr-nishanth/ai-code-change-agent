@@ -191,36 +191,22 @@ class Settings(BaseSettings):
     log_json: bool = True
 
     # ---- AWS: DynamoDB, SQS and S3 (integrations/aws/clients.py) ------------------------------
-    # ACCA_-prefixed names so the standard AWS_* variables of a shell never configure the app.
+    # APP_AWS_REGION and APP_AWS_ENDPOINT_URL, so a shell's AWS_REGION or AWS_ENDPOINT_URL never
+    # configures the app.
     # development/test must point at the local emulator (Floci); staging/production must not set
     # an endpoint and use the default AWS credential chain of the process.
-    aws_region: str = Field(default="us-east-1", validation_alias="ACCA_AWS_REGION")
-    aws_endpoint_url: str | None = Field(default=None, validation_alias="ACCA_AWS_ENDPOINT_URL")
-    dynamodb_table_name: str = Field(
-        default="acca-local-app", validation_alias="ACCA_DYNAMODB_TABLE_NAME"
-    )
-    dynamodb_checkpoint_table_name: str = Field(
-        default="acca-local-checkpoints", validation_alias="ACCA_DYNAMODB_CHECKPOINT_TABLE_NAME"
-    )
-    dynamodb_repository_mappings_table_name: str = Field(
-        default="acca-local-repository-mappings",
-        validation_alias="ACCA_DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME",
-    )
-    sqs_job_queue_name: str = Field(
-        default="acca-local-jobs", validation_alias="ACCA_SQS_JOB_QUEUE_NAME"
-    )
-    s3_bucket_name: str = Field(
-        default="acca-local-artifacts", validation_alias="ACCA_S3_BUCKET_NAME"
-    )
+    aws_region: str = Field(default="us-east-1", validation_alias="APP_AWS_REGION")
+    aws_endpoint_url: str | None = Field(default=None, validation_alias="APP_AWS_ENDPOINT_URL")
+    dynamodb_table_name: str = Field(default="acca-local-app")
+    dynamodb_checkpoint_table_name: str = Field(default="acca-local-checkpoints")
+    dynamodb_repository_mappings_table_name: str = Field(default="acca-local-repository-mappings")
+    sqs_job_queue_name: str = Field(default="acca-local-jobs")
+    s3_bucket_name: str = Field(default="acca-local-artifacts")
     # Retention (DynamoDB TTL; checkpoints also an S3 lifecycle rule on their offloaded payloads).
     # Checkpoints are only needed to resume a paused attempt; a Jira delivery record only has to
     # outlive Jira's redelivery window (hours) because the Story guard is permanent.
-    checkpoint_ttl_days: int = Field(
-        default=30, ge=1, le=365, validation_alias="ACCA_CHECKPOINT_TTL_DAYS"
-    )
-    jira_delivery_retention_days: int = Field(
-        default=30, ge=1, le=365, validation_alias="ACCA_JIRA_DELIVERY_RETENTION_DAYS"
-    )
+    checkpoint_ttl_days: int = Field(default=30, ge=1, le=365)
+    jira_delivery_retention_days: int = Field(default=30, ge=1, le=365)
 
     # ---- Jira (webhook intake, read-only REST, optional outcome comment) ---------------------
     jira_base_url: str | None = None
@@ -265,14 +251,10 @@ class Settings(BaseSettings):
     allow_unvalidated_delivery: bool = False
     # A GitHub rate limit whose wait is at most this is waited out inline (once); a longer one
     # reschedules the job through the queue's retry path instead of holding a worker slot.
-    github_rate_limit_inline_wait_seconds: float = Field(
-        default=30.0, ge=0, le=120, validation_alias="ACCA_GITHUB_RATE_LIMIT_INLINE_WAIT_SECONDS"
-    )
+    github_rate_limit_inline_wait_seconds: float = Field(default=30.0, ge=0, le=120)
     # GitHub requests one job may send (a multi-repository fan-out or a loop cannot drain the
     # token's hourly quota); exceeding it fails the job with github_request_budget_exceeded.
-    github_max_requests_per_job: int = Field(
-        default=300, ge=10, le=5000, validation_alias="ACCA_GITHUB_MAX_REQUESTS_PER_JOB"
-    )
+    github_max_requests_per_job: int = Field(default=300, ge=10, le=5000)
 
     # ---- LLM and Deep Agent ---------------------------------------------------------------
     # anthropic: the Claude API for local development and tests.
@@ -290,11 +272,9 @@ class Settings(BaseSettings):
     bedrock_credentials_profile: str | None = None
     # Local only (development/test): the Bedrock Runtime of the Floci emulator, whose `proxy`
     # backend forwards Converse to an OpenAI-compatible endpoint. Same guard as
-    # ACCA_AWS_ENDPOINT_URL; the client then uses the dummy credentials test/test. Unset,
+    # APP_AWS_ENDPOINT_URL; the client then uses the dummy credentials test/test. Unset,
     # LLM_PROVIDER=bedrock is real AWS Bedrock (the only option in staging/production).
-    bedrock_endpoint_url: str | None = Field(
-        default=None, validation_alias="ACCA_BEDROCK_ENDPOINT_URL"
-    )
+    bedrock_endpoint_url: str | None = Field(default=None)
     llm_request_timeout_seconds: float = Field(default=180.0, gt=0, le=1800)
     llm_max_retries: int = Field(default=2, ge=0, le=10)
     llm_max_output_tokens: int = Field(default=8192, ge=256, le=128_000)
@@ -357,7 +337,7 @@ class Settings(BaseSettings):
     )
     # Optional developer-supplied root PEM of a TLS-inspecting proxy, trusted by the resolver
     # container only (added to its default trust store; verification is never disabled).
-    corporate_ca_file: Path | None = Field(default=None, validation_alias="ACCA_CORPORATE_CA_FILE")
+    corporate_ca_file: Path | None = Field(default=None)
 
     # ---- reference fetching (ADR-011): the agent's harness-side web fetch ---------------------
     # Trusted hosts live in a version-controlled file of exact host names (no subdomains, no
@@ -492,12 +472,12 @@ class Settings(BaseSettings):
         if not text:
             return None
         if "," in text or "\n" in text or "\r" in text:
-            msg = "ACCA_CORPORATE_CA_FILE must not contain a comma or a newline"
+            msg = "CORPORATE_CA_FILE must not contain a comma or a newline"
             raise ValueError(msg)
         if not text.startswith(("/", "~")):
-            msg = "ACCA_CORPORATE_CA_FILE must be an absolute path or start with ~/"
+            msg = "CORPORATE_CA_FILE must be an absolute path or start with ~/"
             raise ValueError(msg)
-        return resolve_path_setting(text, "ACCA_CORPORATE_CA_FILE")
+        return resolve_path_setting(text, "CORPORATE_CA_FILE")
 
     @field_validator("llm_pricing_file", mode="before")
     @classmethod
@@ -578,7 +558,7 @@ class Settings(BaseSettings):
     @classmethod
     def _aws_region(cls, value: str) -> str:
         if not _AWS_REGION.fullmatch(value):
-            msg = "ACCA_AWS_REGION must be an AWS region name such as us-east-1"
+            msg = "APP_AWS_REGION must be an AWS region name such as us-east-1"
             raise ValueError(msg)
         return value
 
@@ -619,7 +599,7 @@ class Settings(BaseSettings):
     @classmethod
     def _queue_name(cls, value: str) -> str:
         if not _SQS_QUEUE.fullmatch(value):
-            msg = "ACCA_SQS_JOB_QUEUE_NAME must be a standard SQS queue name (1-80 of A-Za-z0-9_-)"
+            msg = "SQS_JOB_QUEUE_NAME must be a standard SQS queue name (1-80 of A-Za-z0-9_-)"
             raise ValueError(msg)
         return value
 
@@ -627,7 +607,7 @@ class Settings(BaseSettings):
     @classmethod
     def _bucket_name(cls, value: str) -> str:
         if not _S3_BUCKET.fullmatch(value) or ".." in value:
-            msg = "ACCA_S3_BUCKET_NAME must be a lower-case S3 bucket name"
+            msg = "S3_BUCKET_NAME must be a lower-case S3 bucket name"
             raise ValueError(msg)
         return value
 
@@ -739,17 +719,17 @@ class Settings(BaseSettings):
         if url is None:
             if local:
                 msg = (
-                    f"APP_ENV={self.app_env} requires ACCA_AWS_ENDPOINT_URL (the local Floci"
+                    f"APP_ENV={self.app_env} requires APP_AWS_ENDPOINT_URL (the local Floci"
                     " endpoint, e.g. http://127.0.0.1:4566); it never falls back to real AWS"
                 )
                 raise ConfigurationError(msg)
             return
         if not local:
-            msg = f"APP_ENV={self.app_env} must not set ACCA_AWS_ENDPOINT_URL (real AWS only)"
+            msg = f"APP_ENV={self.app_env} must not set APP_AWS_ENDPOINT_URL (real AWS only)"
             raise ConfigurationError(msg)
         if not _local_endpoint(url):
             msg = (
-                "ACCA_AWS_ENDPOINT_URL must be http:// on a loopback host or a single-label"
+                "APP_AWS_ENDPOINT_URL must be http:// on a loopback host or a single-label"
                 " Docker host name (e.g. http://acca-floci:4566), without path or credentials"
             )
             raise ConfigurationError(msg)
@@ -762,20 +742,20 @@ class Settings(BaseSettings):
         if url is None:
             return
         if self.app_env not in ("development", "test"):
-            msg = f"APP_ENV={self.app_env} must not set ACCA_BEDROCK_ENDPOINT_URL (real Bedrock)"
+            msg = f"APP_ENV={self.app_env} must not set BEDROCK_ENDPOINT_URL (real Bedrock)"
             raise ConfigurationError(msg)
         if self.llm_provider != "bedrock":
-            msg = "ACCA_BEDROCK_ENDPOINT_URL needs LLM_PROVIDER=bedrock"
+            msg = "BEDROCK_ENDPOINT_URL needs LLM_PROVIDER=bedrock"
             raise ConfigurationError(msg)
         if self.bedrock_credentials_profile is not None:
             msg = (
-                "ACCA_BEDROCK_ENDPOINT_URL uses the dummy credentials test/test; unset"
+                "BEDROCK_ENDPOINT_URL uses the dummy credentials test/test; unset"
                 " BEDROCK_CREDENTIALS_PROFILE"
             )
             raise ConfigurationError(msg)
         if not _local_endpoint(url):
             msg = (
-                "ACCA_BEDROCK_ENDPOINT_URL must be http:// on a loopback host or a single-label"
+                "BEDROCK_ENDPOINT_URL must be http:// on a loopback host or a single-label"
                 " Docker host name (e.g. http://acca-floci:4566), without path or credentials"
             )
             raise ConfigurationError(msg)

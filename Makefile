@@ -100,7 +100,7 @@ acceptance: ## full local acceptance gates on the committed HEAD in a temp workt
 	repo=$$(pwd); cleanup() { cd "$$repo"; git worktree remove --force "$$dir" 2>/dev/null; git branch -q -D "$$branch" 2>/dev/null; rm -rf "$$tmp"; }; \
 	trap cleanup EXIT; trap 'exit 130' INT TERM; \
 	git worktree add -q -B $$branch $$dir HEAD || exit 1; echo "acceptance of $$sha in $$dir (branch $$branch)"; \
-	cd $$dir && ACCA_AWS_ENDPOINT_URL=$(FLOCI_URL) $(UV) run ai-code-change acceptance local
+	cd $$dir && APP_AWS_ENDPOINT_URL=$(FLOCI_URL) $(UV) run ai-code-change acceptance local
 
 # ---- local stack (no ngrok) --------------------------------------------------------------------
 
@@ -159,11 +159,11 @@ jira-sim: ## SENDS a signed delivery for a REAL Jira issue (any type), ISSUE=KAN
 # ---- container images (built locally; nothing is ever pulled at run time) ------------------------
 # Canonical tags: WORKSPACE_IMAGE (default ai-code-change-agent/execution-python:0.3.0, docker/execution)
 # and BROWSER_IMAGE (default ai-code-change-agent/browser:0.2.0, docker/browser). Behind a TLS-inspecting
-# proxy export ACCA_CORPORATE_CA_FILE=/path/to/your-ca.pem: it is passed as BuildKit secret
+# proxy export CORPORATE_CA_FILE=/path/to/your-ca.pem: it is passed as BuildKit secret
 # "corporate_ca" to the dependency-install step only and never reaches an image layer.
 
 .PHONY: image-build image-build-browser image-status image-check
-image-build: ## build the execution image (skipped when the tag exists; FORCE=1 rebuilds; BuildKit; optional ACCA_CORPORATE_CA_FILE)
+image-build: ## build the execution image (skipped when the tag exists; FORCE=1 rebuilds; BuildKit; optional CORPORATE_CA_FILE)
 	@python3 scripts/check_execution_image.py build $(if $(FORCE),--force)
 image-build-browser: ## build the browser image (same rules as image-build)
 	@python3 scripts/check_execution_image.py build --target browser $(if $(FORCE),--force)
@@ -206,85 +206,85 @@ logs: ## follow the worker log (Ctrl-C stops following)
 # otherwise expand them while building the recipe's environment.
 
 unexport KEY REPO ROLE DESC
-export ACCA_MAP_KEY  = $(value KEY)
-export ACCA_MAP_REPO = $(value REPO)
-export ACCA_MAP_ROLE = $(value ROLE)
-export ACCA_MAP_DESC = $(value DESC)
+export MAP_KEY  = $(value KEY)
+export MAP_REPO = $(value REPO)
+export MAP_ROLE = $(value ROLE)
+export MAP_DESC = $(value DESC)
 MAPPINGS = $(UV) run ai-code-change mappings
 
 .PHONY: repo-list repo-add repo-update repo-disable repo-enable
 repo-list: ## list registered repositories: keyword, repository, enabled, role, description (read-only)
 	@$(MAPPINGS) list
 repo-add: ## WRITES the mapping table: register KEY=shop REPO=owner/name ROLE="Shop backend" DESC="what it does"
-	@if [ -z "$$ACCA_MAP_KEY" ] || [ -z "$$ACCA_MAP_REPO" ] || [ -z "$$ACCA_MAP_ROLE" ] || [ -z "$$ACCA_MAP_DESC" ]; then \
+	@if [ -z "$$MAP_KEY" ] || [ -z "$$MAP_REPO" ] || [ -z "$$MAP_ROLE" ] || [ -z "$$MAP_DESC" ]; then \
 		echo 'usage: make repo-add KEY=shop REPO=owner/shop-service ROLE="Shop backend" DESC="Orders API and checkout logic"'; exit 2; fi
-	@$(MAPPINGS) add --repository="$$ACCA_MAP_REPO" --role="$$ACCA_MAP_ROLE" --description="$$ACCA_MAP_DESC" -- "$$ACCA_MAP_KEY"
+	@$(MAPPINGS) add --repository="$$MAP_REPO" --role="$$MAP_ROLE" --description="$$MAP_DESC" -- "$$MAP_KEY"
 repo-update: ## WRITES the mapping table: change KEY=shop, any of REPO=, ROLE=, DESC=
-	@if [ -z "$$ACCA_MAP_KEY" ] || [ -z "$$ACCA_MAP_REPO$$ACCA_MAP_ROLE$$ACCA_MAP_DESC" ]; then \
+	@if [ -z "$$MAP_KEY" ] || [ -z "$$MAP_REPO$$MAP_ROLE$$MAP_DESC" ]; then \
 		echo 'usage: make repo-update KEY=shop [REPO=owner/name] [ROLE="..."] [DESC="..."]  (at least one of the three)'; exit 2; fi
-	@$(MAPPINGS) update $${ACCA_MAP_REPO:+"--repository=$$ACCA_MAP_REPO"} $${ACCA_MAP_ROLE:+"--role=$$ACCA_MAP_ROLE"} \
-		$${ACCA_MAP_DESC:+"--description=$$ACCA_MAP_DESC"} -- "$$ACCA_MAP_KEY"
+	@$(MAPPINGS) update $${MAP_REPO:+"--repository=$$MAP_REPO"} $${MAP_ROLE:+"--role=$$MAP_ROLE"} \
+		$${MAP_DESC:+"--description=$$MAP_DESC"} -- "$$MAP_KEY"
 repo-disable: ## WRITES the mapping table: unregister KEY=shop (issues naming it are refused; repo-enable undoes it)
-	@if [ -z "$$ACCA_MAP_KEY" ]; then echo "usage: make repo-disable KEY=shop"; exit 2; fi
-	@$(MAPPINGS) disable -- "$$ACCA_MAP_KEY"
+	@if [ -z "$$MAP_KEY" ]; then echo "usage: make repo-disable KEY=shop"; exit 2; fi
+	@$(MAPPINGS) disable -- "$$MAP_KEY"
 repo-enable: ## WRITES the mapping table: register a disabled KEY=shop again
-	@if [ -z "$$ACCA_MAP_KEY" ]; then echo "usage: make repo-enable KEY=shop"; exit 2; fi
-	@$(MAPPINGS) enable -- "$$ACCA_MAP_KEY"
+	@if [ -z "$$MAP_KEY" ]; then echo "usage: make repo-enable KEY=shop"; exit 2; fi
+	@$(MAPPINGS) enable -- "$$MAP_KEY"
 
 # ---- operator commands -------------------------------------------------------------------------------
 # Thin wrappers over `ai-code-change` and two scripts. Values are passed like the repository ones
 # above: verbatim, as environment variables. Ids come from `make issue-status` and `make change-show`.
 
 unexport ISSUE ID GATE SHA256 REASON APPROVAL STATE APPLY
-export ACCA_ARG_ISSUE    = $(value ISSUE)
-export ACCA_ARG_ID       = $(value ID)
-export ACCA_ARG_GATE     = $(value GATE)
-export ACCA_ARG_SHA256   = $(value SHA256)
-export ACCA_ARG_REASON   = $(value REASON)
-export ACCA_ARG_APPROVAL = $(value APPROVAL)
-export ACCA_ARG_STATE    = $(value STATE)
-export ACCA_ARG_APPLY    = $(value APPLY)
+export ARG_ISSUE    = $(value ISSUE)
+export ARG_ID       = $(value ID)
+export ARG_GATE     = $(value GATE)
+export ARG_SHA256   = $(value SHA256)
+export ARG_REASON   = $(value REASON)
+export ARG_APPROVAL = $(value APPROVAL)
+export ARG_STATE    = $(value STATE)
+export ARG_APPLY    = $(value APPLY)
 ACCA = $(UV) run ai-code-change
 
 .PHONY: env-sync approval-key costs reports report-show report-requeue jobs-dlq
 .PHONY: change-show change-retry change-approve change-reject change-revoke sandbox-check
 env-sync: ## preview .env.example comments and key order for .env; APPLY=1 WRITES .env (backup .env.bak); no values printed
-	@case "$$ACCA_ARG_APPLY" in "") flag= ;; 1) flag=--apply ;; *) echo "usage: make env-sync [APPLY=1]"; exit 2 ;; esac; \
+	@case "$$ARG_APPLY" in "") flag= ;; 1) flag=--apply ;; *) echo "usage: make env-sync [APPLY=1]"; exit 2 ;; esac; \
 	$(UV) run python scripts/sync_env_comments.py .env $$flag
 approval-key: ## print a new random value for APPROVAL_SIGNING_KEY (writes nothing)
 	@openssl rand -hex 32
 costs: ## model cost of one Jira issue (any type): ISSUE=KAN-123 (read-only)
-	@if [ -z "$$ACCA_ARG_ISSUE" ]; then echo "usage: make costs ISSUE=KAN-123"; exit 2; fi
-	@$(ACCA) costs --issue="$$ACCA_ARG_ISSUE"
+	@if [ -z "$$ARG_ISSUE" ]; then echo "usage: make costs ISSUE=KAN-123"; exit 2; fi
+	@$(ACCA) costs --issue="$$ARG_ISSUE"
 reports: ## newest Jira reports and their delivery state; STATE=PENDING|FAILED_PERMANENT|.. filters (read-only)
-	@$(ACCA) reports list $${ACCA_ARG_STATE:+"--state=$$ACCA_ARG_STATE"}
+	@$(ACCA) reports list $${ARG_STATE:+"--state=$$ARG_STATE"}
 report-show: ## one Jira report, never its text: ID=<report id> (read-only)
-	@if [ -z "$$ACCA_ARG_ID" ]; then echo "usage: make report-show ID=<report id>"; exit 2; fi
-	@$(ACCA) reports show -- "$$ACCA_ARG_ID"
+	@if [ -z "$$ARG_ID" ]; then echo "usage: make report-show ID=<report id>"; exit 2; fi
+	@$(ACCA) reports show -- "$$ARG_ID"
 report-requeue: ## WRITES: post a permanently failed report again [JIRA via worker]: ID=<report id>
-	@if [ -z "$$ACCA_ARG_ID" ]; then echo "usage: make report-requeue ID=<report id>"; exit 2; fi
-	@$(ACCA) reports requeue -- "$$ACCA_ARG_ID"
+	@if [ -z "$$ARG_ID" ]; then echo "usage: make report-requeue ID=<report id>"; exit 2; fi
+	@$(ACCA) reports requeue -- "$$ARG_ID"
 jobs-dlq: ## peek at dead-lettered jobs (WRITES only: each peek adds one to a message's receive count)
 	@$(ACCA) jobs dlq
 change-show: ## one attempt, its artifact hashes and approvals: ID=<attempt id> (read-only)
-	@if [ -z "$$ACCA_ARG_ID" ]; then echo "usage: make change-show ID=<attempt id>"; exit 2; fi
-	@$(ACCA) changes show -- "$$ACCA_ARG_ID"
+	@if [ -z "$$ARG_ID" ]; then echo "usage: make change-show ID=<attempt id>"; exit 2; fi
+	@$(ACCA) changes show -- "$$ARG_ID"
 change-retry: ## WRITES: re-run one failed repository of a multi-repository issue [LLM/GITHUB/JIRA]: ID=<child id>
-	@if [ -z "$$ACCA_ARG_ID" ]; then echo "usage: make change-retry ID=<child id>"; exit 2; fi
-	@$(ACCA) changes retry-child -- "$$ACCA_ARG_ID"
+	@if [ -z "$$ARG_ID" ]; then echo "usage: make change-retry ID=<child id>"; exit 2; fi
+	@$(ACCA) changes retry-child -- "$$ARG_ID"
 change-approve: ## WRITES an approval, the run continues [LLM/GITHUB/JIRA]: ID= GATE=PLAN|FINAL SHA256=
-	@if [ -z "$$ACCA_ARG_ID" ] || [ -z "$$ACCA_ARG_GATE" ] || [ -z "$$ACCA_ARG_SHA256" ]; then \
+	@if [ -z "$$ARG_ID" ] || [ -z "$$ARG_GATE" ] || [ -z "$$ARG_SHA256" ]; then \
 		echo "usage: make change-approve ID=<attempt id> GATE=PLAN|FINAL SHA256=<hash from change-show>"; exit 2; fi
-	@$(ACCA) changes approve --gate="$$ACCA_ARG_GATE" --sha256="$$ACCA_ARG_SHA256" -- "$$ACCA_ARG_ID"
+	@$(ACCA) changes approve --gate="$$ARG_GATE" --sha256="$$ARG_SHA256" -- "$$ARG_ID"
 change-reject: ## WRITES a rejection, the attempt ends [JIRA]: ID= GATE=PLAN|FINAL SHA256= [REASON="why"]
-	@if [ -z "$$ACCA_ARG_ID" ] || [ -z "$$ACCA_ARG_GATE" ] || [ -z "$$ACCA_ARG_SHA256" ]; then \
+	@if [ -z "$$ARG_ID" ] || [ -z "$$ARG_GATE" ] || [ -z "$$ARG_SHA256" ]; then \
 		echo 'usage: make change-reject ID=<attempt id> GATE=PLAN|FINAL SHA256=<hash from change-show> [REASON="why"]'; exit 2; fi
-	@$(ACCA) changes reject --gate="$$ACCA_ARG_GATE" --sha256="$$ACCA_ARG_SHA256" \
-		$${ACCA_ARG_REASON:+"--reason=$$ACCA_ARG_REASON"} -- "$$ACCA_ARG_ID"
+	@$(ACCA) changes reject --gate="$$ARG_GATE" --sha256="$$ARG_SHA256" \
+		$${ARG_REASON:+"--reason=$$ARG_REASON"} -- "$$ARG_ID"
 change-revoke: ## WRITES: revoke one approval so delivery cannot use it: ID=<attempt id> APPROVAL=<approval id>
-	@if [ -z "$$ACCA_ARG_ID" ] || [ -z "$$ACCA_ARG_APPROVAL" ]; then \
+	@if [ -z "$$ARG_ID" ] || [ -z "$$ARG_APPROVAL" ]; then \
 		echo "usage: make change-revoke ID=<attempt id> APPROVAL=<approval id>"; exit 2; fi
-	@$(ACCA) changes revoke -- "$$ACCA_ARG_ID" "$$ACCA_ARG_APPROVAL"
+	@$(ACCA) changes revoke -- "$$ARG_ID" "$$ARG_APPROVAL"
 sandbox-check: ## sandbox acceptance on a real Linux Docker host (EC2); runs containers, WRITES var/linux-sandbox-evidence.json
 	$(UV) run python scripts/linux_sandbox_acceptance.py --require-linux
 

@@ -63,7 +63,7 @@ Or step by step:
 make install && cp .env.example .env                  # fill in .env
 docker compose -f infra/docker-compose.yml up -d --wait   # Floci (DynamoDB, SQS, S3) on 127.0.0.1:4566
 sh infra/floci/init/bootstrap.sh                          # tables, job queue + DLQ, bucket; idempotent
-make image-build                                          # execution image (FORCE=1 rebuilds; behind TLS inspection set ACCA_CORPORATE_CA_FILE)
+make image-build                                          # execution image (FORCE=1 rebuilds; behind TLS inspection set CORPORATE_CA_FILE)
 uv run python scripts/deploy_webhook_lambda_floci.py   # webhook Lambda + HTTP API on Floci; prints the API id and ngrok command
 ngrok http 4566 --host-header=<apiId>.execute-api.localhost.floci.io:4566   # Jira webhook: https://<id>.ngrok-free.dev/webhooks/jira
 uv run ai-code-change worker
@@ -100,7 +100,7 @@ role) and is **validate-only**: it has never been applied. Locally the same hand
 Lambda and the worker in development and test ([ADR-014](docs/decisions/ADR-014-floci-local-aws-emulator.md),
 [ADR-015](docs/decisions/ADR-015-dynamodb-sqs-s3-persistence.md)). It runs as its own Compose project
 `acca-floci` on `127.0.0.1:4566` with the dummy credentials `test`/`test`. Host processes use
-`ACCA_AWS_ENDPOINT_URL=http://127.0.0.1:4566`; the webhook Lambda, which Floci runs as a sibling container on the
+`APP_AWS_ENDPOINT_URL=http://127.0.0.1:4566`; the webhook Lambda, which Floci runs as a sibling container on the
 `acca-floci` network, uses `http://acca-floci:4566`. Settings refuse any non-local endpoint in development and test and any endpoint
 override in staging and production.
 
@@ -118,7 +118,7 @@ existing local table (exit 5) because DynamoDB cannot change a projection in pla
 dev data only; recreate the tables from `infra/floci/schema` (their items are lost):
 
 ```bash
-ACCA_DYNAMODB_RECREATE_ON_DRIFT=1 sh infra/floci/init/60-dynamodb.sh
+DYNAMODB_RECREATE_ON_DRIFT=1 sh infra/floci/init/60-dynamodb.sh
 ```
 
 Stop and clean up (Floci-spawned containers and volumes are labelled `floci=true` and are not part of the Compose project). `down -v` deletes all local application data (tables, queue, bucket):
@@ -129,5 +129,5 @@ docker compose -f infra/docker-compose.yml down -v        # Floci container, net
 docker volume ls --filter label=floci=true                # remove leftovers with docker volume rm
 ```
 
-- Never export `AWS_ENDPOINT_URL` in the shell that runs the worker: the DynamoDB, SQS, S3 and Floci-mode Bedrock clients ignore it, but the real-Bedrock client (`LLM_PROVIDER=bedrock` without `ACCA_BEDROCK_ENDPOINT_URL`) uses the standard AWS chain and would follow it.
+- Never export `AWS_ENDPOINT_URL` in the shell that runs the worker: the DynamoDB, SQS, S3 and Floci-mode Bedrock clients ignore it, but the real-Bedrock client (`LLM_PROVIDER=bedrock` without `BEDROCK_ENDPOINT_URL`) uses the standard AWS chain and would follow it.
 - Never run `docker compose ... --remove-orphans` on project `ai-code-change-agent`: containers left in that project by an older checkout count as orphans and would be removed.

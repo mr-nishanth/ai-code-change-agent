@@ -25,8 +25,8 @@ Run inside a container (stdlib only): python3 browser_app.py [port]. Routes:
              answers the POST with that redirect (another origin's /sink, this origin's /sink, /logout)
   /login-override  a second submit button with formaction="/session?_method=DELETE"
   /away, /away-twice  a GET redirect (one hop, two hops) to /logout
-Environment (optional; the defaults keep the behaviour above): ACCA_TEST_PASSWORD replaces the
-sentinel password the login accepts (a unique test-only value per test); ACCA_OTHER_PORT also serves
+Environment (optional; the defaults keep the behaviour above): TEST_PASSWORD replaces the
+sentinel password the login accepts (a unique test-only value per test); OTHER_PORT also serves
 the application on a second port (another origin for /to-other; default 8090, off unless set).
 """
 
@@ -40,7 +40,7 @@ import urllib.parse
 HITS: list[str] = []
 REQUESTS: list[str] = []  # every request, for the end-to-end tests (/requests)
 BODIES: list[str] = []  # every non-GET request with its body and the port it arrived on (/bodies)
-OTHER_PORT = int(os.environ.get("ACCA_OTHER_PORT") or 8090)
+OTHER_PORT = int(os.environ.get("OTHER_PORT") or 8090)
 
 INDEX = b"""<!doctype html><html><head><title>ACCA test app</title></head><body>
 <h1>Dashboard</h1><p id=status>idle</p>
@@ -76,7 +76,7 @@ Promise.all(targets.map(t => fetch(t, {mode: "no-cors"}).then(() => out.append("
 
 
 TEST_USER = "alice"  # sentinels: obviously not real
-TEST_PASSWORD = os.environ.get("ACCA_TEST_PASSWORD") or "S3cret-Test-Pass!"
+TEST_PASSWORD = os.environ.get("TEST_PASSWORD") or "S3cret-Test-Pass!"
 
 
 def _login_page(
@@ -306,7 +306,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 8080
-    ports = [port, OTHER_PORT] if os.environ.get("ACCA_OTHER_PORT") else [port]
+    ports = [port, OTHER_PORT] if os.environ.get("OTHER_PORT") else [port]
     for p in ports:
         server = http.server.ThreadingHTTPServer(("0.0.0.0", p), Handler)  # noqa: S104
         threading.Thread(target=server.serve_forever, daemon=True).start()

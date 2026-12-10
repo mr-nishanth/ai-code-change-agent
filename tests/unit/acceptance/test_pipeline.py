@@ -33,7 +33,7 @@ REAL_LOOKING = {
 def settings(**overrides: object) -> Settings:
     values: dict[str, object] = {
         "app_env": "development",
-        "ACCA_AWS_ENDPOINT_URL": "http://127.0.0.1:4566",
+        "APP_AWS_ENDPOINT_URL": "http://127.0.0.1:4566",
         "deep_agent_max_model_calls": 80,
     }
     values.update(overrides)
@@ -115,7 +115,7 @@ def test_acceptance_can_build_no_publisher_and_no_reporter(
     """The operator has GitHub and Jira configured, so a worker would write. Acceptance must not
     be able to, wherever the credentials come from."""
     monkeypatch.setenv("APP_ENV", "development")
-    monkeypatch.setenv("ACCA_AWS_ENDPOINT_URL", "http://127.0.0.1:4566")
+    monkeypatch.setenv("APP_AWS_ENDPOINT_URL", "http://127.0.0.1:4566")
     if source == "environment":
         for name, value in REAL_LOOKING.items():
             monkeypatch.setenv(name, value)

@@ -30,7 +30,7 @@ the Story has no request, the delivery is recorded IGNORED `revision_request_unk
 
 An ignored delivery is one conditional `PutItem` of the delivery item. Deliveries are never read
 back (W7), so `request_id` stays a plain attribute. A delivery item only has to outlive Jira's
-redelivery window (hours): it carries `expires_at` (TTL, `ACCA_JIRA_DELIVERY_RETENTION_DAYS`,
+redelivery window (hours): it carries `expires_at` (TTL, `JIRA_DELIVERY_RETENTION_DAYS`,
 default 30 days). The Story guard and the job dedupe guard stay permanent, so a redelivery after
 that still creates nothing. Every failure that is not one of these
 outcomes is `PersistenceError` whose message is a code or class name, never driver text."""

@@ -89,11 +89,11 @@ def test_ca_status_reports_names_and_never_contents(tmp_path: Path) -> None:
     bad = tmp_path / "junk.pem"
     bad.write_text("hello")
     lines = doctor.ca_status(
-        {"SSL_CERT_FILE": str(good), "ACCA_CORPORATE_CA_FILE": str(bad), "UV_NATIVE_TLS": "1"}
+        {"SSL_CERT_FILE": str(good), "CORPORATE_CA_FILE": str(bad), "UV_NATIVE_TLS": "1"}
     )
     text = "\n".join(lines)
     assert "SSL_CERT_FILE: set, file readable, PEM-looking" in text
-    assert "ACCA_CORPORATE_CA_FILE: set, file readable, NOT PEM-looking" in text
+    assert "CORPORATE_CA_FILE: set, file readable, NOT PEM-looking" in text
     assert "UV_NATIVE_TLS" in text and "SECRETBODY" not in text
     missing = doctor.ca_status({"SSL_CERT_FILE": str(tmp_path / "nope")})
     assert "missing or unreadable" in missing[0]

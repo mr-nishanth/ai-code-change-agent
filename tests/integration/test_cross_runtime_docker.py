@@ -1,6 +1,6 @@
 """The boundary between the two execution runtimes, with both running at once: no shared mount or
 network, no Docker socket, and neither can reach the other. Needs Docker and both images: skipped
-without them, except where ACCA_REQUIRE_DOCKER is set (the Linux acceptance workflow)."""
+without them, except where REQUIRE_DOCKER is set (the Linux acceptance workflow)."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ pytestmark = pytest.mark.docker
 
 @pytest.fixture(scope="module", autouse=True)
 def _requirements() -> None:
-    if os.environ.get("ACCA_REQUIRE_DOCKER"):
+    if os.environ.get("REQUIRE_DOCKER"):
         return
     cli = shutil.which("docker")
     for image in (PYTHON_IMAGE, BROWSER_IMAGE):

@@ -155,14 +155,14 @@ def lambda_environment(settings: Settings) -> dict[str, str]:
         "APP_ENV": "development",
         "LOG_LEVEL": settings.log_level,
         "LOG_JSON": "true" if settings.log_json else "false",
-        "ACCA_AWS_ENDPOINT_URL": LAMBDA_AWS_ENDPOINT,
-        "ACCA_AWS_REGION": settings.aws_region,
-        "ACCA_DYNAMODB_TABLE_NAME": settings.dynamodb_table_name,
+        "APP_AWS_ENDPOINT_URL": LAMBDA_AWS_ENDPOINT,
+        "APP_AWS_REGION": settings.aws_region,
+        "DYNAMODB_TABLE_NAME": settings.dynamodb_table_name,
         "JIRA_WEBHOOK_SECRET": secret.get_secret_value(),
         "JIRA_WEBHOOK_EVENT": settings.jira_webhook_event,
         "JIRA_PROJECT_KEYS": ",".join(sorted(settings.jira_project_keys)),
         "JIRA_WEBHOOK_MAX_BODY_BYTES": str(settings.jira_webhook_max_body_bytes),
-        "ACCA_JIRA_DELIVERY_RETENTION_DAYS": str(settings.jira_delivery_retention_days),
+        "JIRA_DELIVERY_RETENTION_DAYS": str(settings.jira_delivery_retention_days),
         "JOB_MAX_ATTEMPTS": str(settings.job_max_attempts),
     }
 

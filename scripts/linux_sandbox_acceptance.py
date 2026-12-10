@@ -149,7 +149,7 @@ def resolve_image_id() -> str:
 PROVENANCE_KEYS = (
     "GITHUB_REPOSITORY", "GITHUB_SHA", "GITHUB_REF", "GITHUB_WORKFLOW", "GITHUB_RUN_ID",
     "GITHUB_RUN_ATTEMPT", "RUNNER_OS", "RUNNER_ARCH", "ImageOS", "ImageVersion",
-    "ACCA_IMAGE_PIN_SOURCE",
+    "IMAGE_PIN_SOURCE",
 )  # fmt: skip
 
 
@@ -230,7 +230,7 @@ def _pytest_env(evidence: Path) -> dict[str, str]:
     """The environment of the test run: no option or plugin may come in through the environment
     (PYTEST_ADDOPTS could deselect tests); everything else, including the pin, is kept."""
     env = {k: v for k, v in os.environ.items() if k not in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS")}
-    return {**env, "ACCA_ACCEPTANCE_EVIDENCE": str(evidence)}
+    return {**env, "ACCEPTANCE_EVIDENCE": str(evidence)}
 
 
 def run_tests(evidence: Path) -> tuple[int, dict[str, int], tuple[str, ...]]:

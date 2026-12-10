@@ -1,14 +1,14 @@
 # Configuration (environment contract)
 
-Settings are defined in `src/ai_code_change_agent/core/config.py` (Pydantic Settings) and read from the process environment or `.env`. Every field is read from one variable: its name in upper case, except the AWS settings, which carry `ACCA_` ([AWS services](#aws-services-dynamodb-sqs-s3)). Private attributes (`_reference_hosts`, `_reference_secondary_hosts`) are not settings.
+Settings are defined in `src/ai_code_change_agent/core/config.py` (Pydantic Settings) and read from the process environment or `.env`. Every field is read from one variable: its name in upper case, except the AWS region and endpoint, `APP_AWS_REGION` and `APP_AWS_ENDPOINT_URL` ([AWS services](#aws-services-dynamodb-sqs-s3)). Private attributes (`_reference_hosts`, `_reference_secondary_hosts`) are not settings.
 
 [`.env.example`](../.env.example) and this page list exactly the same variables, grouped the same way. In `.env.example` every key has a comment saying what it does and one metadata line: who reads it, its default, whether it is a secret, and whether it is required. `tests/unit/test_settings_docs.py` fails when Settings, `.env.example` and the tables below disagree on the set of variables, on which are secrets, or on which are required.
 
 - **Read by:** `worker` (`uv run ai-code-change worker`), `Lambda` (the Jira webhook intake handler, `ingress/lambda_handler.py`), `CLI` (the other `ai-code-change` commands), `all` (all three). Every process builds the whole `Settings` at start-up, so every process validates the value of every variable, even one it never uses. Process-specific staging and production requirements are checked by that process only (least privilege): the worker requires `LLM_PROVIDER=bedrock` (`composition.require_worker_environment`), the Lambda requires `JIRA_WEBHOOK_SECRET` and `JIRA_PROJECT_KEYS` (`WebhookHandler.from_settings`); neither needs the other's variables.
-- **Required:** a bold **Required** in the Purpose column means the local worker refuses to start without it; other conditions are spelled out as `Required: <condition>`. `--deployed` (both scripts; for a staging or production worker env file) skips the keys whose marker is conditional (`Required: yes (development/test ...)`, that is `ACCA_AWS_ENDPOINT_URL`) and reports the keys marked `must be unset in staging/production` (`ACCA_AWS_ENDPOINT_URL`, `ACCA_BEDROCK_ENDPOINT_URL`) when they are set; `check_env_keys.py` then exits with status 1. The requirements are the worker's: a Lambda-only env file will list worker keys as missing; the Lambda needs only the keys marked "Read by: Lambda" (or `all`).
+- **Required:** a bold **Required** in the Purpose column means the local worker refuses to start without it; other conditions are spelled out as `Required: <condition>`. `--deployed` (both scripts; for a staging or production worker env file) skips the keys whose marker is conditional (`Required: yes (development/test ...)`, that is `APP_AWS_ENDPOINT_URL`) and reports the keys marked `must be unset in staging/production` (`APP_AWS_ENDPOINT_URL`, `BEDROCK_ENDPOINT_URL`) when they are set; `check_env_keys.py` then exits with status 1. The requirements are the worker's: a Lambda-only env file will list worker keys as missing; the Lambda needs only the keys marked "Read by: Lambda" (or `all`).
 - **Secrets** are `SecretStr` and never logged. Validation errors never echo setting values (`hide_input_in_errors`).
 - **GitHub** is reached with one personal access token, `APP_GITHUB_TOKEN`, worker and CLI only. A fine-grained token is recommended; a classic one also works ([SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md)).
-- **Repositories** come only from the keywords at the start of the Jira Summary (`[billing] Title`), looked up in the mapping table `ACCA_DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME` ([MULTI-REPOSITORY.md](MULTI-REPOSITORY.md#choosing-repositories-summary-keywords), [ADR-023](decisions/ADR-023-summary-keyword-repository-mapping.md)). The issue description never selects one.
+- **Repositories** come only from the keywords at the start of the Jira Summary (`[billing] Title`), looked up in the mapping table `DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME` ([MULTI-REPOSITORY.md](MULTI-REPOSITORY.md#choosing-repositories-summary-keywords), [ADR-023](decisions/ADR-023-summary-keyword-repository-mapping.md)). The issue description never selects one.
 - **Empty is unset** for optional strings and secrets.
 - **Configured means on.** There is no delivery or reporting switch: with GitHub credentials the worker opens draft pull requests, with Jira REST it posts the outcome comment.
 - **Fail-fast rules:**
@@ -16,10 +16,10 @@ Settings are defined in `src/ai_code_change_agent/core/config.py` (Pydantic Sett
   - the worker refuses to start without `APP_GITHUB_TOKEN`, without the repository mapping table (it must exist and be `ACTIVE`), without `GIT_COMMIT_IDENTITY_NAME` and `GIT_COMMIT_IDENTITY_EMAIL`, and without `APPROVAL_SIGNING_KEY`;
   - `JOB_HEARTBEAT_SECONDS` must be at most half of `JOB_LEASE_SECONDS`;
   - `JOB_SWEEP_SECONDS` must be at least `JOB_RELAY_SECONDS`;
-  - staging and production refuse `ACCA_AWS_ENDPOINT_URL` and `ACCA_BEDROCK_ENDPOINT_URL` (every process);
+  - staging and production refuse `APP_AWS_ENDPOINT_URL` and `BEDROCK_ENDPOINT_URL` (every process);
   - in staging and production the worker refuses to start unless `LLM_PROVIDER=bedrock` (`ConfigurationError`); the webhook Lambda needs no provider;
   - in staging and production the webhook Lambda refuses to start without `JIRA_WEBHOOK_SECRET` and `JIRA_PROJECT_KEYS` and answers `503 webhook_not_configured` (a cold start with invalid Settings answers `500 internal_error`; both log `webhook_unavailable` and are retried on the next invocation); the worker and CLI do not need them;
-  - development and test require `ACCA_AWS_ENDPOINT_URL` (the local Floci endpoint); both endpoint violations raise `ConfigurationError`.
+  - development and test require `APP_AWS_ENDPOINT_URL` (the local Floci endpoint); both endpoint violations raise `ConfigurationError`.
 
 Two scripts check a local dotenv file against this contract. Both read **key names only** and never print a value:
 
@@ -66,7 +66,7 @@ Full per-variable reference: [Jira REST](#jira-rest) and [GitHub](#github) below
 
 ## Lambda webhook intake
 
-The Lambda builds its webhook service from these variables plus `APP_ENV`, `LOG_LEVEL`, `LOG_JSON`, `JOB_MAX_ATTEMPTS`, `ACCA_AWS_REGION`, `ACCA_AWS_ENDPOINT_URL` and `ACCA_DYNAMODB_TABLE_NAME`; it uses only the application table. Without `JIRA_WEBHOOK_SECRET` or `JIRA_PROJECT_KEYS` it answers `503 webhook_not_configured` (in staging and production it refuses to start and answers 503 until a cold start succeeds). It reads no `LLM_PROVIDER`. The Terraform root (`infra/terraform/webhook-ingress`) and `scripts/deploy_webhook_lambda_floci.py` pass every variable of this table.
+The Lambda builds its webhook service from these variables plus `APP_ENV`, `LOG_LEVEL`, `LOG_JSON`, `JOB_MAX_ATTEMPTS`, `APP_AWS_REGION`, `APP_AWS_ENDPOINT_URL` and `DYNAMODB_TABLE_NAME`; it uses only the application table. Without `JIRA_WEBHOOK_SECRET` or `JIRA_PROJECT_KEYS` it answers `503 webhook_not_configured` (in staging and production it refuses to start and answers 503 until a cold start succeeds). It reads no `LLM_PROVIDER`. The Terraform root (`infra/terraform/webhook-ingress`) and `scripts/deploy_webhook_lambda_floci.py` pass every variable of this table.
 
 | Variable | Default | Secret | Read by | Purpose |
 |---|---|---|---|---|
@@ -74,7 +74,7 @@ The Lambda builds its webhook service from these variables plus `APP_ENV`, `LOG_
 | `JIRA_PROJECT_KEYS` | (empty) |  | Lambda | Required: for the Lambda (in staging/production it refuses to start without it); never by the worker or CLI. Comma-separated Jira project keys the webhook accepts (the only Jira-side scope: there is no Jira-project guard on repositories; the PAT's selected repositories authorise them). |
 | `JIRA_WEBHOOK_EVENT` | `jira:issue_created` |  | Lambda | The issue-created event that creates a change request, for **every issue type** (Story, Bug, Task, Epic, custom types such as Feature; only `JIRA_PROJECT_KEYS` scopes). Other events are ignored, except `comment_created`, which may carry `/acca revise` (ADR-022; fixed, not a setting). |
 | `JIRA_WEBHOOK_MAX_BODY_BYTES` | `1048576` |  | Lambda | Largest webhook body (1024..10485760); larger is 413 payload_too_large. |
-| `ACCA_JIRA_DELIVERY_RETENTION_DAYS` | `30` |  | Lambda | Days a Jira delivery dedupe record lives (DynamoDB TTL, 1..365); the issue guard is permanent. |
+| `JIRA_DELIVERY_RETENTION_DAYS` | `30` |  | Lambda | Days a Jira delivery dedupe record lives (DynamoDB TTL, 1..365); the issue guard is permanent. |
 
 
 ## Worker: jobs, workflow and approvals
@@ -147,7 +147,7 @@ unless the host provides one (docs/OPERATIONS-RUNBOOK.md, optional xfs project q
 | `DEPENDENCY_TIMEOUT_SECONDS` | `600` |  | worker | Time limit for preparing one bundle. |
 | `DEPENDENCY_ALLOW_UNVERIFIED_INDEX` | `false` |  | worker | Accept wheels whose sha256 the index does not publish (recorded as unverified). A hash mismatch always fails. |
 | `DEPENDENCY_RESOLVER_NETWORK` | `aica-dep-resolver` |  | worker | --internal Docker network of the resolver (created if missing); its only exit is the allow-list proxy. Refused if routable. |
-| `ACCA_CORPORATE_CA_FILE` | (none) |  | worker | Absolute or ~/ path to your organisation's root CA PEM (TLS inspection, e.g. Netskope). Certificates only are added to the resolver container's default trust store for that run (private 0600 temp file, mounted read-only, PIP_CERT/SSL_CERT_FILE); verification stays on; never commit the PEM. `make image-build` also passes it as the BuildKit secret `corporate_ca` when it is a readable file. See [GETTING-STARTED.md](GETTING-STARTED.md#corporate-ca-and-tls-inspection-netskope-and-similar). |
+| `CORPORATE_CA_FILE` | (none) |  | worker | Absolute or ~/ path to your organisation's root CA PEM (TLS inspection, e.g. Netskope). Certificates only are added to the resolver container's default trust store for that run (private 0600 temp file, mounted read-only, PIP_CERT/SSL_CERT_FILE); verification stays on; never commit the PEM. `make image-build` also passes it as the BuildKit secret `corporate_ca` when it is a readable file. See [GETTING-STARTED.md](GETTING-STARTED.md#corporate-ca-and-tls-inspection-netskope-and-similar). |
 
 
 ## Worker: research tools
@@ -207,8 +207,8 @@ unless the host provides one (docs/OPERATIONS-RUNBOOK.md, optional xfs project q
 | `APP_GITHUB_TOKEN` | - | **yes** | worker, CLI | **Required**. The one GitHub token, used for every repository: fine-grained (`github_pat_...`, recommended; resource owner = your organisation; "Only select repositories"; Metadata read, Contents and Pull requests read and write) or classic (`ghp_...`, `repo` scope; needed for repositories under several owners). Check with `uv run ai-code-change github verify`. Never given to the Lambda or any container ([SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md)). |
 | `GIT_COMMIT_IDENTITY_NAME` | - |  | worker | Name of the author and committer of every commit (1-100 printable characters, no `<` or `>`). No default. The worker needs it to start. Changing it while a delivery is being retried causes `branch_conflict`; drain jobs first. |
 | `GIT_COMMIT_IDENTITY_EMAIL` | - |  | worker | Email of the same commit identity. No default. The worker needs it to start. |
-| `ACCA_GITHUB_RATE_LIMIT_INLINE_WAIT_SECONDS` | `30` |  | worker | A GitHub rate limit (primary or secondary) whose wait is at most this (0..120 s) is waited out inline, once; a longer wait reschedules the job through the queue's retry path (the worker slot is freed, the wait is GitHub's Retry-After or reset time plus jitter) within `JOB_MAX_ATTEMPTS`, after which the issue fails with `github_rate_limited` and a Jira note saying when the limit resets. |
-| `ACCA_GITHUB_MAX_REQUESTS_PER_JOB` | `300` |  | worker | GitHub requests one job may send (10..5000), so a multi-repository fan-out or a loop cannot drain the token's hourly quota; exceeding it fails with `github_request_budget_exceeded` (terminal). |
+| `GITHUB_RATE_LIMIT_INLINE_WAIT_SECONDS` | `30` |  | worker | A GitHub rate limit (primary or secondary) whose wait is at most this (0..120 s) is waited out inline, once; a longer wait reschedules the job through the queue's retry path (the worker slot is freed, the wait is GitHub's Retry-After or reset time plus jitter) within `JOB_MAX_ATTEMPTS`, after which the issue fails with `github_rate_limited` and a Jira note saying when the limit resets. |
+| `GITHUB_MAX_REQUESTS_PER_JOB` | `300` |  | worker | GitHub requests one job may send (10..5000), so a multi-repository fan-out or a loop cannot drain the token's hourly quota; exceeding it fails with `github_request_budget_exceeded` (terminal). |
 
 
 ## Model provider and Deep Agent
@@ -222,8 +222,8 @@ Two providers only: `anthropic` (Claude API, local development and tests) and `b
 | `LLM_FALLBACK_MODEL` | - |  | worker | Optional second model of the same provider, asked only when a call to `LLM_MODEL` fails after `LLM_MAX_RETRIES` (LangChain `ModelFallbackMiddleware`, [Deep Agents fault tolerance](https://docs.langchain.com/oss/python/deepagents/fault-tolerance)). Same endpoint, credentials, timeout and retries. Its cost counts against `LLM_MAX_COST_PER_PHASE_USD` and is recorded under its own model id; a fallback answer is one model call of `DEEP_AGENT_MAX_MODEL_CALLS`. It needs a price (built in for `claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-opus-5-5`; any other id, including a Bedrock id, needs an `LLM_PRICING_FILE` entry) or the worker does not start. Empty: no fallback. |
 | `ANTHROPIC_API_KEY` | - | **yes** | worker | Required: when LLM_PROVIDER=anthropic. Claude API key. |
 | `BEDROCK_REGION` | - |  | worker | Required: when LLM_PROVIDER=bedrock. AWS region of Bedrock, e.g. us-east-1. |
-| `BEDROCK_CREDENTIALS_PROFILE` | - |  | worker | Optional AWS profile for Bedrock; credentials come from the worker's standard AWS chain, never from this file. Refused together with ACCA_BEDROCK_ENDPOINT_URL. |
-| `ACCA_BEDROCK_ENDPOINT_URL` | - |  | worker | Must be unset in staging/production. development/test only: Bedrock through the local Floci proxy (e.g. http://127.0.0.1:4566), needs LLM_PROVIDER=bedrock; unset = real Bedrock. A proxied call is a real, paid model call. Floci's `proxy` backend forwards Converse to an OpenAI-compatible endpoint; the client uses the dummy credentials `test`/`test` and usage rows are recorded as provider `bedrock-floci`. Same guard as `ACCA_AWS_ENDPOINT_URL`. Owner authorisation needed. |
+| `BEDROCK_CREDENTIALS_PROFILE` | - |  | worker | Optional AWS profile for Bedrock; credentials come from the worker's standard AWS chain, never from this file. Refused together with BEDROCK_ENDPOINT_URL. |
+| `BEDROCK_ENDPOINT_URL` | - |  | worker | Must be unset in staging/production. development/test only: Bedrock through the local Floci proxy (e.g. http://127.0.0.1:4566), needs LLM_PROVIDER=bedrock; unset = real Bedrock. A proxied call is a real, paid model call. Floci's `proxy` backend forwards Converse to an OpenAI-compatible endpoint; the client uses the dummy credentials `test`/`test` and usage rows are recorded as provider `bedrock-floci`. Same guard as `APP_AWS_ENDPOINT_URL`. Owner authorisation needed. |
 | `LLM_REQUEST_TIMEOUT_SECONDS` | `180` |  | worker | Time limit of one model request. |
 | `LLM_MAX_RETRIES` | `2` |  | worker | Model request retries (0..10). |
 | `LLM_MAX_OUTPUT_TOKENS` | `8192` |  | worker | Output tokens per model call. |
@@ -262,18 +262,18 @@ The file **replaces** the built-in table; it is not merged with it. List every m
 
 ## AWS services (DynamoDB, SQS, S3)
 
-These variables carry the `ACCA_` prefix so the standard `AWS_*` variables of a shell (`AWS_PROFILE`, `AWS_REGION`, `AWS_ENDPOINT_URL*`) never configure the application. Clients are built only in `integrations/aws/clients.py` (`AwsClients`: one `boto3` session, clients `dynamodb`, `sqs`, `s3` and `sts` created on first use, `connect_timeout` 5 s, `read_timeout` 60 s, standard retry mode, `ignore_configured_endpoint_urls=True`). STS uses that same session, region and endpoint for `GetCallerIdentity` when the CLI records an approval. The Lambda uses only DynamoDB (the application table); the worker and the CLI use the others ([ADR-015](decisions/ADR-015-dynamodb-sqs-s3-persistence.md)). Create the local resources with `sh infra/floci/init/bootstrap.sh` (`make floci-bootstrap`). The bootstrap reads resource names from the shell environment only, never from `.env`: if you rename a table, queue or bucket in `.env`, export the same variable when you run it (for example `ACCA_DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME=my-mappings make infra-bootstrap`), or the worker will not find it. Without an endpoint (staging and production) the clients use the process's default AWS credential chain (for example an IAM role). `JOB_LEASE_SECONDS` is capped at 3,600 s, below the SQS visibility-timeout limit of 43,200 s.
+The region and endpoint are `APP_AWS_REGION` and `APP_AWS_ENDPOINT_URL`, so the standard `AWS_*` variables of a shell (`AWS_PROFILE`, `AWS_REGION`, `AWS_ENDPOINT_URL*`) never configure the application. Clients are built only in `integrations/aws/clients.py` (`AwsClients`: one `boto3` session, clients `dynamodb`, `sqs`, `s3` and `sts` created on first use, `connect_timeout` 5 s, `read_timeout` 60 s, standard retry mode, `ignore_configured_endpoint_urls=True`). STS uses that same session, region and endpoint for `GetCallerIdentity` when the CLI records an approval. The Lambda uses only DynamoDB (the application table); the worker and the CLI use the others ([ADR-015](decisions/ADR-015-dynamodb-sqs-s3-persistence.md)). Create the local resources with `sh infra/floci/init/bootstrap.sh` (`make floci-bootstrap`). The bootstrap reads resource names from the shell environment only, never from `.env`: if you rename a table, queue or bucket in `.env`, export the same variable when you run it (for example `DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME=my-mappings make infra-bootstrap`), or the worker will not find it. Without an endpoint (staging and production) the clients use the process's default AWS credential chain (for example an IAM role). `JOB_LEASE_SECONDS` is capped at 3,600 s, below the SQS visibility-timeout limit of 43,200 s.
 
 | Variable | Default | Secret | Read by | Purpose |
 |---|---|---|---|---|
-| `ACCA_AWS_REGION` | `us-east-1` |  | all | AWS region of DynamoDB, SQS and S3. |
-| `ACCA_AWS_ENDPOINT_URL` | - |  | all | **Required** (development/test; must be unset in staging/production). The local Floci endpoint: http on a loopback host or a single-label Docker host only; unset means real AWS. Host processes use `http://127.0.0.1:4566`, containers on the `acca-floci` network `http://acca-floci:4566`. Dotted names (for example `*.amazonaws.com`) are refused, so development and tests never fall through to real AWS. With it set, the clients use the static credentials `test`/`test` and never read the default credential chain, `AWS_PROFILE` or the AWS config files. Violations raise `ConfigurationError`. |
-| `ACCA_DYNAMODB_TABLE_NAME` | `acca-local-app` |  | all | Application table. See [DYNAMODB-DATA-MODEL.md](aws/DYNAMODB-DATA-MODEL.md). |
-| `ACCA_DYNAMODB_CHECKPOINT_TABLE_NAME` | `acca-local-checkpoints` |  | worker | LangGraph checkpoint table. Used through `DynamoDBSaver`. |
-| `ACCA_DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME` | `acca-local-repository-mappings` |  | worker, CLI | Repository mapping table (partition key `keyword`). Worker IAM: `dynamodb:BatchGetItem`, `dynamodb:DescribeTable`. Operators (`ai-code-change mappings`): `PutItem`, `UpdateItem`, `Scan`, `BatchGetItem`. The webhook Lambda needs no access. |
-| `ACCA_SQS_JOB_QUEUE_NAME` | `acca-local-jobs` |  | worker, CLI | Job queue (standard queue with a DLQ). Its URL is resolved once with `GetQueueUrl`. |
-| `ACCA_S3_BUCKET_NAME` | `acca-local-artifacts` |  | worker, CLI | Artifact bucket (`artifacts/` and offloaded `checkpoints/`). `checkpoints/` holds checkpoint payloads over 358,400 bytes. |
-| `ACCA_CHECKPOINT_TTL_DAYS` | `30` |  | worker | Workflow checkpoint retention (DynamoDB TTL and S3 lifecycle, 1..365); the coding agent itself is not checkpointed, so screenshots and attachment images never land here. An attempt left at an approval gate longer than this cannot resume: approving it fails the attempt with `checkpoint_expired` (job DEAD, active guard released, one Jira failure comment; a multi-repository child is reported in its parent's comment instead), so start a new attempt. |
+| `APP_AWS_REGION` | `us-east-1` |  | all | AWS region of DynamoDB, SQS and S3. |
+| `APP_AWS_ENDPOINT_URL` | - |  | all | **Required** (development/test; must be unset in staging/production). The local Floci endpoint: http on a loopback host or a single-label Docker host only; unset means real AWS. Host processes use `http://127.0.0.1:4566`, containers on the `acca-floci` network `http://acca-floci:4566`. Dotted names (for example `*.amazonaws.com`) are refused, so development and tests never fall through to real AWS. With it set, the clients use the static credentials `test`/`test` and never read the default credential chain, `AWS_PROFILE` or the AWS config files. Violations raise `ConfigurationError`. |
+| `DYNAMODB_TABLE_NAME` | `acca-local-app` |  | all | Application table. See [DYNAMODB-DATA-MODEL.md](aws/DYNAMODB-DATA-MODEL.md). |
+| `DYNAMODB_CHECKPOINT_TABLE_NAME` | `acca-local-checkpoints` |  | worker | LangGraph checkpoint table. Used through `DynamoDBSaver`. |
+| `DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME` | `acca-local-repository-mappings` |  | worker, CLI | Repository mapping table (partition key `keyword`). Worker IAM: `dynamodb:BatchGetItem`, `dynamodb:DescribeTable`. Operators (`ai-code-change mappings`): `PutItem`, `UpdateItem`, `Scan`, `BatchGetItem`. The webhook Lambda needs no access. |
+| `SQS_JOB_QUEUE_NAME` | `acca-local-jobs` |  | worker, CLI | Job queue (standard queue with a DLQ). Its URL is resolved once with `GetQueueUrl`. |
+| `S3_BUCKET_NAME` | `acca-local-artifacts` |  | worker, CLI | Artifact bucket (`artifacts/` and offloaded `checkpoints/`). `checkpoints/` holds checkpoint payloads over 358,400 bytes. |
+| `CHECKPOINT_TTL_DAYS` | `30` |  | worker | Workflow checkpoint retention (DynamoDB TTL and S3 lifecycle, 1..365); the coding agent itself is not checkpointed, so screenshots and attachment images never land here. An attempt left at an approval gate longer than this cannot resume: approving it fails the attempt with `checkpoint_expired` (job DEAD, active guard released, one Jira failure comment; a multi-repository child is reported in its parent's comment instead), so start a new attempt. |
 
 
 ## Budgets and limits
@@ -322,9 +322,9 @@ Shell or Compose variables, never read by `Settings` (commented out at the end o
 
 | Variable | Default | Used by |
 |---|---|---|
-| ACCA_FLOCI_ENDPOINT_URL | http://127.0.0.1:4566 | `tests/support/floci.py` and `infra/floci/init/*.sh` (loopback `http` only) |
-| ACCA_FLOCI_INIT_DIR, ACCA_FLOCI_HEALTHY | (set by the scripts) | internal to `infra/floci/init/` |
-| ACCA_DYNAMODB_RECREATE_ON_DRIFT | unset | `infra/floci/init/60-dynamodb.sh`: `1` deletes and recreates a local table whose indexes drifted from `infra/floci/schema` (its items are lost) |
+| FLOCI_ENDPOINT_URL | http://127.0.0.1:4566 | `tests/support/floci.py` and `infra/floci/init/*.sh` (loopback `http` only) |
+| FLOCI_INIT_DIR, FLOCI_HEALTHY | (set by the scripts) | internal to `infra/floci/init/` |
+| DYNAMODB_RECREATE_ON_DRIFT | unset | `infra/floci/init/60-dynamodb.sh`: `1` deletes and recreates a local table whose indexes drifted from `infra/floci/schema` (its items are lost) |
 | WORKSPACE_IMAGE (shell) | ai-code-change-agent/execution-python:0.3.0 | the Docker integration and e2e tests read it from the process environment to pick the image |
 | DOCKER_HOST, DOCKER_CONTEXT | unset | passed through from the process environment to the `docker` CLI, never settings |
 
@@ -335,7 +335,7 @@ The local scripts read the same Settings and add no keys:
 - `scripts/jira_webhook_simulator` (`make jira-sim ISSUE=..`) also needs `JIRA_BASE_URL`, `JIRA_EMAIL` and
   `JIRA_API_TOKEN` (read-only REST), and honours `JIRA_PROJECT_KEYS` (any issue type). It also reads the repository
   mapping table and sends nothing for a Summary the worker would refuse, so Floci must be up even with `DRY_RUN=1`.
-- `scripts/local_status.py` (`make local-status`) reads `SQS_JOB_QUEUE_NAME` from Settings (fallback: shell `ACCA_SQS_JOB_QUEUE_NAME`, default `acca-local-jobs`).
+- `scripts/local_status.py` (`make local-status`) reads `SQS_JOB_QUEUE_NAME` from Settings (fallback: shell `SQS_JOB_QUEUE_NAME`, default `acca-local-jobs`).
 - `scripts/run_issue.py` (`make run-issue ISSUE=..`) reads the same Settings. Its summary shows `LLM_PROVIDER`, `LLM_MODEL`, `DEEP_AGENT_MAX_MODEL_CALLS`, `LLM_MAX_COST_PER_PHASE_USD`, `WORKFLOW_APPROVAL_MODE`, and whether the configured credentials mean a draft PR (GitHub) and a Jira comment (Jira REST).
 
 See [LOCAL-POC.md](LOCAL-POC.md).
@@ -345,4 +345,4 @@ Requested names that are **deliberately absent**, because nothing uses them:
 - `GITHUB_API_BASE_URL`: the API host is fixed in code (`https://api.github.com`), so configuration cannot redirect tokens.
 - `OPENAI_API_KEY`, `GOOGLE_API_KEY`, `OLLAMA_*` and `NVIDIA_*`: only Anthropic and Bedrock are supported (decision C5, amended 2026-11-26).
 - `DEEP_AGENT_MAX_ITERATIONS`: the SDK's limit is the recursion limit.
-- `LANGGRAPH_CHECKPOINT_CONFIGURATION`: checkpoints are configured by `ACCA_DYNAMODB_CHECKPOINT_TABLE_NAME`, `ACCA_S3_BUCKET_NAME` and `ACCA_CHECKPOINT_TTL_DAYS`.
+- `LANGGRAPH_CHECKPOINT_CONFIGURATION`: checkpoints are configured by `DYNAMODB_CHECKPOINT_TABLE_NAME`, `S3_BUCKET_NAME` and `CHECKPOINT_TTL_DAYS`.

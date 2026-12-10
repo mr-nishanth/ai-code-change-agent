@@ -9,7 +9,7 @@ from ai_code_change_agent.orchestration.langgraph.ports import checked_thread_id
 
 
 class CheckpointExpiredError(Exception):
-    """The attempt's workflow thread has no checkpoint: it expired (ACCA_CHECKPOINT_TTL_DAYS) while
+    """The attempt's workflow thread has no checkpoint: it expired (CHECKPOINT_TTL_DAYS) while
     the attempt waited at an approval gate, so there is nothing to resume."""
 
     code = "checkpoint_expired"

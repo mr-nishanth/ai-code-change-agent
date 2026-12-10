@@ -6,17 +6,17 @@
 # names, keys, projections) differs from the schema file is refused (exit 5): DynamoDB cannot change
 # a GSI's projection in place, so the table has to be recreated. Floci holds local dev data only,
 # so that is one explicit command (it deletes the table's items):
-#   ACCA_DYNAMODB_RECREATE_ON_DRIFT=1 sh infra/floci/init/60-dynamodb.sh
+#   DYNAMODB_RECREATE_ON_DRIFT=1 sh infra/floci/init/60-dynamodb.sh
 # The layout is compared with a short-lived probe table created from the same schema file.
-# Names: ACCA_DYNAMODB_TABLE_NAME (default acca-local-app),
-# ACCA_DYNAMODB_CHECKPOINT_TABLE_NAME (default acca-local-checkpoints) and
-# ACCA_DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME (default acca-local-repository-mappings).
+# Names: DYNAMODB_TABLE_NAME (default acca-local-app),
+# DYNAMODB_CHECKPOINT_TABLE_NAME (default acca-local-checkpoints) and
+# DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME (default acca-local-repository-mappings).
 set -eu
-ACCA_FLOCI_INIT_DIR=${ACCA_FLOCI_INIT_DIR:-$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)}
+FLOCI_INIT_DIR=${FLOCI_INIT_DIR:-$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)}
 # shellcheck source=infra/floci/init/_env.sh
-. "$ACCA_FLOCI_INIT_DIR/_env.sh"
+. "$FLOCI_INIT_DIR/_env.sh"
 
-schema_dir=$(CDPATH='' cd -- "$ACCA_FLOCI_INIT_DIR/../schema" && pwd)
+schema_dir=$(CDPATH='' cd -- "$FLOCI_INIT_DIR/../schema" && pwd)
 
 create_table() {
   awsl dynamodb create-table --table-name "$1" \
@@ -47,14 +47,14 @@ ensure_table() {
   if awsl dynamodb describe-table --table-name "$name" >/dev/null 2>&1; then
     if [ "$(gsi_layout "$name")" = "$(wanted_layout "$name" "$schema")" ]; then
       log "dynamodb table $name exists"
-    elif [ "${ACCA_DYNAMODB_RECREATE_ON_DRIFT:-}" = 1 ]; then
+    elif [ "${DYNAMODB_RECREATE_ON_DRIFT:-}" = 1 ]; then
       awsl dynamodb delete-table --table-name "$name" >/dev/null
       awsl dynamodb wait table-not-exists --table-name "$name"
       create_table "$name" "$schema"
       log "dynamodb table $name recreated from $schema (index layout changed)"
     else
       echo "floci-init: dynamodb table $name has another index layout than $schema;" \
-        "recreate it (local data is lost): ACCA_DYNAMODB_RECREATE_ON_DRIFT=1 sh $0" >&2
+        "recreate it (local data is lost): DYNAMODB_RECREATE_ON_DRIFT=1 sh $0" >&2
       return 5
     fi
   else
@@ -83,7 +83,7 @@ ensure_table() {
   log "dynamodb table $name ttl enabled on $ttl_attribute"
 }
 
-ensure_table "${ACCA_DYNAMODB_TABLE_NAME:-acca-local-app}" acca-app.json expires_at
-ensure_table "${ACCA_DYNAMODB_CHECKPOINT_TABLE_NAME:-acca-local-checkpoints}" acca-checkpoints.json ttl
-ensure_table "${ACCA_DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME:-acca-local-repository-mappings}" \
+ensure_table "${DYNAMODB_TABLE_NAME:-acca-local-app}" acca-app.json expires_at
+ensure_table "${DYNAMODB_CHECKPOINT_TABLE_NAME:-acca-local-checkpoints}" acca-checkpoints.json ttl
+ensure_table "${DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME:-acca-local-repository-mappings}" \
   acca-repository-mappings.json

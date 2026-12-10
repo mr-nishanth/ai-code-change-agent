@@ -44,7 +44,7 @@ IMAGE = os.environ.get("WORKSPACE_IMAGE", "ai-code-change-agent/execution-python
 MB = 1024 * 1024
 FSIZE = 8 * MB
 TMPFS_MB = 16
-EVIDENCE = os.environ.get("ACCA_ACCEPTANCE_EVIDENCE")  # a json file the harness script reads
+EVIDENCE = os.environ.get("ACCEPTANCE_EVIDENCE")  # a json file the harness script reads
 
 
 def _docker(*args: str) -> subprocess.CompletedProcess[str]:

@@ -479,7 +479,7 @@ def test_the_entry_point_builds_once_and_reuses_the_handler(
 def test_a_deployed_lambda_without_webhook_config_refuses_to_start(
     env: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.delenv("ACCA_AWS_ENDPOINT_URL")
+    monkeypatch.delenv("APP_AWS_ENDPOINT_URL")
     unconfigured = Settings.model_validate({"app_env": env, "jira_project_keys": PROJECT})
     with pytest.raises(lambda_handler.WebhookNotConfiguredError, match="JIRA_WEBHOOK_SECRET"):
         WebhookHandler.from_settings(unconfigured)
@@ -488,7 +488,7 @@ def test_a_deployed_lambda_without_webhook_config_refuses_to_start(
 def test_a_deployed_cold_start_without_webhook_config_is_503_and_retried(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.delenv("ACCA_AWS_ENDPOINT_URL")
+    monkeypatch.delenv("APP_AWS_ENDPOINT_URL")
     builds: list[Settings] = []
 
     def fake_settings() -> Settings:

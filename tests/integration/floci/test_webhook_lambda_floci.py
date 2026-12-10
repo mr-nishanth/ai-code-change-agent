@@ -78,8 +78,8 @@ def test_signed_delivery_through_the_floci_http_api(
     settings = Settings(
         _env_file=None,
         app_env="test",
-        ACCA_AWS_ENDPOINT_URL=floci,
-        ACCA_DYNAMODB_TABLE_NAME=app_table.name,
+        APP_AWS_ENDPOINT_URL=floci,
+        DYNAMODB_TABLE_NAME=app_table.name,
         jira_webhook_secret=jira.SECRET,
         jira_project_keys=jira.PROJECT,
     )

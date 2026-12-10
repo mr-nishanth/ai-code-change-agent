@@ -11,7 +11,7 @@ def _settings(**overrides: object) -> Settings:
     values: dict[str, object] = {
         "_env_file": None,
         "app_env": "test",
-        "ACCA_AWS_ENDPOINT_URL": "http://127.0.0.1:4566",
+        "APP_AWS_ENDPOINT_URL": "http://127.0.0.1:4566",
         "llm_provider": "anthropic",
         "llm_model": "claude-haiku-5-5",
         **overrides,

@@ -5,13 +5,13 @@
 # DLQ: MessageRetentionPeriod 14 days, longer than the job queue's default 4 days, because AWS
 # expires a dead-lettered message by its ORIGINAL enqueue time, so an equal period would leave
 # it almost no time for inspection.
-# Name: ACCA_SQS_JOB_QUEUE_NAME (default acca-local-jobs); the DLQ is "<name>-dlq".
+# Name: SQS_JOB_QUEUE_NAME (default acca-local-jobs); the DLQ is "<name>-dlq".
 set -eu
-ACCA_FLOCI_INIT_DIR=${ACCA_FLOCI_INIT_DIR:-$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)}
+FLOCI_INIT_DIR=${FLOCI_INIT_DIR:-$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)}
 # shellcheck source=infra/floci/init/_env.sh
-. "$ACCA_FLOCI_INIT_DIR/_env.sh"
+. "$FLOCI_INIT_DIR/_env.sh"
 
-jobs_queue=${ACCA_SQS_JOB_QUEUE_NAME:-acca-local-jobs}
+jobs_queue=${SQS_JOB_QUEUE_NAME:-acca-local-jobs}
 dlq_queue="$jobs_queue-dlq"
 visibility_timeout=300
 receive_wait=20

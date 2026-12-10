@@ -35,7 +35,7 @@ unknown names without printing values.
 
 | Setting | For |
 |---|---|
-| `ACCA_AWS_ENDPOINT_URL`, `WORKSPACE_ROOT`, `ARTIFACT_ROOT`, `WORKSPACE_IMAGE` | the local stack (the values in `.env.example` work; build the image with `make image-build`) |
+| `APP_AWS_ENDPOINT_URL`, `WORKSPACE_ROOT`, `ARTIFACT_ROOT`, `WORKSPACE_IMAGE` | the local stack (the values in `.env.example` work; build the image with `make image-build`) |
 | `JIRA_BASE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN` | Jira REST: reading the issue, commenting on it |
 | `JIRA_WEBHOOK_SECRET`, `JIRA_PROJECT_KEYS` | webhook signature and accepted projects. The Lambda gets them at deploy: after a change run `make lambda-deploy-local` |
 | `APP_GITHUB_TOKEN` | the GitHub token (fine-grained for your organisation, or classic) |
@@ -273,7 +273,7 @@ Values are passed to the command as text: quotes, `$` and `;` in them run nothin
 | `make help` | list targets | no |
 | `make doctor` | prerequisite check (uv, Python 3.12, Docker, architecture, CA); needs only python3 | no |
 | `make install` | install the locked dependencies | `.venv` |
-| `make image-build FORCE=1` | build the execution image; without `FORCE=1` skipped when the tag exists; optional `ACCA_CORPORATE_CA_FILE` | a Docker image |
+| `make image-build FORCE=1` | build the execution image; without `FORCE=1` skipped when the tag exists; optional `CORPORATE_CA_FILE` | a Docker image |
 | `make image-build-browser` | the same for the browser image | a Docker image |
 | `make image-status` | both images: present or missing, tag, short id | no |
 | `make check` | lint, type check and tests | local test data |

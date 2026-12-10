@@ -87,7 +87,7 @@ def inspect_safety(
     if loaded.app_env not in ("development", "test"):
         reasons.append(f"APP_ENV={loaded.app_env} is not local")
     if loaded.aws_endpoint_url != LOCAL_ENDPOINT:
-        reasons.append("ACCA_AWS_ENDPOINT_URL is not http://127.0.0.1:4566")
+        reasons.append("APP_AWS_ENDPOINT_URL is not http://127.0.0.1:4566")
     checker = credentials or credentials_are_dummy
     dummy = checker(loaded)
     if not dummy:

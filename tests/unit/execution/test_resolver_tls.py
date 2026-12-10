@@ -1,4 +1,4 @@
-"""Resolver TLS: failure classification order, the optional corporate CA (ACCA_CORPORATE_CA_FILE)
+"""Resolver TLS: failure classification order, the optional corporate CA (CORPORATE_CA_FILE)
 and what reaches the resolver container. Fake Docker; real files, real OpenSSL parsing."""
 
 import datetime
@@ -305,7 +305,7 @@ async def test_a_tls_failure_names_the_remedy_and_nothing_from_the_output(tmp_pa
         await _preparer(tmp_path, docker, None).prepare(_req())
     assert err.value.code == TLS_CERTIFICATE_ERROR
     assert err.value.detail == TLS_REMEDY
-    assert "ACCA_CORPORATE_CA_FILE" in TLS_REMEDY
+    assert "CORPORATE_CA_FILE" in TLS_REMEDY
     text = f"{err.value} {err.value.detail}"
     assert "hunter2" not in text and "pypi.example" not in text
 
@@ -357,13 +357,13 @@ async def test_an_unreadable_default_trust_store_fails_closed(
 
 
 # ---- the setting ---------------------------------------------------------------------------
-LOCAL = {"ACCA_AWS_ENDPOINT_URL": "http://127.0.0.1:4566"}
+LOCAL = {"APP_AWS_ENDPOINT_URL": "http://127.0.0.1:4566"}
 
 
 def _settings(monkeypatch: pytest.MonkeyPatch, value: str | None) -> Settings:
-    monkeypatch.delenv("ACCA_CORPORATE_CA_FILE", raising=False)
+    monkeypatch.delenv("CORPORATE_CA_FILE", raising=False)
     if value is not None:
-        monkeypatch.setenv("ACCA_CORPORATE_CA_FILE", value)
+        monkeypatch.setenv("CORPORATE_CA_FILE", value)
     return Settings(_env_file=None, **LOCAL)  # type: ignore[arg-type]
 
 
@@ -383,4 +383,4 @@ def test_the_corporate_ca_must_live_outside_the_checkout(
 ) -> None:
     with pytest.raises((ValidationError, ValueError)) as err:
         _settings(monkeypatch, value)
-    assert "ACCA_CORPORATE_CA_FILE" in str(err.value)
+    assert "CORPORATE_CA_FILE" in str(err.value)

@@ -13,7 +13,7 @@ applies:
   ignored, never raised. Waits are capped at one hour (the primary window) and get random
   jitter, so the jobs that share the token do not come back in the same second.
 * **No blocked worker slot.** A read whose wait is at most `inline_wait_cap_seconds` (setting
-  ACCA_GITHUB_RATE_LIMIT_INLINE_WAIT_SECONDS, default 30 s) waits once, inline, and is sent
+  GITHUB_RATE_LIMIT_INLINE_WAIT_SECONDS, default 30 s) waits once, inline, and is sent
   again. A longer wait raises `GitHubRateLimitedError` with the delay: the caller maps it to its
   retryable code, so the job is rescheduled through the queue's retry path (visibility timeout and
   backoff) and the slot is free meanwhile. A write that was rate limited is never re-sent here:
@@ -29,7 +29,7 @@ applies:
   jittered backoff; then the caller's own retryable code applies. Writes are never retried here
   (their outcome is unknown; the publisher reconciles).
 * **Request budget.** `request_budget(n)` bounds how many requests one job may send (setting
-  ACCA_GITHUB_MAX_REQUESTS_PER_JOB): a multi-repository fan-out or a loop can never drain the
+  GITHUB_MAX_REQUESTS_PER_JOB): a multi-repository fan-out or a loop can never drain the
   token's hourly quota. Exceeding it raises `GitHubRequestBudgetError` (terminal).
 
 Nothing here logs or returns a token, a header value or a response body.
@@ -97,7 +97,7 @@ class GitHubRateLimitedError(Exception):
 
 
 class GitHubRequestBudgetError(Exception):
-    """The job sent as many GitHub requests as it may (ACCA_GITHUB_MAX_REQUESTS_PER_JOB)."""
+    """The job sent as many GitHub requests as it may (GITHUB_MAX_REQUESTS_PER_JOB)."""
 
     def __init__(self) -> None:
         super().__init__(GITHUB_REQUEST_BUDGET_EXCEEDED)

@@ -94,7 +94,7 @@ call_cost = input x input_rate + output x output_rate + cache_write_5m x w5 + ca
 
 ## Bedrock through Floci (local only): provider `bedrock-floci`
 
-With `LLM_PROVIDER=bedrock` and `ACCA_BEDROCK_ENDPOINT_URL` (development and test only), `ChatBedrockConverse` talks to the Floci Bedrock Runtime, whose `proxy` backend forwards to Anthropic's OpenAI-compatible endpoint ([ADR-015](decisions/ADR-015-dynamodb-sqs-s3-persistence.md)). That is a real, paid Anthropic call.
+With `LLM_PROVIDER=bedrock` and `BEDROCK_ENDPOINT_URL` (development and test only), `ChatBedrockConverse` talks to the Floci Bedrock Runtime, whose `proxy` backend forwards to Anthropic's OpenAI-compatible endpoint ([ADR-015](decisions/ADR-015-dynamodb-sqs-s3-persistence.md)). That is a real, paid Anthropic call.
 
 - **Ledger label:** rows are recorded with provider `bedrock-floci` (`Settings.llm_ledger_provider`), and the cost report shows that label, so they are never mistaken for real Bedrock spend. Real Bedrock keeps `bedrock`.
 - **Usage:** input and output tokens only; the OpenAI-compatible path reports no cache tokens, so prompt caching neither shows up nor is billed as cached.

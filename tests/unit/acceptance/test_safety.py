@@ -25,7 +25,7 @@ def _git(root: Path, *, dirty: str = "", primary: Path | None = None) -> GitInfo
 def _settings(**overrides: object) -> Settings:
     values: dict[str, object] = {
         "app_env": "development",
-        "ACCA_AWS_ENDPOINT_URL": "http://127.0.0.1:4566",
+        "APP_AWS_ENDPOINT_URL": "http://127.0.0.1:4566",
     }
     values.update(overrides)
     return Settings(_env_file=None, **values)  # type: ignore[arg-type]

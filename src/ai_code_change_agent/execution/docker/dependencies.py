@@ -68,7 +68,7 @@ WHEEL_UNAVAILABLE = DependencyFailureCode.WHEEL_UNAVAILABLE
 # A host the resolver egress proxy refused: a policy decision, not an outage.
 EGRESS_DENIED_DETAIL = "host not on the resolver allow-list; do not widen egress without review"
 
-CORPORATE_CA_ENV = "ACCA_CORPORATE_CA_FILE"
+CORPORATE_CA_ENV = "CORPORATE_CA_FILE"
 TLS_REMEDY = f"index certificate not trusted: set {CORPORATE_CA_ENV} to your corporate root PEM"
 TLS_REMEDY_CONFIGURED = (
     f"index certificate not trusted although {CORPORATE_CA_ENV} is set: it must be the root PEM"
@@ -233,7 +233,7 @@ class DockerDependencyPreparer:
         cpus: float = 1.0,
     ) -> None:
         self._root = root
-        # Optional developer CA (ACCA_CORPORATE_CA_FILE): trusted by the resolver container only.
+        # Optional developer CA (CORPORATE_CA_FILE): trusted by the resolver container only.
         self._corporate_ca = corporate_ca_file
         self._image = image
         self._index = index_url

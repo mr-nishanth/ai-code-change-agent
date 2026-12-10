@@ -317,13 +317,13 @@ def test_provenance_records_the_run_and_the_pin_source_and_nothing_else(
     p = harness.provenance(
         {
             "GITHUB_SHA": "abc", "GITHUB_RUN_ID": "7", "ImageVersion": "20260101.1",
-            "ACCA_IMAGE_PIN_SOURCE": "built-in-this-run", "GITHUB_TOKEN": "ghp_TOPSECRETTOKEN123",
+            "IMAGE_PIN_SOURCE": "built-in-this-run", "GITHUB_TOKEN": "ghp_TOPSECRETTOKEN123",
             "HOME": "/home/runner",
         }
     )  # fmt: skip
     assert p == {
         "GITHUB_SHA": "abc", "GITHUB_RUN_ID": "7", "ImageVersion": "20260101.1",
-        "ACCA_IMAGE_PIN_SOURCE": "built-in-this-run",
+        "IMAGE_PIN_SOURCE": "built-in-this-run",
     }  # fmt: skip
 
 

@@ -7,7 +7,7 @@ Two providers, three modes:
 - `bedrock` without an endpoint override: AWS Bedrock Converse for staging and production;
   credentials come from the worker's standard AWS chain (IAM role, profile, environment), never
   from settings;
-- `bedrock` with ACCA_BEDROCK_ENDPOINT_URL (development/test only, loopback or a single-label
+- `bedrock` with BEDROCK_ENDPOINT_URL (development/test only, loopback or a single-label
   Docker host, enforced by Settings): the Bedrock Runtime of the local Floci emulator, whose
   `proxy` backend forwards Converse/ConverseStream to an OpenAI-compatible endpoint. The clients
   use the dummy credentials test/test from a session without profile or AWS files, and ignore

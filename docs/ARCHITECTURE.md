@@ -80,7 +80,7 @@ sequenceDiagram
 `PENDING -> PREPARING -> PLANNING -> AWAITING_PLAN_APPROVAL -> IMPLEMENTING -> VALIDATING -> AWAITING_FINAL_APPROVAL -> DELIVERING -> REPORTING -> COMPLETED`
 
 - A bounded repair loops `VALIDATING -> IMPLEMENTING`, only after a FAILED validation. A validation that could not prove anything (a BLOCKED report) and a `dependency_*` policy failure end the attempt `BLOCKED` with a reason code and no repair cycle (LLD 7.4).
-- An attempt waiting at an approval gate can become `FAILED` only with `checkpoint_expired`: its LangGraph checkpoint expired (`ACCA_CHECKPOINT_TTL_DAYS`) before the approval, so it cannot resume.
+- An attempt waiting at an approval gate can become `FAILED` only with `checkpoint_expired`: its LangGraph checkpoint expired (`CHECKPOINT_TTL_DAYS`) before the approval, so it cannot resume.
 - Terminal states: `COMPLETED`, `BLOCKED`, `FAILED`, `CANCELLED`, `REJECTED`.
 - Every transition goes through the domain (`CodeChangeAttempt.transition`).
 - Conditional writes and transactions in the DynamoDB adapters keep:
@@ -91,8 +91,8 @@ sequenceDiagram
 
 ## State and persistence
 
-- **The DynamoDB application table** (`ACCA_DYNAMODB_TABLE_NAME`) is the source of truth for decisions and status ([DYNAMODB-DATA-MODEL.md](aws/DYNAMODB-DATA-MODEL.md)). Reads that decide are strongly consistent.
-- **LangGraph checkpoints** live in the checkpoint table (`ACCA_DYNAMODB_CHECKPOINT_TABLE_NAME`, `DynamoDBSaver`, consistent reads); payloads over 358,400 bytes are offloaded to `s3://<bucket>/checkpoints/`. Thread id: `attempt:<id>`.
+- **The DynamoDB application table** (`DYNAMODB_TABLE_NAME`) is the source of truth for decisions and status ([DYNAMODB-DATA-MODEL.md](aws/DYNAMODB-DATA-MODEL.md)). Reads that decide are strongly consistent.
+- **LangGraph checkpoints** live in the checkpoint table (`DYNAMODB_CHECKPOINT_TABLE_NAME`, `DynamoDBSaver`, consistent reads); payloads over 358,400 bytes are offloaded to `s3://<bucket>/checkpoints/`. Thread id: `attempt:<id>`.
 - **Jobs:** state in DynamoDB, delivery through SQS (standard queue + DLQ, at least once); the conditional claim decides ownership.
 - **The Deep Agent's runs** checkpoint under their own thread ids (`attempt:<id>:planning:<8 hex>`, `attempt:<id>:implementation:<repair count>:<8 hex>`, a fresh thread per phase run) in the same checkpoint table. They do not share the parent's checkpoint.
 - **Artifacts** (plan, changeset, implementation report, validation report, manifest, delivery result) are write-once S3 objects under `artifacts/<request>/<attempt>/`, re-hashed on read and redacted. Workspaces and dependency bundles stay on local disk.

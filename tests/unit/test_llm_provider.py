@@ -40,7 +40,7 @@ async def test_the_worker_refuses_anthropic_in_staging_and_production(
     env: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A worker-side rule (composition), not a Settings rule: the webhook Lambda has no provider."""
-    monkeypatch.delenv("ACCA_AWS_ENDPOINT_URL")
+    monkeypatch.delenv("APP_AWS_ENDPOINT_URL")
     settings = s(app_env=env, llm_model="claude-haiku-5-5", anthropic_api_key="k")
     with pytest.raises(ConfigurationError, match="worker requires LLM_PROVIDER=bedrock"):
         require_worker_environment(settings)
@@ -58,7 +58,7 @@ def test_the_worker_accepts_anthropic_locally(env: str) -> None:
 def test_the_worker_accepts_bedrock_in_staging_and_production(
     env: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.delenv("ACCA_AWS_ENDPOINT_URL")
+    monkeypatch.delenv("APP_AWS_ENDPOINT_URL")
     require_worker_environment(bedrock(app_env=env))
 
 
@@ -115,7 +115,7 @@ def test_bedrock_passes_an_optional_named_profile(
 def test_bedrock_is_allowed_in_beta_and_production(
     env: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.delenv("ACCA_AWS_ENDPOINT_URL")  # real AWS only outside development/test
+    monkeypatch.delenv("APP_AWS_ENDPOINT_URL")  # real AWS only outside development/test
     settings = bedrock(
         app_env=env,
         jira_webhook_secret="s" * 32,
@@ -242,13 +242,13 @@ def test_bedrock_retries_throttling_within_the_policy_and_never_retries_access_d
     assert len(received) == expected_requests
 
 
-# ---- bedrock via the local Floci proxy (ACCA_BEDROCK_ENDPOINT_URL) ----------------------------
+# ---- bedrock via the local Floci proxy (BEDROCK_ENDPOINT_URL) ----------------------------
 
 FLOCI = "http://127.0.0.1:4577"
 
 
 def floci_bedrock(**kw: object) -> Settings:
-    return bedrock(**({"ACCA_BEDROCK_ENDPOINT_URL": FLOCI + "/"} | kw))
+    return bedrock(**({"BEDROCK_ENDPOINT_URL": FLOCI + "/"} | kw))
 
 
 def test_floci_mode_uses_the_local_endpoint_and_the_dummy_credentials_only(
@@ -322,8 +322,8 @@ def test_floci_mode_never_streams_on_its_own() -> None:
 def test_deployed_environments_refuse_the_bedrock_endpoint(
     env: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.delenv("ACCA_AWS_ENDPOINT_URL")
-    with pytest.raises(ConfigurationError, match="must not set ACCA_BEDROCK_ENDPOINT_URL"):
+    monkeypatch.delenv("APP_AWS_ENDPOINT_URL")
+    with pytest.raises(ConfigurationError, match="must not set BEDROCK_ENDPOINT_URL"):
         floci_bedrock(app_env=env, **PROD)
 
 
@@ -342,8 +342,8 @@ def test_deployed_environments_refuse_the_bedrock_endpoint(
     ],
 )
 def test_non_local_bedrock_endpoints_are_refused(url: str) -> None:
-    with pytest.raises(ConfigurationError, match="ACCA_BEDROCK_ENDPOINT_URL must be http://"):
-        floci_bedrock(ACCA_BEDROCK_ENDPOINT_URL=url)
+    with pytest.raises(ConfigurationError, match="BEDROCK_ENDPOINT_URL must be http://"):
+        floci_bedrock(BEDROCK_ENDPOINT_URL=url)
 
 
 @pytest.mark.parametrize(
@@ -356,20 +356,20 @@ def test_non_local_bedrock_endpoints_are_refused(url: str) -> None:
     ],
 )
 def test_local_bedrock_endpoints_are_accepted(url: str) -> None:
-    assert floci_bedrock(ACCA_BEDROCK_ENDPOINT_URL=url).bedrock_endpoint_url == url
+    assert floci_bedrock(BEDROCK_ENDPOINT_URL=url).bedrock_endpoint_url == url
 
 
 def test_the_bedrock_endpoint_needs_bedrock_and_no_profile() -> None:
     with pytest.raises(ConfigurationError, match="needs LLM_PROVIDER=bedrock"):
-        s(llm_model="m", anthropic_api_key="k", ACCA_BEDROCK_ENDPOINT_URL=FLOCI)
+        s(llm_model="m", anthropic_api_key="k", BEDROCK_ENDPOINT_URL=FLOCI)
     with pytest.raises(ConfigurationError, match="unset BEDROCK_CREDENTIALS_PROFILE"):
         floci_bedrock(bedrock_credentials_profile="beta-worker")
 
 
 def test_an_empty_bedrock_endpoint_means_real_bedrock(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("ACCA_BEDROCK_ENDPOINT_URL", "")
+    monkeypatch.setenv("BEDROCK_ENDPOINT_URL", "")
     assert bedrock().bedrock_endpoint_url is None
-    monkeypatch.setenv("ACCA_BEDROCK_ENDPOINT_URL", FLOCI)
+    monkeypatch.setenv("BEDROCK_ENDPOINT_URL", FLOCI)
     assert bedrock().bedrock_endpoint_url == FLOCI
 
 

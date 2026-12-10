@@ -57,12 +57,12 @@ NOT_FOUND_TEXT = "Requested resource not found: Table: s2116-secret-name not fou
 def floci_settings(**kw: object) -> Settings:
     base: dict[str, object] = {
         "app_env": "test",
-        "ACCA_AWS_ENDPOINT_URL": LOCAL,
-        "ACCA_DYNAMODB_TABLE_NAME": TABLE,
-        "ACCA_DYNAMODB_CHECKPOINT_TABLE_NAME": "s2116-composition-ckpt",
-        "ACCA_DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME": MAPPINGS_TABLE,
-        "ACCA_SQS_JOB_QUEUE_NAME": "s2116-composition-jobs",
-        "ACCA_S3_BUCKET_NAME": "s2116-composition",
+        "APP_AWS_ENDPOINT_URL": LOCAL,
+        "DYNAMODB_TABLE_NAME": TABLE,
+        "DYNAMODB_CHECKPOINT_TABLE_NAME": "s2116-composition-ckpt",
+        "DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME": MAPPINGS_TABLE,
+        "SQS_JOB_QUEUE_NAME": "s2116-composition-jobs",
+        "S3_BUCKET_NAME": "s2116-composition",
     }
     return Settings(_env_file=None, **(base | kw))  # type: ignore[arg-type]
 
@@ -80,8 +80,8 @@ def stub_tables(stub: Stubber) -> None:
 def test_without_the_local_endpoint_composition_cannot_even_get_settings(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv("ACCA_AWS_ENDPOINT_URL")
-    with pytest.raises(ConfigurationError, match="ACCA_AWS_ENDPOINT_URL"):
+    monkeypatch.delenv("APP_AWS_ENDPOINT_URL")
+    with pytest.raises(ConfigurationError, match="APP_AWS_ENDPOINT_URL"):
         Settings(_env_file=None, app_env="development")
 
 
@@ -258,7 +258,7 @@ def test_composition_ingress_and_cli_have_no_sql_left() -> None:
 def test_startup_warns_when_automatic_mode_cannot_approve_final(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv("ACCA_AWS_ENDPOINT_URL", raising=False)
+    monkeypatch.delenv("APP_AWS_ENDPOINT_URL", raising=False)
     events: list[str] = []
 
     class Log:
@@ -281,7 +281,7 @@ def test_startup_warns_when_automatic_mode_cannot_approve_final(
     local = Settings(
         _env_file=None,
         app_env="test",
-        ACCA_AWS_ENDPOINT_URL="http://127.0.0.1:4566",
+        APP_AWS_ENDPOINT_URL="http://127.0.0.1:4566",
         workflow_approval_mode="automatic",
         app_github_token=FAKE_PAT,
     )

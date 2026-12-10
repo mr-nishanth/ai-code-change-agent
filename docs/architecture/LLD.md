@@ -131,7 +131,7 @@ Execution images: `{"python": WORKSPACE_IMAGE}` only (`composition.py:421-424`).
 
 ### 2.3 Configuration loading
 
-- `Settings` is a pydantic-settings `BaseSettings` reading the environment and `.env` (`extra="ignore"`, case-insensitive) (`core/config.py:63-66`). The environment name is the field name upper-cased unless a `validation_alias` (`ACCA_*`) is set.
+- `Settings` is a pydantic-settings `BaseSettings` reading the environment and `.env` (`extra="ignore"`, case-insensitive) (`core/config.py:63-66`). The environment name is the field name upper-cased unless a `validation_alias` is set (`APP_AWS_REGION`, `APP_AWS_ENDPOINT_URL`).
 - Empty strings count as unset for a listed set of fields (`core/config.py:31-54`, `:239-242`).
 - `get_settings()` is `lru_cache`d (`core/config.py:515-517`).
 - Cross-field rules are in section 12.2.
@@ -201,9 +201,9 @@ Source: [diagrams/dynamodb-data-model.html](diagrams/dynamodb-data-model.html). 
 
 | Table | Default name (env) | Keys | Indexes | TTL attribute | Evidence |
 |---|---|---|---|---|---|
-| Application | `acca-local-app` (`ACCA_DYNAMODB_TABLE_NAME`) | `PK` (S), `SK` (S) | GSI1 (`GSI1PK`/`GSI1SK`, KEYS_ONLY), GSI2 (`GSI2PK`/`GSI2SK`, INCLUDE `entity_type`, `entity_id`), GSI3 (`GSI3PK`/`GSI3SK`, KEYS_ONLY) | `expires_at` | `infra/floci/schema/acca-app.json:36-101`; `infra/floci/init/60-dynamodb.sh:82` |
-| Checkpoints | `acca-local-checkpoints` (`ACCA_DYNAMODB_CHECKPOINT_TABLE_NAME`) | `PK`, `SK` | none | `ttl` | `infra/floci/schema/acca-checkpoints.json:1-24`; `infra/floci/init/60-dynamodb.sh:83` |
-| Repository mappings | `acca-local-repository-mappings` (`ACCA_DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME`) | `keyword` | none | none | `infra/floci/schema/acca-repository-mappings.json`; `persistence/dynamodb/repository_mapping_store.py` |
+| Application | `acca-local-app` (`DYNAMODB_TABLE_NAME`) | `PK` (S), `SK` (S) | GSI1 (`GSI1PK`/`GSI1SK`, KEYS_ONLY), GSI2 (`GSI2PK`/`GSI2SK`, INCLUDE `entity_type`, `entity_id`), GSI3 (`GSI3PK`/`GSI3SK`, KEYS_ONLY) | `expires_at` | `infra/floci/schema/acca-app.json:36-101`; `infra/floci/init/60-dynamodb.sh:82` |
+| Checkpoints | `acca-local-checkpoints` (`DYNAMODB_CHECKPOINT_TABLE_NAME`) | `PK`, `SK` | none | `ttl` | `infra/floci/schema/acca-checkpoints.json:1-24`; `infra/floci/init/60-dynamodb.sh:83` |
+| Repository mappings | `acca-local-repository-mappings` (`DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME`) | `keyword` | none | none | `infra/floci/schema/acca-repository-mappings.json`; `persistence/dynamodb/repository_mapping_store.py` |
 
 Both are PAY_PER_REQUEST in the local schema. Production table settings are UNVERIFIED.
 
@@ -284,7 +284,7 @@ Attempt items carry the ADR-022 fields (absent = None): `parent_attempt_id`, `re
 
 ### 4.7 Checkpoints and S3 offload
 
-- `DynamoDBSaver` from `langgraph-checkpoint-aws==1.3.0` (`pyproject.toml:22`) on the checkpoint table, `consistent_read=True`, TTL `ACCA_CHECKPOINT_TTL_DAYS * 86400` in attribute `ttl` (`orchestration/langgraph/checkpointer.py:55-83`).
+- `DynamoDBSaver` from `langgraph-checkpoint-aws==1.3.0` (`pyproject.toml:22`) on the checkpoint table, `consistent_read=True`, TTL `CHECKPOINT_TTL_DAYS * 86400` in attribute `ttl` (`orchestration/langgraph/checkpointer.py:55-83`).
 - Payloads over the library's 358,400-byte threshold are offloaded to the artifact bucket under `checkpoints/`; the saver installs a matching S3 lifecycle rule (`checkpointer.py:1-13`, `:33`, `:61`).
 - Serializer allow-list: `ImplementationPlan`, `ImplementationReport`, `PlannedChange` (`checkpointer.py:35-52`).
 - Thread ids: workflow `attempt:<aid>` (`orchestration/langgraph/runner.py:18-19`); agent runs `attempt:<aid>:planning:<8 hex>` and `attempt:<aid>:implementation:<repair_count>:<8 hex>` (`orchestration/steps.py:547-549`, `:710-713`); under 200 characters (`orchestration/langgraph/ports.py:9-19`).
@@ -293,10 +293,10 @@ Attempt items carry the ADR-022 fields (absent = None): `parent_attempt_id`, `re
 
 | Item | Attribute | Retention | Evidence |
 |---|---|---|---|
-| Webhook delivery | `expires_at` | `ACCA_JIRA_DELIVERY_RETENTION_DAYS` (30) | `webhook_repository.py:170` |
+| Webhook delivery | `expires_at` | `JIRA_DELIVERY_RETENTION_DAYS` (30) | `webhook_repository.py:170` |
 | Terminal job | `expires_at` | 90 days | `job_queue.py:60`, `:71`, `:382` |
 | Settled Jira report | `expires_at` | 90 days | `jira_report_store.py:31`, `:166-200` |
-| Checkpoint | `ttl` | `ACCA_CHECKPOINT_TTL_DAYS` (30) | `checkpointer.py:74`, `:82-83` |
+| Checkpoint | `ttl` | `CHECKPOINT_TTL_DAYS` (30) | `checkpointer.py:74`, `:82-83` |
 | Issue and job dedupe guards | none | permanent | `webhook_repository.py:17-21` |
 
 In the change store only `ACTIVE#` guards are deleted (`change_store.py:27`); in the multi-repo store only superseded `CHILDATT` links (`multirepo_store.py:20-21`).
@@ -453,7 +453,7 @@ An automatic decision stores an `automatic_decision` artifact and an approval wi
 | `LLM_PROVIDER` | Class | Where | Requires |
 |---|---|---|---|
 | `anthropic` (default) | `ChatAnthropic` | development and test only | `LLM_MODEL`, `ANTHROPIC_API_KEY` |
-| `bedrock` | `ChatBedrockConverse` | required in staging and production; locally optionally through the Floci Bedrock proxy (`ACCA_BEDROCK_ENDPOINT_URL`, dummy credentials, development/test only) | `LLM_MODEL`, `BEDROCK_REGION` |
+| `bedrock` | `ChatBedrockConverse` | required in staging and production; locally optionally through the Floci Bedrock proxy (`BEDROCK_ENDPOINT_URL`, dummy credentials, development/test only) | `LLM_MODEL`, `BEDROCK_REGION` |
 
 Evidence: `providers/llm/factory.py:47-99`; `core/config.py:133`, `:384-387`, `:429-453`. Optional client-side pacing with `InMemoryRateLimiter` (`LLM_REQUESTS_PER_MINUTE`) (`factory.py:39-43`).
 
@@ -718,7 +718,7 @@ A new language must add: an adapter (container toolchain, dependency toolchain, 
 
 ## 8. GitHub integration
 
-- **Authentication** (`integrations/github/authentication.py`): one personal access token, `APP_GITHUB_TOKEN` (`SecretStr`), fine-grained (`github_pat_[A-Za-z0-9_]{20,250}`, `core/config.py` `GITHUB_PAT_RE`) or classic (`GITHUB_CLASSIC_TOKEN_RE`; the live check requires the `repo` scope, `public_repo` for a public repository, from `X-OAuth-Scopes`). Commits use the configured `CommitIdentity` as author and committer. `GitHubTokenAuth` is built once per process (`composition.build_github_auth`), None without a token; the worker refuses to start without it. `GitHubTokenAuth.headers()` gives `Authorization: Bearer <token>`, `Accept: application/vnd.github+json`, `X-GitHub-Api-Version: 2022-11-28`; it hides the token from `repr` and refuses pickling. The live check, `GitHubBaselineReader` and `GitHubPublisher` take `auth=`. Required fine-grained permissions: Metadata read, Contents read/write, Pull requests read/write. A 401 is `github_token_invalid` (not retried, not transient); 403/404 on a repository re-check after authorisation is `repository_operation_not_authorized` (the publisher re-checks before its first write and again immediately before the draft PR POST); a 403 on a write is `github_required_permission_missing` with the operation (`contents` or `pull_requests`) recorded on the delivery result; every request goes through the shared `GitHubRequestPolicy` (`integrations/github/http.py`): rate limits (primary, secondary, Retry-After seconds or HTTP date, reset measured against GitHub's `Date`, jitter, a gate per credential keyed by a SHA-256 digest of the Authorization header) wait inline up to `ACCA_GITHUB_RATE_LIMIT_INLINE_WAIT_SECONDS`, else reschedule the job with the delay; idempotent reads retry 5xx and transport errors with jittered backoff; writes are never re-sent (the publisher reconciles); each job has a request budget (`ACCA_GITHUB_MAX_REQUESTS_PER_JOB`). Status mapping: docs/SETUP-GITHUB-PAT.md "Rate limits and edge cases". No git CLI: every Git operation is REST.
+- **Authentication** (`integrations/github/authentication.py`): one personal access token, `APP_GITHUB_TOKEN` (`SecretStr`), fine-grained (`github_pat_[A-Za-z0-9_]{20,250}`, `core/config.py` `GITHUB_PAT_RE`) or classic (`GITHUB_CLASSIC_TOKEN_RE`; the live check requires the `repo` scope, `public_repo` for a public repository, from `X-OAuth-Scopes`). Commits use the configured `CommitIdentity` as author and committer. `GitHubTokenAuth` is built once per process (`composition.build_github_auth`), None without a token; the worker refuses to start without it. `GitHubTokenAuth.headers()` gives `Authorization: Bearer <token>`, `Accept: application/vnd.github+json`, `X-GitHub-Api-Version: 2022-11-28`; it hides the token from `repr` and refuses pickling. The live check, `GitHubBaselineReader` and `GitHubPublisher` take `auth=`. Required fine-grained permissions: Metadata read, Contents read/write, Pull requests read/write. A 401 is `github_token_invalid` (not retried, not transient); 403/404 on a repository re-check after authorisation is `repository_operation_not_authorized` (the publisher re-checks before its first write and again immediately before the draft PR POST); a 403 on a write is `github_required_permission_missing` with the operation (`contents` or `pull_requests`) recorded on the delivery result; every request goes through the shared `GitHubRequestPolicy` (`integrations/github/http.py`): rate limits (primary, secondary, Retry-After seconds or HTTP date, reset measured against GitHub's `Date`, jitter, a gate per credential keyed by a SHA-256 digest of the Authorization header) wait inline up to `GITHUB_RATE_LIMIT_INLINE_WAIT_SECONDS`, else reschedule the job with the delay; idempotent reads retry 5xx and transport errors with jittered backoff; writes are never re-sent (the publisher reconciles); each job has a request budget (`GITHUB_MAX_REQUESTS_PER_JOB`). Status mapping: docs/SETUP-GITHUB-PAT.md "Rate limits and edge cases". No git CLI: every Git operation is REST.
 - **Publishing** (`integrations/github/publisher.py`): Git Database REST API only: `git/blobs`, `git/trees`, `git/commits`, `git/refs` (create only), `pulls`. No force, merge, delete or default-branch write. Remote state is re-read before writes for reconciliation.
 - **Same-PR revision** (ADR-022, `update_existing_branch(request, pr_number=)`): `request.base_commit_sha` is the head the revision started from and `request.branch` the PR's branch (`pull_request` None). Order: local preflight (branch never the default branch); owner PAT; `GET /repos` re-check; `GET /pulls/{n}` (open and not merged else `revision_pr_closed`; head ref, head repository id and base must match else `pr_head_changed`); `_verify_base` at the expected head; expected commit computed (parent = expected head); `GET git/ref/heads/<branch>`: already the expected commit = reconciled retry, not the expected head (or the PR head moved) = `pr_head_changed` with no write; else blobs/tree/commit and `PATCH git/refs/heads/<branch>` `{"sha", "force": false}` (422 = not a fast-forward: `pr_head_changed` unless the ref already holds the commit); a final `GET /pulls/{n}` must show the new head. Outcome `PULL_REQUEST_UPDATED`. `_Api.call` refuses any PATCH other than that path and exact body. `pull_request(target, number)` is the read-only live PR state used by the revision handler.
 - **Naming** (`application/delivery/naming.py:5-32`): branch `aica/<issue-key lower>-a<n>-<changeset sha[:12]>`; commit message contains identifiers and hashes only.
@@ -740,7 +740,7 @@ A new language must add: an adapter (container toolchain, dependency toolchain, 
 
 ## 10. Artifact storage
 
-- `S3ArtifactStore` on `ACCA_S3_BUCKET_NAME` (`composition.py:279-289`).
+- `S3ArtifactStore` on `S3_BUCKET_NAME` (`composition.py:279-289`).
 - Keys: `artifacts/<request-uuid>/<attempt-uuid>/<artifact-id>.blob` and `.meta.json`; the same bucket holds checkpoint offload under `checkpoints/` (`execution/s3_artifacts.py:4-5`, `:55-57`).
 - Write-once: `PutObject` with `IfNoneMatch="*"`; never updated or deleted (`s3_artifacts.py:8-10`).
 - Integrity: every read re-hashes the bytes and compares size and SHA-256 with the metadata; callers compare with the hash recorded in DynamoDB (`load_verified`) (`s3_artifacts.py:11-19`; `application/artifacts/hashing.py`).
@@ -921,15 +921,15 @@ Env names are case-insensitive. No values of secrets are shown; secrets are `Sec
 
 | Env var | Default | Required | Secret | Process | Purpose |
 |---|---|---|---|---|---|
-| `ACCA_AWS_REGION` | `us-east-1` | no | no | all | AWS region (:81) |
-| `ACCA_AWS_ENDPOINT_URL` | none | yes in development/test; forbidden in staging/production | no | all | Floci endpoint (:82, :403-427) |
-| `ACCA_DYNAMODB_TABLE_NAME` | `acca-local-app` | no | no | all | application table (:83-85) |
-| `ACCA_DYNAMODB_CHECKPOINT_TABLE_NAME` | `acca-local-checkpoints` | no | no | W | checkpoint table (:86-88) |
-| `ACCA_DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME` | `acca-local-repository-mappings` | no | no | W, CLI | keyword to repository mapping table (ADR-023) |
-| `ACCA_SQS_JOB_QUEUE_NAME` | `acca-local-jobs` | no | no | W, CLI | job queue (:89-91) |
-| `ACCA_S3_BUCKET_NAME` | `acca-local-artifacts` | no | no | W | artifacts and checkpoint offload (:92-94) |
-| `ACCA_CHECKPOINT_TTL_DAYS` | `30` | no | no | W | checkpoint TTL (:98-100) |
-| `ACCA_JIRA_DELIVERY_RETENTION_DAYS` | `30` | no | no | L | delivery record TTL (:101-103) |
+| `APP_AWS_REGION` | `us-east-1` | no | no | all | AWS region (:81) |
+| `APP_AWS_ENDPOINT_URL` | none | yes in development/test; forbidden in staging/production | no | all | Floci endpoint (:82, :403-427) |
+| `DYNAMODB_TABLE_NAME` | `acca-local-app` | no | no | all | application table (:83-85) |
+| `DYNAMODB_CHECKPOINT_TABLE_NAME` | `acca-local-checkpoints` | no | no | W | checkpoint table (:86-88) |
+| `DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME` | `acca-local-repository-mappings` | no | no | W, CLI | keyword to repository mapping table (ADR-023) |
+| `SQS_JOB_QUEUE_NAME` | `acca-local-jobs` | no | no | W, CLI | job queue (:89-91) |
+| `S3_BUCKET_NAME` | `acca-local-artifacts` | no | no | W | artifacts and checkpoint offload (:92-94) |
+| `CHECKPOINT_TTL_DAYS` | `30` | no | no | W | checkpoint TTL (:98-100) |
+| `JIRA_DELIVERY_RETENTION_DAYS` | `30` | no | no | L | delivery record TTL (:101-103) |
 
 **Jira**
 
@@ -965,7 +965,7 @@ Env names are case-insensitive. No values of secrets are shown; secrets are `Sec
 | `ANTHROPIC_API_KEY` | none | with `anthropic` | yes | W | Anthropic key; also enables `search_docs` (:135) |
 | `BEDROCK_REGION` | none | with `bedrock` | no | W | Bedrock region (:138) |
 | `BEDROCK_CREDENTIALS_PROFILE` | none | no | no (profile name) | W | named AWS profile (:139) |
-| `ACCA_BEDROCK_ENDPOINT_URL` | none | no; development/test only | no | W | Floci Bedrock proxy (:144-146, :429-453) |
+| `BEDROCK_ENDPOINT_URL` | none | no; development/test only | no | W | Floci Bedrock proxy (:144-146, :429-453) |
 | `LLM_REQUEST_TIMEOUT_SECONDS` | `180.0` | no | no | W | model request timeout (:147) |
 | `LLM_MAX_RETRIES` | `2` | no | no | W | model retries (:148) |
 | `LLM_MAX_OUTPUT_TOKENS` | `8192` | no | no | W | max output tokens (:149) |
@@ -1047,8 +1047,8 @@ Env names are case-insensitive. No values of secrets are shown; secrets are `Sec
 - Jira base URL, email and token: all or none.
 - `JOB_HEARTBEAT_SECONDS * 2 <= JOB_LEASE_SECONDS`; `JOB_SWEEP_SECONDS >= JOB_RELAY_SECONDS`.
 - `staging`/`production`: process-specific, not in Settings. The worker requires `LLM_PROVIDER=bedrock` (`composition.require_worker_environment`, `ConfigurationError`); the webhook Lambda requires `JIRA_WEBHOOK_SECRET` and `JIRA_PROJECT_KEYS` (`WebhookHandler.from_settings`, `WebhookNotConfiguredError`, answered 503 `webhook_not_configured`).
-- `development`/`test` require `ACCA_AWS_ENDPOINT_URL` (http, loopback or single-label Docker host, no path or credentials); `staging`/`production` forbid it (`:403-427`, `:497-512`). Ambient AWS profile and config files are disabled locally and `AWS_ENDPOINT_URL*` is ignored (`integrations/aws/clients.py:38-53`).
-- `ACCA_BEDROCK_ENDPOINT_URL`: development/test only, `bedrock` provider only, no named profile (`:429-453`).
+- `development`/`test` require `APP_AWS_ENDPOINT_URL` (http, loopback or single-label Docker host, no path or credentials); `staging`/`production` forbid it (`:403-427`, `:497-512`). Ambient AWS profile and config files are disabled locally and `AWS_ENDPOINT_URL*` is ignored (`integrations/aws/clients.py:38-53`).
+- `BEDROCK_ENDPOINT_URL`: development/test only, `bedrock` provider only, no named profile (`:429-453`).
 
 ## 13. CLI reference
 

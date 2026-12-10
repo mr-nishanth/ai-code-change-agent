@@ -374,7 +374,7 @@ def _retries_exhausted_text(
         f"AI Code Change Agent could not start {issue_key}.\nReason: {code} ({result.detail}): "
         f"{reason}.\nFix: {result.advice or 'wait, then file the issue again'} File a new issue "
         "after that time (this one will not start again). If this repeats, run fewer issues at "
-        "once or lower ACCA_GITHUB_MAX_REQUESTS_PER_JOB.\n"
+        "once or lower GITHUB_MAX_REQUESTS_PER_JOB.\n"
         "Retryable: not automatically; its automatic retries were used up."
     )
 
@@ -455,7 +455,7 @@ class ParentReportHandler:
 
 class ResumeHandler:
     """Resumes an attempt after an approval. When the workflow's checkpoint has expired
-    (ACCA_CHECKPOINT_TTL_DAYS) the attempt cannot resume: it becomes FAILED with
+    (CHECKPOINT_TTL_DAYS) the attempt cannot resume: it becomes FAILED with
     `checkpoint_expired`, which releases its active guard, is reported to Jira through the
     workflow's own once-per-attempt report (`report`, the cleanup step), and the job ends with
     that code.

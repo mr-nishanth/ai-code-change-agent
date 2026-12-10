@@ -80,7 +80,7 @@ jobs:
 
       - name: Python runtime acceptance (the existing harness)
         env:
-          ACCA_IMAGE_PIN_SOURCE: pulled-by-digest
+          IMAGE_PIN_SOURCE: pulled-by-digest
         run: |
           mkdir -p var
           uv run --frozen python scripts/linux_sandbox_acceptance.py --require-linux \
@@ -88,14 +88,14 @@ jobs:
 
       - name: Browser runtime acceptance (the existing harness)
         env:
-          ACCA_IMAGE_PIN_SOURCE: pulled-by-digest
+          IMAGE_PIN_SOURCE: pulled-by-digest
         run: |
           uv run --frozen python scripts/linux_sandbox_acceptance.py --require-linux \
             --profile browser --evidence var/linux-browser-evidence.json 2>&1 | tee var/linux-browser-output.log
 
       - name: Boundary between the two runtimes (cannot skip)
         env:
-          ACCA_REQUIRE_DOCKER: "1"
+          REQUIRE_DOCKER: "1"
         run: |
           uv run --frozen pytest tests/integration/test_cross_runtime_docker.py -v --no-cov \
             2>&1 | tee var/cross-runtime-output.log

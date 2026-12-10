@@ -39,7 +39,7 @@ CLI_SRC = Path(operations.__file__).parent
 
 def local(**env: object) -> Settings:
     return Settings.model_validate(
-        {"app_env": "test", "ACCA_AWS_ENDPOINT_URL": "http://127.0.0.1:4566", **env}
+        {"app_env": "test", "APP_AWS_ENDPOINT_URL": "http://127.0.0.1:4566", **env}
     )
 
 
@@ -163,7 +163,7 @@ def test_sts_failure_in_development_or_test_records_unverified_and_continues(
     stores.settings = Settings.model_validate(
         {
             "app_env": app_env,
-            "ACCA_AWS_ENDPOINT_URL": "http://127.0.0.1:4566",
+            "APP_AWS_ENDPOINT_URL": "http://127.0.0.1:4566",
             "job_max_attempts": 4,
         }
     )
@@ -180,7 +180,7 @@ def test_sts_failure_in_development_or_test_records_unverified_and_continues(
 def test_sts_failure_outside_development_and_test_refuses_the_approval(
     monkeypatch: pytest.MonkeyPatch, app_env: str
 ) -> None:
-    monkeypatch.delenv("ACCA_AWS_ENDPOINT_URL", raising=False)
+    monkeypatch.delenv("APP_AWS_ENDPOINT_URL", raising=False)
     stores = FakeStores(FakeChanges())
     stores.settings = Settings(
         _env_file=None,
@@ -312,9 +312,9 @@ def test_there_is_no_repositories_command() -> None:
 
 def test_stores_are_dynamodb_sqs_and_s3_adapters_from_settings() -> None:
     settings = local(
-        ACCA_DYNAMODB_TABLE_NAME="s2116-cli-unit",
-        ACCA_SQS_JOB_QUEUE_NAME="s2116-cli-jobs",
-        ACCA_S3_BUCKET_NAME="s2116-cli-bucket",
+        DYNAMODB_TABLE_NAME="s2116-cli-unit",
+        SQS_JOB_QUEUE_NAME="s2116-cli-jobs",
+        S3_BUCKET_NAME="s2116-cli-bucket",
     )
     stores = CliStores(settings)  # builds clients only: no AWS call
     assert stores.table.name == "s2116-cli-unit"

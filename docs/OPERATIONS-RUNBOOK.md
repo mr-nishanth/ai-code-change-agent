@@ -55,7 +55,7 @@ make repo-enable KEY=billing         # re-enable
 | `repository_mapping_disabled` | `mappings enable <keyword>` |
 | `repository_mapping_invalid` | the item lacks or has a bad `repository`, `role`, `description` or `enabled`; fix with `mappings update` |
 | `mappings add` says the mapping exists | use `mappings update`; `add` never overwrites |
-| `error: storage: ...`, or the worker stops on the mapping table | Floci is up and bootstrapped; `ACCA_DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME` matches; IAM allows the calls above |
+| `error: storage: ...`, or the worker stops on the mapping table | Floci is up and bootstrapped; `DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME` matches; IAM allows the calls above |
 | An issue still uses the old repository after a mapping change | its snapshot was already stored; file a new issue |
 
 ### Commit identity
@@ -241,17 +241,17 @@ A revision is a new attempt on the same issue (`make issue-status` shows attempt
 
 ### Stuck revision slot (every new `/acca revise` is refused `revision_already_running`)
 
-A slot `REQ#<rid>/REVSLOT#<n>` whose owner revision never finished (its job died and the dead hook failed too, so the record stays `REVIEW_FEEDBACK_RECEIVED` or `REVISION_QUEUED` with no `attempt_id`) blocks later revisions. Nothing releases it automatically (fails closed). Check first that the owner's job is `DEAD` (the revision item carries `job_id`; read it with `aws dynamodb get-item --table-name "$ACCA_DYNAMODB_TABLE_NAME" --key '{"PK":{"S":"JOB#<job_id>"},"SK":{"S":"JOB"}}' --projection-expression '#s' --expression-attribute-names '{"#s":"status"}'`), then end the record; the next revision's claim releases its reservation (a slot with no `state` predates the lifecycle and stays consumed):
+A slot `REQ#<rid>/REVSLOT#<n>` whose owner revision never finished (its job died and the dead hook failed too, so the record stays `REVIEW_FEEDBACK_RECEIVED` or `REVISION_QUEUED` with no `attempt_id`) blocks later revisions. Nothing releases it automatically (fails closed). Check first that the owner's job is `DEAD` (the revision item carries `job_id`; read it with `aws dynamodb get-item --table-name "$DYNAMODB_TABLE_NAME" --key '{"PK":{"S":"JOB#<job_id>"},"SK":{"S":"JOB"}}' --projection-expression '#s' --expression-attribute-names '{"#s":"status"}'`), then end the record; the next revision's claim releases its reservation (a slot with no `state` predates the lifecycle and stays consumed):
 
 ```bash
 # list the issue's revision records (status, attempt_id, job_id); <rid> = request id from make issue-status
-aws dynamodb query --table-name "$ACCA_DYNAMODB_TABLE_NAME" \
+aws dynamodb query --table-name "$DYNAMODB_TABLE_NAME" \
   --key-condition-expression 'PK = :pk AND begins_with(SK, :sk)' \
   --expression-attribute-values '{":pk":{"S":"REQ#<rid>"},":sk":{"S":"REV#"}}' \
   --projection-expression 'SK, #s, attempt_id, job_id, #n' \
   --expression-attribute-names '{"#s":"status","#n":"number"}'
 # end the stuck one (only if it has no attempt_id and its job is DEAD)
-aws dynamodb update-item --table-name "$ACCA_DYNAMODB_TABLE_NAME" \
+aws dynamodb update-item --table-name "$DYNAMODB_TABLE_NAME" \
   --key '{"PK":{"S":"REQ#<rid>"},"SK":{"S":"REV#<revision_id>"}}' \
   --update-expression 'SET #s = :rej, reason = :why' \
   --condition-expression 'attribute_not_exists(attempt_id) AND #s IN (:r, :q)' \

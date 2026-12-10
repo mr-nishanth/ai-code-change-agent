@@ -166,7 +166,7 @@ async def test_without_an_authority_the_existing_hash_bound_path_still_delivers(
 def test_staging_and_delivery_refuse_to_start_without_a_signing_key(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv("ACCA_AWS_ENDPOINT_URL", raising=False)
+    monkeypatch.delenv("APP_AWS_ENDPOINT_URL", raising=False)
     staging = Settings(
         _env_file=None,
         app_env="staging",
@@ -179,7 +179,7 @@ def test_staging_and_delivery_refuse_to_start_without_a_signing_key(
     local = Settings(
         _env_file=None,
         app_env="test",
-        ACCA_AWS_ENDPOINT_URL="http://127.0.0.1:4566",
+        APP_AWS_ENDPOINT_URL="http://127.0.0.1:4566",
         app_github_token=FAKE_PAT,
     )
     with pytest.raises(ConfigurationError, match="APPROVAL_SIGNING_KEY"):
@@ -196,13 +196,13 @@ def test_staging_and_delivery_refuse_to_start_without_a_signing_key(
     development = Settings(
         _env_file=None,
         app_env="development",
-        ACCA_AWS_ENDPOINT_URL="http://127.0.0.1:4566",
+        APP_AWS_ENDPOINT_URL="http://127.0.0.1:4566",
     )
     open_change_service(development, lambda: None)  # type: ignore[arg-type, return-value]
     short = Settings(
         _env_file=None,
         app_env="development",
-        ACCA_AWS_ENDPOINT_URL="http://127.0.0.1:4566",
+        APP_AWS_ENDPOINT_URL="http://127.0.0.1:4566",
         app_github_token=FAKE_PAT,
         approval_signing_key="short-key",
     )
@@ -211,7 +211,7 @@ def test_staging_and_delivery_refuse_to_start_without_a_signing_key(
     blank = Settings(
         _env_file=None,
         app_env="development",
-        ACCA_AWS_ENDPOINT_URL="http://127.0.0.1:4566",
+        APP_AWS_ENDPOINT_URL="http://127.0.0.1:4566",
         approval_signing_key="   ",
     )
     assert blank.approval_signing_key is None

@@ -6,7 +6,7 @@ by the REAL resolver container through the REAL allow-list egress proxy (CONNECT
 host name, public address only). The index lives on a private test network whose subnet is not a
 private range, so the proxy's public-address check stays in force unchanged.
 
-- without ACCA_CORPORATE_CA_FILE the run fails as dependency_tls_certificate_error (not as a
+- without CORPORATE_CA_FILE the run fails as dependency_tls_certificate_error (not as a
   missing wheel) with the remedy hint, and nothing is published;
 - with the CA the same run succeeds; hashes are still verified (a wrong published hash fails),
   the install is offline with --require-hashes, and the temporary CA bundle is gone afterwards;
@@ -333,7 +333,7 @@ async def test_without_the_corporate_ca_the_failure_is_a_tls_error(
     # ... yet the specific cause wins
     assert err.value.code == TLS_CERTIFICATE_ERROR  # not dependency_wheel_unavailable
     assert err.value.detail == TLS_REMEDY
-    assert "ACCA_CORPORATE_CA_FILE" in (err.value.detail or "")
+    assert "CORPORATE_CA_FILE" in (err.value.detail or "")
     assert not [p for p in root.iterdir() if not p.name.startswith(".corrupt")]
 
 

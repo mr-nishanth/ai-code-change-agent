@@ -1048,7 +1048,7 @@ async def worker_app(settings: Settings, aws: AwsClients | None = None) -> Async
                 ("jira_report_retry", reporter.retry_due),
                 ("workspace_reaper", reap_workspaces),
             ],
-            # every job gets its own GitHub request budget (ACCA_GITHUB_MAX_REQUESTS_PER_JOB)
+            # every job gets its own GitHub request budget (GITHUB_MAX_REQUESTS_PER_JOB)
             job_context=lambda _job: request_budget(settings.github_max_requests_per_job),
         )
         note_manual_final_approval(settings)

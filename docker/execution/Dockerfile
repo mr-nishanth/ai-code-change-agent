@@ -19,7 +19,7 @@ ENV PIP_NO_CACHE_DIR=1 \
 
 COPY requirements.txt /tmp/requirements.txt
 # Optional corporate CA for TLS-inspecting networks (BuildKit secret, never a layer):
-#   ACCA_CORPORATE_CA_FILE=/path/to/ca.pem make image-build
+#   CORPORATE_CA_FILE=/path/to/ca.pem make image-build
 # The secret exists only while this RUN executes. The CA is appended to a temporary copy of the
 # system bundle that lives in /tmp and is deleted in the same step; it is not COPYed, not set as
 # ENV/ARG, and update-ca-certificates is not run, so no layer and no run-time trust store holds it.

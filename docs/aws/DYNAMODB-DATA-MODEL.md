@@ -14,11 +14,11 @@ stays; no extra datastore or cache, no agent roles, no static repository allowli
 
 | Resource | Name (setting) | Purpose |
 |---|---|---|
-| DynamoDB table | locally `acca-local-app` (`ACCA_DYNAMODB_TABLE_NAME`); called `acca-app` below | All domain state, usage ledger, job state, uniqueness guards, outbox |
-| DynamoDB table | locally `acca-local-checkpoints` (`ACCA_DYNAMODB_CHECKPOINT_TABLE_NAME`); called `acca-checkpoints` below | LangGraph checkpoints, schema owned by `langgraph-checkpoint-aws` (`PK`/`SK` strings, TTL attribute `ttl`) |
-| SQS standard queue | locally `acca-local-jobs` (`ACCA_SQS_JOB_QUEUE_NAME`) | Job delivery: body `{"job_id": "<uuid>"}` only |
+| DynamoDB table | locally `acca-local-app` (`DYNAMODB_TABLE_NAME`); called `acca-app` below | All domain state, usage ledger, job state, uniqueness guards, outbox |
+| DynamoDB table | locally `acca-local-checkpoints` (`DYNAMODB_CHECKPOINT_TABLE_NAME`); called `acca-checkpoints` below | LangGraph checkpoints, schema owned by `langgraph-checkpoint-aws` (`PK`/`SK` strings, TTL attribute `ttl`) |
+| SQS standard queue | locally `acca-local-jobs` (`SQS_JOB_QUEUE_NAME`) | Job delivery: body `{"job_id": "<uuid>"}` only |
 | SQS standard queue | `<job queue name>-dlq`; locally `acca-local-jobs-dlq` | Poison messages (`maxReceiveCount` 20) |
-| S3 bucket | locally `acca-local-artifacts` (`ACCA_S3_BUCKET_NAME`) | Prefix `artifacts/` (attempt artifacts), prefix `checkpoints/` (checkpoint payloads over 350 KB) |
+| S3 bucket | locally `acca-local-artifacts` (`S3_BUCKET_NAME`) | Prefix `artifacts/` (attempt artifacts), prefix `checkpoints/` (checkpoint payloads over 350 KB) |
 
 Both tables, and the [repository mappings table](#repository-mappings-table-adr-023), are on-demand (`PAY_PER_REQUEST`) in the local schema (`infra/floci/schema/*.json`).
 
@@ -30,7 +30,7 @@ are write-once by `If-None-Match: *`). See [AWS-DEPLOYMENT-READINESS.md](AWS-DEP
 
 ### Repository mappings table (ADR-023)
 
-A third, separate table maps Jira Summary keywords to repositories: name `ACCA_DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME` (default `acca-local-repository-mappings`), partition key `keyword` (String), no sort key, no index, no TTL, on demand (`infra/floci/schema/acca-repository-mappings.json`). Attributes: `repository` (`owner/repo`), `role`, `description`, `enabled`, `created_at`, `updated_at`.
+A third, separate table maps Jira Summary keywords to repositories: name `DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME` (default `acca-local-repository-mappings`), partition key `keyword` (String), no sort key, no index, no TTL, on demand (`infra/floci/schema/acca-repository-mappings.json`). Attributes: `repository` (`owner/repo`), `role`, `description`, `enabled`, `created_at`, `updated_at`.
 
 | Access | Call | Who |
 |---|---|---|
@@ -80,7 +80,7 @@ The webhook Lambda has no access. The result of a resolution is stored once as t
 
 | Entity | PK | SK | GSIs | Notes / example |
 |---|---|---|---|---|
-| Jira delivery | `DELIVERY#<delivery_id>` | `DELIVERY` | - | `DELIVERY#5b2c...-webhook-17`. Written once with final `processing_result`, `request_id`; TTL `expires_at` (`ACCA_JIRA_DELIVERY_RETENTION_DAYS`, default 30 days) |
+| Jira delivery | `DELIVERY#<delivery_id>` | `DELIVERY` | - | `DELIVERY#5b2c...-webhook-17`. Written once with final `processing_result`, `request_id`; TTL `expires_at` (`JIRA_DELIVERY_RETENTION_DAYS`, default 30 days) |
 | Issue guard | `JIRAISSUE#<jira_issue_id>` | `GUARD` | - | `JIRAISSUE#10042` -> `request_id`. Unique issue |
 | Code change request | `REQ#<rid>` | `REQUEST` | GSI1 `ISSUEKEY#<jira_issue_key>` / `REQ#<created_at>#<rid>` | Status projection, assignment, `row_version`. `status`: RECEIVED until the first attempt, then that attempt's status; BLOCKED when no attempt will start from this intake (it refused the request, or its job ended DEAD by any path before any attempt, including a worker that died on the last attempt, `lease_expired_attempts_exhausted`; intake is never re-run, so this is terminal). See 8.5 |
 | Attempt | `REQ#<rid>` | `ATT#<aid>` | GSI2 `LIST#ATTEMPT` / `<created_at>#<aid>` | Attempt attributes, plus `request_id` |
@@ -152,11 +152,11 @@ ALL: an index stores (and is written for) only what a listing needs to find its 
 ## 7. TTL, item size, hot partitions, pagination
 
 **TTL.** Attribute `expires_at` on `acca-app`. Set on terminal job items (`SUCCEEDED`/`DEAD`;
-retention 90 days), on settled Jira reports (POSTED / FAILED_PERMANENT, 90 days) and on Jira delivery records (`ACCA_JIRA_DELIVERY_RETENTION_DAYS`, default 30
+retention 90 days), on settled Jira reports (POSTED / FAILED_PERMANENT, 90 days) and on Jira delivery records (`JIRA_DELIVERY_RETENTION_DAYS`, default 30
 days: Jira redelivers within hours, and the permanent issue guard keeps a late redelivery from creating
 anything). Never set on domain records, the usage ledger or dedupe guards
 (`JIRAISSUE#`, `JOBKEY#`, `LLMCALL#`, `LLMMSG#` stay forever). The checkpoint table uses the
-library's `ttl` attribute (`ACCA_CHECKPOINT_TTL_DAYS`, default 30 days, owner cost request; the
+library's `ttl` attribute (`CHECKPOINT_TTL_DAYS`, default 30 days, owner cost request; the
 saver installs the matching S3 lifecycle rule for offloaded payloads). TTL deletion is lazy, "within a few days" on AWS and about 60 s on Floci
 (`dynamodb.md:151-155`). Correctness never depends on it.
 
@@ -344,7 +344,7 @@ attempt was started" while an attempt started meanwhile) is cancelled: FAILED_PE
 
 `DynamoDBSaver(table_name=<checkpoint table>, session=<app session>, boto_config=<app config>,
 consistent_read=True, s3_offload_config={"bucket_name": <bucket>, "endpoint_url": <local only>},
-ttl_seconds=ACCA_CHECKPOINT_TTL_DAYS * 86_400)` (default 30 days, 1..365), pinned `langgraph-checkpoint-aws==1.3.0` (exact: 15 releases since
+ttl_seconds=CHECKPOINT_TTL_DAYS * 86_400)` (default 30 days, 1..365), pinned `langgraph-checkpoint-aws==1.3.0` (exact: 15 releases since
 1.0.4). The conformance suite runs in `tests/integration/floci/test_checkpointer_dynamo.py`, so an upgrade is gated.
 
 The saver takes no `serde` argument, so `use_checkpoint_serde` (`checkpointer.py`) replaces both
@@ -438,7 +438,7 @@ The stub cannot drive a Deep Agent, which needs tool calls.
 | Mode | Settings | Path | Where allowed |
 |---|---|---|---|
 | `anthropic` | `LLM_PROVIDER=anthropic` | `ChatAnthropic` | development, test (Settings refuse it in staging/production, `core/config.py:384-387`) |
-| bedrock via Floci | `LLM_PROVIDER=bedrock`, `ACCA_BEDROCK_ENDPOINT_URL=http://127.0.0.1:4566` from the host or `http://acca-floci:4566` from a container on the `acca-floci` network (development/test only; loopback or a single-label Docker hostname only) | `ChatBedrockConverse(endpoint_url=...)` -> Floci `proxy` -> OpenAI-compatible upstream | local |
+| bedrock via Floci | `LLM_PROVIDER=bedrock`, `BEDROCK_ENDPOINT_URL=http://127.0.0.1:4566` from the host or `http://acca-floci:4566` from a container on the `acca-floci` network (development/test only; loopback or a single-label Docker hostname only) | `ChatBedrockConverse(endpoint_url=...)` -> Floci `proxy` -> OpenAI-compatible upstream | local |
 | real Bedrock | `LLM_PROVIDER=bedrock`, no endpoint override | `ChatBedrockConverse` -> AWS Bedrock Runtime | staging, production |
 
 Upstream for the Floci proxy, without LiteLLM: Anthropic's OpenAI SDK compatibility endpoint

@@ -1,7 +1,7 @@
 # Graph Report - ai-code-change-agent
 
 ## Corpus Check
-- 669 files · ~635,808 words
+- 669 files · ~635,779 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 17 file(s) not represented in the graph (top: (none) 10, .in 2, .fixture 2)
 
@@ -1034,7 +1034,7 @@ Nodes (7): FakeBrowser, FakeContext, _Loc, _LoginPage, __aenter__(), _targets(),
 
 ### Community 168 - "test_settings.py"
 Cohesion: 0.13
-Nodes (28): s(), test_a_deployed_worker_or_cli_loads_without_the_webhook_keys(), test_aws_defaults_name_the_local_resources(), test_aws_resource_names_are_validated(), test_aws_settings_use_only_acca_names(), test_configured_github_outside_development_and_test_requires_a_manual_final_gate(), test_cost_settings_are_read_from_the_environment(), test_cost_settings_default_to_the_documented_values() (+20 more)
+Nodes (28): s(), test_a_deployed_worker_or_cli_loads_without_the_webhook_keys(), test_a_shells_aws_variables_never_configure_the_application(), test_aws_defaults_name_the_local_resources(), test_aws_resource_names_are_validated(), test_configured_github_outside_development_and_test_requires_a_manual_final_gate(), test_cost_settings_are_read_from_the_environment(), test_cost_settings_default_to_the_documented_values() (+20 more)
 
 ### Community 169 - "test_checkpointer_dynamo.py"
 Cohesion: 0.11
@@ -1342,11 +1342,11 @@ Nodes (8): ADR-011: Harness-side reference fetching for the coding agent, Altern
 
 ### Community 247 - "with"
 Cohesion: 0.15
-Nodes (17): ACCA_IMAGE_PIN_SOURCE, GITHUB_TOKEN, steps, env, id, if, name, run (+9 more)
+Nodes (17): GITHUB_TOKEN, IMAGE_PIN_SOURCE, steps, env, id, if, name, run (+9 more)
 
 ### Community 248 - "with"
 Cohesion: 0.15
-Nodes (17): ACCA_IMAGE_PIN_SOURCE, GITHUB_TOKEN, steps, env, id, if, name, run (+9 more)
+Nodes (17): GITHUB_TOKEN, IMAGE_PIN_SOURCE, steps, env, id, if, name, run (+9 more)
 
 ### Community 249 - "floci"
 Cohesion: 0.12
@@ -1398,7 +1398,7 @@ Nodes (3): FlakyQueue, claim(), claim()
 
 ### Community 262 - "steps"
 Cohesion: 0.13
-Nodes (15): steps, ACCA_IMAGE_PIN_SOURCE, ACCA_REQUIRE_DOCKER, env, if, name, run, uses (+7 more)
+Nodes (15): steps, IMAGE_PIN_SOURCE, REQUIRE_DOCKER, env, if, name, run, uses (+7 more)
 
 ### Community 263 - "test_worker_crash_dynamo.py"
 Cohesion: 0.20

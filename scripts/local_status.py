@@ -41,21 +41,21 @@ from scripts.deploy_webhook_lambda_floci import (  # noqa: E402
 
 
 def job_queue_name() -> str:
-    """The job queue the worker uses: ACCA_SQS_JOB_QUEUE_NAME from Settings (.env), else the shell
+    """The job queue the worker uses: SQS_JOB_QUEUE_NAME from Settings (.env), else the shell
     variable the bootstrap scripts read, else the local default."""
     try:
         return load_settings().sqs_job_queue_name
     except DeployError:
-        return os.environ.get("ACCA_SQS_JOB_QUEUE_NAME", "acca-local-jobs")
+        return os.environ.get("SQS_JOB_QUEUE_NAME", "acca-local-jobs")
 
 
 def app_table_name() -> str:
-    """The application table (job state, outbox): ACCA_DYNAMODB_TABLE_NAME from Settings, else the
+    """The application table (job state, outbox): DYNAMODB_TABLE_NAME from Settings, else the
     local default."""
     try:
         return load_settings().dynamodb_table_name
     except DeployError:
-        return os.environ.get("ACCA_DYNAMODB_TABLE_NAME", "acca-local-app")
+        return os.environ.get("DYNAMODB_TABLE_NAME", "acca-local-app")
 
 
 NAMES = Names()
