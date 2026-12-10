@@ -1,5 +1,7 @@
 # ADR-018: Host-bound browser credentials, a single login POST, screenshots the model can see, browser evidence
 
+> 2026-12-10: the browser is now on by default (`BROWSER_ENABLED=true`); it still starts only for an issue that names a website.
+
 Status: accepted (2026-12-02, milestone S2138 slice 4). Design: [S2138-DYNAMIC-BROWSER-ARCHITECTURE.md](../S2138-DYNAMIC-BROWSER-ARCHITECTURE.md);
 threats and residual risks: [SECURITY.md](../SECURITY.md).
 

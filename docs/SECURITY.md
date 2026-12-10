@@ -110,7 +110,7 @@ Known limits: under Skip validation unsupported technologies (JavaScript, Java a
 ## Browser destinations (S2138, in progress)
 
 Status: the policy, the proxy, the disposable browser runtime, the agent tools, the settings and the worker wiring exist (the runtime is verified on real
-Docker); host-bound credentials with one narrow login, screenshots the model can see and browser evidence artifacts exist too (Slice 4, [ADR-018](decisions/ADR-018-browser-credentials-login-and-screenshot-evidence.md)). The browser is off unless BROWSER_ENABLED=true. Design: [S2138-DYNAMIC-BROWSER-ARCHITECTURE.md](S2138-DYNAMIC-BROWSER-ARCHITECTURE.md).
+Docker); host-bound credentials with one narrow login, screenshots the model can see and browser evidence artifacts exist too (Slice 4, [ADR-018](decisions/ADR-018-browser-credentials-login-and-screenshot-evidence.md)). The browser is on by default (`BROWSER_ENABLED=false` turns it off) and starts only for an issue that names a website. Design: [S2138-DYNAMIC-BROWSER-ARCHITECTURE.md](S2138-DYNAMIC-BROWSER-ARCHITECTURE.md).
 
 - **No list of permitted websites.** The URL in a Jira issue is the target; internal host names, private IPv4/IPv6 and plain http are allowed. The URL is
   untrusted text: it is normalised and validated (http/https only, no credentials in the URL, numeric host spellings canonicalised, bounded length), and a lone
@@ -131,7 +131,7 @@ Docker); host-bound credentials with one narrow login, screenshots the model can
 
 ### Browser tools in the agent (S2138 slice 3, security close-out)
 
-The browser tools run in the worker through an injected port; the agent has no Docker, host filesystem, credential or network client access. The browser is optional and off by default (`BROWSER_ENABLED`); a session lives for one agent phase run and is removed on every exit path.
+The browser tools run in the worker through an injected port; the agent has no Docker, host filesystem, credential or network client access. The browser is on by default (`BROWSER_ENABLED`) and starts only for an issue that names a website; a session lives for one agent phase run and is removed on every exit path.
 
 Technical controls (these do not depend on the model behaving):
 - **Read-only browsing.** The runner aborts every request that is not a GET or HEAD (form submits, fetch/XHR/beacon POST, PUT, PATCH, DELETE) and every WebSocket handshake. Playwright calls the runner's route handler only for the FIRST request of a redirect chain, so every redirect hop is judged separately by a browser-wide Chromium Fetch interception (CDP, every context, page, popup and frame): a hop must use a web scheme and GET or HEAD (a 307/308 that would repeat a POST, and with it a typed password, is refused), stay on the login origin while a login runs, and, for a page, not have a state-changing path or query (a 302 to `/logout`, also after several hops, is refused). Verified in a real browser (`tests/integration/test_browser_login_redirect_docker.py`: before this guard a 307 and a 308 from the login action delivered the password to another origin and a 302 chain reached `/logout`). Verified in a real browser (`test_browsing_is_read_only_...`). A site that changes state on a GET (for example `/logout`) is not stopped by this, and sites that read through POST (GraphQL, JSON-RPC) or need a login form do not work until a later slice decides how to allow that.

@@ -905,7 +905,7 @@ stateDiagram-v2
 
 ## 12. Configuration reference
 
-Env names are case-insensitive. No values of secrets are shown; secrets are `SecretStr` (or, for the GitHub key, a file path). "Process": L (webhook Lambda), W (worker), CLI. Line numbers refer to `core/config.py`. Settings are read from the environment and `.env`; see [../CONFIGURATION.md](../CONFIGURATION.md) and `.env.example`.
+Env names are case-insensitive. No values of secrets are shown; secrets are `SecretStr` (or, for the GitHub key, a file path). "Process": L (webhook Lambda), W (worker), CLI. Line numbers refer to `core/config.py`. Settings are read from the environment and `.env`; see [../CONFIGURATION.md](../CONFIGURATION.md).
 
 ### 12.1 Fields
 

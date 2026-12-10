@@ -52,7 +52,7 @@ unknown names without printing values.
 | `LLM_MODEL` | `claude-haiku-5-5` | `claude-sonnet-5-5` |
 | `LLM_FALLBACK_MODEL` | `claude-haiku-5-5` | `claude-haiku-5-5` |
 
-`.env.example` has the testing values, with the production ones commented out. The fallback is asked only
+`.env.example` has the testing values. The fallback is asked only
 when the main model fails; when both are the same model it only retries that model. Sonnet costs more per
 token than Haiku, so a phase reaches `LLM_MAX_COST_PER_PHASE_USD` sooner. Staging and production require
 `LLM_PROVIDER=bedrock`: use your Bedrock model ids there, with a

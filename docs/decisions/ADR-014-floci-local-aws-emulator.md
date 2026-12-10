@@ -1,5 +1,7 @@
 # ADR-014: Floci as the local AWS emulator
 
+> 2026-12-10: the `ACCA_` prefix was dropped from every environment variable; the AWS region and endpoint are `APP_AWS_REGION` and `APP_AWS_ENDPOINT_URL`.
+
 Status: accepted (2026-11-27), extended by [ADR-015](ADR-015-dynamodb-sqs-s3-persistence.md); the API
 container it mentions was replaced by the webhook Lambda ([ADR-016](ADR-016-native-lambda-webhook-ingress.md)). The
 Docker-socket exception below amends the [ARCHITECTURE.md](../ARCHITECTURE.md#future-worker-deployment-proposed-not-implemented)

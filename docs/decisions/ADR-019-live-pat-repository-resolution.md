@@ -1,5 +1,7 @@
 # ADR-019: Live PAT repository resolution
 
+> 2026-12-10: superseded in part. One token, `APP_GITHUB_TOKEN`, is used for every repository; the per-owner tokens and the `GITHUB_PAT_*` settings were removed.
+
 Status: accepted (2026-12-02), amended by [ADR-021](ADR-021-owner-scoped-credentials-and-jira-field-repository-selection.md) (2026-12-03): repositories come only from the Jira field `JIRA_REPOSITORY_FIELD` (no `Repository:` lines), and the authority is the token **of the repository's owner** (`GITHUB_PAT_TOKENS`), checked all or nothing before anything starts; codes `github_authentication_failed` and `github_repository_inaccessible` are now `github_credential_invalid` and `repository_not_accessible`. Builds on ADR-013 (multi-repository) and ADR-015 (persistence); ADR-020 removed the registry. [ADR-023](ADR-023-summary-keyword-repository-mapping.md) (2026-12-10) later replaced the Jira field with Summary keywords.
 Details: [GETTING-STARTED.md](../GETTING-STARTED.md#naming-the-repository-in-a-story),
 [SETUP-GITHUB-PAT.md](../SETUP-GITHUB-PAT.md), [SECURITY.md](../SECURITY.md).

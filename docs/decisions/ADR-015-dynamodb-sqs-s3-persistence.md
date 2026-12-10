@@ -1,5 +1,7 @@
 # ADR-015: DynamoDB, SQS and S3 as the application's persistence
 
+> 2026-12-10: the `ACCA_` prefix was dropped from every environment variable; the AWS region and endpoint are `APP_AWS_REGION` and `APP_AWS_ENDPOINT_URL`.
+
 Status: accepted (2026-11-27, owner-approved). Defines decisions C1 and C8 of
 [ARCHITECTURE-DECISIONS.md](../ARCHITECTURE-DECISIONS.md). **Extends**
 [ADR-014](ADR-014-floci-local-aws-emulator.md): Floci is the local AWS endpoint of the API and the worker in

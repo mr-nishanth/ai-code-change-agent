@@ -1,5 +1,7 @@
 # ADR-017: Jira Story attachments as multimodal agent input
 
+> 2026-12-10: the `ACCA_` prefix was dropped from every environment variable; the AWS region and endpoint are `APP_AWS_REGION` and `APP_AWS_ENDPOINT_URL`.
+
 Status: accepted (2026-12-01, milestone S2137). Design and limits:
 [S2137-MULTIMODAL-ATTACHMENTS.md](../S2137-MULTIMODAL-ATTACHMENTS.md).
 

@@ -73,7 +73,7 @@ Details: [MULTI-REPOSITORY.md](MULTI-REPOSITORY.md).
 
 ## Optional: investigate a website the issue names
 
-When the issue text names a website (a labelled or lone URL) and `BROWSER_ENABLED=true`, each agent phase run gets a fresh, disposable browser behind a policy proxy; otherwise nothing starts and the flow is unchanged. The agent can open that site's pages, read their accessibility snapshot, interact read-only and take screenshots it can actually see (saved as `browser_screenshot` and `browser_evidence` artifacts of the attempt). If the issue's host has a credential reference in `BROWSER_CREDENTIALS_FILE`, `browser_login` signs in with it without the agent ever seeing the values; the login form's single POST is the only write the browser can make. Details and limits: [S2138-DYNAMIC-BROWSER-ARCHITECTURE.md](S2138-DYNAMIC-BROWSER-ARCHITECTURE.md), [SECURITY.md](SECURITY.md).
+When the issue text names a website (a labelled or lone URL) and the browser is on (the default), each agent phase run gets a fresh, disposable browser behind a policy proxy; otherwise nothing starts and the flow is unchanged. The agent can open that site's pages, read their accessibility snapshot, interact read-only and take screenshots it can actually see (saved as `browser_screenshot` and `browser_evidence` artifacts of the attempt). If the issue's host has a credential reference in `BROWSER_CREDENTIALS_FILE`, `browser_login` signs in with it without the agent ever seeing the values; the login form's single POST is the only write the browser can make. Details and limits: [S2138-DYNAMIC-BROWSER-ARCHITECTURE.md](S2138-DYNAMIC-BROWSER-ARCHITECTURE.md), [SECURITY.md](SECURITY.md).
 
 ## Where to go next
 
