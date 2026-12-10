@@ -87,11 +87,11 @@ app, no API container and no health endpoint ([ADR-016](docs/decisions/ADR-016-n
 
 ```bash
 uv run python scripts/build_lambda_package.py --output dist/webhook-lambda.zip   # reproducible ZIP (arm64 default)
-terraform -chdir=infra/terraform/webhook-ingress init -backend=false && terraform -chdir=infra/terraform/webhook-ingress validate
+make aws-local-test   # the whole AWS stack on Floci, EC2 worker included, then destroyed
 ```
 
-`infra/terraform/webhook-ingress` describes the AWS target (python3.12, arm64, 256 MB, 10 s, least-privilege
-role) and is **validate-only**: it has never been applied. Locally the same handler runs on Floci
+[`infra/terraform/aws`](infra/terraform/aws) is the whole AWS deployment; follow
+[docs/aws/DEPLOY.md](docs/aws/DEPLOY.md). It has never been applied to AWS. Locally the same handler also runs on Floci
 (`scripts/deploy_webhook_lambda_floci.py`); see [docs/GETTING-STARTED.md](docs/GETTING-STARTED.md).
 
 ## Local AWS emulator (Floci)

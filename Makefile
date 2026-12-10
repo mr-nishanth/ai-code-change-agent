@@ -135,7 +135,7 @@ floci-down: infra-down
 
 # ---- webhook Lambda on Floci --------------------------------------------------------------------
 
-.PHONY: lambda-build lambda-deploy-local lambda-deploy lambda-delete lambda-status
+.PHONY: lambda-build lambda-deploy-local lambda-deploy lambda-delete lambda-status aws-local-test
 lambda-build: ## build the reproducible Lambda ZIP into dist/webhook-lambda.zip
 	$(UV) run python scripts/build_lambda_package.py --output dist/webhook-lambda.zip
 lambda-deploy-local: ## build and deploy (or update) the webhook Lambda + HTTP API on Floci (idempotent)

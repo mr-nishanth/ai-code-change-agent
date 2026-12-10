@@ -22,7 +22,7 @@ In scope (implemented on `main`):
 - Multi-repository issues (up to `MULTI_REPO_MAX_REPOSITORIES`, default 5) as a parent with one child attempt per repository.
 - Python repositories only: one execution image and a `python`-only command policy.
 
-Out of scope: non-Python toolchains, automatic merging, Jira transitions or field edits, any HTTP admin API (operations are a CLI), and applied production infrastructure as code (the only AWS Terraform, `infra/terraform/webhook-ingress`, is validate-only and has never been applied).
+Out of scope: non-Python toolchains, automatic merging, Jira transitions or field edits, any HTTP admin API (operations are a CLI), and applied production infrastructure as code (`infra/terraform/aws` has been applied to Floci only, never to AWS).
 
 ## 3. System overview
 
@@ -150,7 +150,7 @@ What the code enforces for `APP_ENV=staging|production`:
 - The webhook Lambda requires `JIRA_WEBHOOK_SECRET` and `JIRA_PROJECT_KEYS`: it refuses to start without them and answers 503 `webhook_not_configured` (`WebhookHandler.from_settings`). Settings itself requires neither, so the worker and CLI do not hold the webhook secret and the Lambda holds no provider setting.
 - `APP_AWS_ENDPOINT_URL` must not be set; AWS clients use the default credential chain of the process.
 
-Webhook ingress target: `infra/terraform/webhook-ingress` defines the HTTP API (`POST /webhooks/jira` only, `$default` stage with throttling), the Lambda (python3.12, arm64, 256 MB, 10 s, environment from Settings names) and a least-privilege role (`dynamodb:PutItem` and `dynamodb:GetItem` on the application table with a `dynamodb:LeadingKeys` condition, which also authorises the `TransactWriteItems` Put items; logs on its own log group). It is **validate-only** and has never been applied.
+Webhook ingress target: `infra/terraform/webhook-ingress` defines the HTTP API (`POST /webhooks/jira` only, `$default` stage with throttling), the Lambda (python3.12, arm64, 256 MB, 10 s, environment from Settings names) and a least-privilege role (`dynamodb:PutItem` and `dynamodb:GetItem` on the application table with a `dynamodb:LeadingKeys` condition, which also authorises the `TransactWriteItems` Put items; logs on its own log group). The webhook secret is read from Secrets Manager by a Lambda wrapper script. It is a module of `infra/terraform/aws`, which also defines the tables, queue, bucket, secrets, alarm and the EC2 worker ([../aws/DEPLOY.md](../aws/DEPLOY.md)); applied to Floci only.
 
 What is **UNVERIFIED**: the rest of the production topology. There is no other production infrastructure as code in the repository (no CloudFormation, CDK or Helm). Where the worker runs, IAM roles, network layout, table/queue/bucket creation, point-in-time recovery, deletion protection, S3 lifecycle for artifacts, log shipping, metrics and alarms are not defined in the repository. [../ARCHITECTURE.md](../ARCHITECTURE.md#future-worker-deployment-proposed-not-implemented) lists options for hosting the worker; none is implemented.
 
@@ -195,7 +195,7 @@ Source: [diagrams/docker-execution-security.html](diagrams/docker-execution-secu
 - `destroy_attempt_workspaces` removes workspaces and containers of the attempt that is starting a workspace (containers confirmed gone first). Workspaces of other attempts are decided by the workspace reaper (start-up and every maintenance round) from the job item's lease (strongly consistent base-table read, `lease_expires_at` compared by the reaper, never TTL) and the attempt's status: keep, remove, quarantine under `<WORKSPACE_ROOT>/.quarantine`, or skip when the state is unreadable. Dependency resolver and installer containers have a separate orphan reap (`reap_orphans`).
 - Python repositories only.
 - Review revisions (ADR-022) cover single-repository issues only; the real Jira `comment_created` payload and GitHub's PATCH-ref behaviour with a fine-grained PAT are LIVE_ENVIRONMENT_UNVERIFIED. Drain old workers before deploying the slot lifecycle (ADR-022).
-- Production topology and IaC for the worker, tables, queue and bucket are absent (UNVERIFIED). The webhook-ingress Terraform is validate-only.
+- `infra/terraform/aws` defines the production topology (one EC2 worker) and has been applied to Floci only. Behaviour on real AWS is UNVERIFIED.
 
 The full list with code references is in [LLD.md section 15](LLD.md#15-known-code-findings).
 

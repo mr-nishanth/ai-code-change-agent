@@ -262,6 +262,7 @@ Values are passed to the command as text: quotes, `$` and `;` in them run nothin
 | `make lambda-deploy-local` (= `make lambda-deploy`) | create or update the webhook Lambda and HTTP API on Floci | local resources |
 | `make lambda-status` | function state, API id, route, invoke URL | no |
 | `make lambda-delete` | remove the Lambda, API and role from Floci | local resources |
+| `make aws-local-test` | apply the AWS Terraform stack to Floci with the worker on a Floci EC2 instance, test it end to end, destroy it ([aws/DEPLOY.md](aws/DEPLOY.md)) | restarts Floci; temporary local resources, one privileged container |
 | `make tunnel-start` | **optional level 3 only**: pinned ngrok tunnel to the webhook API | **a public URL** |
 | `make tunnel-status` | the public webhook URL of that tunnel | no |
 | `make tunnel-stop` | stop the tunnel | stops a process |

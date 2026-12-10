@@ -109,7 +109,7 @@ It rebuilds a fresh workspace from the pinned baseline, applies the changeset, p
 
 ## Future worker deployment (proposed, not implemented)
 
-Today the worker is a host process using the local Docker daemon, and the repository has no production infrastructure as code for it (`infra/terraform/local` is validate-only against Floci; `infra/terraform/webhook-ingress` is validate-only and covers only the webhook Lambda). The worker controls a container runtime, so it is privileged control plane. Options considered for production:
+Today the worker is a host process using the local Docker daemon. `infra/terraform/aws` defines the whole deployment, the worker on one EC2 instance included; it is tested on Floci and has never been applied to AWS ([aws/DEPLOY.md](aws/DEPLOY.md)). The worker controls a container runtime, so it is privileged control plane. Options considered for production:
 
 1. A dedicated host or VM worker, with the Docker daemon not shared with anything else.
 2. A remote sandbox service, e.g. a microVM or Kubernetes sandbox backend, behind the same `SandboxStarter` protocol, so the worker needs no local daemon.

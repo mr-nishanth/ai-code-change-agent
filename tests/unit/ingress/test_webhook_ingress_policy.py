@@ -121,18 +121,23 @@ def _variable_default(name: str) -> str:
 
 
 def test_the_function_environment_passes_every_lambda_setting_it_needs() -> None:
-    env = re.search(r"variables = \{(.*?)\n    \}", (STACK / "main.tf").read_text(), re.S)
+    env = re.search(r"variables = merge\(\{(.*?)\n    \}", (STACK / "main.tf").read_text(), re.S)
     assert env
     names = set(re.findall(r"^\s+([A-Z][A-Z0-9_]+)\s+=", env.group(1), re.M))
     assert {"JIRA_WEBHOOK_MAX_BODY_BYTES", "JIRA_DELIVERY_RETENTION_DAYS"} <= names
     assert not {n for n in names if n.startswith("JIRA_REVISION_") or "ISSUE_TYPES" in n}
     assert "LLM_PROVIDER" not in names  # a worker-side requirement; the Lambda calls no model
-    assert "JIRA_WEBHOOK_MAX_BODY_BYTES       = tostring(var.jira_webhook_max_body_bytes)" in (
-        env.group(1)
-    )
-    assert "JIRA_DELIVERY_RETENTION_DAYS = tostring(var.jira_delivery_retention_days)" in (
-        env.group(1)
-    )
+    for name in ("JIRA_WEBHOOK_MAX_BODY_BYTES", "JIRA_DELIVERY_RETENTION_DAYS"):
+        assert re.search(rf"{name}\s+= tostring\(var\.{name.lower()}\)", env.group(1)), name
+
+
+def test_the_webhook_secret_comes_from_secrets_manager_only() -> None:
+    """The value is in neither the function configuration nor the Terraform state."""
+    main_tf = (STACK / "main.tf").read_text()
+    assert not re.search(r"^\s+JIRA_WEBHOOK_SECRET\s+=", main_tf, re.M)
+    assert "JIRA_WEBHOOK_SECRET_ARN" in main_tf
+    assert '"secretsmanager:GetSecretValue"' in main_tf
+    assert "resources = [var.jira_webhook_secret_arn]" in main_tf
 
 
 def test_the_new_variables_default_to_the_settings_defaults() -> None:

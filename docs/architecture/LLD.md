@@ -1092,7 +1092,7 @@ Program `ai-code-change`, global `--json` (`cli/main.py:65-73`). There is no HTT
 | F8 | Corrected: FastAPI (and with it `/docs` and `/openapi.json`) was removed; the webhook is a native Lambda behind an HTTP API route for `POST /webhooks/jira` only | ADR-016 |
 | F9 | Corrected: the API readiness probe was removed; only the worker fails fast on both tables | `composition.py` `require_tables` |
 | F10 | Corrected: the Floci bootstrap no longer creates ECR, Secrets Manager, CloudWatch Logs or a scratch bucket; it creates only what the application uses | `infra/floci/init/` |
-| F11 | No applied production IaC; `infra/terraform/local` is validate-only against Floci and `infra/terraform/webhook-ingress` (HTTP API, webhook Lambda, its role) is validate-only and never applied. Worker topology, IAM, PITR, deletion protection and artifact lifecycle are UNVERIFIED | `infra/terraform/local/versions.tf:1-3`, `main.tf:53`; `infra/terraform/webhook-ingress/versions.tf` |
+| F11 | No IaC applied to real AWS. `infra/terraform/aws` (tables, queue, bucket, webhook ingress, secrets, alarm, EC2 worker, IAM) is applied to Floci only (`make aws-local-test`); IAM enforcement, network rules and Bedrock are UNVERIFIED. `infra/terraform/local` stays validate-only | `infra/terraform/aws`, `scripts/aws_local_test.py` |
 | F12 | No S3 lifecycle rule for `artifacts/` (only the checkpoint saver's rule) | `orchestration/langgraph/checkpointer.py:61` |
 | F13 | Stale docstring: `application/jira/reports.py` says the worker's dispatcher calls `retry_due` on its relay tick; it runs as the periodic `jira_report_retry` step of the maintenance task on the sweep cadence | `application/jira/reports.py:19`; `application/jobs/worker.py:167-180`; `composition.py:658` |
 

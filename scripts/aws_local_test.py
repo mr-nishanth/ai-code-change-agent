@@ -1,7 +1,7 @@
 """Apply infra/terraform/aws to the local Floci, test it end to end, destroy it.
 
     make aws-local-test        (builds the instance image and restarts Floci with EC2 enabled)
-    uv run python scripts/aws_local_test.py [--keep]
+    uv run python scripts/aws_local_test.py [--keep | --apply-only] [--var-file F]
 
 The stack is copied to dist/aws-local/ with infra/terraform/aws/floci/provider_override.tf (every
 endpoint on 127.0.0.1:4566, credentials test/test, its own state file). Terraform runs with an
@@ -372,6 +372,10 @@ def remove_volume_helper() -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     parser.add_argument("--keep", action="store_true", help="do not destroy afterwards")
+    parser.add_argument(
+        "--apply-only", action="store_true", help="apply and keep; set no secrets, run no tests"
+    )
+    parser.add_argument("--var-file", type=Path, help="your own values, over floci.tfvars")
     args = parser.parse_args(argv)
     try:
         httpx.get(f"{FLOCI_ENDPOINT}/_floci/health", timeout=5.0).raise_for_status()
@@ -390,17 +394,23 @@ def main(argv: list[str] | None = None) -> int:
         f"-var=lambda_architecture={architecture}",
         f"-var=source_archive_path={source.resolve()}",
     ]
+    if args.var_file:
+        variables.append(f"-var-file={args.var_file.expanduser().resolve()}")
     terraform(stack, "init", "-input=false", "-no-color")
     try:
         terraform(stack, "apply", "-auto-approve", "-input=false", "-no-color", *variables)
         check(True, "terraform apply")
         raw = json.loads(terraform(stack, "output", "-json"))
-        smoke({name: value["value"] for name, value in raw.items()})
+        outputs = {name: value["value"] for name, value in raw.items()}
+        if args.apply_only:
+            print(json.dumps(outputs, indent=2))
+        else:
+            smoke(outputs)
     except SystemExit as failure:
         print(failure, file=sys.stderr)  # before the clean-up, which could fail too
         raise
     finally:
-        if args.keep:
+        if args.keep or args.apply_only:
             print(f"kept (state in {stack}); run again without --keep to destroy")
         else:
             volumes = instance_volumes(stack)

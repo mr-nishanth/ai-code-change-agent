@@ -15,7 +15,8 @@ secret=$(aws secretsmanager get-secret-value --region "$WORKER_SECRET_REGION" \
 printf '%s' "$secret" | python3 -c '
 import json, sys
 
-ALLOWED = ("APP_GITHUB_TOKEN", "JIRA_API_TOKEN", "APPROVAL_SIGNING_KEY")
+# ANTHROPIC_API_KEY: only for a development instance (the local Floci one); AWS uses Bedrock.
+ALLOWED = ("APP_GITHUB_TOKEN", "JIRA_API_TOKEN", "APPROVAL_SIGNING_KEY", "ANTHROPIC_API_KEY")
 try:
     items = json.load(sys.stdin).items()
 except (ValueError, AttributeError):
