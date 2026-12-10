@@ -10,7 +10,7 @@ The worker reaches GitHub with **fine-grained personal access tokens** (PATs), *
 
 Which to use: **one owner** -> legacy `GITHUB_PAT_TOKEN` + `GITHUB_PAT_TOKEN_OWNER` (example A) or a one-entry `GITHUB_PAT_TOKENS`; **two or more owners** -> `GITHUB_PAT_TOKENS` (example B); **staging/production** -> the same JSON held in AWS Secrets Manager and injected into the worker environment (example C). A repository whose owner has no token is refused with `github_owner_not_configured` before any request; another owner's token is never tried. Tokens are read by the worker and the CLI only, never by the webhook Lambda or a sandbox. Never put a real token in a document, a ticket or a commit; `.env` is git-ignored.
 
-**Classic tokens (`ghp_...`)** work by default; `GITHUB_ALLOW_CLASSIC_TOKENS=false` refuses them. They need the `repo` scope (`public_repo` is enough for a public repository), and one classic token may serve several owners. **Security trade-off:** a classic token reaches every repository its user can, so the mapping table, and who can write it, becomes the practical boundary. Fine-grained tokens remain recommended.
+**Classic tokens (`ghp_...`)** also work. They need the `repo` scope (`public_repo` is enough for a public repository), and one classic token may serve several owners. **Security trade-off:** a classic token reaches every repository its user can, so the mapping table, and who can write it, becomes the practical boundary. Fine-grained tokens remain recommended.
 
 **Commit identity** (needed to open pull requests): set both before `GITHUB_PR_CREATE_ENABLED=true`. They are the author and committer of every commit ACCA creates.
 
@@ -83,7 +83,7 @@ Why each permission is needed (GitHub REST docs, "Permissions required for fine-
 
 ## Classic tokens
 
-A classic token (`ghp_...`) works in `GITHUB_PAT_TOKENS` or `GITHUB_PAT_TOKEN` with no extra setting. To refuse classic tokens, set `GITHUB_ALLOW_CLASSIC_TOKENS=false`.
+A classic token (`ghp_...`) works in `GITHUB_PAT_TOKENS` or `GITHUB_PAT_TOKEN` with no extra setting.
 
 - Scope `repo`; `public_repo` is enough when the repositories are public. The live check reads the token's scopes and refuses a missing one with `github_required_permission_missing`.
 - One classic token may serve several owners: repeat it under each owner key.

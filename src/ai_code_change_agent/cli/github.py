@@ -14,7 +14,6 @@ import argparse
 import asyncio
 import json
 from collections.abc import Callable
-from functools import partial
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -76,24 +75,15 @@ def run_github(
         return 1
     as_json = bool(getattr(args, "json", False))
     owners = settings.github_owner_tokens
-    auth = partial(GitHubTokenAuth, allow_classic=settings.github_allow_classic_tokens)
     try:
         if not owners:  # the legacy single token alone: the original report
             assert settings.github_pat_token is not None  # noqa: S101 - github_configured
-            check = verifier(
-                GitHubTokenAuth(
-                    settings.github_pat_token, allow_classic=settings.github_allow_classic_tokens
-                )
-            )
+            check = verifier(GitHubTokenAuth(settings.github_pat_token))
             return asyncio.run(_verify(check, out, err, as_json))
-        checks = {owner: verifier(auth(token)) for owner, token in owners.items()}
+        checks = {owner: verifier(GitHubTokenAuth(token)) for owner, token in owners.items()}
         if settings.github_pat_token is not None:
             legacy = settings.github_pat_token_owner or "(GITHUB_PAT_TOKEN)"
-            checks[legacy.lower()] = verifier(
-                GitHubTokenAuth(
-                    settings.github_pat_token, allow_classic=settings.github_allow_classic_tokens
-                )
-            )
+            checks[legacy.lower()] = verifier(GitHubTokenAuth(settings.github_pat_token))
     except GitHubAuthError as exc:
         err.write(f"error: {exc.code}\n")
         return 1

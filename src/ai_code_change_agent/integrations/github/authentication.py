@@ -14,7 +14,7 @@ bounded by what the owner granted it on github.com (repository selection and per
 Metadata read, Contents read and write, Pull requests read and write); ACCA re-reads the
 repository live, by its immutable id, at the start of every operation.
 
-Classic tokens (`ghp_`) are accepted unless GITHUB_ALLOW_CLASSIC_TOKENS=false. They have scopes
+Classic tokens (`ghp_`) are accepted too. They have scopes
 and no repository selection, so the live check requires the `repo` scope (`public_repo` for a
 public repository).
 
@@ -30,7 +30,7 @@ from typing import NoReturn, Protocol
 import httpx
 from pydantic import SecretStr
 
-from ai_code_change_agent.core.config import GITHUB_CLASSIC_TOKEN_RE, github_token_allowed
+from ai_code_change_agent.core.config import GITHUB_CLASSIC_TOKEN_RE, valid_github_token
 from ai_code_change_agent.integrations.github.http import API_BASE, classify
 
 __all__ = [
@@ -78,10 +78,8 @@ def rate_limited(response: httpx.Response) -> bool:
     return classify(response, now=0.0) is not None
 
 
-def valid_token(token: SecretStr | None, *, allow_classic: bool = False) -> bool:
-    return token is not None and github_token_allowed(
-        token.get_secret_value(), allow_classic=allow_classic
-    )
+def valid_token(token: SecretStr | None) -> bool:
+    return token is not None and valid_github_token(token.get_secret_value())
 
 
 def owner_key(owner: str) -> str:
@@ -91,15 +89,15 @@ def owner_key(owner: str) -> str:
 
 class GitHubTokenAuth:
     """One personal access token. Held by `GitHubCredentials`. A fine-grained PAT reaches one
-    resource owner; a classic token (only with `allow_classic`) may be held for several."""
+    resource owner; a classic token may be held for several."""
 
     __slots__ = ("_token",)
 
-    def __init__(self, token: SecretStr, *, allow_classic: bool = False) -> None:
+    def __init__(self, token: SecretStr) -> None:
         # Settings already validates GITHUB_PAT_TOKEN; re-checked here (defence in depth) because
         # this class is also built outside Settings (tests, future secret sources) and the value
-        # becomes an HTTP header: a newline or a disallowed token must never get that far.
-        if not valid_token(token, allow_classic=allow_classic):
+        # becomes an HTTP header: a newline or any other shape must never get that far.
+        if not valid_token(token):
             raise GitHubAuthError("github_token_config_invalid")
         self._token = token
 

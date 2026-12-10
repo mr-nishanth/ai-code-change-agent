@@ -133,7 +133,7 @@ def test_github_pat_tokens_is_a_validated_owner_map() -> None:
         ("{}", "non-empty JSON object"),
         (json.dumps({"https://github.com/acme": TOKEN_A}), "not a GitHub user or organisation"),
         (json.dumps({"ac_me": TOKEN_A}), "not a GitHub user or organisation"),
-        (json.dumps({"acme": "ghp_" + "q" * 36}), "fine-grained"),
+        (json.dumps({"acme": "gho_" + "q" * 36}), "fine-grained"),
         (json.dumps({"acme": ""}), "fine-grained"),
         (json.dumps({"acme": 7}), "fine-grained"),
         (f'{{"acme": "{TOKEN_A}", "ACME": "{TOKEN_B}"}}', "same owner twice"),
@@ -144,10 +144,10 @@ def test_a_malformed_github_pat_tokens_is_refused_without_echoing_it(
     value: str, message: str
 ) -> None:
     with pytest.raises(ValidationError) as raised:
-        s(github_pat_tokens=value, github_allow_classic_tokens=False)
+        s(github_pat_tokens=value)
     text = str(raised.value)
     assert message in text
-    assert TOKEN_A not in text and TOKEN_B not in text and "ghp_" not in text
+    assert TOKEN_A not in text and TOKEN_B not in text and "gho_" not in text
 
 
 def test_the_legacy_token_owner_rules() -> None:

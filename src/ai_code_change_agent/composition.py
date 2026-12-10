@@ -453,15 +453,8 @@ def build_github_credentials(settings: Settings) -> GitHubCredentials | None:
     if not settings.github_configured:
         return None
     return GitHubCredentials(
-        {
-            owner: GitHubTokenAuth(token, allow_classic=settings.github_allow_classic_tokens)
-            for owner, token in settings.github_owner_tokens.items()
-        },
-        legacy=GitHubTokenAuth(
-            settings.github_pat_token, allow_classic=settings.github_allow_classic_tokens
-        )
-        if settings.github_pat_token
-        else None,
+        {owner: GitHubTokenAuth(token) for owner, token in settings.github_owner_tokens.items()},
+        legacy=GitHubTokenAuth(settings.github_pat_token) if settings.github_pat_token else None,
         legacy_owner=settings.github_pat_token_owner,
     )
 

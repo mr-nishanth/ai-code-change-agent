@@ -18,7 +18,7 @@ ADR-021 made a Jira multi-select field the only repository selection. Every site
 Two settings arrive with the same change:
 
 - `GIT_COMMIT_IDENTITY_NAME` and `GIT_COMMIT_IDENTITY_EMAIL` are the author and committer of every commit. The worker requires both when `GITHUB_PR_CREATE_ENABLED=true`; there is no default identity.
-- Classic `ghp_` tokens are accepted by default (owner decision, 2026-12-10); `GITHUB_ALLOW_CLASSIC_TOKENS=false` refuses them. They need the `repo` scope (`public_repo` is enough for a public repository), and one classic token may serve several owners.
+- Classic `ghp_` tokens are accepted (owner decision, 2026-12-10); there is no switch to refuse them. They need the `repo` scope (`public_repo` is enough for a public repository), and one classic token may serve several owners.
 
 ## Relation to ADR-020
 

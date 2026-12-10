@@ -45,8 +45,8 @@ _S3_BUCKET = re.compile(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]")
 # A local AWS endpoint override (Floci): loopback, or a single-label Docker host (acca-floci).
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _DOCKER_HOST = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")
-# A fine-grained personal access token. A classic token (ghp_) carries account-wide scopes and no
-# repository selection; GITHUB_ALLOW_CLASSIC_TOKENS=false refuses it.
+# Personal access tokens: fine-grained (limited to selected repositories of one owner, recommended)
+# or classic (scopes only: it reaches every repository its user can).
 GITHUB_PAT_RE = re.compile(r"github_pat_[A-Za-z0-9_]{20,250}")
 GITHUB_CLASSIC_TOKEN_RE = re.compile(r"ghp_[A-Za-z0-9]{36,251}")
 _EMAIL = re.compile(
@@ -54,10 +54,8 @@ _EMAIL = re.compile(
 )
 
 
-def github_token_allowed(token: str, *, allow_classic: bool) -> bool:
-    if GITHUB_PAT_RE.fullmatch(token):
-        return True
-    return allow_classic and GITHUB_CLASSIC_TOKEN_RE.fullmatch(token) is not None
+def valid_github_token(token: str) -> bool:
+    return bool(GITHUB_PAT_RE.fullmatch(token) or GITHUB_CLASSIC_TOKEN_RE.fullmatch(token))
 
 
 # A GitHub owner (user or organisation) login: the same rule as domain/repositories/selection.py.
@@ -201,9 +199,9 @@ def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return out
 
 
-def _owner_tokens(raw: SecretStr | None, allow_classic: bool = False) -> dict[str, SecretStr]:
+def _owner_tokens(raw: SecretStr | None) -> dict[str, SecretStr]:
     """GITHUB_PAT_TOKENS: a JSON object {"owner": "github_pat_..."}. Every owner a valid login
-    (case-insensitive, unique), every token a fine-grained PAT (or a classic token when allowed),
+    (case-insensitive, unique), every token a personal access token,
     no fine-grained token twice: it reaches one owner only, while one classic token may serve
     several. Error messages never contain a token (nor the input)."""
     if raw is None:
@@ -232,13 +230,8 @@ def _owner_tokens(raw: SecretStr | None, allow_classic: bool = False) -> dict[st
         if key in out:
             msg = "GITHUB_PAT_TOKENS names the same owner twice (owners are case-insensitive)"
             raise ValueError(msg)
-        if not isinstance(token, str) or not github_token_allowed(
-            token, allow_classic=allow_classic
-        ):
-            msg = (
-                "GITHUB_PAT_TOKENS values must be fine-grained personal access tokens "
-                "(classic tokens are refused by GITHUB_ALLOW_CLASSIC_TOKENS=false)"
-            )
+        if not isinstance(token, str) or not valid_github_token(token):
+            msg = "GITHUB_PAT_TOKENS values must be fine-grained or classic personal access tokens"
             raise ValueError(msg)
         if token in seen and GITHUB_PAT_RE.fullmatch(token):
             msg = "GITHUB_PAT_TOKENS uses the same token for two owners (one token, one owner)"
@@ -336,9 +329,6 @@ class Settings(BaseSettings):
     github_pat_tokens: SecretStr | None = None
     github_pat_token: SecretStr | None = None
     github_pat_token_owner: str | None = None
-    # Accept classic tokens (ghp_). On by default; false refuses them. A classic token reaches every
-    # repository its user can, so only the mapping table limits which repositories ACCA works on.
-    github_allow_classic_tokens: bool = True
     # The approved author AND committer of every commit ACCA creates (the worker requires both
     # when GITHUB_PR_CREATE_ENABLED=true).
     git_commit_identity_name: str | None = None
@@ -808,16 +798,12 @@ class Settings(BaseSettings):
         sources = load_reference_sources(self.reference_sources_file)
         self._reference_hosts = sources.allowed_hosts
         self._reference_secondary_hosts = sources.secondary_hosts
-        allow_classic = self.github_allow_classic_tokens
-        if self.github_pat_token is not None and not github_token_allowed(
-            self.github_pat_token.get_secret_value(), allow_classic=allow_classic
+        if self.github_pat_token is not None and not valid_github_token(
+            self.github_pat_token.get_secret_value()
         ):
-            msg = (
-                "GITHUB_PAT_TOKEN must be a fine-grained personal access token (github_pat_...); "
-                "classic tokens are refused by GITHUB_ALLOW_CLASSIC_TOKENS=false"
-            )
+            msg = "GITHUB_PAT_TOKEN must be a fine-grained or classic personal access token"
             raise ValueError(msg)  # the value itself is never part of the message
-        owners = _owner_tokens(self.github_pat_tokens, allow_classic)  # never echoes a value
+        owners = _owner_tokens(self.github_pat_tokens)  # never echoes a value
         if self.github_pat_token is not None and self.github_pat_token_owner is None:
             # a fine-grained PAT reaches ONE resource owner and GitHub has no API that names it
             # (GET /user is the token's user, not an organisation owner): never guessed
@@ -997,7 +983,7 @@ class Settings(BaseSettings):
     @property
     def github_owner_tokens(self) -> dict[str, SecretStr]:
         """GITHUB_PAT_TOKENS as owner (lower-cased) -> token; validated at load."""
-        return _owner_tokens(self.github_pat_tokens, self.github_allow_classic_tokens)
+        return _owner_tokens(self.github_pat_tokens)
 
     @property
     def repository_language_list(self) -> tuple[str, ...]:

@@ -72,17 +72,17 @@ def test_pr_creation_needs_the_pat() -> None:
 @pytest.mark.parametrize(
     "token",
     [
-        "ghp_" + "a" * 36,  # classic token, refused when the switch is off
+        "gho_" + "a" * 36,  # an OAuth token: not a personal access token
         "github_pat_short",
         "github_pat_" + "a" * 40 + "\nX-Injected: 1",  # header injection
         "Bearer github_pat_" + "a" * 40,
         "github_pat_" + "a" * 40 + " ",
     ],
 )
-def test_a_malformed_or_classic_token_is_refused_without_echoing_it(token: str) -> None:
+def test_a_malformed_token_is_refused_without_echoing_it(token: str) -> None:
     with pytest.raises(ValidationError) as err:
-        s(github_pat_token=token, github_allow_classic_tokens=False)
-    assert "fine-grained personal access token" in str(err.value)
+        s(github_pat_token=token)
+    assert "personal access token" in str(err.value)
     assert token not in str(err.value) and token.strip() not in str(err.value)
     assert not valid_token(SecretStr(token))
     with pytest.raises(GitHubAuthError) as auth_err:
