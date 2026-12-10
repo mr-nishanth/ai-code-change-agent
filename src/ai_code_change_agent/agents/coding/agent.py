@@ -39,6 +39,7 @@ from langchain.agents.middleware import (
     ClearToolUsesEdit,
     ContextEditingMiddleware,
     ModelCallLimitMiddleware,
+    ModelFallbackMiddleware,
     TodoListMiddleware,
     ToolCallLimitMiddleware,
 )
@@ -344,12 +345,15 @@ class CodingAgent:
         config: CodingAgentConfig | None = None,
         tools: Callable[[str], Sequence[BaseTool]] | None = None,
         callbacks: Callable[[str], Sequence[BaseCallbackHandler]] | None = None,
+        fallback_model: BaseChatModel | None = None,
     ) -> None:
         """`tools` builds the harness-side tools afresh for every phase (per-phase budgets):
         `fetch_reference` and, with the Anthropic provider, `search_docs` (run in the worker).
         `callbacks` builds the callback handlers for one phase run from its thread id (the
-        worker's LLM usage and cost capture); they see every model call of that run."""
+        worker's LLM usage and cost capture); they see every model call of that run.
+        `fallback_model` is asked when a call to `model` fails (LLM_FALLBACK_MODEL)."""
         self._model = model
+        self._fallback_model = fallback_model
         self._config = config or CodingAgentConfig()
         self._tools = tools
         self._callbacks = callbacks
@@ -419,8 +423,12 @@ class CodingAgent:
             # run with ToolCallLimitExceededError -> agent_tool_call_limit; never "continue",
             # which would let the model keep looping on refused calls.
             ToolCallLimitMiddleware(run_limit=self._config.max_tool_calls, exit_behavior="error"),
-            counter,
         ]
+        if self._fallback_model is not None:
+            # Inside both limits: a fallback answer is the same model step, so the model-call cap
+            # covers it. Outside the counter, which counts every attempt.
+            middleware.append(ModelFallbackMiddleware(self._fallback_model))
+        middleware.append(counter)
         if not planning:
             middleware.append(TodoListMiddleware())
         # the Story's task options adjust the test wording (never asking for a forbidden test)

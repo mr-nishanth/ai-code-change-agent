@@ -11,7 +11,7 @@ Every model call made by the coding agent is captured and priced. The worker pri
 
 On Haiku 5.5, adaptive thinking is on by default and effort defaults to `medium`. The factory sends no `thinking`, `temperature` or `top_p` parameters. Deep Agents adds Anthropic prompt caching on its own, so cache writes and cache reads appear in the usage.
 
-**Escalation to Sonnet is not implemented.** There is no `LLM_FALLBACK_*` setting. Haiku completed the compatibility test and KAN-7 without one. The pricing table already knows `claude-sonnet-5-5`. A switch would therefore show up in the per-stage "models used", and its cost would be priced correctly.
+**Fallback, not escalation.** `LLM_FALLBACK_MODEL` (optional, same provider) is asked only when a call to `LLM_MODEL` fails; a poor answer never switches models. Each call is recorded under the model it was sent to, so a fallback shows up in the per-stage "models used". Its cost counts against the phase budget, and it must have a price or the worker does not start. The failed call is recorded with unknown cost. Conversation summarisation always uses `LLM_MODEL`.
 
 ## Compatibility test
 

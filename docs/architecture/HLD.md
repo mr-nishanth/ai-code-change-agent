@@ -45,7 +45,7 @@ Actors and systems around the agent:
 
 - **Jira Cloud** sends the webhook, is read through REST (read-only) and optionally receives one comment per outcome.
 - **GitHub** is reached only with owner-scoped fine-grained personal access tokens (`GITHUB_PAT_TOKENS`, one per owner, because GitHub limits a fine-grained PAT to one resource owner; legacy `GITHUB_PAT_TOKEN` bound to one owner; each with Metadata read, Contents read/write, Pull requests read/write) held by the worker (`GitHubCredentials.for_owner`; a missing owner fails closed before any request; never another owner's token). Each token's repository selection is the external access boundary; every operation re-reads the repository first with the stored owner's token. A GitHub App provider is future work, out of scope (ADR-021). Writes exist only in the publisher, at delivery.
-- **Model provider**: Anthropic (`ChatAnthropic`) for local development and tests, AWS Bedrock (`ChatBedrockConverse`) required in staging and production.
+- **Model provider**: Anthropic (`ChatAnthropic`) for local development and tests, AWS Bedrock (`ChatBedrockConverse`) required in staging and production. An optional `LLM_FALLBACK_MODEL` of the same provider is asked when a call fails.
 - **Operator** uses the `ai-code-change` CLI to approve or reject in manual mode, inspect reports, jobs and costs.
 - **AWS** DynamoDB, SQS and S3 hold all state. Locally these are emulated by Floci.
 

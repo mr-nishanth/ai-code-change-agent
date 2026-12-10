@@ -40,6 +40,7 @@ obsolete names without printing values.
 | `GIT_COMMIT_IDENTITY_NAME`, `GIT_COMMIT_IDENTITY_EMAIL` | author of the commits |
 | `APPROVAL_SIGNING_KEY` | signs approvals, see below |
 | `LLM_PROVIDER`, `LLM_MODEL` | the model |
+| `LLM_FALLBACK_MODEL` (optional) | a second model of the same provider, used when a call fails |
 | `ANTHROPIC_API_KEY` (`anthropic`) or `BEDROCK_REGION` (`bedrock`) | model access |
 
 `APPROVAL_SIGNING_KEY` signs every "this change is approved" record that ACCA saves in DynamoDB. The

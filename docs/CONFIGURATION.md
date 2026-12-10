@@ -257,6 +257,7 @@ Two providers only: `anthropic` (Claude API, local development and tests) and `b
 |---|---|---|---|---|
 | `LLM_PROVIDER` | `anthropic` |  | worker (validated by all) | Required: bedrock for the worker in staging/production. anthropic (Claude API: local development and tests), bedrock (AWS Bedrock: the worker refuses to start in staging/production with any other provider; the Lambda needs no provider). |
 | `LLM_MODEL` | - |  | worker | **Required**. Model id, e.g. claude-haiku-5-5 (anthropic) or a Bedrock model or inference-profile id. Never hard-coded. Haiku 5.5, Sonnet 5.5 and Opus 5.5 are priced; any other id is reported as unknown cost until `LLM_PRICING_FILE` prices it. |
+| `LLM_FALLBACK_MODEL` | - |  | worker | Optional second model of the same provider, asked only when a call to `LLM_MODEL` fails after `LLM_MAX_RETRIES` (LangChain `ModelFallbackMiddleware`, [Deep Agents fault tolerance](https://docs.langchain.com/oss/python/deepagents/fault-tolerance)). Same endpoint, credentials, timeout and retries. Its cost counts against `LLM_MAX_COST_PER_PHASE_USD` and is recorded under its own model id; a fallback answer is one model call of `DEEP_AGENT_MAX_MODEL_CALLS`. It needs a price (built in for `claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-opus-5-5`; any other id, including a Bedrock id, needs an `LLM_PRICING_FILE` entry) or the worker does not start. Empty: no fallback. |
 | `ANTHROPIC_API_KEY` | - | **yes** | worker | Required: when LLM_PROVIDER=anthropic. Claude API key. |
 | `BEDROCK_REGION` | - |  | worker | Required: when LLM_PROVIDER=bedrock. AWS region of Bedrock, e.g. us-east-1. |
 | `BEDROCK_CREDENTIALS_PROFILE` | - |  | worker | Optional AWS profile for Bedrock; credentials come from the worker's standard AWS chain, never from this file. Refused together with ACCA_BEDROCK_ENDPOINT_URL. |
@@ -305,7 +306,7 @@ The worker exports exactly these variables at start-up (`core/tracing.py`), remo
 
 ## Budgets and limits
 
-Cost guards apply to every model. Usage is always recorded to the usage ledger in the DynamoDB application table (append-only items with uniqueness guards); reports are printed by the worker and by `ai-code-change costs` ([LLM-COST-TRACKING.md](LLM-COST-TRACKING.md)). Model escalation (`LLM_FALLBACK_*`) is not implemented.
+Cost guards apply to every model. Usage is always recorded to the usage ledger in the DynamoDB application table (append-only items with uniqueness guards); reports are printed by the worker and by `ai-code-change costs` ([LLM-COST-TRACKING.md](LLM-COST-TRACKING.md)). There is no automatic escalation to a stronger model; `LLM_FALLBACK_MODEL` is used only when a call fails.
 
 | Variable | Default | Secret | Read by | Purpose |
 |---|---|---|---|---|

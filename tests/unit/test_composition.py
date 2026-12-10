@@ -156,6 +156,26 @@ async def test_the_worker_fails_fast_on_missing_jira_or_github_configuration(
             pass  # pragma: no cover - never entered
 
 
+async def test_the_worker_does_not_start_with_an_unpriced_fallback_model(tmp_path: Path) -> None:
+    s = floci_settings(
+        jira_base_url="https://jira.invalid",
+        jira_email="a@b.c",
+        jira_api_token="t",
+        github_pat_token=FAKE_PAT,
+        github_pat_token_owner="acme",
+        approval_signing_key="composition-test-signing-key-32b!",
+        workspace_root=str(tmp_path / "ws"),
+        artifact_root=str(tmp_path / "artifacts"),
+        workspace_image="img:1",
+        llm_model="claude-haiku-5-5",
+        llm_fallback_model="claude-unknown-1",
+        anthropic_api_key="sk-test",
+    )
+    with pytest.raises(ConfigurationError, match="LLM_FALLBACK_MODEL claude-unknown-1"):
+        async with worker_app(s):
+            pytest.fail("the worker must not start")  # pragma: no cover
+
+
 async def test_the_resume_handler_reports_through_the_cleanup_step_and_knows_the_coordinator(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

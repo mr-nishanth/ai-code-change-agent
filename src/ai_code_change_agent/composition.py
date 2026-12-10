@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.tools import BaseTool
 
 from ai_code_change_agent.agents.coding.agent import CodingAgent
@@ -690,6 +691,19 @@ def build_reference_tools(
     return tools
 
 
+def build_fallback_model(settings: Settings, prices: PriceTable) -> BaseChatModel | None:
+    """LLM_FALLBACK_MODEL built like LLM_MODEL (same provider, endpoint, credentials, timeout and
+    retries), or None when unset. It must have a price: its spend counts against the phase cost
+    cap and is reported in the ledger."""
+    name = settings.llm_fallback_model
+    if name is None:
+        return None
+    if not prices.knows(name):
+        msg = f"LLM_FALLBACK_MODEL {name} has no price: add it to LLM_PRICING_FILE"
+        raise ConfigurationError(msg)
+    return build_chat_model(settings.model_copy(update={"llm_model": name}))
+
+
 def execution_adapters(
     settings: Settings, preparer: DependencyPreparer | None = None
 ) -> dict[str, ExecutionAdapter]:
@@ -918,6 +932,7 @@ async def worker_app(settings: Settings, aws: AwsClients | None = None) -> Async
             note="costs are reported as unknown until LLM_PRICING_FILE prices this model; the "
             "phase budget uses the matching Claude list price when one exists",
         )
+    fallback_model = build_fallback_model(settings, prices)  # an unpriced one stops the start
     usage = UsageTracker(
         usage_store,
         build_price_table(settings),
@@ -981,6 +996,7 @@ async def worker_app(settings: Settings, aws: AwsClients | None = None) -> Async
                 ),
                 build_reference_tools(settings, usage),
                 usage.handlers,
+                fallback_model,
             ),
             engine=validation_engine(runtime, adapters),
             artifacts=artifacts,

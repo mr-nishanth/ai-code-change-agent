@@ -157,7 +157,21 @@ class UsageCallbackHandler(AsyncCallbackHandler):
         self._stage = stage
         self._provider = provider
         self._model = model
+        self._asked: dict[uuid.UUID, str] = {}  # the model each running call was sent to
         self._seen: set[uuid.UUID] = set()
+
+    async def on_chat_model_start(
+        self,
+        serialized: Any,
+        messages: Any,
+        *,
+        run_id: uuid.UUID,
+        metadata: dict[str, Any] | None = None,
+        **_: Any,
+    ) -> None:
+        # not always LLM_MODEL: LLM_FALLBACK_MODEL answers when it fails
+        if name := (metadata or {}).get("ls_model_name"):
+            self._asked[run_id] = str(name)
 
     async def on_llm_end(self, response: LLMResult, *, run_id: uuid.UUID, **_: Any) -> None:
         message: BaseMessage | None = next(
@@ -172,7 +186,8 @@ class UsageCallbackHandler(AsyncCallbackHandler):
         reported = (
             extract_usage(message) if message is not None else ReportedUsage(None, None, None, None)
         )
-        model = reported.model or self._model
+        asked = self._asked.pop(run_id, self._model)
+        model = reported.model or asked
         cost = (
             self._prices.price(model, reported.usage, inference_geo=reported.inference_geo)
             if reported.usage is not None
@@ -204,7 +219,7 @@ class UsageCallbackHandler(AsyncCallbackHandler):
                 attempt_id=self._attempt,
                 stage=self._stage,
                 provider=self._provider,
-                model=self._model,
+                model=self._asked.pop(run_id, self._model),
                 succeeded=False,
                 usage=None,  # a failed call reports no usage: unknown, not zero
                 cost_usd=None,

@@ -22,3 +22,4 @@ The owner needs the actual Anthropic API cost of each Jira task, of each attempt
 
 - **Gaps:** a call that the Anthropic SDK retries internally can be billed without being recorded (see docs/LLM-COST-TRACKING.md).
 - **Escalation to Sonnet is deferred:** Haiku 5.5 completed the work. If escalation is added later, the ledger already prices Sonnet 5.5 and records the model per call.
+  (Note, 2026-12-10: an optional `LLM_FALLBACK_MODEL` was added for provider failures only; it is not escalation.)

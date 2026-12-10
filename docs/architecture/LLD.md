@@ -457,6 +457,8 @@ An automatic decision stores an `automatic_decision` artifact and an approval wi
 
 Evidence: `providers/llm/factory.py:47-99`; `core/config.py:133`, `:384-387`, `:429-453`. Optional client-side pacing with `InMemoryRateLimiter` (`LLM_REQUESTS_PER_MINUTE`) (`factory.py:39-43`).
 
+Optional fallback (`LLM_FALLBACK_MODEL`, same provider): `composition.build_fallback_model` builds it with the same factory and refuses an unpriced id at start; `CodingAgent.build` adds LangChain's `ModelFallbackMiddleware` after the two call limits and before `RunUsageCounter`. A failed call to `LLM_MODEL` is retried once on the fallback within the same model step, so `DEEP_AGENT_MAX_MODEL_CALLS` bounds the fallback calls too, and `BudgetGuard` and the ledger see every attempt. Summarisation is outside it and uses `LLM_MODEL` only. It is the same agent with the same tools.
+
 ### 6.6 Cost ledger and budget
 
 - `UsageCallbackHandler` captures every model call (`on_llm_end`/`on_llm_error`) and persists it to DynamoDB as an attempt copy and a session copy, guarded by `LLMCALL#` and `LLMMSG#` (`application/costs/usage.py:136-216`; `persistence/dynamodb/usage_store.py:1-22`).

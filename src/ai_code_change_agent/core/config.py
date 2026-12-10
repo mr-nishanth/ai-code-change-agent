@@ -79,6 +79,7 @@ _EMPTY_IS_UNSET = (
     "github_pat_tokens",
     "github_pat_token_owner",
     "llm_model",
+    "llm_fallback_model",
     "anthropic_api_key",
     "bedrock_region",
     "langsmith_api_key",
@@ -354,6 +355,9 @@ class Settings(BaseSettings):
     # enforced by composition.require_worker_environment, not by Settings).
     llm_provider: Literal["anthropic", "bedrock"] = "anthropic"
     llm_model: str | None = None
+    # Optional second model of the same provider, asked only when a call to LLM_MODEL fails
+    # (LangChain ModelFallbackMiddleware). It must have a price. Empty: no fallback.
+    llm_fallback_model: str | None = None
     anthropic_api_key: SecretStr | None = None
     # Bedrock credentials come from the standard AWS chain of the worker (IAM role, profile,
     # environment); never from this file. An optional named profile selects one of them.
