@@ -345,7 +345,6 @@ See [LOCAL-POC.md](LOCAL-POC.md).
 Requested names that are **deliberately absent**, because nothing uses them:
 
 - `GITHUB_API_BASE_URL`: the API host is fixed in code (`https://api.github.com`), so configuration cannot redirect tokens.
-- `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID` and `GITHUB_APP_PRIVATE_KEY_PATH`: removed (2026-12-01) with the GitHub App; GitHub authenticates with owner-scoped PATs (`GITHUB_PAT_TOKENS`, legacy `GITHUB_PAT_TOKEN`) only and old values are ignored, never a fallback.
 - `OPENAI_API_KEY`, `GOOGLE_API_KEY`, `OLLAMA_*` and `NVIDIA_*`: only Anthropic and Bedrock are supported (decision C5, amended 2026-11-26).
 - `DEEP_AGENT_MAX_ITERATIONS`: the SDK's limit is the recursion limit.
 - `LANGGRAPH_CHECKPOINT_CONFIGURATION`: checkpoints are configured by `ACCA_DYNAMODB_CHECKPOINT_TABLE_NAME`, `ACCA_S3_BUCKET_NAME` and `ACCA_CHECKPOINT_TTL_DAYS`.

@@ -17,7 +17,7 @@ Turns a Jira issue of any type (Story, Bug, Task, Epic, Sub-task or a custom typ
 | Validation | Python, independent of the agent | Fresh offline container; runs the profile's Python commands |
 | Persistence | AWS DynamoDB, SQS, S3 (locally the Floci emulator) | DynamoDB: requests, attempts (with the authorised repository target), job state, cost ledger, LangGraph checkpoints; SQS (+ DLQ): job delivery; S3: artifacts and large checkpoints ([ADR-015](docs/decisions/ADR-015-dynamodb-sqs-s3-persistence.md)) |
 
-**Scope:** an issue names its repositories with keywords at the start of its Jira Summary (`[billing] Title`, `[automation, billing] Title`), mapped to repositories in a DynamoDB table (`ai-code-change mappings`, [docs/MULTI-REPOSITORY.md](docs/MULTI-REPOSITORY.md#choosing-repositories-summary-keywords)). Each repository is authorised live with its owner's GitHub token (`GITHUB_PAT_TOKENS`, one per owner, fine-grained recommended; legacy single token: `GITHUB_PAT_TOKEN` + `GITHUB_PAT_TOKEN_OWNER`; examples in [docs/CONFIGURATION.md](docs/CONFIGURATION.md#repository-mapping-and-github-tokens-how-to-configure)). Multi-repository means several **Python** repositories per issue, possibly of different owners, all or nothing (for example a backend API and a Python client, SDK or worker). Node.js, React/Next.js, Android, Kotlin/Java, Flutter and iOS/Swift repositories are out of scope.
+**Scope:** an issue names its repositories with keywords at the start of its Jira Summary (`[billing] Title`, `[automation, billing] Title`), mapped to repositories in a DynamoDB table (`ai-code-change mappings`, [docs/MULTI-REPOSITORY.md](docs/MULTI-REPOSITORY.md#choosing-repositories-summary-keywords)). Each repository is authorised live with the one GitHub token, `APP_GITHUB_TOKEN` (fine-grained recommended, resource owner = your organisation; repositories under several owners need a classic token; [docs/CONFIGURATION.md](docs/CONFIGURATION.md#repository-mapping-and-the-github-token)). Multi-repository means several **Python** repositories per issue, possibly of different owners, all or nothing (for example a backend API and a Python client, SDK or worker). Node.js, React/Next.js, Android, Kotlin/Java, Flutter and iOS/Swift repositories are out of scope.
 
 ## Start here
 
@@ -41,7 +41,7 @@ Turns a Jira issue of any type (Story, Bug, Task, Epic, Sub-task or a custom typ
 
 ## Quick start
 
-New machine: [fresh-clone checklist](docs/GETTING-STARTED.md#fresh-clone-checklist) (`make doctor`, `make install`, `make infra-up infra-bootstrap`, `make image-build`; grant the repository to its owner's token, map a keyword to it with `make repo-add`, and start the issue's Summary with `[keyword]`). [Register repositories and make a real run](docs/LOCAL-POC.md#register-repositories-and-make-a-real-run) lists the commands and the `.env` settings. One command per service (see `make help`):
+New machine: [fresh-clone checklist](docs/GETTING-STARTED.md#fresh-clone-checklist) (`make doctor`, `make install`, `make infra-up infra-bootstrap`, `make image-build`; give the token access to the repository, map a keyword to it with `make repo-add`, and start the issue's Summary with `[keyword]`). [Register repositories and make a real run](docs/LOCAL-POC.md#register-repositories-and-make-a-real-run) lists the commands and the `.env` settings. One command per service (see `make help`):
 
 ```bash
 make local-prepare                     # Floci + bootstrap + webhook Lambda/HTTP API (no worker, no ngrok)

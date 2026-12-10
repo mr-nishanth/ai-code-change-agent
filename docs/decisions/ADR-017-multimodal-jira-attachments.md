@@ -48,8 +48,6 @@ on the Anthropic API and on Bedrock, accept images and PDFs as message content.
   read-only root, no capabilities, no socket, no secrets) is unchanged.
 - **Checkpoints:** they contain the messages, so attachment bytes are stored in the LangGraph
   checkpoint (offloaded to S3 above the size threshold) and expire with `ACCA_CHECKPOINT_TTL_DAYS`.
-- **Tracing:** if LangSmith tracing is enabled, the traced runs include the attachment blocks.
-  (Superseded 2026-12-10: LangSmith tracing was removed; nothing is traced.)
 - **Package boundary:** the Jira package stays read-only (an architecture test). The collector, which
   writes artifacts, lives outside `application/jira`.
 

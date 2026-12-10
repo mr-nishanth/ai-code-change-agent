@@ -29,7 +29,7 @@ Commands for running ACCA locally (Floci + Docker, no ngrok) and the reasons beh
 
 ### Picking the repository
 
-An issue selects its repositories ONLY with the keywords at the start of its Jira Summary (`[billing] Title`; ADR-023). A description line (`Repository:`, `Target Repository:`) never selects one. Each keyword is looked up in the mapping table, and ACCA verifies each repository live with the token of its owner (`GITHUB_PAT_TOKENS`, `GET /repos/{owner}/{name}`), all or nothing; there is no default. Format and failure codes: [MULTI-REPOSITORY.md](MULTI-REPOSITORY.md#choosing-repositories-summary-keywords).
+An issue selects its repositories ONLY with the keywords at the start of its Jira Summary (`[billing] Title`; ADR-023). A description line (`Repository:`, `Target Repository:`) never selects one. Each keyword is looked up in the mapping table, and ACCA verifies each repository live with the GitHub token (`APP_GITHUB_TOKEN`, `GET /repos/{owner}/{name}`), all or nothing; there is no default. Format and failure codes: [MULTI-REPOSITORY.md](MULTI-REPOSITORY.md#choosing-repositories-summary-keywords).
 
 ### Repository mappings
 
@@ -65,18 +65,16 @@ Set `GIT_COMMIT_IDENTITY_NAME` and `GIT_COMMIT_IDENTITY_EMAIL`; they are the aut
 Owner credentials:
 
 ```bash
-uv run ai-code-change github verify          # every owner's token: login, expiry, repositories (read-only)
+uv run ai-code-change github verify          # the token: login, expiry, repositories (read-only)
 make run-issue ISSUE=KAN-123 DRY_RUN=1       # the worker's own preflight: declaration, mapping, owner credential, visibility, pull/push
 ```
 
 | Refusal | Operator action |
 |---|---|
-| `github_owner_not_configured` | the repository's owner has no token (the owner of a mapped repository is missing from `GITHUB_PAT_TOKENS`, or does not match `GITHUB_PAT_TOKEN_OWNER`): add `{"<owner>": "github_pat_..."}` to `GITHUB_PAT_TOKENS` (a token created with that resource owner), restart the worker, file a new issue |
-| `github_credential_invalid` | that owner's token expired or was revoked: issue a new one, update the secret, restart |
-| `repository_not_accessible` | the repository is missing or not in that owner's token selection; an organisation may still have the token pending approval |
+| `github_credential_invalid` | the token expired or was revoked: issue a new one, update `APP_GITHUB_TOKEN`, restart |
+| `repository_not_accessible` | the repository is missing or the token has no access to it: give the token access to this repository; an organisation may still have the token pending approval |
 | `github_push_permission_missing` | the token user has no write access to the repository |
-| `github_grant_unverifiable` | a public repository: the owner's token's repository list could not be read (403 pending approval/SSO, or more than 10,000 repositories) |
-| startup error `GITHUB_PAT_TOKEN needs GITHUB_PAT_TOKEN_OWNER (the owner it was created for)` | an old `.env` with only `GITHUB_PAT_TOKEN`: set `GITHUB_PAT_TOKEN_OWNER=<owner>` or move the token into `GITHUB_PAT_TOKENS` ([CONFIGURATION.md](CONFIGURATION.md#repository-mapping-and-github-tokens-how-to-configure)) |
+| `github_grant_unverifiable` | a public repository: the token's repository list could not be read (403 pending approval/SSO, or more than 10,000 repositories) |
 
 An issue that is not accepted can be edited and a **new** issue filed: an attempt that has ended, and its issue, are never restarted.
 

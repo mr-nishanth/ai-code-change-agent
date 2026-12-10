@@ -13,7 +13,7 @@ make graphify-setup                      # pre-commit hook that keeps the commit
 cp .env.example .env && chmod 600 .env   # fill in values (section 2); never commit .env
 make infra-up infra-bootstrap            # Floci, then tables, queue + DLQ, bucket (idempotent); `make local-prepare` also deploys the webhook Lambda
 make image-build                         # execution image; skipped when the tag exists, FORCE=1 rebuilds; behind TLS inspection see "Corporate CA" below
-make repo-add KEY=<keyword> REPO=<owner>/<repo> ROLE="<role>" DESC="<what it does>"   # once per repository; its owner's token must grant it
+make repo-add KEY=<keyword> REPO=<owner>/<repo> ROLE="<role>" DESC="<what it does>"   # once per repository; the GitHub token must have access to it
 make worker-start                        # optional: make run-issue starts the worker itself when none runs
 make run-issue ISSUE=KAN-123 DRY_RUN=1   # checks + read-only preflight; sends nothing
 make run-issue ISSUE=KAN-123             # sends the signed event; no terminal prompt, no retyped key
@@ -47,13 +47,12 @@ If intake cannot start, the Jira comment says `Reason: <code> (<detail>)`, `Fix:
 | Code | Cause | Fix |
 |---|---|---|
 | `repository_reference_invalid` | a repository value is not exactly `owner/repo` | fix the mapping |
-| `github_owner_not_configured` | no token for the repository's owner (nothing was sent) | add a token for that owner to `GITHUB_PAT_TOKENS`, restart the worker |
-| `repository_not_accessible` | GitHub answered 404 (or another refusal): misspelt, deleted, or **not selected in the owner's PAT** (a public repository must also be in that token's list) | fix the mapping; add the repository to that token's "Only select repositories" |
+| `repository_not_accessible` | GitHub answered 404 (or another refusal): misspelt, deleted, or **the token has no access to it** (a public repository must also be in the token's list) | fix the mapping; give the token access to this repository ("Only select repositories") |
 | `github_access_denied` | 403, or no read permission | check the token's selection and permissions; an organisation may need to approve the token |
 | `github_push_permission_missing` | GitHub reports no write permission for the token user | grant write access |
-| `github_grant_unverifiable` | a public repository, and the owner's token's repository list (`GET /user/repos`) could not be read | check the token (organisation approval, SSO) |
+| `github_grant_unverifiable` | a public repository, and the token's repository list (`GET /user/repos`) could not be read | check the token (organisation approval, SSO) |
 | `dependency_ambiguous_repository` | a bare dependency name matches two declared repositories (`acme/api`, `globex/api`) | write `owner/name` in "Depends on" |
-| `github_credential_invalid` | 401: expired, revoked or mistyped token of that owner | issue a new token, update `GITHUB_PAT_TOKENS`, restart the worker |
+| `github_credential_invalid` | 401: expired, revoked or mistyped token | issue a new token, update `APP_GITHUB_TOKEN`, restart the worker |
 | `github_rate_limited` | 429, or 403 with a rate-limit signal | **retried automatically**; `Retry-After` / `x-ratelimit-reset` honoured (cap 900 s) |
 | `github_unavailable` | 5xx, timeout, transport error, unusable body | **retried automatically** |
 | `repository_profile_unsupported` | repository archived, or its primary language is reported as not Python | unarchive it or name a Python repository (a repository reporting no language is accepted) |
@@ -98,7 +97,7 @@ cp .env.example .env && chmod 600 .env      # fill in values; never commit .env;
 Minimum `.env` values:
 - **AWS (local Floci):** `ACCA_AWS_ENDPOINT_URL=http://127.0.0.1:4566` (required in development and test) and the `ACCA_*` table, queue and bucket names (the `.env.example` defaults match the bootstrap).
 - **Jira:** `JIRA_BASE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN`, `JIRA_WEBHOOK_SECRET`, `JIRA_PROJECT_KEYS`.
-- **GitHub:** `GITHUB_PAT_TOKENS` (one fine-grained PAT per repository owner, JSON `{"owner":"github_pat_..."}`; each: Metadata read, Contents read/write, Pull requests read/write), or the legacy `GITHUB_PAT_TOKEN` with `GITHUB_PAT_TOKEN_OWNER` (required with it; an old `.env` with only `GITHUB_PAT_TOKEN` fails at startup until the owner is set). Which to use, formats and three worked examples: [CONFIGURATION.md](CONFIGURATION.md#repository-mapping-and-github-tokens-how-to-configure).
+- **GitHub:** `APP_GITHUB_TOKEN`, one token for every repository: a fine-grained token whose resource owner is your organisation (Metadata read, Contents read/write, Pull requests read/write), or a classic token when repositories sit under several owners. Details: [CONFIGURATION.md](CONFIGURATION.md#repository-mapping-and-the-github-token).
 - **Commit identity:** `GIT_COMMIT_IDENTITY_NAME` and `GIT_COMMIT_IDENTITY_EMAIL`, the author and committer of every commit (the worker does not start without both).
 - **Model:** `LLM_PROVIDER=anthropic`, `LLM_MODEL=claude-haiku-5-5`, `ANTHROPIC_API_KEY`. For production use `LLM_PROVIDER=bedrock` with `BEDROCK_REGION` and AWS credentials.
 - **Workspaces:** `WORKSPACE_ROOT`, `ARTIFACT_ROOT` (absolute, `~/...` or `./...` in the checkout; the example ships `./var/workspaces` and `./var/artifacts`) and `WORKSPACE_IMAGE`.
@@ -139,7 +138,7 @@ Details are in [SETUP-JIRA-WEBHOOK.md](SETUP-JIRA-WEBHOOK.md).
 
 ## 5. Choose repositories (no registration)
 
-1. Create a fine-grained PAT **per repository owner** with **Only select repositories** and add the repository to it ([SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md)); put it in `GITHUB_PAT_TOKENS` under that owner. Granting it is the whole onboarding step.
+1. Create a fine-grained token for your organisation with **Only select repositories**, add the repository to it ([SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md)) and set it as `APP_GITHUB_TOKEN`. Giving the token access is the whole onboarding step.
 2. Map a keyword to it: `uv run ai-code-change mappings add <keyword> --repository <owner>/<repo> --role "<role>" --description "<what it does>"` (the table is created by `make infra-bootstrap`). The built-in default Python profile is used (there are no per-repository profiles, test commands or limits).
 3. Check the token read-only: `make github-verify`.
 

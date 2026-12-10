@@ -42,7 +42,7 @@ sequenceDiagram
     Q-->>W: ReceiveMessage (long poll, visibility = lease)
     W->>DB: conditional claim (lease, heartbeat), DynamoDB decides ownership
     W->>J: read issue (REST, read-only) and, per phase, its image/PDF attachments by id (validated, stored once in S3, ADR-017)
-    W->>GH: Summary keywords -> mapping table; check every repository live with its owner's PAT (read-only GET; ADR-023, ADR-021)
+    W->>GH: Summary keywords -> mapping table; check every repository live with the GitHub token (read-only GET; ADR-023)
     W->>G: start(attempt)
     G->>GH: re-read repository (token access check) + pin default branch to one commit
     G->>A: planning phase (read-only sandbox) -> plan
@@ -131,7 +131,7 @@ agent with its reason. They never enter the Docker sandbox. Details:
 ```
 Jira issue --webhook--> Lambda --job--> worker: IntakeHandler
    the Summary's [keyword, ...] declaration + the mapping table are the only selection (ADR-023);
-   every repository is preflighted with its owner's PAT (GITHUB_PAT_TOKENS), all or nothing
+   every repository is preflighted with the GitHub token (APP_GITHUB_TOKEN), all or nothing
    one repository          -> single attempt (unchanged)
    several repositories    -> Coordinator (application/multirepo): preflight all, DAG, parent row
                                -> code_change.child jobs (one per repository, bounded parallel)

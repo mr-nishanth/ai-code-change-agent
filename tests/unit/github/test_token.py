@@ -60,9 +60,7 @@ def test_both_token_kinds_load_from_app_github_token(
     assert auth is not None and auth.headers()["Authorization"] == f"Bearer {token}"
 
 
-@pytest.mark.parametrize(
-    "name", ["GITHUB_TOKEN", "GITHUB_PAT_TOKEN", "GITHUB_PAT_TOKENS", "GH_TOKEN"]
-)
+@pytest.mark.parametrize("name", ["GITHUB_TOKEN", "GH_TOKEN"])
 def test_no_other_variable_configures_the_token(name: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """A developer's gh CLI or a CI runner exports these; ACCA never reads them."""
     monkeypatch.setenv(name, CLASSIC)

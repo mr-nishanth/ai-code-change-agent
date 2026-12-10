@@ -814,7 +814,7 @@ async def test_a_multi_repository_story_in_manual_mode_completes_its_parent_once
                         return None
                     return status if status is AttemptStatus.FAILED else None
 
-                await until(b_ended, "child B FAILED after its owner's token was revoked", 240)
+                await until(b_ended, "child B FAILED after the token lost access to B", 240)
                 assert len(web.writes()) == writes_before and web.pulls == {}
                 continue
             await cli("changes", "approve", str(attempt.id), "--gate", "PLAN",

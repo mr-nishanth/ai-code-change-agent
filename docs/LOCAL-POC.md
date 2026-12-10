@@ -38,7 +38,7 @@ obsolete names without printing values.
 | `ACCA_AWS_ENDPOINT_URL`, `WORKSPACE_ROOT`, `ARTIFACT_ROOT`, `WORKSPACE_IMAGE` | the local stack (the values in `.env.example` work; build the image with `make image-build`) |
 | `JIRA_BASE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN` | Jira REST: reading the issue, commenting on it |
 | `JIRA_WEBHOOK_SECRET`, `JIRA_PROJECT_KEYS` | webhook signature and accepted projects. The Lambda gets them at deploy: after a change run `make lambda-deploy-local` |
-| `GITHUB_PAT_TOKENS` | one token per repository owner (or `GITHUB_PAT_TOKEN` with `GITHUB_PAT_TOKEN_OWNER`) |
+| `APP_GITHUB_TOKEN` | the GitHub token (fine-grained for your organisation, or classic) |
 | `GIT_COMMIT_IDENTITY_NAME`, `GIT_COMMIT_IDENTITY_EMAIL` | author of the commits |
 | `APPROVAL_SIGNING_KEY` | signs approvals, see below |
 | `LLM_PROVIDER`, `LLM_MODEL` | the model |
@@ -102,9 +102,8 @@ runs start at once and cost money too.
 3. **Name the repository:** map a keyword to it once
    ([`make repo-add`](#register-list-update-unregister)),
    then start the issue's Summary with it: `[keyword] Title`. A description line never selects a
-   repository. The repository must be granted to its owner's GitHub token (`GITHUB_PAT_TOKENS`, or the
-   legacy `GITHUB_PAT_TOKEN` with `GITHUB_PAT_TOKEN_OWNER`; see
-   [CONFIGURATION.md](CONFIGURATION.md#repository-mapping-and-github-tokens-how-to-configure)). To open a draft PR, also set
+   repository. The GitHub token (`APP_GITHUB_TOKEN`) must have access to the repository; see
+   [CONFIGURATION.md](CONFIGURATION.md#repository-mapping-and-the-github-token). To open a draft PR, also set
    `GIT_COMMIT_IDENTITY_NAME` and `GIT_COMMIT_IDENTITY_EMAIL`. Keep the change small and about code that
    already exists, and write explicit acceptance criteria. You may attach screenshots or PDFs; the dry run
    lists which ones would be sent and which would be skipped, with the reason. A Summary may declare

@@ -4,7 +4,7 @@ Intake never trusts the webhook payload: it re-reads the Story from Jira and tak
 ONLY from the Summary's leading `[keyword, ...]` declaration, looked up in the repository mapping
 table (one repository: a single-repository run; several: the multi-repository fan-out in declared
 order; never from the description, never a default). Every
-repository is authorised before anything starts by a live check with its owner's own credential
+repository is authorised before anything starts by a live check against the Git host token
 (application/repositories/live_resolver.py, application/multirepo/preflight.py); the canonical
 target and the resolution snapshot are stored on the request, the single active attempt is created
 (or re-used) and the workflow starts. A retried intake reuses what is stored (never re-reads a
