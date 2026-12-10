@@ -1,6 +1,4 @@
-provider "aws" {
-  region = var.aws_region
-}
+# The provider is configured by the caller (infra/terraform/aws).
 
 data "aws_caller_identity" "current" {}
 
@@ -31,25 +29,68 @@ resource "aws_lambda_function" "webhook" {
   memory_size      = var.memory_size
   timeout          = var.timeout
 
+  layers = [aws_lambda_layer_version.load_secret.arn]
+
   # Names as read by core/config.py Settings. The handler never calls a model, so there is no
-  # LLM_PROVIDER: only the worker requires bedrock in staging/production.
+  # LLM_PROVIDER: only the worker requires bedrock in staging/production. JIRA_WEBHOOK_SECRET is
+  # not here: the wrapper script reads it from Secrets Manager when the runtime starts, so the
+  # value is in neither the function configuration nor the Terraform state.
   environment {
-    variables = {
-      APP_ENV                           = var.app_env
-      LOG_LEVEL                         = var.log_level
-      LOG_JSON                          = tostring(var.log_json)
-      JIRA_WEBHOOK_SECRET               = var.jira_webhook_secret
-      JIRA_PROJECT_KEYS                 = join(",", var.jira_project_keys)
-      JIRA_WEBHOOK_EVENT                = var.jira_webhook_event
-      JIRA_WEBHOOK_MAX_BODY_BYTES       = tostring(var.jira_webhook_max_body_bytes)
+    variables = merge({
+      APP_ENV                      = var.app_env
+      LOG_LEVEL                    = var.log_level
+      LOG_JSON                     = tostring(var.log_json)
+      AWS_LAMBDA_EXEC_WRAPPER      = "/opt/load-secret"
+      JIRA_WEBHOOK_SECRET_ARN      = var.jira_webhook_secret_arn
+      JIRA_PROJECT_KEYS            = join(",", var.jira_project_keys)
+      JIRA_WEBHOOK_EVENT           = var.jira_webhook_event
+      JIRA_WEBHOOK_MAX_BODY_BYTES  = tostring(var.jira_webhook_max_body_bytes)
       JIRA_DELIVERY_RETENTION_DAYS = tostring(var.jira_delivery_retention_days)
-      JOB_MAX_ATTEMPTS                  = tostring(var.job_max_attempts)
-      APP_AWS_REGION                   = var.aws_region
+      JOB_MAX_ATTEMPTS             = tostring(var.job_max_attempts)
+      APP_AWS_REGION               = var.aws_region
       DYNAMODB_TABLE_NAME          = var.dynamodb_table_name
-    }
+    }, var.extra_environment)
   }
 
-  depends_on = [aws_cloudwatch_log_group.function, aws_iam_role_policy.webhook]
+  depends_on = [
+    aws_cloudwatch_log_group.function,
+    aws_iam_role_policy.webhook,
+    aws_iam_role_policy.webhook_secret,
+  ]
+}
+
+# ---- webhook secret -----------------------------------------------------------------------------
+
+# A layer with one wrapper script (/opt/load-secret):
+# https://docs.aws.amazon.com/lambda/latest/dg/runtimes-modify.html#runtime-wrapper
+data "archive_file" "load_secret" {
+  type             = "zip"
+  output_path      = "${path.root}/.terraform/${var.name}-load-secret.zip"
+  output_file_mode = "0755"
+
+  source {
+    filename = "load-secret"
+    content  = file("${path.module}/load-secret.sh")
+  }
+}
+
+resource "aws_lambda_layer_version" "load_secret" {
+  layer_name       = "${var.name}-load-secret"
+  filename         = data.archive_file.load_secret.output_path
+  source_code_hash = data.archive_file.load_secret.output_base64sha256
+}
+
+data "aws_iam_policy_document" "webhook_secret" {
+  statement {
+    actions   = ["secretsmanager:GetSecretValue"]
+    resources = [var.jira_webhook_secret_arn]
+  }
+}
+
+resource "aws_iam_role_policy" "webhook_secret" {
+  name   = "${var.name}-secret"
+  role   = aws_iam_role.webhook.id
+  policy = data.aws_iam_policy_document.webhook_secret.json
 }
 
 # ---- execution role -----------------------------------------------------------------------------

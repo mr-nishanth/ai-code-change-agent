@@ -79,10 +79,9 @@ variable "log_json" {
   default     = true
 }
 
-variable "jira_webhook_secret" {
-  description = "JIRA_WEBHOOK_SECRET: the HMAC secret Jira signs deliveries with."
+variable "jira_webhook_secret_arn" {
+  description = "ARN of the Secrets Manager secret holding the HMAC secret Jira signs deliveries with (the plain string)."
   type        = string
-  sensitive   = true
 }
 
 variable "jira_project_keys" {
@@ -125,6 +124,12 @@ variable "job_max_attempts" {
 }
 
 variable "dynamodb_table_name" {
-  description = "DYNAMODB_TABLE_NAME: the application table (created outside this root)."
+  description = "DYNAMODB_TABLE_NAME: the application table (created by the caller)."
   type        = string
+}
+
+variable "extra_environment" {
+  description = "Function environment variables added to, or overriding, the ones above. Used by the local Floci test."
+  type        = map(string)
+  default     = {}
 }

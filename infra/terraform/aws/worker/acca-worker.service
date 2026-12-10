@@ -1,0 +1,29 @@
+[Unit]
+Description=ACCA worker
+Wants=network-online.target
+After=network-online.target docker.service
+Requires=docker.service
+# Retry for ever: for example until the operator has set the secret.
+StartLimitIntervalSec=0
+
+[Service]
+User=acca
+Group=acca
+SupplementaryGroups=docker
+WorkingDirectory=/opt/acca/app
+EnvironmentFile=/etc/acca/worker.env
+# Written by ExecStartPre: root-only, on tmpfs. systemd reads it before ExecStart.
+EnvironmentFile=-/run/acca/secrets.env
+# "+": run this step as root.
+ExecStartPre=+/bin/sh /opt/acca/app/infra/terraform/aws/worker/acca-prepare.sh
+ExecStart=/opt/acca/venv/bin/ai-code-change worker
+Restart=always
+RestartSec=30
+# The first start pulls the images.
+TimeoutStartSec=900
+NoNewPrivileges=true
+StandardOutput=append:/var/log/acca/worker.log
+StandardError=append:/var/log/acca/worker.log
+
+[Install]
+WantedBy=multi-user.target
