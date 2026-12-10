@@ -1,0 +1,3 @@
+#!/bin/sh
+# Enable once per clone with: make graphify-setup
+exec sh "$(git rev-parse --show-toplevel)/scripts/graphify.sh" hook

@@ -71,6 +71,10 @@ Never run a plain `ngrok http 4566`: it publishes every Floci service (DynamoDB,
 with the webhook secret) without authentication. `--host-header` pins the tunnel to the webhook API, so any other
 path gets 404. Full walkthrough: [docs/GETTING-STARTED.md](docs/GETTING-STARTED.md#10-local-poc-demo-on-floci).
 
+## Code graph (Graphify)
+
+`graphify-out/` holds a knowledge graph of this repository, so a fresh clone can be queried at once (`graphify query "..."`). After cloning, run `make graphify-setup` once: a pre-commit hook then keeps the graph in the same commit as your changes. Details: [docs/GRAPHIFY.md](docs/GRAPHIFY.md).
+
 ## Webhook ingress (Lambda)
 
 Jira posts to `POST /webhooks/jira` on an API Gateway HTTP API (payload format 2.0), which invokes a

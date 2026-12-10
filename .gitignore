@@ -26,6 +26,12 @@ node_modules/
 *.tfplan
 crash.log
 
+# Graphify: only the three shared artifacts are committed (docs/GRAPHIFY.md)
+graphify-out/*
+!graphify-out/graph.json
+!graphify-out/GRAPH_REPORT.md
+!graphify-out/graph.html
+
 # Browser credentials (S2138): never commit; see config/browser-credentials.example.json
 .secrets/
 config/browser-credentials*.json

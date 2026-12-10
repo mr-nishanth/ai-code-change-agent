@@ -215,6 +215,16 @@ tunnel-status: ## OPTIONAL Level 3 only: the public Jira webhook URL of the runn
 tunnel-stop: ## stop the ngrok tunnel started by tunnel-start
 	@pkill -f 'ngrok http 4566 --host-header=' && echo "tunnel stopped" || echo "tunnel was not running"; rm -f $(TUNNEL_PID)
 
+# ---- code graph (docs/GRAPHIFY.md) -------------------------------------------------------------------
+
+.PHONY: graphify-setup graphify-refresh graphify-check
+graphify-setup: ## once per clone: download the pinned Graphify and enable the pre-commit hook
+	sh scripts/graphify.sh setup
+graphify-refresh: ## rebuild graphify-out/ from the staged files and stage it
+	sh scripts/graphify.sh refresh
+graphify-check: ## fail if the staged graphify-out/ is stale (read-only)
+	sh scripts/graphify.sh check
+
 # ---- cleanup -----------------------------------------------------------------------------------------
 
 .PHONY: clean clean-floci-data
