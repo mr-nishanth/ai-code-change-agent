@@ -49,7 +49,7 @@ obsolete names without printing values.
 signature is checked just before ACCA pushes to GitHub, so someone who can write to the database cannot
 fake an approval and get code pushed. For example, a record added by hand that says "`cli:alice` approved
 this change" has no valid signature, so the worker ignores it and pushes nothing. The key itself is never
-stored in the database. Create it once with `openssl rand -hex 32`, keep it secret and never commit it. If
+stored in the database. Create it once with `make approval-key`, keep it secret and never commit it. If
 you change it, approvals still waiting for delivery stop being accepted.
 
 ### Issue Summary
@@ -176,47 +176,102 @@ The webhook records one request per issue: a permanent guard on the real Jira is
 for the same issue answers `duplicate` and creates no job, even with a new delivery id. That is why every
 end-to-end run needs a new issue, and why `run-issue` refuses one that was already accepted.
 
-## Targets
+## Command reference
 
-Columns: **Infra** starts or changes local infrastructure; **Sends** posts a webhook to the local API;
-**LLM / GitHub / Jira** says whether a model call or an external write can follow (always through the
-worker, as configured, within the budget); **Confirm** says whether it asks first.
+Every operator make target, with one example each (`make help` lists them in the terminal). **Writes**
+says what the command changes: "no" is read-only. "Paid run" means model calls, GitHub draft pull
+requests and Jira comments can follow, always through the worker, as configured, within its per-phase
+caps. Ids come from `make issue-status` (request, attempt) and `make change-show` (hashes, approvals).
+Values are passed to the command as text: quotes, `$` and `;` in them run nothing.
 
-| Target | Purpose | Infra | Sends | LLM / GitHub / Jira | Confirm | Stop |
-|---|---|---|---|---|---|---|
-| `help` | list targets | | | | | |
-| `local-prepare` | Floci up, bootstrap, deploy Lambda, show status (idempotent) | yes | | | | |
-| `local-status` (= `status`) | Floci resources, Lambda and API, queue depth, worker (read-only) | | | | | |
-| `local-up` (= `up`) | local-prepare + background worker; refuses unless the queue is provably empty (`FORCE=1`) | yes | | yes, for queued jobs | | `local-down` |
-| `local-down` (= `down`) | stop the worker (and an optional tunnel); Floci keeps running | | | | | |
-| `run-issue ISSUE=..` | the whole local E2E for one issue (see above) | ensures | yes | yes, if delivery and reporting are enabled (real writes) | none; use `DRY_RUN=1` first | Ctrl-C stops watching; `worker-stop` |
-| `run-issue ISSUE=.. DRY_RUN=1` | checks + read-only preflight | ensures | | | | |
-| `issue-status ISSUE=..` | request and attempt state (read-only) | | | | | |
-| `repo-list` | registered repositories (read-only) | | | | | |
-| `repo-add`, `repo-update`, `repo-disable`, `repo-enable` | change the keyword to repository table (see above) | local table | | | | `repo-enable` undoes `repo-disable` |
-| `infra-up` / `infra-down` | start (wait for healthy) / stop Floci; data stays in volume `acca_floci_data` | yes | | | | |
-| `infra-bootstrap` | tables, queue + DLQ, buckets (idempotent) | yes | | | | |
-| `infra-status`, `infra-logs` | resources / follow the Floci log | | | | | Ctrl-C |
-| `lambda-build` | reproducible `dist/webhook-lambda.zip` | | | | | |
-| `lambda-deploy-local` (= `lambda-deploy`) | create or update role, function and HTTP API on Floci | yes | | | | `lambda-delete` |
-| `lambda-status` | function state, API id, route, invoke URL, pinned ngrok command | | | | | |
-| `webhook-synthetic` (= `test-webhook`) | level 1 synthetic delivery | | yes | job fails at the worker (no such issue) | | |
-| `jira-sim ISSUE=.. [DRY_RUN=1]` | signed delivery for a real issue; checks only its project and Summary declaration, no monitoring (prefer `run-issue`) | | yes | yes, if a worker runs | | |
-| `image-build` / `image-build-browser` | build the execution / browser image; skipped when the tag exists, `FORCE=1` rebuilds; optional `ACCA_CORPORATE_CA_FILE` as BuildKit secret | Docker image | | | | |
-| `image-status` | execution and browser image present or missing, tag, short id (read-only) | | | | | |
-| `doctor` | read-only prerequisite check (uv, Python 3.12, Docker, architecture, CA variables); needs only python3 | | | | | |
-| `worker` | worker in the foreground; it also runs the outbox relay | | | yes, for queued jobs | | Ctrl-C |
-| `worker-start` / `worker-stop` | background worker (`var/log/worker.log`) / graceful stop | | | yes, for queued jobs | | `worker-stop` |
-| `worker-status`, `queue-status`, `logs` | worker state, queue depth, follow the log | | | | | Ctrl-C (`logs`) |
-| `github-verify` | read-only PAT check (owner, expiry, accessible repositories) | | | GitHub reads only | | |
-| `env-check` | `.env` key names against the contract (values never printed) | | | | | |
-| `check`, `lint`, `typecheck`, `test` | ruff, mypy, pytest (needs Floci bootstrapped) | | | | | |
-| `acceptance` | `ai-code-change acceptance local` on the committed HEAD in a temporary worktree and branch, removed afterwards (gate G01 refuses the primary checkout); ~8 min; refuses while a worker runs | | | | | Ctrl-C |
-| `tunnel-start` / `tunnel-stop` | **optional level 3 only**: pinned ngrok tunnel to the webhook API | public URL | | | | `tunnel-stop` |
-| `clean` | delete `dist/`, `build/` and tool caches only | | | | | |
-| `clean-floci-data` | **destructive**: `docker compose down -v`, all local jobs, tables and artifacts | yes | | | types `delete` | |
+### Jira issues, runs and results
 
-`clean` never touches `.env`, `.env.bak`, `.work/`, `var/`, Docker volumes or backups.
+| Example | What it does | Writes |
+|---|---|---|
+| `make run-issue ISSUE=KAN-123 DRY_RUN=1` | environment checks and read-only preflight of one Jira issue (any type); sends nothing | starts local services only |
+| `make run-issue ISSUE=KAN-123` | the whole local run for one issue (see above); no prompt. Ctrl-C stops watching, not the worker | **paid run** |
+| `make issue-status ISSUE=KAN-123` | request and attempt state of one issue | no |
+| `make costs ISSUE=KAN-123` | model cost per stage, attempt and repository | no |
+| `make jira-sim ISSUE=KAN-123 DRY_RUN=1` | signed delivery for a real issue without monitoring (prefer `run-issue`); `DRY_RUN=1` does not send | without `DRY_RUN`: a job, then a paid run if a worker runs |
+| `make webhook-synthetic ISSUE_KEY=KAN-999` | synthetic delivery, no Jira call; the job later fails at the worker | a job in the local tables |
+
+### Approvals, reports and failed jobs
+
+| Example | What it does | Writes |
+|---|---|---|
+| `make change-show ID=<attempt-id>` | one attempt, its artifact hashes and approvals | no |
+| `make change-approve ID=<attempt-id> GATE=PLAN SHA256=<hash>` | approve the plan or final artifact with that exact hash (`GATE=PLAN` or `FINAL`) | **an approval; the paid run continues** |
+| `make change-reject ID=<attempt-id> GATE=FINAL SHA256=<hash> REASON="wrong file"` | reject it; `REASON` is optional and shown in Jira | **a rejection; the attempt ends; Jira comment** |
+| `make change-revoke ID=<attempt-id> APPROVAL=<approval-id>` | revoke one approval so delivery cannot use it | a revocation |
+| `make change-retry ID=<child-id>` | re-run one failed repository of a multi-repository issue, and those it blocked | **paid run** |
+| `make reports STATE=FAILED_PERMANENT` | newest Jira reports and their delivery state; `STATE` is optional | no |
+| `make report-show ID=attempt-<attempt-id>` | one report, never its text | no |
+| `make report-requeue ID=attempt-<attempt-id>` | post a permanently failed report again, after fixing the cause | **the report; the worker comments on Jira** |
+| `make jobs-dlq` | peek at dead-lettered jobs | only each message's receive count |
+
+### Repositories, settings and keys
+
+| Example | What it does | Writes |
+|---|---|---|
+| `make repo-list` | registered repositories | no |
+| `make repo-add KEY=shop REPO=owner/shop-service ROLE="Shop backend" DESC="Orders API"` | register a keyword | the mapping table |
+| `make repo-update KEY=shop DESC="Orders API and refunds"` | change `REPO`, `ROLE` or `DESC` | the mapping table |
+| `make repo-disable KEY=shop` | unregister: issues naming it are refused | the mapping table |
+| `make repo-enable KEY=shop` | register it again | the mapping table |
+| `make github-verify` | check the GitHub token and the repositories it can access | no |
+| `make env-check` | `.env` key names against the contract; values never printed | no |
+| `make env-sync` | preview `.env` rewritten with the comments and order of `.env.example`; key names only | no |
+| `make env-sync APPLY=1` | do it; values are copied unchanged | `.env` (backup `.env.bak`) |
+| `make approval-key` | print a new value for `APPROVAL_SIGNING_KEY` | no |
+
+### Local stack and worker
+
+| Example | What it does | Writes |
+|---|---|---|
+| `make local-prepare` | Floci up, tables and queue, deploy the webhook Lambda, show status (idempotent) | local services |
+| `make local-status` (= `make status`) | Floci resources, Lambda and API, queue depth, worker | no |
+| `make local-up` (= `make up`) | local-prepare and a background worker; refuses while jobs are pending (`FORCE=1` overrides) | local services; **paid run** for queued jobs |
+| `make local-down` (= `make down`) | stop the worker and an optional tunnel; Floci keeps running | stops processes |
+| `make worker` | worker in the foreground (Ctrl-C stops it); also runs the outbox relay | **paid run** for queued jobs |
+| `make worker-start` | worker in the background (`var/log/worker.log`) | **paid run** for queued jobs |
+| `make worker-stop` | graceful stop | stops the worker |
+| `make worker-status` | is the worker running; last log lines | no |
+| `make queue-status` | job queue and DLQ depth | no |
+| `make logs` | follow the worker log | no |
+| `make infra-up` | start Floci and wait until healthy | starts a container |
+| `make infra-bootstrap` | tables, queue and DLQ, buckets (idempotent) | local resources |
+| `make infra-down` | stop Floci; data stays in volume `acca_floci_data` | stops a container |
+| `make infra-status` | Floci container, tables, queues, buckets | no |
+| `make infra-logs` | follow the Floci log | no |
+| `make lambda-build` | reproducible `dist/webhook-lambda.zip` | `dist/` |
+| `make lambda-deploy-local` (= `make lambda-deploy`) | create or update the webhook Lambda and HTTP API on Floci | local resources |
+| `make lambda-status` | function state, API id, route, invoke URL | no |
+| `make lambda-delete` | remove the Lambda, API and role from Floci | local resources |
+| `make tunnel-start` | **optional level 3 only**: pinned ngrok tunnel to the webhook API | **a public URL** |
+| `make tunnel-status` | the public webhook URL of that tunnel | no |
+| `make tunnel-stop` | stop the tunnel | stops a process |
+
+### Setup, images, checks and cleanup
+
+| Example | What it does | Writes |
+|---|---|---|
+| `make help` | list targets | no |
+| `make doctor` | prerequisite check (uv, Python 3.12, Docker, architecture, CA); needs only python3 | no |
+| `make install` | install the locked dependencies | `.venv` |
+| `make image-build FORCE=1` | build the execution image; without `FORCE=1` skipped when the tag exists; optional `ACCA_CORPORATE_CA_FILE` | a Docker image |
+| `make image-build-browser` | the same for the browser image | a Docker image |
+| `make image-status` | both images: present or missing, tag, short id | no |
+| `make check` | lint, type check and tests | local test data |
+| `make lint` | ruff lint and format check | no |
+| `make typecheck` | mypy | no |
+| `make test` | full test suite (needs Floci bootstrapped) | local test data |
+| `make acceptance` | acceptance gates on the committed HEAD in a temporary worktree (about 10 min; stop the worker first) | temporary worktree and branch, removed |
+| `make sandbox-check` | sandbox acceptance; only a real Linux Docker host (the EC2 host) counts | runs containers; `var/linux-sandbox-evidence.json` |
+| `make graphify-setup` | once per clone: pre-commit hook for the code graph | git hook config |
+| `make graphify-refresh` | rebuild `graphify-out/` from the staged files | `graphify-out/`, staged |
+| `make graphify-check` | fail if the staged graph is stale | no |
+| `make clean` | delete `dist/`, `build/` and tool caches; never `.env`, `.env.bak`, `.work/`, `var/`, Docker volumes or backups | deletes build output |
+| `make clean-floci-data` | delete Floci and its data volume (all local jobs, tables, artifacts); asks you to type `delete` | **destructive** |
 
 ## Operations runbook
 

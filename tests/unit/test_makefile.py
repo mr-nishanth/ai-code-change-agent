@@ -5,10 +5,13 @@ import os
 import re
 import shutil
 import subprocess
+import uuid
 from pathlib import Path
 
 import pytest
 
+from ai_code_change_agent.application.jira.reports import ReportState
+from ai_code_change_agent.cli.main import build_parser
 from ai_code_change_agent.cli.mappings import add_mappings_parser
 
 MAKEFILE = Path(__file__).resolve().parents[2] / "Makefile"
@@ -22,6 +25,9 @@ REQUIRED = {
     "worker", "worker-start", "worker-stop", "worker-status", "queue-status", "github-verify",
     "clean", "clean-floci-data",
     "repo-list", "repo-add", "repo-update", "repo-disable", "repo-enable",
+    "env-sync", "approval-key", "costs", "reports", "report-show", "report-requeue", "jobs-dlq",
+    "change-show", "change-retry", "change-approve", "change-reject", "change-revoke",
+    "sandbox-check",
 }  # fmt: skip
 
 
@@ -161,6 +167,12 @@ HOSTILE = (
 )
 
 
+MAKE_ARGUMENTS = (
+    "KEY", "REPO", "ROLE", "DESC", "ISSUE", "ID", "GATE", "SHA256", "REASON", "APPROVAL", "STATE",
+    "APPLY",
+)  # fmt: skip
+
+
 def _repo_make(
     tmp_path: Path, target: str, *assignments: str
 ) -> tuple[subprocess.CompletedProcess[str], list[str] | None]:
@@ -169,7 +181,7 @@ def _repo_make(
     fake = tmp_path / "uv"
     fake.write_text(f'#!/bin/sh\nprintf "%s\\0" "$@" > "{record}"\n')
     fake.chmod(0o755)
-    env = {k: v for k, v in os.environ.items() if k not in ("KEY", "REPO", "ROLE", "DESC")}
+    env = {k: v for k, v in os.environ.items() if k not in MAKE_ARGUMENTS}
     env.pop("MAKEFLAGS", None)
     result = subprocess.run(  # noqa: S603
         ["make", "-s", "-f", str(MAKEFILE), target, f"UV={fake}", *assignments],  # noqa: S607
@@ -266,3 +278,150 @@ def test_repo_targets_print_usage_when_a_value_is_missing(
     assert result.returncode == 2
     assert f"usage: make {target} KEY=" in result.stdout
     assert argv is None
+
+
+# ---- operator commands: thin wrappers over the CLI and two scripts ------------------------------
+
+ATTEMPT = "11111111-1111-4111-8111-111111111111"
+APPROVAL = "22222222-2222-4222-8222-222222222222"
+DIGEST = "a" * 64
+
+
+def _cli(argv: list[str]) -> argparse.Namespace:
+    """The real CLI parser accepts what the target sends."""
+    assert argv[:2] == ["run", "ai-code-change"]
+    return build_parser().parse_args(argv[2:])
+
+
+@pytest.mark.skipif(shutil.which("make") is None, reason="make not installed")
+@pytest.mark.parametrize(
+    ("target", "assignments", "expected"),
+    [
+        ("costs", ["ISSUE=KAN-123"], {"area": "costs", "issue": ["KAN-123"]}),
+        ("reports", [], {"area": "reports", "command": "list", "state": None}),
+        ("report-show", ["ID=attempt-1"], {"command": "show", "report_id": "attempt-1"}),
+        ("report-requeue", ["ID=attempt-1"], {"command": "requeue", "report_id": "attempt-1"}),
+        ("jobs-dlq", [], {"area": "jobs", "command": "dlq"}),
+        ("change-show", [f"ID={ATTEMPT}"], {"command": "show", "attempt": uuid.UUID(ATTEMPT)}),
+        (
+            "change-retry",
+            [f"ID={ATTEMPT}"],
+            {"command": "retry-child", "child": uuid.UUID(ATTEMPT)},
+        ),
+        (
+            "change-approve",
+            [f"ID={ATTEMPT}", "GATE=PLAN", f"SHA256={DIGEST}"],
+            {"command": "approve", "attempt": uuid.UUID(ATTEMPT), "gate": "PLAN", "sha256": DIGEST},
+        ),
+        (
+            "change-reject",
+            [f"ID={ATTEMPT}", "GATE=FINAL", f"SHA256={DIGEST}"],
+            {"command": "reject", "gate": "FINAL", "sha256": DIGEST, "reason": None},
+        ),
+        (
+            "change-reject",
+            [f"ID={ATTEMPT}", "GATE=FINAL", f"SHA256={DIGEST}", "REASON=wrong file"],
+            {"command": "reject", "reason": "wrong file"},
+        ),
+        (
+            "change-revoke",
+            [f"ID={ATTEMPT}", f"APPROVAL={APPROVAL}"],
+            {"command": "revoke", "attempt": uuid.UUID(ATTEMPT), "approval": uuid.UUID(APPROVAL)},
+        ),
+    ],
+)
+def test_operator_targets_call_the_cli(
+    tmp_path: Path, target: str, assignments: list[str], expected: dict[str, object]
+) -> None:
+    result, argv = _repo_make(tmp_path, target, *assignments)
+    assert result.returncode == 0, result.stderr
+    assert argv is not None
+    parsed = vars(_cli(argv))
+    assert {name: parsed[name] for name in expected} == expected
+
+
+@pytest.mark.skipif(shutil.which("make") is None, reason="make not installed")
+def test_reports_filters_by_state(tmp_path: Path) -> None:
+    state = next(iter(ReportState)).value
+    result, argv = _repo_make(tmp_path, "reports", f"STATE={state}")
+    assert result.returncode == 0, result.stderr
+    assert argv is not None and _cli(argv).state == state
+
+
+@pytest.mark.skipif(shutil.which("make") is None, reason="make not installed")
+@pytest.mark.parametrize(
+    ("target", "name", "others"),
+    [
+        ("costs", "ISSUE", []),
+        ("reports", "STATE", []),
+        ("report-show", "ID", []),
+        ("change-reject", "REASON", [f"ID={ATTEMPT}", "GATE=PLAN", f"SHA256={DIGEST}"]),
+        ("change-revoke", "APPROVAL", [f"ID={ATTEMPT}"]),
+    ],
+)
+def test_operator_targets_never_run_a_hostile_value(
+    tmp_path: Path, target: str, name: str, others: list[str]
+) -> None:
+    result, argv = _repo_make(tmp_path, target, *others, f"{name}={HOSTILE}")
+    assert result.returncode == 0, result.stderr
+    assert argv is not None and any(HOSTILE in word for word in argv)
+    assert not list(tmp_path.glob("pwned*"))
+
+
+@pytest.mark.skipif(shutil.which("make") is None, reason="make not installed")
+@pytest.mark.parametrize(
+    ("target", "assignments"),
+    [
+        ("costs", []),
+        ("report-show", []),
+        ("report-requeue", []),
+        ("change-show", []),
+        ("change-retry", []),
+        ("change-approve", [f"ID={ATTEMPT}", "GATE=PLAN"]),
+        ("change-approve", [f"ID={ATTEMPT}", f"SHA256={DIGEST}"]),
+        ("change-approve", ["GATE=PLAN", f"SHA256={DIGEST}"]),
+        ("change-reject", [f"ID={ATTEMPT}"]),
+        ("change-revoke", [f"ID={ATTEMPT}"]),
+        ("change-revoke", [f"APPROVAL={APPROVAL}"]),
+        ("env-sync", ["APPLY=yes"]),
+    ],
+)
+def test_operator_targets_print_usage_when_a_value_is_missing_or_wrong(
+    tmp_path: Path, target: str, assignments: list[str]
+) -> None:
+    result, argv = _repo_make(tmp_path, target, *assignments)
+    assert result.returncode == 2
+    assert f"usage: make {target}" in result.stdout
+    assert argv is None
+
+
+@pytest.mark.skipif(shutil.which("make") is None, reason="make not installed")
+@pytest.mark.parametrize(("assignments", "flags"), [([], []), (["APPLY=1"], ["--apply"])])
+def test_env_sync_previews_unless_apply_is_one(
+    tmp_path: Path, assignments: list[str], flags: list[str]
+) -> None:
+    result, argv = _repo_make(tmp_path, "env-sync", *assignments)
+    assert result.returncode == 0, result.stderr
+    assert argv == ["run", "python", "scripts/sync_env_comments.py", ".env", *flags]
+
+
+@pytest.mark.skipif(shutil.which("make") is None, reason="make not installed")
+def test_sandbox_check_requires_genuine_linux(tmp_path: Path) -> None:
+    result, argv = _repo_make(tmp_path, "sandbox-check")
+    assert result.returncode == 0, result.stderr
+    assert argv == ["run", "python", "scripts/linux_sandbox_acceptance.py", "--require-linux"]
+
+
+@pytest.mark.skipif(shutil.which("make") is None, reason="make not installed")
+def test_approval_key_prints_a_new_key_and_writes_nothing(tmp_path: Path) -> None:
+    first, second = (_repo_make(tmp_path, "approval-key")[0] for _ in range(2))
+    assert first.returncode == 0, first.stderr
+    assert re.fullmatch(r"[0-9a-f]{64}\n", first.stdout) and first.stdout != second.stdout
+    assert [p.name for p in tmp_path.iterdir()] == ["uv"]  # only the test's own stand-in
+
+
+def test_the_command_reference_lists_every_documented_target() -> None:
+    reference = (MAKEFILE.parent / "docs" / "LOCAL-POC.md").read_text()
+    reference = reference.split("## Command reference", 1)[1].split("\n## ", 1)[0]
+    documented = set(re.findall(r"^([a-z][a-z0-9-]*):.*## ", TEXT, flags=re.MULTILINE))
+    assert not {t for t in documented if f"make {t}" not in reference}

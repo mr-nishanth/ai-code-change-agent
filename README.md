@@ -55,7 +55,7 @@ make help                              # every target
 
 The local end-to-end run needs no ngrok: the simulator posts the signed event straight to the Floci HTTP API.
 It does not prove that Jira Cloud itself delivers webhooks; that is the separate, optional tunnel test.
-Workflow, test levels, every target and what each changes: [docs/LOCAL-POC.md](docs/LOCAL-POC.md).
+Workflow and test levels: [docs/LOCAL-POC.md](docs/LOCAL-POC.md). Every make command, what it writes and an example: [Command reference](docs/LOCAL-POC.md#command-reference).
 
 Or step by step:
 

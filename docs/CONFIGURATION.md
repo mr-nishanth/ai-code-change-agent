@@ -24,10 +24,10 @@ Settings are defined in `src/ai_code_change_agent/core/config.py` (Pydantic Sett
 Two scripts check a local dotenv file against this contract. Both read **key names only** and never print a value:
 
 ```bash
-uv run python scripts/check_env_keys.py .env              # unknown/obsolete keys, missing required keys (= make env-check)
+make env-check                # unknown/obsolete keys, missing required keys (scripts/check_env_keys.py .env)
+make env-sync                 # dry run: key names and what would happen (scripts/sync_env_comments.py .env)
+make env-sync APPLY=1         # writes .env.bak first, then rewrites .env (... --apply)
 uv run python scripts/check_env_keys.py staging.env --deployed  # staging/production worker file
-uv run python scripts/sync_env_comments.py .env           # dry run: key names and what would happen
-uv run python scripts/sync_env_comments.py .env --apply   # writes .env.bak first, then rewrites .env
 ```
 
 `sync_env_comments.py --apply` refuses to run when `.env.bak` exists (add `--overwrite-backup`). It rewrites the file in `.env.example` order with each key's comment block above it, copies every value and line ending byte for byte (lines are split on `\n` only, as python-dotenv does), drops keys Settings does not read (listing their names) and does not carry over the file's own comments (the backup keeps them). A quoted value that is never closed makes the following lines unreadable (reported by line number only) up to the next line that assigns a Settings key; both scripts then exit with status 2 and `--apply` writes nothing. A file that is not valid UTF-8 is reported as `<path>: not valid UTF-8` (no byte or position) with exit status 2. Like Settings, both scripts treat an empty or whitespace-only value (also `""` or `''`) of an empty-is-unset key as unset: such a required key is listed as missing, and such a must-be-unset key passes `--deployed`.
@@ -136,7 +136,7 @@ It signs every "this change is approved" record that ACCA saves in DynamoDB. The
 
 Example of the attack it stops: someone who can write to the table adds a record saying "`cli:alice` approved this change". Without the key they cannot compute a matching signature, so the worker ignores the record and pushes nothing.
 
-Create it once with `openssl rand -hex 32` (at least 32 bytes), keep it secret and never commit it. If you change it, approvals still waiting for delivery stop being accepted.
+Create it once with `make approval-key` (it runs `openssl rand -hex 32` and writes nothing; at least 32 bytes), keep it secret and never commit it. If you change it, approvals still waiting for delivery stop being accepted.
 
 
 ## Worker: execution sandbox, artifacts and dependencies

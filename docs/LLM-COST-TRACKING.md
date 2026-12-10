@@ -84,7 +84,7 @@ call_cost = input x input_rate + output x output_rate + cache_write_5m x w5 + ca
   - per attempt: its cost;
   - the session total.
 - **Source of the numbers:** both reports are computed from the DynamoDB ledger (strongly consistent reads), so a restarted worker reports correct cumulative totals.
-- **On demand:** `uv run ai-code-change costs --issue KAN-7 [--attempt ID] [--session ID]` prints the same reports.
+- **On demand:** `make costs ISSUE=KAN-7` prints the same reports (`uv run ai-code-change costs` also takes `--attempt ID` and `--session ID`).
 - **Incomplete costs:** missing usage is printed as `at least $X (INCOMPLETE: n call(s) without usage)`, never as zero.
 
 ## Bedrock (staging and production)

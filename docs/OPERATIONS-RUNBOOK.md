@@ -16,11 +16,11 @@ Commands for running ACCA locally (Floci + Docker, no ngrok) and the reasons beh
 | Run one issue, read-only | `make run-issue ISSUE=KAN-123 DRY_RUN=1` | resolves the repository live; sends nothing |
 | Run one issue | `make run-issue ISSUE=KAN-123` | **writes**: model calls, branch, draft PR, Jira report |
 | State of an issue | `make issue-status ISSUE=KAN-123` | request, job, attempts, failure code, Jira report state; no Jira call |
-| Cost of an issue | `uv run ai-code-change costs --issue KAN-123` | from the usage ledger |
-| Jira reports | `uv run ai-code-change reports list` / `show <id>` | never prints comment text |
-| Retry a permanently failed Jira report | `uv run ai-code-change reports requeue <id>` | after the cause (token, permission) is fixed; always looks for an existing comment first, so no duplicate |
-| Dead-lettered jobs | `uv run ai-code-change jobs dlq` | peek only |
-| What the GitHub token can see | `uv run ai-code-change github verify` | read-only |
+| Cost of an issue | `make costs ISSUE=KAN-123` | from the usage ledger |
+| Jira reports | `make reports` / `make report-show ID=<id>` | never prints comment text |
+| Retry a permanently failed Jira report | `make report-requeue ID=<id>` | after the cause (token, permission) is fixed; always looks for an existing comment first, so no duplicate |
+| Dead-lettered jobs | `make jobs-dlq` | peek only |
+| What the GitHub token can see | `make github-verify` | read-only |
 | Images | `make image-status`, `make image-build` | execution image must exist before a run |
 
 ### Starting from a clean slate
@@ -36,14 +36,12 @@ An issue selects its repositories ONLY with the keywords at the start of its Jir
 Local setup: `make infra-bootstrap` (or `sh infra/floci/init/bootstrap.sh`) creates the table `acca-local-repository-mappings`. The worker does not start without it.
 
 ```bash
-uv run ai-code-change mappings list                       # keyword, repository, enabled, role, description (= make repo-list)
-uv run ai-code-change mappings add billing --repository acme/billing-api \
-  --role "Billing backend" --description "Invoices and payment status"
-uv run ai-code-change mappings add invoices --repository acme/billing-api \
-  --role "Billing backend" --description "Invoices and payment status"   # an alias: the repository still runs once
-uv run ai-code-change mappings update billing --repository acme/billing-service
-uv run ai-code-change mappings disable billing            # new issues using it are refused
-uv run ai-code-change mappings enable billing             # re-enable
+make repo-list                       # keyword, repository, enabled, role, description
+make repo-add KEY=billing REPO=acme/billing-api ROLE="Billing backend" DESC="Invoices and payment status"
+make repo-add KEY=invoices REPO=acme/billing-api ROLE="Billing backend" DESC="Invoices and payment status"   # an alias: the repository still runs once
+make repo-update KEY=billing REPO=acme/billing-service
+make repo-disable KEY=billing        # new issues using it are refused
+make repo-enable KEY=billing         # re-enable
 ```
 
 - Edits affect only jobs that are not yet resolved. A resolved request keeps its stored snapshot (`repository_resolution`) through retries; access is still checked live.
@@ -100,7 +98,7 @@ Seen on KAN-57 (repository `mr-nishanth/reynolds_connector`). The repository mat
 
 1. `make issue-status ISSUE=KEY` gives the request status, attempt status and failure code.
 2. The Jira comment states the failure stage, the reason code, fixed validation detail lines (never file content), whether a retry is possible, and whether a branch or pull request may exist.
-3. `uv run ai-code-change costs --issue KEY` shows what was spent. `var/run-issue/KEY.md` holds the last `run-issue` result.
+3. `make costs ISSUE=KEY` shows what was spent. `var/run-issue/KEY.md` holds the last `run-issue` result.
 4. Failure codes ending the attempt are final. File a new issue once the cause is fixed.
 
 ## 4. Issue attachments: skipped files and attachment failures
@@ -154,7 +152,7 @@ Reaper decisions (start-up and every `JOB_SWEEP_SECONDS` maintenance round; neve
 ### Quarantine: inspect and release by hand
 
 - List: `ls <WORKSPACE_ROOT>/.quarantine`; each `ws_<id>` directory has `ws_<id>.json` beside it (workspace, attempt and job ids, reason, time).
-- Check the owner: `uv run ai-code-change changes show <attempt-id>` (terminal?) and `make issue-status ISSUE=...` (job not RUNNING), and `docker ps -a --filter label=aica.workspace=<ws id>` (no container).
+- Check the owner: `make change-show ID=<attempt-id>` (terminal?) and `make issue-status ISSUE=...` (job not RUNNING), and `docker ps -a --filter label=aica.workspace=<ws id>` (no container).
 - Release: when all three say the owner is gone, delete both entries: `rm -rf <WORKSPACE_ROOT>/.quarantine/ws_<id> <WORKSPACE_ROOT>/.quarantine/ws_<id>.json` (if `rm` is refused, `chmod -R u+rwx` the directory first). Otherwise the reaper deletes it after `WORKSPACE_QUARANTINE_RETENTION_SECONDS` once its attempt is terminal or its job's lease released; an ambiguous one stays until an operator decides.
 - `<WORKSPACE_ROOT>/.reaping/ws_<id>.<epoch>` entries are deletions in progress; the reaper finishes them after the grace period.
 

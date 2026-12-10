@@ -102,7 +102,7 @@ Minimum `.env` values:
 - **Commit identity:** `GIT_COMMIT_IDENTITY_NAME` and `GIT_COMMIT_IDENTITY_EMAIL`, the author and committer of every commit (the worker does not start without both).
 - **Model:** `LLM_PROVIDER=anthropic`, `LLM_MODEL=claude-haiku-5-5`, `ANTHROPIC_API_KEY`. For production use `LLM_PROVIDER=bedrock` with `BEDROCK_REGION` and AWS credentials.
 - **Workspaces:** `WORKSPACE_ROOT`, `ARTIFACT_ROOT` (absolute, `~/...` or `./...` in the checkout; the example ships `./var/workspaces` and `./var/artifacts`) and `WORKSPACE_IMAGE`.
-- **Approval key:** `APPROVAL_SIGNING_KEY`, at least 32 random bytes (for example `openssl rand -hex 32`). Required whenever GitHub credentials are configured.
+- **Approval key:** `APPROVAL_SIGNING_KEY`, at least 32 random bytes (`make approval-key` prints one). Required whenever GitHub credentials are configured.
 
 All variables are described in [CONFIGURATION.md](CONFIGURATION.md).
 
@@ -191,11 +191,13 @@ skipped ([S2137-MULTIMODAL-ATTACHMENTS.md](S2137-MULTIMODAL-ATTACHMENTS.md)).
 ## 8. Operate
 
 ```bash
-uv run ai-code-change costs --issue <KEY>               # LLM cost per stage, attempt, repository
-uv run ai-code-change changes show <attempt-id>
-uv run ai-code-change changes reject <attempt-id> --gate PLAN --sha256 <hash> --reason "why"  # manual mode
-uv run ai-code-change changes retry-child <child-id>    # re-run one failed repository of an issue
+make costs ISSUE=<KEY>                                       # LLM cost per stage, attempt, repository
+make change-show ID=<attempt-id>
+make change-reject ID=<attempt-id> GATE=PLAN SHA256=<hash> REASON="why"   # manual mode
+make change-retry ID=<child-id>                              # re-run one failed repository of an issue
 ```
+
+Every command: [LOCAL-POC.md](LOCAL-POC.md#command-reference).
 
 ## 9. Quality checks
 
@@ -279,7 +281,7 @@ The whole flow runs locally with no real AWS: Jira → ngrok → Floci HTTP API 
    aws --endpoint-url http://127.0.0.1:4566 dynamodb query --table-name acca-local-app --index-name GSI1 \
      --key-condition-expression 'GSI1PK = :k' --expression-attribute-values '{":k":{"S":"ISSUEKEY#<KEY>"}}' \
      --query 'Items[].PK.S' --output text
-   uv run ai-code-change costs --issue <KEY>
+   make costs ISSUE=<KEY>
    ```
 
    The draft PR and the Jira comment follow as in section 7.

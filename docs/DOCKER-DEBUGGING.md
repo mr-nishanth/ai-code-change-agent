@@ -81,11 +81,11 @@ Heavy Docker or Floci tests run only when `docker ps --filter label=aica.role=ag
 ## Stuck jobs, the DLQ and pending Jira reports
 
 ```bash
-uv run ai-code-change jobs dlq                    # peek: job id, kind, status, attempts, last error
-uv run ai-code-change reports list --state PENDING --limit 200  # among the newest 200
-uv run ai-code-change reports list --state FAILED_PERMANENT  # reports Jira refused or retries ran out
-uv run ai-code-change reports show attempt-<attempt-id>      # one report (never its text)
-uv run ai-code-change reports requeue attempt-<attempt-id>   # post a FAILED_PERMANENT report again, after fixing its cause (e.g. an expired Jira token, http_401)
+make jobs-dlq                                       # peek: job id, kind, status, attempts, last error
+uv run ai-code-change reports list --state PENDING --limit 200  # among the newest 200 (make reports STATE=PENDING reads 20)
+make reports STATE=FAILED_PERMANENT                 # reports Jira refused or retries ran out
+make report-show ID=attempt-<attempt-id>            # one report (never its text)
+make report-requeue ID=attempt-<attempt-id>         # post a FAILED_PERMANENT report again, after fixing its cause (e.g. an expired Jira token, http_401)
 ```
 
 - `jobs dlq` never removes a message. A DLQ message of a job that is still QUEUED or RUNNING needs no

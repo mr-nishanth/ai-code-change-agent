@@ -34,15 +34,14 @@ One item per keyword in DynamoDB (`ACCA_DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME`
 | `enabled` | a disabled mapping refuses the issue |
 
 ```bash
-uv run ai-code-change mappings list                      # --json goes before "mappings"
-uv run ai-code-change mappings add billing --repository acme/billing-api \
-  --role "Billing backend" --description "Invoices and payment status"
-uv run ai-code-change mappings update billing --description "Invoices, payments and refunds"
-uv run ai-code-change mappings disable billing
-uv run ai-code-change mappings enable billing
+make repo-list
+make repo-add KEY=billing REPO=acme/billing-api ROLE="Billing backend" DESC="Invoices and payment status"
+make repo-update KEY=billing DESC="Invoices, payments and refunds"
+make repo-disable KEY=billing
+make repo-enable KEY=billing
 ```
 
-Shortcuts: `make repo-list`, `repo-add`, `repo-update`, `repo-disable`, `repo-enable` ([LOCAL-POC.md](LOCAL-POC.md#register-list-update-unregister)).
+These wrap `uv run ai-code-change mappings list|add|update|disable|enable` ([LOCAL-POC.md](LOCAL-POC.md#register-list-update-unregister)); `--json` goes before `mappings`.
 
 `add` creates an enabled mapping and never overwrites one. `update` changes only the fields given (`--repository`, `--role`, `--description`). There is no delete command; disable instead.
 
@@ -141,7 +140,7 @@ parent: when every child is final -> COMPLETED | PARTIALLY_COMPLETED | FAILED
 
 - **Review revisions:** `/acca revise` is not supported for multi-repository issues ([ADR-022](decisions/ADR-022-same-pr-review-revision.md)).
 - **Failed child:** its dependents are BLOCKED (`upstream_failed:<repository>`). Siblings that completed keep their PRs.
-- **Retry:** `uv run ai-code-change changes retry-child <child-id>` re-runs only that child, plus the children it blocked. It starts a new attempt and branch; history is kept. The parent then reports again in a new round.
+- **Retry:** `make change-retry ID=<child-id>` (`ai-code-change changes retry-child`) re-runs only that child, plus the children it blocked. It starts a new attempt and branch; history is kept. The parent then reports again in a new round.
 - **Replays:** a replayed webhook or intake reuses the existing parent. Every status change is compare-and-set, and every child job has a dedupe key.
 - **Worker crash:** the job is reclaimed when its lease expires. The child resumes its own attempt, and a stale workspace from the dead run is removed first.
 
