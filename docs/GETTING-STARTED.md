@@ -23,7 +23,7 @@ Notes:
 - `make doctor` and the `uv` targets tell you what to do when `uv` is missing (`brew install uv` or the official instructions) instead of failing with `make: uv: No such file`. `python3 scripts/doctor.py --explain "<error text>"` classifies a pasted error (missing uv, TLS verification, missing Python, network). The minimum `uv` version doctor checks is 0.9.0; that number is not yet verified against this lock file.
 - `make image-check` runs before `worker`, `worker-start` and `run-story` (including `DRY_RUN=1`). With the image missing they stop with `Run: make image-build`. `make image-status` shows the execution and browser image, tag and short id. `make image-build-browser` builds the optional browser image.
 - **Storage paths.** `WORKSPACE_ROOT` and `ARTIFACT_ROOT` take an absolute path, `~/...` or an explicit `./...` relative to the checkout (not to the current directory). `.env.example` ships `./var/workspaces` and `./var/artifacts`, so a fresh clone needs no edit. A bare `var/x`, `..` and `~otheruser` are refused. `REFERENCE_SOURCES_FILE` and `LLM_PRICING_FILE` also resolve relative to the checkout. `BROWSER_CREDENTIALS_FILE` stays absolute only. An absolute path copied from another laptop fails with `storage_root_parent_missing`; use the `./var/...` form.
-- **`make run-story` and external writes.** It no longer asks you to retype the key: `ISSUE=` is the target and `DRY_RUN=1` is the way to inspect first. If `CODE_CHANGE_DELIVERY_ENABLED`, `GITHUB_PR_CREATE_ENABLED` or `JIRA_REPORTING_ENABLED` are true, the worker **opens a real draft PR and posts a real Jira comment**; the summary prints "External writes enabled by configuration" first. Set those flags to `false` to run without external writes. The workflow's own approval gates and budget still apply.
+- **`make run-story` and external writes.** It no longer asks you to retype the key: `ISSUE=` is the target and `DRY_RUN=1` is the way to inspect first. With GitHub credentials and Jira REST configured (both needed for a run), the worker **opens a real draft PR and posts a real Jira comment**; there is no switch to turn this off, and the summary prints "External writes enabled by configuration" first. The workflow's own approval gates and budget still apply.
 
 ### Naming the repository in a Story
 
@@ -97,10 +97,10 @@ Minimum `.env` values:
 - **AWS (local Floci):** `ACCA_AWS_ENDPOINT_URL=http://127.0.0.1:4566` (required in development and test) and the `ACCA_*` table, queue and bucket names (the `.env.example` defaults match the bootstrap).
 - **Jira:** `JIRA_BASE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN`, `JIRA_WEBHOOK_SECRET`, `JIRA_PROJECT_KEYS`.
 - **GitHub:** `GITHUB_PAT_TOKENS` (one fine-grained PAT per repository owner, JSON `{"owner":"github_pat_..."}`; each: Metadata read, Contents read/write, Pull requests read/write), or the legacy `GITHUB_PAT_TOKEN` with `GITHUB_PAT_TOKEN_OWNER` (required with it; an old `.env` with only `GITHUB_PAT_TOKEN` fails at startup until the owner is set). Which to use, formats and three worked examples: [CONFIGURATION.md](CONFIGURATION.md#repository-mapping-and-github-tokens-how-to-configure).
-- **Commit identity:** `GIT_COMMIT_IDENTITY_NAME` and `GIT_COMMIT_IDENTITY_EMAIL`, the author and committer of every commit (the worker needs both when `GITHUB_PR_CREATE_ENABLED=true`).
+- **Commit identity:** `GIT_COMMIT_IDENTITY_NAME` and `GIT_COMMIT_IDENTITY_EMAIL`, the author and committer of every commit (the worker does not start without both).
 - **Model:** `LLM_PROVIDER=anthropic`, `LLM_MODEL=claude-haiku-5-5`, `ANTHROPIC_API_KEY`. For production use `LLM_PROVIDER=bedrock` with `BEDROCK_REGION` and AWS credentials.
 - **Workspaces:** `WORKSPACE_ROOT`, `ARTIFACT_ROOT` (absolute, `~/...` or `./...` in the checkout; the example ships `./var/workspaces` and `./var/artifacts`) and `WORKSPACE_IMAGE`.
-- **Delivery:** `CODE_CHANGE_DELIVERY_ENABLED=true`, `GITHUB_PR_CREATE_ENABLED=true`, `JIRA_REPORTING_ENABLED=true`.
+- **Approval key:** `APPROVAL_SIGNING_KEY`, at least 32 random bytes (for example `openssl rand -hex 32`). Required whenever GitHub credentials are configured.
 
 All variables are described in [CONFIGURATION.md](CONFIGURATION.md).
 

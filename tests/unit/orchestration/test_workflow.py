@@ -126,7 +126,7 @@ async def test_an_operator_rejection_reason_is_shown_in_jira(
 
 
 async def test_an_operator_rejection_at_the_final_gate_names_that_gate(tmp_path: Any) -> None:
-    rig = await make_rig(tmp_path, delivery=False)
+    rig = await make_rig(tmp_path)
     await rig.runner.start(rig.attempt_id)
     await approve(rig, ApprovalGate.PLAN)
     await rig.runner.resume(rig.attempt_id)
@@ -178,16 +178,6 @@ def test_dependencies_that_need_network_are_reported_not_enabled() -> None:
     assert dependency_preparation(RepositoryProfile.model_validate(networked), PY) == (
         "dependency_preparation_requires_network"
     )
-
-
-async def test_disabled_delivery_keeps_the_approved_attempt_waiting(tmp_path: Any) -> None:
-    rig = await make_rig(tmp_path, delivery=False)
-    await rig.runner.start(rig.attempt_id)
-    await approve(rig, ApprovalGate.PLAN)
-    await rig.runner.resume(rig.attempt_id)
-    await approve(rig, ApprovalGate.FINAL)
-    await rig.runner.resume(rig.attempt_id)
-    assert await status(rig) is S.AWAITING_FINAL_APPROVAL and rig.publisher.requests == []
 
 
 class ScriptedSteps:

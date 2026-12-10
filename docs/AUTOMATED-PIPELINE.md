@@ -1,6 +1,6 @@
 # Automated Jira-to-draft-PR pipeline
 
-An Ops user creates a Jira Story that names a repository. The platform plans, prepares dependencies, implements, validates, opens a **draft** pull request and comments on the Story. In development and test, `WORKFLOW_APPROVAL_MODE=automatic` can do that with no human step. In staging and production, when both delivery flags are on, a person must approve FINAL before any GitHub write. The only human decision after a draft exists is reviewing and merging it. Nothing is ever merged automatically.
+An Ops user creates a Jira Story that names a repository. The platform plans, prepares dependencies, implements, validates, opens a **draft** pull request and comments on the Story. In development and test, `WORKFLOW_APPROVAL_MODE=automatic` can do that with no human step. In staging and production, when GitHub credentials are configured, a person must approve FINAL before any GitHub write. The only human decision after a draft exists is reviewing and merging it. Nothing is ever merged automatically.
 
 ## Flow
 
@@ -18,7 +18,7 @@ Jira issue_created ─► webhook Lambda (HMAC, dedupe) ─► intake job (Dynam
    ─► independent VALIDATION (fresh container, profile commands; tests must run and pass)
         ├─ FAILED ─► bounded repair (AGENT_MAX_REPAIR_CYCLES) ─► still failing ─► FAILED ─► Jira comment
         └─ BLOCKED (could not prove anything) ─► BLOCKED, no repair ─► Jira comment
-   ─► FINAL gate (automatic in development/test; manual in staging/production when delivery is on)
+   ─► FINAL gate (automatic in development/test; manual in staging/production when GitHub is configured)
    ─► DELIVER: the FINAL check again, then create-only branch, commit, draft PR
       (unknown write outcome retries the job; never force-pushes)
    ─► REPORT: one Jira comment with repository, branch, draft PR URL, summary, checks
@@ -33,7 +33,7 @@ Gate decisions are recorded exactly like operator approvals: bound to the plan o
 | PLAN | the dependency request is invalid (URL, path, VCS, extras, markers, duplicates, over limit); a planned path is unsafe or protected (`.git`, `.github`, CI, secrets…); more files than the profile allows; **the profile defines no test command** |
 | FINAL | independent validation did not pass; no test command ran or a test command's outcome is not PASSED (a run that exited 0 without executing a test is BLOCKED); the manifest does not match the approved plan |
 
-`WORKFLOW_APPROVAL_MODE=manual` restores operator gates (`ai-code-change changes approve|reject`). In staging and production with both `CODE_CHANGE_DELIVERY_ENABLED` and `GITHUB_PR_CREATE_ENABLED`, FINAL is manual even when the mode is `automatic`. The PLAN gate still follows the mode. `deliver` refuses to publish while the latest FINAL approval is missing or is `policy:automatic`. Worker startup logs `manual_final_approval_required` in that case. Development and test are unchanged. There is no `local` value of `APP_ENV`. `changes reject --reason TEXT` (optional, one line, at most 500 characters) records why; the Jira comment shows it as "Reason given by the operator: ..." (withheld when it looks like a secret), otherwise "(no rejection reason is recorded)". The comment shows up to 500 characters of it; a multi-repository Story comment shows up to 300 per child, within that comment's detail budget.
+`WORKFLOW_APPROVAL_MODE=manual` restores operator gates (`ai-code-change changes approve|reject`). In staging and production with GitHub credentials configured, FINAL is manual even when the mode is `automatic`. The PLAN gate still follows the mode. `deliver` refuses to publish while the latest FINAL approval is missing or is `policy:automatic`. Worker startup logs `manual_final_approval_required` in that case. Development and test are unchanged. There is no `local` value of `APP_ENV`. `changes reject --reason TEXT` (optional, one line, at most 500 characters) records why; the Jira comment shows it as "Reason given by the operator: ..." (withheld when it looks like a secret), otherwise "(no rejection reason is recorded)". The comment shows up to 500 characters of it; a multi-repository Story comment shows up to 300 per child, within that comment's detail budget.
 
 ## What is checked independently (validation engine)
 
@@ -85,11 +85,10 @@ Every model call is recorded and priced from provider-reported usage. The worker
 
 ## Configuration (production-like)
 
+Draft pull requests and the Jira comment need no switch: they happen whenever GitHub credentials and Jira REST are configured.
+
 ```env
 WORKFLOW_APPROVAL_MODE=automatic
-CODE_CHANGE_DELIVERY_ENABLED=true
-GITHUB_PR_CREATE_ENABLED=true
-JIRA_REPORTING_ENABLED=true
 DEPENDENCY_INDEX_URL=https://pypi.org/simple
 DEPENDENCY_MAX_PACKAGES=60
 DEPENDENCY_MAX_BYTES=314572800

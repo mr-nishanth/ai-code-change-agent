@@ -14,13 +14,11 @@ def s(**kw: object) -> Settings:
     return Settings(_env_file=None, **kw)  # type: ignore[arg-type]
 
 
-def test_delivery_outside_development_and_test_requires_a_manual_final_gate(
+def test_configured_github_outside_development_and_test_requires_a_manual_final_gate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("ACCA_AWS_ENDPOINT_URL", raising=False)
     delivery = {
-        "code_change_delivery_enabled": True,
-        "github_pr_create_enabled": True,
         "github_pat_token": FAKE_PAT,
         "github_pat_token_owner": "acme",
         "workflow_approval_mode": "automatic",
@@ -50,10 +48,22 @@ def test_delivery_outside_development_and_test_requires_a_manual_final_gate(
 def test_defaults_are_safe() -> None:
     d = s()
     assert d.app_env == "development"
-    assert not (
-        d.github_pr_create_enabled or d.code_change_delivery_enabled or d.jira_reporting_enabled
-    )
     assert not d.github_configured and not d.jira_rest_configured and d.llm_model is None
+    assert not d.approval_seal_required()
+
+
+@pytest.mark.parametrize("value", ["true", "false", "not-a-boolean"])
+def test_a_removed_write_switch_left_in_an_old_env_file_is_ignored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    """Configured means on: the three switches no longer exist and cannot break a start."""
+    removed = ("CODE_CHANGE_DELIVERY_ENABLED", "GITHUB_PR_CREATE_ENABLED", "JIRA_REPORTING_ENABLED")
+    env = tmp_path / "old.env"
+    env.write_text("".join(f"{name}={value}\n" for name in removed))
+    monkeypatch.setenv(removed[0], value)
+    loaded = Settings(_env_file=env)
+    for name in removed:
+        assert name.lower() not in Settings.model_fields and not hasattr(loaded, name.lower())
 
 
 def test_repair_cycles_and_tool_calls_are_bounded() -> None:
@@ -102,9 +112,7 @@ def test_unprefixed_names_are_read_from_the_environment(monkeypatch: pytest.Monk
     "kw",
     [
         {"github_pat_token": "ghp_" + "a" * 36},
-        {"github_pr_create_enabled": True},
         {"jira_base_url": "https://x.atlassian.net"},
-        {"jira_reporting_enabled": True},
         {"jira_base_url": "http://x.atlassian.net", "jira_email": "a@b", "jira_api_token": "t"},
         {
             "jira_base_url": "https://u:p@x.atlassian.net/path",

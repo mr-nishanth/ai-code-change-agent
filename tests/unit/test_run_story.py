@@ -195,9 +195,9 @@ def test_environment_needs_a_commit_identity_to_open_pull_requests(
         "git_commit_identity_email": None,
     }
     settings = _settings(
-        github_pr_create_enabled=True,
         github_pat_token="ghp_" + "x" * 36,
         github_pat_token_owner="mr-nishanth",
+        approval_signing_key="k" * 32,
         **{**values, **identity},
     )
     failed = _failed(run_story.check_environment(settings, _healthy_client()))
@@ -205,13 +205,27 @@ def test_environment_needs_a_commit_identity_to_open_pull_requests(
 
 
 @pytest.mark.usefixtures("healthy")
-def test_environment_needs_no_commit_identity_without_pull_requests() -> None:
+def test_environment_needs_no_commit_identity_without_github_credentials() -> None:
     settings = _settings(
-        github_pr_create_enabled=False,
         git_commit_identity_name=None,
         git_commit_identity_email=None,
     )
     assert _failed(run_story.check_environment(settings, _healthy_client())) == set()
+
+
+@pytest.mark.usefixtures("healthy")
+@pytest.mark.parametrize("key", [None, "short"])
+def test_environment_needs_the_approval_signing_key_with_github_configured(key: str | None) -> None:
+    """The worker would refuse to start, after the Story's one delivery was accepted."""
+    settings = _settings(
+        github_pat_token="ghp_" + "x" * 36,
+        github_pat_token_owner="mr-nishanth",
+        git_commit_identity_name="ACCA",
+        git_commit_identity_email="acca@example.com",
+        approval_signing_key=key,
+    )
+    failed = _failed(run_story.check_environment(settings, _healthy_client()))
+    assert failed == {"approval signing key set (APPROVAL_SIGNING_KEY, 32 bytes or more)"}
 
 
 @pytest.mark.usefixtures("healthy")

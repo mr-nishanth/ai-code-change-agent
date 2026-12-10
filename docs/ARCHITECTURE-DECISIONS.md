@@ -2,6 +2,8 @@
 
 Status: **approved**. These are the owner decisions for the project, with the refinements below; C1 and C8 are defined by [ADR-015](decisions/ADR-015-dynamodb-sqs-s3-persistence.md). The authoritative description of the current system is [architecture/HLD.md](architecture/HLD.md) and [architecture/LLD.md](architecture/LLD.md).
 
+> Superseded 2026-12-10: `CODE_CHANGE_DELIVERY_ENABLED`, `GITHUB_PR_CREATE_ENABLED` and `JIRA_REPORTING_ENABLED` were removed. Configured means on: GitHub credentials open draft pull requests, Jira REST posts the outcome comment. This replaces the default named in C4 and the three names listed in C6.
+
 | # | Decision | As implemented |
 |---|---|---|
 | C1 | **Durable job queue ([ADR-015](decisions/ADR-015-dynamodb-sqs-s3-persistence.md)).** Job state in DynamoDB; the intake job is written in the same `TransactWriteItems` as the Jira webhook receipt; delivery through an SQS standard queue with a DLQ; outbox relay and lost-message sweep run inside the worker process; conditional claim with lease, heartbeat, retry limit with backoff, and recovery from worker crashes. | `persistence/dynamodb/job_queue.py`, `persistence/dynamodb/webhook_repository.py`, `application/jobs/worker.py` |

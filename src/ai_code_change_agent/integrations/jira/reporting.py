@@ -1,6 +1,6 @@
 """Jira outcome reporting: one comment per attempt outcome, from an application service only.
 
-This is the only Jira write in the platform. It is disabled unless JIRA_REPORTING_ENABLED=true;
+This is the only Jira write in the platform. It is enabled whenever Jira REST is configured;
 it never changes status, fields or anything else. Whether the configured API token may add
 comments is an external verification item (docs/SETUP-JIRA-WEBHOOK.md)."""
 

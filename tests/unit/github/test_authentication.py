@@ -61,14 +61,6 @@ def test_a_missing_or_empty_pat_builds_no_github_client_and_has_no_fallback(
         assert retired not in Settings.model_fields
 
 
-def test_pr_creation_needs_the_pat() -> None:
-    with pytest.raises(ValidationError, match="GITHUB_PR_CREATE_ENABLED=true needs GITHUB_PAT"):
-        s(github_pr_create_enabled=True)
-    assert s(
-        github_pr_create_enabled=True, github_pat_token=FAKE_PAT, github_pat_token_owner="acme"
-    ).github_pr_create_enabled
-
-
 @pytest.mark.parametrize(
     "token",
     [

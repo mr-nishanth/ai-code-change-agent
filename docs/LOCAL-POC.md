@@ -25,7 +25,7 @@ target.
 4. **Check it read-only:** `make run-story ISSUE=KAN-123 DRY_RUN=1`. This runs the environment checks and
    the preflight. It needs the execution image (`make image-build`; `make image-status` shows it).
 5. **Run it:** `make run-story ISSUE=KAN-123`. It needs no terminal and no retyped key: `ISSUE=` is the
-   target. The summary is printed first. If the delivery and Jira-report flags are on, the worker makes
+   target. The summary is printed first. The worker makes
    **real** external writes (draft PR, Jira comment).
 6. **Watch the run:** progress lines appear as the request and attempt change state. Ctrl-C stops only the
    watching; `make story-status ISSUE=KAN-123` checks again later.
@@ -59,12 +59,12 @@ target.
    - the workflow approval mode;
    - the Story's attachments: which would be sent to the agent and which skipped, and why
      (metadata only; the worker checks the content);
-   - whether the configuration lets the worker open a **draft PR** (`CODE_CHANGE_DELIVERY_ENABLED` and
-     `GITHUB_PR_CREATE_ENABLED`) and post a **Jira comment** (`JIRA_REPORTING_ENABLED`).
+   - whether the worker will open a **draft PR** (GitHub credentials configured) and post a **Jira
+     comment** (Jira REST configured).
 
    `DRY_RUN=1` stops here.
-6. **No prompt.** There is no typed confirmation: use `DRY_RUN=1` to inspect first. When configuration
-   enables delivery or the Jira report, it prints "External writes enabled by configuration: the worker
+6. **No prompt.** There is no typed confirmation: use `DRY_RUN=1` to inspect first. When GitHub or Jira
+   is configured, it prints "External writes enabled by configuration: the worker
    may open a draft PR on ... and post a Jira report" before sending. The workflow's own approval gates
    and the budget still apply.
 7. **Signed delivery.** It builds the real Story's `jira:issue_created` event, signs the exact bytes and

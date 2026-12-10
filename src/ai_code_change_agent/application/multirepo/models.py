@@ -43,7 +43,7 @@ class ReportState(StrEnum):
     SUCCEEDED = "SUCCEEDED"  # Jira confirmed the comment; its id is stored
     RETRYABLE_FAILURE = "RETRYABLE_FAILURE"  # 429/5xx/timeout: reconcile, then retry
     PERMANENT_FAILURE = "PERMANENT_FAILURE"  # 401/403/404/invalid key or retries exhausted
-    DISABLED = "DISABLED"  # JIRA_REPORTING_ENABLED=false
+    DISABLED = "DISABLED"  # Jira REST is not configured
 
 
 @dataclass(frozen=True)

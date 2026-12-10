@@ -50,9 +50,9 @@ sequenceDiagram
     G->>A: implementation phase (writable sandbox, no network)
     G->>V: changeset -> fresh workspace -> profile commands -> decision
     V-->>G: PASSED (manifest) / FAILED (bounded repair or fail) / BLOCKED (could not prove anything: BLOCKED, no repair)
-    G-->>G: FINAL gate on the manifest hash (automatic in development/test; manual in staging/production when both delivery flags are on)
+    G-->>G: FINAL gate on the manifest hash (automatic in development/test; manual in staging/production when GitHub is configured)
     G->>GH: re-verify repository access (live, PAT), create-only branch/commit, draft PR, re-read
-    G->>J: one outcome comment per attempt, success or failure (only if JIRA_REPORTING_ENABLED)
+    G->>J: one outcome comment per attempt, success or failure (when Jira REST is configured)
 ```
 
 ## Components

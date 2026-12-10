@@ -10,10 +10,10 @@ Settings are defined in `src/ai_code_change_agent/core/config.py` (Pydantic Sett
 - **GitHub** is reached with one personal access token per repository owner, `GITHUB_PAT_TOKENS` (a JSON object owner -> token; the legacy `GITHUB_PAT_TOKEN` is bound to exactly one owner), worker and CLI only. Fine-grained tokens are recommended; classic tokens also work ([SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md), [ADR-021](decisions/ADR-021-owner-scoped-credentials-and-jira-field-repository-selection.md)).
 - **Repositories** come only from the keywords at the start of the Jira Summary (`[billing] Title`), looked up in the mapping table `ACCA_DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME` ([MULTI-REPOSITORY.md](MULTI-REPOSITORY.md#choosing-repositories-summary-keywords), [ADR-023](decisions/ADR-023-summary-keyword-repository-mapping.md)). The Story description never selects one.
 - **Empty is unset** for optional strings and secrets.
+- **Configured means on.** There is no delivery or reporting switch: with GitHub credentials the worker opens draft pull requests, with Jira REST it posts the outcome comment. `CODE_CHANGE_DELIVERY_ENABLED`, `GITHUB_PR_CREATE_ENABLED` and `JIRA_REPORTING_ENABLED` were removed on 2026-12-10; an old `.env` that still has them starts normally and they are ignored (`make env-check` lists them as obsolete).
 - **Fail-fast rules:**
   - a `GITHUB_PAT_TOKEN` or `GITHUB_PAT_TOKENS` value that is neither a fine-grained token (`github_pat_...`) nor a classic one (`ghp_...`), a malformed `GITHUB_PAT_TOKENS` (not a JSON object, an invalid owner, a repeated key exactly or case-insensitively, more than 50 owners, one fine-grained token for two owners), `GITHUB_PAT_TOKEN` without `GITHUB_PAT_TOKEN_OWNER`, the same owner in `GITHUB_PAT_TOKENS` and `GITHUB_PAT_TOKEN_OWNER`, a `JIRA_OPTIONS_FIELD` that is not `customfield_<number>`, a malformed `GIT_COMMIT_IDENTITY_NAME` or `GIT_COMMIT_IDENTITY_EMAIL` and partial Jira REST configuration are refused (messages never contain a token);
-  - the worker refuses to start without any GitHub token (`GITHUB_PAT_TOKENS` or `GITHUB_PAT_TOKEN`; there is no GitHub App fallback), without the repository mapping table (it must exist and be `ACTIVE`), and, with `GITHUB_PR_CREATE_ENABLED=true`, without `GIT_COMMIT_IDENTITY_NAME` and `GIT_COMMIT_IDENTITY_EMAIL`;
-  - `GITHUB_PR_CREATE_ENABLED` and `JIRA_REPORTING_ENABLED` require their credentials;
+  - the worker refuses to start without any GitHub token (`GITHUB_PAT_TOKENS` or `GITHUB_PAT_TOKEN`; there is no GitHub App fallback), without the repository mapping table (it must exist and be `ACTIVE`), without `GIT_COMMIT_IDENTITY_NAME` and `GIT_COMMIT_IDENTITY_EMAIL`, and without `APPROVAL_SIGNING_KEY`;
   - `JOB_HEARTBEAT_SECONDS` must be at most half of `JOB_LEASE_SECONDS`;
   - `JOB_SWEEP_SECONDS` must be at least `JOB_RELAY_SECONDS`;
   - staging and production refuse `ACCA_AWS_ENDPOINT_URL` and `ACCA_BEDROCK_ENDPOINT_URL` (every process);
@@ -47,7 +47,7 @@ Which to use: **one owner** -> legacy `GITHUB_PAT_TOKEN` + `GITHUB_PAT_TOKEN_OWN
 
 **Classic tokens (`ghp_...`)** also work. They need the `repo` scope (`public_repo` is enough for a public repository), and one classic token may serve several owners. **Security trade-off:** a classic token reaches every repository its user can, so the mapping table, and who can write it, becomes the practical boundary. Fine-grained tokens remain recommended.
 
-**Commit identity** (needed to open pull requests): set both before `GITHUB_PR_CREATE_ENABLED=true`. They are the author and committer of every commit ACCA creates.
+**Commit identity** (needed to open pull requests): the worker does not start without both. They are the author and committer of every commit ACCA creates.
 
 ```bash
 GIT_COMMIT_IDENTITY_NAME=<name>
@@ -124,11 +124,10 @@ The Lambda builds its webhook service from these variables plus `APP_ENV`, `LOG_
 | `AGENT_MAX_REPAIR_CYCLES` | `3` |  | worker, CLI | Validated implementation cycles per attempt, the first one included (1..5): `3` is the first run plus at most two repair runs. Only a `FAILED` validation with actionable feedback spends a cycle; a `BLOCKED` validation (infrastructure, workspace limits, a missing tool, runner, plugin or module, nothing collected) and provider, credential and approval failures never do. A repair that repeats the same failure with the same change stops early with `repair_no_progress`. See [Agent loop semantics](#agent-loop-semantics). |
 | `MAX_REPAIR_ATTEMPTS` | (unset) |  | worker, CLI | **Deprecated**, replaced by `AGENT_MAX_REPAIR_CYCLES`. It counted repair runs only (0..4); when set it is read as `AGENT_MAX_REPAIR_CYCLES = MAX_REPAIR_ATTEMPTS + 1` (the old default `1` equals `AGENT_MAX_REPAIR_CYCLES=2`). Setting both to disagreeing values refuses to start. |
 | `MULTI_REPO_MAX_REPOSITORIES` | `5` |  | worker, CLI | Repositories per Story (2..20). |
-| `WORKFLOW_APPROVAL_MODE` | `automatic` |  | worker | automatic: policy decides the PLAN and FINAL gates; manual: an operator approves with the CLI. staging/production with both delivery flags on keep a manual FINAL gate either way. Not a bypass of the production FINAL gate: `manual_final_approval_required()` forces a person there, and there is no variable to override it. Start-up logs `manual_final_approval_required` when automatic mode cannot approve FINAL. See [architecture/HLD.md](architecture/HLD.md#61-approval-gates). |
-| `APPROVAL_SIGNING_KEY` | - | **yes** | worker, CLI | Required: staging/production, and when both delivery flags are true. HMAC key (at least 32 bytes of random data) that seals and verifies approvals; never written to DynamoDB. The worker refuses to start without it in those cases. `actor_verified` is still only attribution. |
+| `WORKFLOW_APPROVAL_MODE` | `automatic` |  | worker | automatic: policy decides the PLAN and FINAL gates; manual: an operator approves with the CLI. staging/production with GitHub credentials configured keep a manual FINAL gate either way. Not a bypass of the production FINAL gate: `manual_final_approval_required()` forces a person there, and there is no variable to override it. Start-up logs `manual_final_approval_required` when automatic mode cannot approve FINAL. See [architecture/HLD.md](architecture/HLD.md#61-approval-gates). |
+| `APPROVAL_SIGNING_KEY` | - | **yes** | worker, CLI | Required: staging/production, and whenever GitHub credentials are configured. HMAC key (at least 32 bytes of random data) that seals and verifies approvals; never written to DynamoDB. The worker refuses to start without it in those cases. `actor_verified` is still only attribution. |
 | `APPROVAL_TTL_SECONDS` | `86400` |  | worker, CLI | Lifetime of a sealed approval (60..604800). A later delivery of an expired seal fails closed. |
 | `APPROVAL_AUTHORIZED_ACTORS` | (empty) |  | worker, CLI | Comma-separated extra approver names besides `cli:<name>` and `policy:automatic`. Any other actor is rejected when a signing key is configured. |
-| `CODE_CHANGE_DELIVERY_ENABLED` | `false` |  | worker | Delivery switch 1 of 2: both this and GITHUB_PR_CREATE_ENABLED must be true to open a draft PR. |
 | `ALLOW_UNVALIDATED_DELIVERY` | `false` |  | worker | Second key of the "Skip validation" task option (`JIRA_OPTIONS_FIELD`). Off: such a Story is BLOCKED (`validation_opt_out_not_enabled`). On: no validation commands run, every static check still must pass, and delivery is a Draft PR marked NOT VALIDATED; checked again at every delivery step. Read at worker start: restart the workers to revoke. |
 
 
@@ -213,7 +212,7 @@ unless the host provides one (docs/OPERATIONS-RUNBOOK.md, optional xfs project q
 |---|---|---|---|---|
 | `JIRA_BASE_URL` | - |  | worker, CLI | **Required**. Jira Cloud site origin (https, no path). |
 | `JIRA_EMAIL` | - |  | worker, CLI | **Required**. Account email for the API token. |
-| `JIRA_API_TOKEN` | - | **yes** | worker, CLI | **Required**. Atlassian API token (read; it also writes the outcome comment when reporting is on). |
+| `JIRA_API_TOKEN` | - | **yes** | worker, CLI | **Required**. Atlassian API token: reads the Story and writes the one outcome comment. |
 | `JIRA_OPTIONS_FIELD` | - |  | worker, CLI | Optional. Id of the Jira multi-checkbox field (`customfield_<number>`) of the Story's task options: "Skip validation", "No new tests", "No new test files", "No test file changes" (exact labels, case-insensitive). Unset, absent, null or empty = no options (unchanged behaviour). An unknown label or a value that is not a checkbox list BLOCKs the Story (`task_option_unrecognised`). The options are snapshotted on the attempt before the first agent run; later Jira edits do not change that attempt. The description is never read for an option. |
 | `JIRA_CONNECT_TIMEOUT_SECONDS` | `5` |  | worker | REST connect timeout. |
 | `JIRA_READ_TIMEOUT_SECONDS` | `20` |  | worker, CLI | REST read timeout (also the outcome-comment timeout). |
@@ -221,7 +220,6 @@ unless the host provides one (docs/OPERATIONS-RUNBOOK.md, optional xfs project q
 | `JIRA_MAX_RESPONSE_BYTES` | `5242880` |  | worker | Largest REST response. |
 | `JIRA_COMMENT_PAGE_SIZE` | `100` |  | worker | Comments per page (1..100). |
 | `JIRA_MAX_COMMENTS` | `500` |  | worker | Comments read per issue (1..5000). |
-| `JIRA_REPORTING_ENABLED` | `false` |  | worker, CLI | Post one outcome comment (with the draft PR URL) on the Story; needs the three REST keys. |
 | `JIRA_ATTACHMENTS_ENABLED` | `true` |  | worker | Give the coding agent the Story's validated image and PDF attachments ([S2137-MULTIMODAL-ATTACHMENTS.md](S2137-MULTIMODAL-ATTACHMENTS.md)). Off: Story text only, as before. |
 | `JIRA_ATTACHMENT_ALLOWED_TYPES` | `image/png,image/jpeg,image/gif,image/webp,application/pdf` |  | worker | Accepted MIME types (comma-separated subset of these five); content must also match the type's file signature. |
 | `JIRA_ATTACHMENT_MAX_BYTES` | `5242880` |  | worker | Largest single attachment (1024..52428800); never above `ARTIFACT_MAX_BYTES`. The model input limits apply on top of it: images 3.75 MB and at most 8000 px per side, PDFs 4.5 MB. |
@@ -236,9 +234,8 @@ unless the host provides one (docs/OPERATIONS-RUNBOOK.md, optional xfs project q
 | `GITHUB_PAT_TOKENS` | - | **yes** | worker, CLI | One personal access token per GitHub owner, as a JSON object `{"owner": "github_pat_..."}` (owner keys case-insensitive; at most 50). Recommended: fine-grained tokens, one per owner (Repository access "Only select repositories"; Contents read/write, Pull requests read/write, Metadata read-only). A repository whose owner has no token fails with `github_owner_not_configured` before any request; another owner's token is never used. Staging/production inject it from AWS Secrets Manager ([SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md)). Never given to the Lambda or a sandbox. |
 | `GITHUB_PAT_TOKEN` | - | **yes** | worker, CLI | Legacy single token (`github_pat_...`; or classic `ghp_`), still supported but bound to exactly one owner: `GITHUB_PAT_TOKEN_OWNER`, which must be set with it (startup error without it; the owner is never guessed). The worker needs this or `GITHUB_PAT_TOKENS`. Check with `uv run ai-code-change github verify`. |
 | `GITHUB_PAT_TOKEN_OWNER` | (none) |  | worker, CLI | Required with `GITHUB_PAT_TOKEN`: the owner the token was created for; must not also be a `GITHUB_PAT_TOKENS` key. Owners with `_` (Enterprise Managed Users) are refused. |
-| `GIT_COMMIT_IDENTITY_NAME` | - |  | worker | Name of the author and committer of every commit (1-100 printable characters, no `<` or `>`). No default. The worker needs it when `GITHUB_PR_CREATE_ENABLED=true`. Changing it while a delivery is being retried causes `branch_conflict`; drain jobs first. |
-| `GIT_COMMIT_IDENTITY_EMAIL` | - |  | worker | Email of the same commit identity. No default. The worker needs it when `GITHUB_PR_CREATE_ENABLED=true`. |
-| `GITHUB_PR_CREATE_ENABLED` | `false` |  | worker | Delivery switch 2 of 2: both this and CODE_CHANGE_DELIVERY_ENABLED must be true to open a draft PR. |
+| `GIT_COMMIT_IDENTITY_NAME` | - |  | worker | Name of the author and committer of every commit (1-100 printable characters, no `<` or `>`). No default. The worker needs it to start. Changing it while a delivery is being retried causes `branch_conflict`; drain jobs first. |
+| `GIT_COMMIT_IDENTITY_EMAIL` | - |  | worker | Email of the same commit identity. No default. The worker needs it to start. |
 | `ACCA_GITHUB_RATE_LIMIT_INLINE_WAIT_SECONDS` | `30` |  | worker | A GitHub rate limit (primary or secondary) whose wait is at most this (0..120 s) is waited out inline, once; a longer wait reschedules the job through the queue's retry path (the worker slot is freed, the wait is GitHub's Retry-After or reset time plus jitter) within `JOB_MAX_ATTEMPTS`, after which the Story fails with `github_rate_limited` and a Jira note saying when the limit resets. |
 | `ACCA_GITHUB_MAX_REQUESTS_PER_JOB` | `300` |  | worker | GitHub requests one job may send (10..5000), so a multi-repository fan-out or a loop cannot drain the token's hourly quota; exceeding it fails with `github_request_budget_exceeded` (terminal). |
 | `ACCA_REPOSITORY_LANGUAGES` | `Python` |  | worker | Comma-separated primary languages (as GitHub reports them, e.g. `Python,Jupyter Notebook`) a Story's repository may have; any other is refused with `repository_profile_unsupported`, one that reports no language is accepted. The built-in validation profile runs Python. |
@@ -360,7 +357,7 @@ The local scripts read the same Settings and add no keys:
   `JIRA_API_TOKEN` (read-only REST), and honours `JIRA_PROJECT_KEYS` (any issue type). It also reads the repository
   mapping table and sends nothing for a Summary the worker would refuse, so Floci must be up even with `DRY_RUN=1`.
 - `scripts/local_status.py` (`make local-status`) reads `SQS_JOB_QUEUE_NAME` from Settings (fallback: shell `ACCA_SQS_JOB_QUEUE_NAME`, default `acca-local-jobs`).
-- `scripts/run_story.py` (`make run-story ISSUE=..`) reads the same Settings. Its summary shows `LLM_PROVIDER`, `LLM_MODEL`, `LLM_CAMPAIGN_ID` and `LLM_CAMPAIGN_BUDGET_USD` with the spend from the ledger, `WORKFLOW_APPROVAL_MODE`, and whether `CODE_CHANGE_DELIVERY_ENABLED` + `GITHUB_PR_CREATE_ENABLED` (draft PR) and `JIRA_REPORTING_ENABLED` (Jira comment) are on.
+- `scripts/run_story.py` (`make run-story ISSUE=..`) reads the same Settings. Its summary shows `LLM_PROVIDER`, `LLM_MODEL`, `LLM_CAMPAIGN_ID` and `LLM_CAMPAIGN_BUDGET_USD` with the spend from the ledger, `WORKFLOW_APPROVAL_MODE`, and whether the configured credentials mean a draft PR (GitHub) and a Jira comment (Jira REST).
 
 See [LOCAL-POC.md](LOCAL-POC.md).
 

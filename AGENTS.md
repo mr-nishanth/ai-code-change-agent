@@ -8,7 +8,7 @@ Rules for any coding agent working in this repository. Product: **AI Code Change
   - **planning:** read-only sandbox, structured plan;
   - **implementation:** writable sandbox.
 
-  Two gates bind to exact hashes (plan, then manifest). By default (`WORKFLOW_APPROVAL_MODE=automatic`) deterministic policy decides them (actor `policy:automatic`); `manual` restores operator approval. Changing an artifact invalidates its approval. When `APP_ENV` is `staging` or `production` and both `CODE_CHANGE_DELIVERY_ENABLED` and `GITHUB_PR_CREATE_ENABLED` are true, the FINAL gate stays manual: `policy:automatic` cannot publish. The PLAN gate, and development and test, are unchanged. See docs/AUTOMATED-PIPELINE.md and docs/SECURITY.md.
+  Two gates bind to exact hashes (plan, then manifest). By default (`WORKFLOW_APPROVAL_MODE=automatic`) deterministic policy decides them (actor `policy:automatic`); `manual` restores operator approval. Changing an artifact invalidates its approval. When `APP_ENV` is `staging` or `production` and GitHub credentials are configured, the FINAL gate stays manual: `policy:automatic` cannot publish. The PLAN gate, and development and test, are unchanged. See docs/AUTOMATED-PIPELINE.md and docs/SECURITY.md.
 - The validation engine decides PR eligibility. The agent's report is never authoritative.
 - Multi-repository Stories: a deterministic coordinator (`application/multirepo`) runs one isolated child attempt per repository of the same workflow; no extra agents (ADR-013).
 - Cost guards are mandatory for every model: model-call cap, phase USD budget, bounded structured-output retries. Do not remove them.
@@ -38,8 +38,8 @@ Rules for any coding agent working in this repository. Product: **AI Code Change
 - **GitHub writes:** only through `integrations/github/publisher.py`:
   - create-only refs and draft PRs;
   - never merge, force-push or write the default branch;
-  - off unless `CODE_CHANGE_DELIVERY_ENABLED` and `GITHUB_PR_CREATE_ENABLED`.
-- **Jira writes:** only `integrations/jira/reporting.py` (one outcome comment), off unless `JIRA_REPORTING_ENABLED`.
+  - on whenever GitHub credentials are configured (`GITHUB_PAT_TOKENS` or `GITHUB_PAT_TOKEN`); there is no separate switch. Tests and acceptance run without real credentials.
+- **Jira writes:** only `integrations/jira/reporting.py` (one outcome comment), on whenever Jira REST is configured (`JIRA_BASE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN`).
 - **SDK confinement:** `deepagents`, `langgraph`, `langchain_anthropic`, `langchain_aws`, `langgraph_checkpoint_aws`, `boto3`/`botocore` stay in their packages; `jwt` and `cryptography` are not used by the application. `tests/unit/test_architecture.py` guards this.
 
 ## Browser targets

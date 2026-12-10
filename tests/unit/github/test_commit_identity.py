@@ -113,7 +113,6 @@ def test_pull_request_creation_without_a_whole_identity_fails_at_composition(
         s = settings(
             github_pat_token=FAKE_PAT,
             github_pat_token_owner="acme",
-            github_pr_create_enabled=True,
             **identity,
         )
         build_delivery_publishers(s, build_github_credentials(s))

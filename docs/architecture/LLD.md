@@ -121,8 +121,8 @@ Main package responsibilities:
 Startup order:
 
 1. `require_worker_environment`: in staging/production `LLM_PROVIDER` must be `bedrock` (`ConfigurationError`; a worker-only rule, not in Settings). Then `configure_tracing` (LangSmith, worker only) (`:521`), `AwsClients` (`:522`).
-2. Fail fast: Jira REST configured (`:523-526`); a GitHub token configured (`GITHUB_PAT_TOKENS` or `GITHUB_PAT_TOKEN`, `build_github_credentials`); `WORKSPACE_ROOT` and `WORKSPACE_IMAGE` (`:292-297`, `:533`); `ARTIFACT_ROOT` for the dependency preparer (`:316-320`, `:603`); a commit identity when `GITHUB_PR_CREATE_ENABLED` (`commit_identity`); app, checkpoint and repository-mapping tables `ACTIVE` (`require_tables`). The model factory raises when `LLM_MODEL` and the provider's key or region are missing (`providers/llm/factory.py:47-81`).
-3. Build: `CodeChangeService(max_repairs)` (`:489-493`), `DockerWorkspaceRuntime` (`:299-313`), `DynamoUsageStore`, `DynamoSqsJobQueue` with separate heartbeat clients (`:137-149`), `CostReporter`, `PriceTable`, `UsageTracker` with the phase budget (`:545-552`), `DynamoDBSaver` (`:555`), `ArtifactService` on S3 (`:279-289`, `:556`), `DurableJiraReporter` (`:558-561`), `LiveRepositoryResolver` (`:562`), multi-repo `Coordinator` (`:563-572`), the dependency preparer plus a best-effort cleanup of dependency containers and build directories a dead worker left behind (`_reap_dependency_orphans`, `:323-333`, `:573-574`), `StepDependencies` including `CodingAgent` (`:575-609`), `ValidationEngine` (`:709-712`), delivery publishers (GitHub publisher only when `GITHUB_PR_CREATE_ENABLED`, `:268-275`).
+2. Fail fast: Jira REST configured (`:523-526`); a GitHub token configured (`GITHUB_PAT_TOKENS` or `GITHUB_PAT_TOKEN`, `build_github_credentials`); `WORKSPACE_ROOT` and `WORKSPACE_IMAGE` (`:292-297`, `:533`); `ARTIFACT_ROOT` for the dependency preparer (`:316-320`, `:603`); a commit identity (`commit_identity`); the approval signing key (`open_change_service`); app, checkpoint and repository-mapping tables `ACTIVE` (`require_tables`). The model factory raises when `LLM_MODEL` and the provider's key or region are missing (`providers/llm/factory.py:47-81`).
+3. Build: `CodeChangeService(max_repairs)` (`:489-493`), `DockerWorkspaceRuntime` (`:299-313`), `DynamoUsageStore`, `DynamoSqsJobQueue` with separate heartbeat clients (`:137-149`), `CostReporter`, `PriceTable`, `UsageTracker` with the phase budget (`:545-552`), `DynamoDBSaver` (`:555`), `ArtifactService` on S3 (`:279-289`, `:556`), `DurableJiraReporter` (`:558-561`), `LiveRepositoryResolver` (`:562`), multi-repo `Coordinator` (`:563-572`), the dependency preparer plus a best-effort cleanup of dependency containers and build directories a dead worker left behind (`_reap_dependency_orphans`, `:323-333`, `:573-574`), `StepDependencies` including `CodingAgent` (`:575-609`), `ValidationEngine` (`:709-712`), delivery publishers (the GitHub publisher for the configured credentials, `build_delivery_publishers`).
 4. Graph: `WorkflowRunner(build_graph(CodeChangeSteps(deps), saver))` (`:610-611`); `AttemptRecovery` (`:613-619`).
 5. Handlers per job kind (`:630-643`), dead hooks (`:652-657`), periodic task `("jira_report_retry", reporter.retry_due)` (`:658`), `Worker(...)` (`:644-659`).
 6. Shutdown (`finally`): close the Jira client; flush traces when tracing is on (`:661-664`).
@@ -180,7 +180,7 @@ Responses: 200 `{"status": "accepted" | "ignored" | "duplicate", "deliveryId", "
 4. Single repository, no stored target: `LiveRepositoryResolver.authorise(reference)` (section 3.4; the verification record is logged as `repository_preflight`). Stored target and no attempt (a retry after `assign_repository`): no re-extraction; `recheck(stored)` live and the provider id must equal the stored id, else `repository_identity_changed`. Unresolved: a retryable result (`github_rate_limited`, `github_unavailable`) raises `JobRetryableError(code, retry_after_seconds)`; any other refuses once with its fixed code and a Jira text `Reason / Fix / Retryable: no`.
 5. Resolved: `assign_repository(..., target=, resolution=)` (each stored once, never replaced), `start_attempt` (copies the target), start the workflow.
 
-Refusal (`_refused`, `:199-226`): set the request `BLOCKED` and raise `JobFailedError(code)` so the job ends `DEAD`. A Jira comment is sent only when the refusal carries a text and reporting is enabled: then the report `intake-<rid>` is stored before `BLOCKED` is written and posted after it. Refusals with a text: invalid declarations (`:103-106`), a blocked multi-repository start (`:114-115`) and an unresolved repository (`:118-129`). Refusals without a text, so no comment: `jira_issue_not_found` (`:89`), a non-retryable Jira error (`:97`), `jira_project_changed` (`:100`) and `multi_repository_disabled` (`:109`); the dead hook does not comment either, because the request is no longer `RECEIVED` (`:165-166`).
+Refusal (`_refused`, `:199-226`): set the request `BLOCKED` and raise `JobFailedError(code)` so the job ends `DEAD`. A Jira comment is sent only when the refusal carries a text and Jira REST is configured: then the report `intake-<rid>` is stored before `BLOCKED` is written and posted after it. Refusals with a text: invalid declarations (`:103-106`), a blocked multi-repository start (`:114-115`) and an unresolved repository (`:118-129`). Refusals without a text, so no comment: `jira_issue_not_found` (`:89`), a non-retryable Jira error (`:97`), `jira_project_changed` (`:100`) and `multi_repository_disabled` (`:109`); the dead hook does not comment either, because the request is no longer `RECEIVED` (`:165-166`).
 
 Dead hook (`:137-181`): an attempt exists: `AttemptRecovery.end_attempt` (`FAILED`, `job_attempts_exhausted`); a multi-repo parent exists: advance it; still `RECEIVED`: one "could not start" report and request `BLOCKED`.
 
@@ -401,7 +401,7 @@ Runner (`orchestration/langgraph/runner.py:11-42`): thread `attempt:<aid>`; `sta
 | gate | valid approval for the current hash: approved, unless it is a `policy:automatic` FINAL approval while `manual_final_approval` is set; rejected or terminal: rejected; automatic mode calls `_decide_automatically` except for FINAL when that flag is set; otherwise pending | `CodeChangeSteps.gate` |
 | implement | `-> IMPLEMENTING` (domain re-checks approval); optional dependency bundle and `dependency_lock`; writable workspace; `agent.implement`; disk check; changeset extracted from baseline vs work manifests; store `implementation_report`, `changeset`; `-> VALIDATING` | `:669-741` |
 | validate | `ValidationEngine` with a fresh baseline (Git host retries 2 s, 8 s); store `validation_report`; a report that did not pass is routed by `_not_passed` (section 7.4.3): infrastructure (`BLOCKED` `validation_infrastructure_unavailable`), a workspace limit (`BLOCKED` with the limit code), `command_not_found` (`BLOCKED` `validation_command_not_found`), any other `BLOCKED` decision (`BLOCKED` with its first blocking reason code), all without a repair cycle; a `FAILED` decision goes to `_repair_or_fail`: an actionable failure with cycles left (`AGENT_MAX_REPAIR_CYCLES`, first cycle included): `-> IMPLEMENTING` with repair feedback and `RepairEvidence` (`orchestration/repair.py`); the same failure fingerprint and the same changeset as the previous cycle: `FAILED` `repair_no_progress`; no cycle left or nothing actionable: `FAILED` `validation_failed`; pass: `delivery_manifest`, record its hash, `-> AWAITING_FINAL_APPROVAL`. A `dependency_*` policy failure in any step ends the attempt `BLOCKED` (`_fail`) | `CodeChangeSteps.validate`, `_not_passed`, `_repair_or_fail` |
-| deliver | both delivery flags off: pseudo-status `DELIVERY_DISABLED` (attempt stays `AWAITING_FINAL_APPROVAL`); while `AWAITING_FINAL_APPROVAL`, `_final_publish_blocked` returns before `DELIVERING` and before `_publish` when the override is on and the latest FINAL approval is missing or `policy:automatic`; if already `DELIVERING` and that check fails: `FAILED` `manual_final_approval_required` and `_publish` does not run; else publish and store `delivery_result`; `PULL_REQUEST_CREATED -> REPORTING`; `DELIVERY_OUTCOME_UNKNOWN` raises `DeliveryOutcomeUnknownError` (attempt stays `DELIVERING`, job retried); GitHub transient read codes raise `TransientStepError`; any other receipt fails the attempt | `CodeChangeSteps.deliver`, `_publish` |
+| deliver | while `AWAITING_FINAL_APPROVAL`, `_final_publish_blocked` returns before `DELIVERING` and before `_publish` when the override is on and the latest FINAL approval is missing or `policy:automatic`; if already `DELIVERING` and that check fails: `FAILED` `manual_final_approval_required` and `_publish` does not run; else publish and store `delivery_result`; `PULL_REQUEST_CREATED -> REPORTING`; `DELIVERY_OUTCOME_UNKNOWN` raises `DeliveryOutcomeUnknownError` (attempt stays `DELIVERING`, job retried); GitHub transient read codes raise `TransientStepError`; any other receipt fails the attempt | `CodeChangeSteps.deliver`, `_publish` |
 | report | Jira text with branch, draft PR URL, each validation command's outcome; `-> COMPLETED` | `:972-1007` |
 | cleanup | a terminal, non-`COMPLETED` attempt is reported once | `:1009-1019` |
 
@@ -722,12 +722,12 @@ A new language must add: an adapter (container toolchain, dependency toolchain, 
 - **Same-PR revision** (ADR-022, `update_existing_branch(request, pr_number=)`): `request.base_commit_sha` is the head the revision started from and `request.branch` the PR's branch (`pull_request` None). Order: local preflight (branch never the default branch); owner PAT; `GET /repos` re-check; `GET /pulls/{n}` (open and not merged else `revision_pr_closed`; head ref, head repository id and base must match else `pr_head_changed`); `_verify_base` at the expected head; expected commit computed (parent = expected head); `GET git/ref/heads/<branch>`: already the expected commit = reconciled retry, not the expected head (or the PR head moved) = `pr_head_changed` with no write; else blobs/tree/commit and `PATCH git/refs/heads/<branch>` `{"sha", "force": false}` (422 = not a fast-forward: `pr_head_changed` unless the ref already holds the commit); a final `GET /pulls/{n}` must show the new head. Outcome `PULL_REQUEST_UPDATED`. `_Api.call` refuses any PATCH other than that path and exact body. `pull_request(target, number)` is the read-only live PR state used by the revision handler.
 - **Naming** (`application/delivery/naming.py:5-32`): branch `aica/<issue-key lower>-a<n>-<changeset sha[:12]>`; commit message contains identifiers and hashes only.
 - **Pull request**: `PullRequestSpec(draft=True)`; the body states it is never merged automatically (`application/delivery/pull_request.py:28-59`).
-- **Flags**: the publisher is registered only with `GITHUB_PR_CREATE_ENABLED` (`composition.py:268-275`); the deliver step needs `CODE_CHANGE_DELIVERY_ENABLED` and `GITHUB_PR_CREATE_ENABLED` (`orchestration/steps.py:880-881`). Both default to false.
+- **No switch**: the publisher is registered whenever GitHub credentials are configured (`composition.py` `build_delivery_publishers`) and then requires the commit identity.
 - **Protected paths** (`application/workspaces/paths.py:14-61`: dot-file or dot-directory components, `Jenkinsfile`, SSH key and host files, Dockerfiles and compose files, key and certificate stores, `*-ci.yml`, `pipelines.yml`) are checked at plan scope (`steps.py:349`), the automatic PLAN policy (`steps.py:628-629`), runtime `apply_changes` (`runtime.py:382-383`), validation (`validation/rules.py:42-48`) and the publisher (`publisher.py:181-182`).
 
 ## 9. Durable Jira reporting
 
-- Off unless `JIRA_REPORTING_ENABLED=true` (requires the REST trio) (`core/config.py:121`, `:366-368`). The Story re-read uses the same read-only REST client and is always required by the worker.
+- On whenever Jira REST (the base URL, email and token) is configured (`composition.py` `build_jira_reporter`). The Story re-read uses the same read-only REST client and is always required by the worker.
 - `DurableJiraReporter` = `JiraOutcomeReporter` + `DynamoJiraReportStore` (`composition.py:558-561`).
 - Report ids: `attempt-<aid>`, `intake-<rid>`, `parent-<pid>-r<n>` (`application/jira/reports.py:137-140`; `orchestration/intake.py:229-231`).
 - Store (`persistence/dynamodb/jira_report_store.py:1-31`): `TEXT` (write-once text + SHA-256) and `REPORT` (state, attempts, `next_retry_at`, `last_error`, `comment_id`, claim token, `row_version`); unsettled reports in GSI3 `REPORTDUE`; settled ones get `expires_at` (90 days).
@@ -831,7 +831,7 @@ stateDiagram-v2
     REJECTED --> [*]
 ```
 
-`FAILED` from a gate state happens with `checkpoint_expired` (`states.py:47`). With delivery disabled the attempt stays in `AWAITING_FINAL_APPROVAL` (section 15).
+`FAILED` from a gate state happens with `checkpoint_expired` (`states.py:47`).
 
 ### 11.4 Durable Jira report lifecycle (`ReportState`)
 
@@ -844,7 +844,7 @@ stateDiagram-v2
     IN_PROGRESS --> IN_PROGRESS: stale claim (300 s) taken over
     IN_PROGRESS --> POSTED: Jira confirmed, or marker found
     IN_PROGRESS --> PENDING: retryable failure (next_retry_at)
-    IN_PROGRESS --> FAILED_PERMANENT: permanent error, MAX_ROUNDS reached, text missing, or reporting disabled
+    IN_PROGRESS --> FAILED_PERMANENT: permanent error, MAX_ROUNDS reached, text missing, or Jira not configured
     PENDING --> FAILED_PERMANENT: cancelled (report_cancelled)
     POSTED --> [*]: TTL 90 days
     FAILED_PERMANENT --> [*]: TTL 90 days
@@ -888,7 +888,7 @@ stateDiagram-v2
 
 `child_finished` updates from `{QUEUED, RUNNING}` (`coordinator.py:572-573`); retry from `{FAILED, REJECTED, BLOCKED}` (`coordinator.py:672-702`).
 
-Parent report round (`ReportState` in `application/multirepo/models.py:34-44`): `PENDING` (stored as null) -> `IN_PROGRESS` -> `SUCCEEDED`, `RETRYABLE_FAILURE` or `PERMANENT_FAILURE`; `RETRYABLE_FAILURE` can be claimed again; `DISABLED` when reporting is off. When the parent's durable report settles, `settle_report` maps `POSTED` to `SUCCEEDED`, `FAILED_PERMANENT` to `PERMANENT_FAILURE`, and an unsettled report to `RETRYABLE_FAILURE` (`report_delivery_pending`).
+Parent report round (`ReportState` in `application/multirepo/models.py:34-44`): `PENDING` (stored as null) -> `IN_PROGRESS` -> `SUCCEEDED`, `RETRYABLE_FAILURE` or `PERMANENT_FAILURE`; `RETRYABLE_FAILURE` can be claimed again; `DISABLED` when Jira REST is not configured. When the parent's durable report settles, `settle_report` maps `POSTED` to `SUCCEEDED`, `FAILED_PERMANENT` to `PERMANENT_FAILURE`, and an unsettled report to `RETRYABLE_FAILURE` (`report_delivery_pending`).
 
 ```mermaid
 stateDiagram-v2
@@ -899,7 +899,7 @@ stateDiagram-v2
     IN_PROGRESS --> SUCCEEDED
     IN_PROGRESS --> RETRYABLE_FAILURE
     IN_PROGRESS --> PERMANENT_FAILURE
-    [*] --> DISABLED: JIRA_REPORTING_ENABLED=false
+    [*] --> DISABLED: Jira REST not configured
 ```
 
 ## 12. Configuration reference
@@ -948,7 +948,6 @@ Env names are case-insensitive. No values of secrets are shown; secrets are `Sec
 | `JIRA_MAX_RESPONSE_BYTES` | `5242880` | no | no | W | response cap (:118) |
 | `JIRA_COMMENT_PAGE_SIZE` | `100` | no | no | W | comment page size (:119) |
 | `JIRA_MAX_COMMENTS` | `500` | no | no | W | comments read at most (:120) |
-| `JIRA_REPORTING_ENABLED` | `false` | no | no | W | post outcome comments (:121) |
 
 **GitHub**
 
@@ -956,10 +955,8 @@ Env names are case-insensitive. No values of secrets are shown; secrets are `Sec
 |---|---|---|---|---|---|
 | `GITHUB_PAT_TOKENS` | none | this or `GITHUB_PAT_TOKEN` for the worker | **yes** | W, CLI | JSON object owner -> PAT (fine-grained recommended), one per owner; Metadata read, Contents read/write, Pull requests read/write; staging/production: from AWS Secrets Manager |
 | `GITHUB_PAT_TOKEN` | none | see above | **yes** | W, CLI | legacy single PAT, bound to one owner |
-| `GIT_COMMIT_IDENTITY_NAME`, `GIT_COMMIT_IDENTITY_EMAIL` | none | with `GITHUB_PR_CREATE_ENABLED` for the worker | no | W | author and committer of every commit |
+| `GIT_COMMIT_IDENTITY_NAME`, `GIT_COMMIT_IDENTITY_EMAIL` | none | yes, for the worker | no | W | author and committer of every commit |
 | `GITHUB_PAT_TOKEN_OWNER` | none | with `GITHUB_PAT_TOKEN` | no | W, CLI | owner of `GITHUB_PAT_TOKEN` (never guessed) |
-| `GITHUB_PR_CREATE_ENABLED` | `false` | no | no | W | register the GitHub publisher (:127) |
-| `CODE_CHANGE_DELIVERY_ENABLED` | `false` | no | no | W | allow the deliver step (:128) |
 
 **LLM and Deep Agent**
 
@@ -1063,8 +1060,8 @@ Env names are case-insensitive. No values of secrets are shown; secrets are `Sec
 
 ### 12.2 Cross-field rules (`core/config.py:343-453`)
 
-- `GITHUB_PAT_TOKEN` and every `GITHUB_PAT_TOKENS` value must be fine-grained or classic personal access tokens; `GITHUB_PAT_TOKENS` must be a non-empty JSON object of valid, unique owners, with no fine-grained token under two owners; the same owner in `GITHUB_PAT_TOKENS` and `GITHUB_PAT_TOKEN_OWNER` is refused; `JIRA_OPTIONS_FIELD` must match `customfield_<number>`; the commit identity values are validated; `GITHUB_PR_CREATE_ENABLED` needs a token. Settings errors hide input values (`hide_input_in_errors`).
-- Jira base URL, email and token: all or none; `JIRA_REPORTING_ENABLED` needs them.
+- `GITHUB_PAT_TOKEN` and every `GITHUB_PAT_TOKENS` value must be fine-grained or classic personal access tokens; `GITHUB_PAT_TOKENS` must be a non-empty JSON object of valid, unique owners, with no fine-grained token under two owners; the same owner in `GITHUB_PAT_TOKENS` and `GITHUB_PAT_TOKEN_OWNER` is refused; `JIRA_OPTIONS_FIELD` must match `customfield_<number>`; the commit identity values are validated. Settings errors hide input values (`hide_input_in_errors`).
+- Jira base URL, email and token: all or none.
 - `LANGSMITH_TRACING` needs the key; agent id and project are mutually exclusive; the endpoint must be https.
 - `JOB_HEARTBEAT_SECONDS * 2 <= JOB_LEASE_SECONDS`; `JOB_SWEEP_SECONDS >= JOB_RELAY_SECONDS`.
 - `staging`/`production`: process-specific, not in Settings. The worker requires `LLM_PROVIDER=bedrock` (`composition.require_worker_environment`, `ConfigurationError`); the webhook Lambda requires `JIRA_WEBHOOK_SECRET` and `JIRA_PROJECT_KEYS` (`WebhookHandler.from_settings`, `WebhookNotConfiguredError`, answered 503 `webhook_not_configured`).
@@ -1104,9 +1101,8 @@ Program `ai-code-change`, global `--json` (`cli/main.py:65-73`). There is no HTT
 
 | # | Finding | Evidence |
 |---|---|---|
-| F1 | STS `caller_identity` is attribution, not authentication. `actor_verified` does not authorise delivery. With `APPROVAL_SIGNING_KEY`, `authorize_delivery` rejects a forged, expired, revoked, or replayed seal immediately before the GitHub write. A `PutItem` without the key is not an approval. Staging and production, and any process with both delivery flags on, refuse to start without the key. Development and test with delivery off still accept unsigned rows. Worker `DeleteItem` is denied on `APRX#` and `APRU#` by `access_policy.py`. Floci does not enforce that policy. An identity with `dynamodb:*` can still delete those rows. A stolen key can still sign. Attaching the policy in real AWS is UNVERIFIED | `domain/changes/approval_seal.py`; `application/changes/service.py` `authorize_delivery`; `orchestration/steps.py` `_publish` |
+| F1 | STS `caller_identity` is attribution, not authentication. `actor_verified` does not authorise delivery. With `APPROVAL_SIGNING_KEY`, `authorize_delivery` rejects a forged, expired, revoked, or replayed seal immediately before the GitHub write. A `PutItem` without the key is not an approval. Staging and production, and any process with GitHub credentials configured, refuse to start without the key. Development and test without GitHub credentials still accept unsigned rows. Worker `DeleteItem` is denied on `APRX#` and `APRU#` by `access_policy.py`. Floci does not enforce that policy. An identity with `dynamodb:*` can still delete those rows. A stolen key can still sign. Attaching the policy in real AWS is UNVERIFIED | `domain/changes/approval_seal.py`; `application/changes/service.py` `authorize_delivery`; `orchestration/steps.py` `_publish` |
 | F2 | No per-Story spend cap. The phase cap and the call cap remain. `LLM_CAMPAIGN_BUDGET_USD` (default 1.00) is a shared counter for `LLM_CAMPAIGN_ID`, not a per-Story limit | `core/config.py`; `application/costs/campaign.py`; `persistence/dynamodb/campaign_store.py` |
-| F3 | Delivery disabled leaves an approved attempt non-terminal in `AWAITING_FINAL_APPROVAL` (pseudo-status `DELIVERY_DISABLED`); the path to deliver it later is UNVERIFIED | `orchestration/steps.py:880-881` |
 | F4 | Corrected: workspaces of other attempts are decided by the workspace reaper from the job lease and attempt status (7.7). Total workspace size is monitored, not a filesystem quota (overshoot up to interval + scan time + container kill time; not a bound under host overload); a hard bound needs a host quota (not implemented) | `execution/docker/runtime.py` `reap_stale_workspaces`; `execution/docker/workspace_monitor.py` |
 | F5 | Corrected: `LocalFilesystemArtifactStore` and `DirectoryBaseline` moved to `tests/support/`. Production artifacts are `S3ArtifactStore`. `ARTIFACT_ROOT` still hosts dependency bundles | `execution/s3_artifacts.py`; `execution/artifacts.py` |
 | F6 | Corrected: `WORKSPACE_NETWORK_POLICY` was removed. Sandbox network is hard-coded `--network none`. Do not document the setting as live | `execution/docker/sandbox.py`; `core/config.py` |

@@ -36,9 +36,8 @@ class AcceptanceReport(TypedDict):
     owner_operational_authorization: dict[str, OwnerState]
     h2: Literal["OPEN"]
     vendor_writes_forced_off: bool
-    operator_delivery_enabled: bool
-    operator_pr_create_enabled: bool
-    operator_jira_reporting_enabled: bool
+    operator_github_configured: bool
+    operator_jira_configured: bool
     synthetic_approval_is_owner_authorization: Literal[False]
     gates: list[dict[str, object]]
     tests_passed: int
@@ -78,9 +77,8 @@ def build_report(
     checkboxes: dict[str, Checkbox],
     documents_unchanged: bool,
     vendor_writes_forced_off: bool,
-    operator_delivery_enabled: bool,
-    operator_pr_create_enabled: bool,
-    operator_jira_reporting_enabled: bool,
+    operator_github_configured: bool,
+    operator_jira_configured: bool,
 ) -> AcceptanceReport:
     owner = owner_authorization()
     ordered = [results[spec.gate_id] for spec in CATALOG]
@@ -111,9 +109,8 @@ def build_report(
         "owner_operational_authorization": owner,
         "h2": "OPEN",
         "vendor_writes_forced_off": vendor_writes_forced_off,
-        "operator_delivery_enabled": operator_delivery_enabled,
-        "operator_pr_create_enabled": operator_pr_create_enabled,
-        "operator_jira_reporting_enabled": operator_jira_reporting_enabled,
+        "operator_github_configured": operator_github_configured,
+        "operator_jira_configured": operator_jira_configured,
         "synthetic_approval_is_owner_authorization": False,
         "gates": [_gate(item) for item in ordered],
         "tests_passed": passed,
@@ -207,9 +204,8 @@ def _summary(report: AcceptanceReport) -> str:
         f"- AWS account: {report['aws_account']}",
         f"- External provider mode: {report['external_provider_mode']}",
         f"- Vendor writes forced off: {report['vendor_writes_forced_off']}",
-        f"- Operator delivery flag: {report['operator_delivery_enabled']}",
-        f"- Operator pull-request flag: {report['operator_pr_create_enabled']}",
-        f"- Operator Jira reporting flag: {report['operator_jira_reporting_enabled']}",
+        f"- Operator GitHub credentials configured: {report['operator_github_configured']}",
+        f"- Operator Jira REST configured: {report['operator_jira_configured']}",
         f"- Policy: {report['policy_version']}",
         f"- Tests passed: {report['tests_passed']}",
         f"- Tests failed: {report['tests_failed']}",
@@ -321,9 +317,8 @@ def _handoff(report: AcceptanceReport) -> str:
             f"- Run: `{report['run_id']}` at {report['timestamp']}",
             f"- External provider mode: {report['external_provider_mode']}",
             f"- Vendor writes forced off: {report['vendor_writes_forced_off']}",
-            f"- Operator delivery flag: {report['operator_delivery_enabled']}",
-            f"- Operator pull-request flag: {report['operator_pr_create_enabled']}",
-            f"- Operator Jira reporting flag: {report['operator_jira_reporting_enabled']}",
+            f"- Operator GitHub credentials configured: {report['operator_github_configured']}",
+            f"- Operator Jira REST configured: {report['operator_jira_configured']}",
             "",
             "Command: `uv run ai-code-change acceptance local`",
             "",

@@ -41,6 +41,7 @@ from ai_code_change_agent.integrations.github.baseline import GitHubBaselineRead
 from ai_code_change_agent.integrations.github.publisher import GitHubPublisher
 from ai_code_change_agent.integrations.github.repositories import GitHubRepositoryClient
 from ai_code_change_agent.integrations.jira.issues import JiraCloudIssueReader
+from ai_code_change_agent.integrations.jira.reporting import JiraOutcomeReporter
 from ai_code_change_agent.persistence.dynamodb.job_queue import DynamoSqsJobQueue
 from tests.support import jira_rest
 from tests.support.fake_github import DOWNLOAD_HOST, FAKE_PAT, FakeGitHub
@@ -123,8 +124,6 @@ def settings_document(
         "github_pat_token_owner": "acme",  # bound to one owner: no GET /user discovery
         "git_commit_identity_name": "Example Committer",
         "git_commit_identity_email": "committer@example.invalid",
-        "github_pr_create_enabled": True,
-        "code_change_delivery_enabled": True,
         "approval_signing_key": "e2e-approval-signing-key-32-bytes!",
         "workspace_root": str(root / "workspaces"),
         "artifact_root": str(root / "artifacts"),
@@ -144,7 +143,8 @@ def settings_document(
 
 
 def make_settings(document: dict[str, Any], fast: dict[str, Any] | None = None) -> Settings:
-    settings = Settings.model_validate(document)
+    # never the checkout's .env: the crash subprocess runs from the repository root
+    settings = Settings(_env_file=None, **document)
     return settings.model_copy(update=FAST if fast is None else fast)
 
 
@@ -204,7 +204,7 @@ REPORTER_ACCOUNT = "acc-reporting-bot"  # the reporting account (/myself)
 @dataclass
 class FakeJira:
     """Serves one synthetic Story through the real Jira client (mock transport) and records the
-    comments posted to it (only reached when a test turns Jira reporting on)."""
+    comments posted to it."""
 
     calls: list[str] = field(default_factory=list)
     description: tuple[str, ...] = DESCRIPTION
@@ -315,7 +315,7 @@ def install(world: World, setattr_: Callable[[Any, str, Any], None]) -> None:
         return LiveRepositoryResolver(client)
 
     def publishers(settings: Settings, auth: Any, policy: Any = None) -> DeliveryPublishers:
-        assert settings.github_pr_create_enabled and auth is not None
+        assert auth is not None
         publisher = GitHubPublisher(
             credentials=auth,
             identity=composition.commit_identity(settings),
@@ -336,7 +336,17 @@ def install(world: World, setattr_: Callable[[Any, str, Any], None]) -> None:
     def usage_tracker(*args: Any, **kwargs: Any) -> UsageTracker:
         return UsageTracker(*args, **{**kwargs, "provider": LEDGER_PROVIDER})
 
+    def jira_reporter(settings: Settings) -> JiraOutcomeReporter:
+        # comments reach the fake Jira, never the network
+        return JiraOutcomeReporter(
+            enabled=True,
+            base_url=jira_rest.BASE_URL,
+            authenticator=composition._jira_authenticator(settings),
+            transport=httpx.MockTransport(world.jira.handle),
+        )
+
     setattr_(composition, "build_jira_reader", jira_reader)
+    setattr_(composition, "build_jira_reporter", jira_reporter)
     setattr_(composition, "build_baseline_provider", baselines)
     setattr_(composition, "build_delivery_publishers", publishers)
     setattr_(composition, "build_live_repository_resolver", live_resolver)

@@ -695,8 +695,6 @@ class StepDependencies:
     jira: JiraIssueReader
     publishers: DeliveryPublishers
     reporter: Reporter
-    delivery_enabled: bool = False
-    pr_create_enabled: bool = False
     max_repairs: int = 1  # AGENT_MAX_REPAIR_CYCLES - 1: repair cycles after the first one
     toolchains: frozenset[str] = frozenset({"python"})  # families with an execution image
     max_changed_file_bytes: int = 1024 * 1024
@@ -705,7 +703,7 @@ class StepDependencies:
     # None: the Python toolchain over `dependencies`, max_dependency_packages and the index URL
     dependency_toolchains: Mapping[str, DependencyToolchain] | None = None
     approval_mode: str = "manual"  # composition passes WORKFLOW_APPROVAL_MODE (default automatic)
-    # Staging/production with delivery on: FINAL ignores policy:automatic. Plan gate unchanged.
+    # Staging/production with GitHub configured: FINAL ignores policy:automatic, PLAN unchanged.
     manual_final_approval: bool = False
     max_dependency_packages: int = 60
     dependency_index_url: str = "https://pypi.org/simple"  # the only index a manifest may name
@@ -1743,8 +1741,6 @@ class CodeChangeSteps:
     async def deliver(self, attempt_id: uuid.UUID) -> StepResult:
         a = await self._attempt(attempt_id)
         if a.status is S.AWAITING_FINAL_APPROVAL:
-            if not (self._d.delivery_enabled and self._d.pr_create_enabled):
-                return StepResult("DELIVERY_DISABLED")  # stays approved and waiting
             if await self._final_publish_blocked(a):
                 return StepResult(a.status.value)  # no GitHub write until a person approves
             a = await self._d.changes.transition(attempt_id, S.DELIVERING)  # re-checks approval

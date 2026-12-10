@@ -2,6 +2,8 @@
 
 Status: accepted (2026-12-10). Supersedes the repository selection of [ADR-021](ADR-021-owner-scoped-credentials-and-jira-field-repository-selection.md) (the Jira multi-select field). ADR-021's owner-scoped credentials and all-or-nothing preflight stand. Related: [ADR-019](ADR-019-live-pat-repository-resolution.md) (live authorisation), [ADR-020](ADR-020-repository-registry-removed.md) (repository registry removed).
 
+> Superseded 2026-12-10: `CODE_CHANGE_DELIVERY_ENABLED`, `GITHUB_PR_CREATE_ENABLED` and `JIRA_REPORTING_ENABLED` were removed. Configured means on: GitHub credentials open draft pull requests, Jira REST posts the outcome comment. The commit identity is now always required by the worker.
+
 ## Context
 
 ADR-021 made a Jira multi-select field the only repository selection. Every site needed a custom field, a Jira administrator had to add one option per repository, and the option value had to be the exact `owner/repo`. A Story author could not say what each repository is for.

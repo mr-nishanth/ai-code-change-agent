@@ -362,12 +362,6 @@ async def test_dependencies_without_a_preparer_fail_closed(tmp_path: Path) -> No
     assert rig.publisher.requests == []
 
 
-async def test_disabled_delivery_stops_before_publishing(tmp_path: Path) -> None:
-    rig = await make_rig(tmp_path, approval_mode="automatic", delivery=False)
-    assert await run(rig) is S.AWAITING_FINAL_APPROVAL  # approved, waiting for delivery config
-    assert rig.publisher.requests == [] and rig.reporter.reports == []
-
-
 async def test_manual_mode_still_waits_for_an_operator(tmp_path: Path) -> None:
     rig = await make_rig(tmp_path)
     assert await run(rig) is S.AWAITING_PLAN_APPROVAL

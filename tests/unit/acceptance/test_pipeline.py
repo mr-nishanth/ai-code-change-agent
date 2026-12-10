@@ -13,16 +13,28 @@ from ai_code_change_agent.acceptance.catalog import CATALOG
 from ai_code_change_agent.acceptance.model import CommandResult, GitInfo
 from ai_code_change_agent.acceptance.pipeline import _settings_for_run, run_local
 from ai_code_change_agent.acceptance.report import AcceptanceReport
+from ai_code_change_agent.composition import (
+    build_delivery_publishers,
+    build_github_credentials,
+    build_jira_reporter,
+)
 from ai_code_change_agent.core.config import Settings
+
+REAL_LOOKING = {
+    "GITHUB_PAT_TOKEN": FAKE_PAT,
+    "GITHUB_PAT_TOKEN_OWNER": "acme",
+    "GIT_COMMIT_IDENTITY_NAME": "Example Committer",
+    "GIT_COMMIT_IDENTITY_EMAIL": "committer@example.invalid",
+    "JIRA_BASE_URL": "https://tenant.atlassian.net",
+    "JIRA_EMAIL": "bot@example.invalid",
+    "JIRA_API_TOKEN": "jira-token",
+}
 
 
 def settings(**overrides: object) -> Settings:
     values: dict[str, object] = {
         "app_env": "development",
         "ACCA_AWS_ENDPOINT_URL": "http://127.0.0.1:4566",
-        "code_change_delivery_enabled": False,
-        "github_pr_create_enabled": False,
-        "jira_reporting_enabled": False,
         "deep_agent_max_model_calls": 80,
     }
     values.update(overrides)
@@ -97,16 +109,30 @@ def _write_coverage(argv: Sequence[str], percent: float) -> None:
     cov.write_text(json.dumps({"totals": {"percent_covered": percent}}), encoding="utf-8")
 
 
-def test_the_acceptance_loader_forces_vendor_writes_off(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("source", ["environment", "env_file"])
+def test_acceptance_can_build_no_publisher_and_no_reporter(
+    monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    """The operator has GitHub and Jira configured, so a worker would write. Acceptance must not
+    be able to, wherever the credentials come from."""
     monkeypatch.setenv("APP_ENV", "development")
     monkeypatch.setenv("ACCA_AWS_ENDPOINT_URL", "http://127.0.0.1:4566")
-    monkeypatch.setenv("CODE_CHANGE_DELIVERY_ENABLED", "true")
+    if source == "environment":
+        for name, value in REAL_LOOKING.items():
+            monkeypatch.setenv(name, value)
+    else:  # the cwd is a temporary directory (tests/conftest.py)
+        Path(".env").write_text("".join(f"{n}={v}\n" for n, v in REAL_LOOKING.items()))
+    operators = Settings()
+    assert operators.github_configured and operators.jira_rest_configured
+
     forced, operator, overlay = _settings_for_run(None)
+
     assert overlay is True
-    assert forced.code_change_delivery_enabled is False
-    assert forced.github_pr_create_enabled is False
-    assert forced.jira_reporting_enabled is False
-    assert operator["code_change_delivery_enabled"] is True
+    assert operator == {"github_configured": True, "jira_rest_configured": True}
+    credentials = build_github_credentials(forced)
+    assert credentials is None
+    assert build_delivery_publishers(forced, credentials).keys == ()
+    assert build_jira_reporter(forced).enabled is False
 
 
 def test_a_green_local_run_approves_only_the_technical_gate(tmp_path: Path) -> None:
@@ -123,9 +149,7 @@ def test_a_green_local_run_approves_only_the_technical_gate(tmp_path: Path) -> N
     assert report["synthetic_approval_is_owner_authorization"] is False
     assert set(report["owner_operational_authorization"].values()) == {"UNAUTHORIZED"}
     assert loaded.deep_agent_max_model_calls == 80
-    assert loaded.code_change_delivery_enabled is False
-    assert loaded.github_pr_create_enabled is False
-    assert loaded.jira_reporting_enabled is False
+    assert not loaded.github_configured and not loaded.jira_rest_configured
     assert (tmp_path / ".work" / "s2128-acceptance-report.json").is_file()
     assert (tmp_path / ".work" / "S2128-HANDOFF.md").is_file()
 
@@ -144,10 +168,8 @@ def test_the_primary_checkout_does_not_run_or_write(tmp_path: Path) -> None:
     assert not (tmp_path / ".work" / "s2128-acceptance-report.json").exists()
 
 
-def test_delivery_flags_block_the_suite(tmp_path: Path) -> None:
+def test_configured_github_credentials_block_the_suite(tmp_path: Path) -> None:
     loaded = settings(
-        code_change_delivery_enabled=True,
-        github_pr_create_enabled=True,
         github_pat_token=FAKE_PAT,
         github_pat_token_owner="acme",
     )
@@ -157,7 +179,7 @@ def test_delivery_flags_block_the_suite(tmp_path: Path) -> None:
     )
     assert report["technical_acceptance"] == "BLOCKED"
     assert all("pytest" not in call for call in runner.calls)
-    assert loaded.github_pr_create_enabled is True
+    assert loaded.github_configured
     assert report["owner_operational_authorization"]["real_github_write"] == "UNAUTHORIZED"
     assert report["owner_operational_authorization"]["production_aws"] == "UNAUTHORIZED"
 

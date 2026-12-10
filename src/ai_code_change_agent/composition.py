@@ -414,9 +414,9 @@ def build_attachment_collector(
 
 
 def build_jira_reporter(settings: Settings) -> JiraOutcomeReporter:
-    """Disabled unless JIRA_REPORTING_ENABLED=true (Settings also requires the REST config)."""
+    """Posts the outcome comment whenever Jira REST is configured."""
     return JiraOutcomeReporter(
-        enabled=settings.jira_reporting_enabled,
+        enabled=settings.jira_rest_configured,
         base_url=settings.jira_base_url,
         authenticator=_jira_authenticator(settings),
         timeout_seconds=settings.jira_read_timeout_seconds,
@@ -484,9 +484,10 @@ def build_delivery_publishers(
     credentials: GitHubCredentials | None,
     policy: GitHubRequestPolicy | None = None,
 ) -> DeliveryPublishers:
-    """The GitHub publisher is registered only with GITHUB_PR_CREATE_ENABLED (and a PAT)."""
+    """The GitHub publisher is registered whenever GitHub credentials are configured; it then
+    needs the commit identity."""
     publishers = DeliveryPublishers()
-    if settings.github_pr_create_enabled and credentials is not None:
+    if credentials is not None:
         publisher = GitHubPublisher(
             credentials=credentials, identity=commit_identity(settings), policy=policy
         )
@@ -998,8 +999,6 @@ async def worker_app(settings: Settings, aws: AwsClients | None = None) -> Async
             jira=jira,
             publishers=build_delivery_publishers(settings, auth, github_policy),
             reporter=reporter,
-            delivery_enabled=settings.code_change_delivery_enabled,
-            pr_create_enabled=settings.github_pr_create_enabled,
             max_repairs=settings.max_repair_attempts,
             dependencies=preparer,
             dependency_toolchains={family: a.dependencies for family, a in adapters.items()},
@@ -1105,7 +1104,7 @@ def note_manual_final_approval(settings: Settings) -> None:
     _log.warning(
         "manual_final_approval_required",
         app_env=settings.app_env,
-        note="FINAL stays manual while code-change delivery is enabled; "
+        note="FINAL stays manual while GitHub credentials are configured; "
         "WORKFLOW_APPROVAL_MODE=automatic does not apply to FINAL",
     )
 

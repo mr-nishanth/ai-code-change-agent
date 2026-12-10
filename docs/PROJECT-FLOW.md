@@ -40,7 +40,7 @@ Jira Story created (Summary: "[keyword] Title")
                -> FAILED -> bounded correction runs (AGENT_MAX_REPAIR_CYCLES) -> validate again
                -> BLOCKED (could not prove anything) -> attempt BLOCKED, no correction run
                -> Git host outage during the baseline fetch -> retried inside this step
-  7 FINAL gate development/test: the approval mode. staging/production with both delivery flags:
+  7 FINAL gate development/test: the approval mode. staging/production with GitHub configured:
                a person must approve. policy:automatic cannot publish
   8 deliver    the same FINAL check runs again, then create branch + commit + DRAFT PR
                (create-only, never merge). An unknown write outcome retries the job

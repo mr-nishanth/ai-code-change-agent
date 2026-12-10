@@ -44,11 +44,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import httpx
 import pytest
 from pydantic import SecretStr
 
-from ai_code_change_agent import composition
 from ai_code_change_agent.application.jobs.queue import JobStatus
 from ai_code_change_agent.application.multirepo.models import ChildStatus, ParentStatus
 from ai_code_change_agent.cli.main import main as cli_main
@@ -62,7 +60,6 @@ from ai_code_change_agent.core.config import Settings, get_settings
 from ai_code_change_agent.domain.changes.states import AttemptStatus
 from ai_code_change_agent.ingress.lambda_handler import WebhookHandler
 from ai_code_change_agent.integrations.aws import AwsClients
-from ai_code_change_agent.integrations.jira.reporting import JiraOutcomeReporter
 from ai_code_change_agent.orchestration.langgraph.checkpointer import (
     CHECKPOINT_S3_PREFIX,
 )
@@ -92,7 +89,6 @@ from tests.e2e.world import (
 )
 from tests.e2e.world import PLAN as PLAN_DOC
 from tests.e2e.world import REPORT as REPORT_DOC
-from tests.support import jira_rest
 from tests.support.apigw import post
 from tests.support.fake_github import FAKE_PAT, FakeGitHub, Fault
 from tests.support.github_repos import commit
@@ -480,9 +476,12 @@ async def test_the_whole_pipeline_survives_a_crash_a_lost_message_and_a_large_ch
     assert (
         head is not None and hub.git("show", f"{head}:app/greeting.py").encode() + b"\n" == CHANGED
     )
+    issue_path = f"/rest/api/3/issue/{ISSUE_KEY}"
     assert hub.foreign_requests == [] and set(rig.world.jira.calls) == {
-        f"/rest/api/3/issue/{ISSUE_KEY}"
+        issue_path,
+        f"{issue_path}/comment",
     }
+    assert len(rig.world.jira.comments) == 1  # Jira configured: the one outcome comment
 
     # artifacts in S3: every blob re-hashes to its metadata, and the attempt's hashes are among them
     s3 = rig.inspect.s3
@@ -761,16 +760,6 @@ async def test_a_multi_repository_story_in_manual_mode_completes_its_parent_once
     world = World(settings, shop, jira, model, github=MultiHub(shop, web))
     install(world, monkeypatch.setattr)
 
-    def reporter(s: Settings) -> JiraOutcomeReporter:
-        return JiraOutcomeReporter(
-            enabled=True,
-            base_url=jira_rest.BASE_URL,
-            authenticator=composition._jira_authenticator(s),
-            transport=httpx.MockTransport(jira.handle),
-        )
-
-    monkeypatch.setattr(composition, "build_jira_reporter", reporter)
-
     # webhook (signed) -> one accepted delivery, the replay is a duplicate
     body = body_bytes(key=ISSUE_KEY, project=PROJECT, issue_id="10001", summary="Say goodbye")
     first, again = await deliver_twice(settings, body)
@@ -932,21 +921,10 @@ async def test_a_crashed_last_attempt_ends_dead_terminal_and_reported_once_despi
     from ai_code_change_agent.application.jira import reports as durable_reports
     from ai_code_change_agent.persistence.dynamodb.job_queue import EXHAUSTED, DynamoSqsJobQueue
 
-    settings = rig.settings.model_copy(
-        update={"job_max_attempts": 1, "jira_reporting_enabled": True}
-    )
+    settings = rig.settings.model_copy(update={"job_max_attempts": 1})
     jira = rig.world.jira
     jira.post_failures = [503, 503, 503]  # one whole delivery round fails
 
-    def reporter(s: Settings) -> JiraOutcomeReporter:
-        return JiraOutcomeReporter(
-            enabled=True,
-            base_url=jira_rest.BASE_URL,
-            authenticator=composition._jira_authenticator(s),
-            transport=httpx.MockTransport(jira.handle),
-        )
-
-    monkeypatch.setattr(composition, "build_jira_reporter", reporter)
     monkeypatch.setattr(durable_reports, "RETRY_BASE_SECONDS", 4.0)  # the next round in ~3-5 s
     changes = build_change_service(settings, rig.inspect)
     table = app_table(settings, rig.inspect)

@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from tests.support.fake_github import FAKE_PAT
 
 from ai_code_change_agent.acceptance.catalog import CATALOG, TERRAFORM_ROOTS
 from ai_code_change_agent.acceptance.model import AcceptanceCommandError
@@ -37,20 +38,33 @@ def test_apply_push_and_vendor_hosts_are_refused(tmp_path: Path) -> None:
             runner.run(argv, cwd=tmp_path, timeout=5)
 
 
-def test_child_processes_keep_vendor_writes_off(tmp_path: Path) -> None:
+def test_child_processes_see_no_vendor_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real-looking credentials in the environment and in .env reach no child process."""
+    configured = {
+        "GITHUB_PAT_TOKEN": FAKE_PAT,
+        "GITHUB_PAT_TOKEN_OWNER": "acme",
+        "JIRA_BASE_URL": "https://tenant.atlassian.net",
+        "JIRA_EMAIL": "bot@example.invalid",
+        "JIRA_API_TOKEN": "jira-token",
+    }
+    for name, value in configured.items():
+        monkeypatch.setenv(name, value)
+    (tmp_path / ".env").write_text("".join(f"{n}={v}\n" for n, v in configured.items()))
+    monkeypatch.setenv("ACCA_AWS_ENDPOINT_URL", "http://127.0.0.1:4566")
     result = SubprocessRunner().run(
         [
             sys.executable,
             "-c",
-            "import os; print(os.environ['CODE_CHANGE_DELIVERY_ENABLED']);"
-            "print(os.environ['GITHUB_PR_CREATE_ENABLED']);"
-            "print(os.environ['JIRA_REPORTING_ENABLED'])",
+            "from ai_code_change_agent.core.config import Settings; s = Settings();"
+            "print(s.github_configured, s.jira_rest_configured)",
         ],
         cwd=tmp_path,
-        timeout=30,
+        timeout=60,
     )
-    assert result.exit_code == 0
-    assert result.stdout.splitlines() == ["false", "false", "false"]
+    assert result.exit_code == 0, result.stderr
+    assert result.stdout.split() == ["False", "False"]
     result = SubprocessRunner().run([sys.executable, "-c", "print('ok')"], cwd=tmp_path, timeout=30)
     assert result.exit_code == 0
     assert "ok" in result.stdout

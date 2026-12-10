@@ -93,12 +93,10 @@ def test_production_delivery_still_requires_a_person(monkeypatch: pytest.MonkeyP
         llm_provider="bedrock",
         jira_webhook_secret="x",
         jira_project_keys="SHOP",
-        code_change_delivery_enabled=True,
-        github_pr_create_enabled=True,
         github_pat_token=FAKE_PAT,
         github_pat_token_owner="acme",
     )
     assert loaded.manual_final_approval_required() is True
     assert decide(_filled(), catalog=CATALOG, local_only=True) == "APPROVED"
     assert loaded.manual_final_approval_required() is True
-    assert loaded.code_change_delivery_enabled is True
+    assert loaded.github_configured is True

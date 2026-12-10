@@ -11,13 +11,17 @@ from pathlib import Path
 from ai_code_change_agent.acceptance.model import AcceptanceCommandError, CommandResult
 
 _EXTERNAL = ("amazonaws.com", "api.anthropic.com", "api.github.com", "atlassian.net")
-# The acceptance process does not publish. These override the operator environment for the
-# child only. .env is not modified.
-VENDOR_WRITE_ENV = {
-    "CODE_CHANGE_DELIVERY_ENABLED": "false",
-    "GITHUB_PR_CREATE_ENABLED": "false",
-    "JIRA_REPORTING_ENABLED": "false",
-}
+# The acceptance run does not publish. GitHub and Jira writes happen exactly when their
+# credentials are configured, so acceptance removes the credentials: from its own Settings, and
+# from every child process as empty variables, which override .env. .env is not modified.
+VENDOR_CREDENTIALS = (
+    "github_pat_tokens",
+    "github_pat_token",
+    "github_pat_token_owner",
+    "jira_base_url",
+    "jira_email",
+    "jira_api_token",
+)
 
 
 def guard_argv(argv: Sequence[str]) -> None:
@@ -45,7 +49,7 @@ class SubprocessRunner:
         guard_argv(command)
         started = time.monotonic()
         env = os.environ.copy()
-        env.update(VENDOR_WRITE_ENV)
+        env.update({name.upper(): "" for name in VENDOR_CREDENTIALS})
         try:
             done = subprocess.run(  # noqa: S603 - catalog argv, shell is never used
                 command,

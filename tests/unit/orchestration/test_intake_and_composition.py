@@ -437,13 +437,15 @@ def test_composition_wires_one_auth_object_and_least_privilege(tmp_path: Path) -
     )
     auth = build_github_credentials(s)
     assert auth is not None and auth.owners == ("acme",)  # bound to GITHUB_PAT_TOKEN_OWNER
-    assert build_delivery_publishers(s, auth).keys == ()  # PR creation off
+    with pytest.raises(ConfigurationError, match="GIT_COMMIT_IDENTITY_NAME"):
+        build_delivery_publishers(s, auth)  # configured means on: no identity, no start
     identity = {
         "git_commit_identity_name": "Example Committer",
         "git_commit_identity_email": "committer@example.invalid",
     }
-    on = settings(**(s.model_dump() | {"github_pr_create_enabled": True} | identity))
+    on = settings(**(s.model_dump() | identity))
     assert isinstance(build_delivery_publishers(on, auth).get("github"), GitHubPublisher)
+    assert build_jira_reporter(on).enabled  # Jira REST configured: the comment is posted
     assert build_baseline_provider(auth) is not None
     assert build_jira_reader(s) is not None
     assert build_sandbox_manager(s) is not None and build_workspace_runtime(s) is not None

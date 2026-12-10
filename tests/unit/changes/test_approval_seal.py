@@ -180,8 +180,6 @@ def test_staging_and_delivery_refuse_to_start_without_a_signing_key(
         _env_file=None,
         app_env="test",
         ACCA_AWS_ENDPOINT_URL="http://127.0.0.1:4566",
-        code_change_delivery_enabled=True,
-        github_pr_create_enabled=True,
         github_pat_token=FAKE_PAT,
         github_pat_token_owner="acme",
     )
@@ -206,8 +204,6 @@ def test_staging_and_delivery_refuse_to_start_without_a_signing_key(
         _env_file=None,
         app_env="development",
         ACCA_AWS_ENDPOINT_URL="http://127.0.0.1:4566",
-        code_change_delivery_enabled=True,
-        github_pr_create_enabled=True,
         github_pat_token=FAKE_PAT,
         github_pat_token_owner="acme",
         approval_signing_key="short-key",

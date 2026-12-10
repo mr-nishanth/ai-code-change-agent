@@ -17,7 +17,6 @@ from ai_code_change_agent.application.workspaces.models import FileChange
 class DeliveryOutcome(StrEnum):
     """What a publisher reports. Older values stay so a stored row still loads."""
 
-    DELIVERY_DISABLED = "DELIVERY_DISABLED"  # nothing was done
     LOCAL_BRANCH_DELIVERED = "LOCAL_BRANCH_DELIVERED"  # a branch in a local bare repository
     PR_CREATED = "PR_CREATED"  # no adapter returns it; never accepted
     FAILED = "FAILED"

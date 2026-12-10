@@ -1,4 +1,4 @@
-"""G01: this checkout and this process are local, and delivery is off."""
+"""G01: this checkout and this process are local, and nothing can write to GitHub or Jira."""
 
 from __future__ import annotations
 
@@ -39,9 +39,8 @@ class Safety:
     app_env: str
     branch: str
     commit: str
-    delivery_enabled: bool
-    pr_create_enabled: bool
-    jira_reporting_enabled: bool
+    github_configured: bool
+    jira_configured: bool
     dummy_credentials: bool
 
 
@@ -93,12 +92,10 @@ def inspect_safety(
     dummy = checker(loaded)
     if not dummy:
         reasons.append("AWS credentials are not the local dummy key")
-    if loaded.code_change_delivery_enabled:
-        reasons.append("CODE_CHANGE_DELIVERY_ENABLED is on")
-    if loaded.github_pr_create_enabled:
-        reasons.append("GITHUB_PR_CREATE_ENABLED is on")
-    if loaded.jira_reporting_enabled:
-        reasons.append("JIRA_REPORTING_ENABLED is on")
+    if loaded.github_configured:
+        reasons.append("GitHub credentials are configured")
+    if loaded.jira_rest_configured:
+        reasons.append("Jira REST is configured")
     if loaded.llm_provider == "bedrock" and loaded.bedrock_endpoint_url is None:
         reasons.append("bedrock without a local endpoint would call AWS")
     # A dirty tree is still a local run. Delivery, endpoint, and credential failures are not.
@@ -113,9 +110,8 @@ def inspect_safety(
         app_env=loaded.app_env,
         branch=git.branch,
         commit=git.commit,
-        delivery_enabled=loaded.code_change_delivery_enabled,
-        pr_create_enabled=loaded.github_pr_create_enabled,
-        jira_reporting_enabled=loaded.jira_reporting_enabled,
+        github_configured=loaded.github_configured,
+        jira_configured=loaded.jira_rest_configured,
         dummy_credentials=dummy,
     )
 
@@ -155,9 +151,8 @@ def _stopped(git: GitInfo, reason: str, *, suite: bool, static: bool, write: boo
         app_env="unknown",
         branch=git.branch,
         commit=git.commit,
-        delivery_enabled=True,
-        pr_create_enabled=True,
-        jira_reporting_enabled=True,
+        github_configured=True,
+        jira_configured=True,
         dummy_credentials=False,
     )
 

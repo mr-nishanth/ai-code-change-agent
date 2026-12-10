@@ -62,7 +62,7 @@ uv run ai-code-change mappings enable billing             # re-enable
 
 ### Commit identity
 
-Set `GIT_COMMIT_IDENTITY_NAME` and `GIT_COMMIT_IDENTITY_EMAIL` before `GITHUB_PR_CREATE_ENABLED=true`; they are the author and committer of every commit and the worker does not start without them. **Drain jobs before changing them:** a delivery retried with another identity computes another commit and ends with `branch_conflict`.
+Set `GIT_COMMIT_IDENTITY_NAME` and `GIT_COMMIT_IDENTITY_EMAIL`; they are the author and committer of every commit and the worker does not start without them. **Drain jobs before changing them:** a delivery retried with another identity computes another commit and ends with `branch_conflict`.
 
 Owner credentials:
 

@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 
 import pytest
+from tests.support.fake_github import FAKE_PAT
 
 from ai_code_change_agent.acceptance.model import GitInfo
 from ai_code_change_agent.acceptance.safety import (
@@ -25,9 +26,6 @@ def _settings(**overrides: object) -> Settings:
     values: dict[str, object] = {
         "app_env": "development",
         "ACCA_AWS_ENDPOINT_URL": "http://127.0.0.1:4566",
-        "code_change_delivery_enabled": False,
-        "github_pr_create_enabled": False,
-        "jira_reporting_enabled": False,
     }
     values.update(overrides)
     return Settings(_env_file=None, **values)  # type: ignore[arg-type]
@@ -100,18 +98,45 @@ def test_no_fixed_checkout_path_is_compiled_in() -> None:
     assert "/Users/" not in source and "/home/" not in source
 
 
+@pytest.mark.parametrize(
+    ("configured", "reason"),
+    [
+        (
+            {"github_pat_token": FAKE_PAT, "github_pat_token_owner": "acme"},
+            "GitHub credentials are configured",
+        ),
+        (
+            {
+                "jira_base_url": "https://tenant.atlassian.net",
+                "jira_email": "bot@example.invalid",
+                "jira_api_token": "t",
+            },
+            "Jira REST is configured",
+        ),
+    ],
+)
+def test_settings_that_could_write_do_not_start_the_suite(
+    tmp_path: Path, configured: dict[str, object], reason: str
+) -> None:
+    safety = inspect_safety(
+        tmp_path, _git(tmp_path), settings=_settings(**configured), credentials=lambda _s: True
+    )
+    assert safety.may_run_suite is False and safety.local_only is False
+    assert safety.reason == reason
+
+
 def test_delivery_and_bad_credentials_do_not_start_the_suite(tmp_path: Path) -> None:
     safety = inspect_safety(
         tmp_path,
         _git(tmp_path),
-        settings=_settings(code_change_delivery_enabled=True),
+        settings=_settings(github_pat_token=FAKE_PAT, github_pat_token_owner="acme"),
         credentials=lambda _settings: False,
     )
     assert safety.may_run_suite is False
     assert safety.local_only is False
     assert safety.may_run_static is True
     assert safety.reason is not None
-    assert "CODE_CHANGE_DELIVERY_ENABLED" in safety.reason
+    assert "GitHub credentials" in safety.reason
     assert "dummy" in safety.reason
 
 

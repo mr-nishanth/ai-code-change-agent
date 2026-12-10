@@ -12,7 +12,7 @@ Which to use: **one owner** -> legacy `GITHUB_PAT_TOKEN` + `GITHUB_PAT_TOKEN_OWN
 
 **Classic tokens (`ghp_...`)** also work. They need the `repo` scope (`public_repo` is enough for a public repository), and one classic token may serve several owners. **Security trade-off:** a classic token reaches every repository its user can, so the mapping table, and who can write it, becomes the practical boundary. Fine-grained tokens remain recommended.
 
-**Commit identity** (needed to open pull requests): set both before `GITHUB_PR_CREATE_ENABLED=true`. They are the author and committer of every commit ACCA creates.
+**Commit identity** (needed to open pull requests): the worker does not start without both. They are the author and committer of every commit ACCA creates.
 
 ```bash
 GIT_COMMIT_IDENTITY_NAME=<name>
@@ -100,7 +100,7 @@ A classic token (`ghp_...`) works in `GITHUB_PAT_TOKENS` or `GITHUB_PAT_TOKEN` w
 1. **Headers.** Every call goes to the fixed host `https://api.github.com` with `Authorization: Bearer <token>`, `Accept: application/vnd.github+json` and `X-GitHub-Api-Version: 2022-11-28`. The token is never put in a URL, a query string, a git remote, git config, a subprocess, a log, an exception, an artifact, DynamoDB, S3, a Jira comment or a PR body, and never reaches the Docker sandbox. There is no git CLI: all Git operations are REST (Git Database API).
 2. **Access check per operation** (see "Live authorisation" below). Every baseline read and every delivery starts by re-reading the repository (`GET /repositories/{id}` or `GET /repos/{owner}/{repo}`): a repository removed from the token's selection answers 404 and is refused (`repository_operation_not_authorized`). The publisher checks again immediately before creating the draft pull request. A write refused with 403 stops the attempt with `github_required_permission_missing` and names the missing permission (Contents or Pull requests read and write); write access is never probed with a test branch or pull request. A 401 (invalid, expired or revoked token) fails at once with `github_token_invalid` and is not retried. Rate limits, timeouts and 5xx: see "Rate limits and edge cases" below.
 3. **Baseline.** The default branch stored on the authorised target is pinned to one commit. The tree is read and verified, and the tarball is fetched from `codeload.github.com` without the bearer token, then verified file by file.
-4. **Publishing.** Only after the final approval, and only with `CODE_CHANGE_DELIVERY_ENABLED=true` and `GITHUB_PR_CREATE_ENABLED=true`:
+4. **Publishing.** Only after the final approval (a configured token is all it needs; there is no separate switch):
    - create blobs, the tree and the commit, plus the branch ref (create-only);
    - open a **draft** PR (`maintainer_can_modify: false`);
    - re-read the PR to verify it.

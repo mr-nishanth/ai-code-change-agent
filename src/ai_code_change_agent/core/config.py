@@ -306,7 +306,6 @@ class Settings(BaseSettings):
     jira_max_response_bytes: int = Field(default=5_242_880, ge=1024, le=52_428_800)
     jira_comment_page_size: int = Field(default=100, ge=1, le=100)
     jira_max_comments: int = Field(default=500, ge=1, le=5000)
-    jira_reporting_enabled: bool = False  # one outcome comment; off unless explicitly enabled
     # Story attachments for the coding agent (images, PDFs; docs/S2137-MULTIMODAL-ATTACHMENTS.md)
     jira_attachments_enabled: bool = True
     jira_attachment_allowed_types: Annotated[frozenset[str], NoDecode] = frozenset(
@@ -329,12 +328,9 @@ class Settings(BaseSettings):
     github_pat_tokens: SecretStr | None = None
     github_pat_token: SecretStr | None = None
     github_pat_token_owner: str | None = None
-    # The approved author AND committer of every commit ACCA creates (the worker requires both
-    # when GITHUB_PR_CREATE_ENABLED=true).
+    # The approved author AND committer of every commit ACCA creates (the worker requires both).
     git_commit_identity_name: str | None = None
     git_commit_identity_email: str | None = None
-    github_pr_create_enabled: bool = False
-    code_change_delivery_enabled: bool = False
     # The second key of the "Skip validation" task option: without it such a Story is BLOCKED.
     allow_unvalidated_delivery: bool = False
     # A GitHub rate limit whose wait is at most this is waited out inline (once); a longer one
@@ -493,26 +489,20 @@ class Settings(BaseSettings):
     # automatic: PLAN and FINAL gates are decided by deterministic policy (hash-bound records,
     # actor policy:automatic). manual: an operator decides with `ai-code-change changes approve`.
     workflow_approval_mode: Literal["automatic", "manual"] = "automatic"
-    # HMAC key for approval seals. Required in staging/production and whenever both delivery
-    # flags are on. The key is not written to DynamoDB. Empty is unset.
+    # HMAC key for approval seals. Required in staging/production and whenever GitHub credentials
+    # are configured (draft PRs can then be opened). Not written to DynamoDB. Empty is unset.
     approval_signing_key: SecretStr | None = None
     approval_ttl_seconds: int = Field(default=86_400, ge=60, le=604_800)
     approval_authorized_actors: Annotated[frozenset[str], NoDecode] = frozenset()
 
     def approval_seal_required(self) -> bool:
         """A missing key must stop the process before it can treat a table row as an approval."""
-        return self.app_env in ("staging", "production") or (
-            self.code_change_delivery_enabled and self.github_pr_create_enabled
-        )
+        return self.app_env in ("staging", "production") or self.github_configured
 
     def manual_final_approval_required(self) -> bool:
-        """Staging and production with delivery on: the FINAL gate is a person, even when
+        """Staging and production with GitHub configured: the FINAL gate is a person, even when
         WORKFLOW_APPROVAL_MODE is automatic. development and test are unchanged."""
-        return (
-            self.app_env in ("staging", "production")
-            and self.code_change_delivery_enabled
-            and self.github_pr_create_enabled
-        )
+        return self.app_env in ("staging", "production") and self.github_configured
 
     max_concurrent_jobs: int = Field(default=2, ge=1, le=5)  # architecture rule: at most five
     # at most 3,600 s, well under the SQS visibility-timeout cap of 43,200 s
@@ -834,15 +824,9 @@ class Settings(BaseSettings):
         ):
             msg = "JIRA_OPTIONS_FIELD must be a Jira custom field id (customfield_<number>)"
             raise ValueError(msg)
-        if self.github_pr_create_enabled and not self.github_configured:
-            msg = "GITHUB_PR_CREATE_ENABLED=true needs GITHUB_PAT_TOKENS or GITHUB_PAT_TOKEN"
-            raise ValueError(msg)
         rest = [self.jira_base_url, self.jira_email, self.jira_api_token]
         if any(rest) and not all(rest):
             msg = "JIRA_BASE_URL, JIRA_EMAIL and JIRA_API_TOKEN must be set together"
-            raise ValueError(msg)
-        if self.jira_reporting_enabled and not self.jira_rest_configured:
-            msg = "JIRA_REPORTING_ENABLED=true needs JIRA_BASE_URL, JIRA_EMAIL and JIRA_API_TOKEN"
             raise ValueError(msg)
         if self.langsmith_tracing and self.langsmith_api_key is None:
             msg = "LANGSMITH_TRACING=true needs LANGSMITH_API_KEY"

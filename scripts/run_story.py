@@ -198,7 +198,12 @@ def check_environment(settings: Settings, client: local_status.Client) -> list[t
         ("model configured", bool(settings.llm_provider and settings.llm_model)),
         ("Docker available", docker_ready()),
     ]
-    if settings.github_pr_create_enabled:  # the worker needs it to start; checked before sending
+    if settings.github_configured:  # the worker needs both to start; checked before sending
+        key = settings.approval_signing_key
+        signing = key is not None and len(key.get_secret_value().encode()) >= 32
+        checks.append(
+            ("approval signing key set (APPROVAL_SIGNING_KEY, 32 bytes or more)", signing)
+        )
         try:
             commit_identity(settings)
             identity = True
@@ -288,9 +293,8 @@ async def preflight(settings: Settings, stores: CliStores, raw: dict[str, Any]) 
         max_model_calls=settings.deep_agent_max_model_calls,
         max_cost_per_phase_usd=Decimal(str(settings.llm_max_cost_per_phase_usd)),
         approval_mode=str(settings.workflow_approval_mode),
-        draft_pr_enabled=settings.code_change_delivery_enabled
-        and settings.github_pr_create_enabled,
-        jira_report_enabled=settings.jira_reporting_enabled,
+        draft_pr_enabled=settings.github_configured,
+        jira_report_enabled=settings.jira_rest_configured,
     )
     if plan.remaining_usd <= 0:
         raise StopRun(EXIT_REFUSED, f"campaign {plan.campaign} budget is exhausted")
@@ -775,11 +779,15 @@ def run(args: argparse.Namespace) -> int:
     ]
     if writes:
         print(f"  External writes enabled by configuration: the worker may {' and '.join(writes)}.")
-    print(
-        "  This is not a dry run: it makes paid model calls "
-        f"({plan.provider} {plan.model}, at most {plan.max_model_calls} per attempt), pushes a "
-        "branch, opens a draft PR and posts a Jira report, as far as the flags above enable it."
-    )
+    actions = [
+        f"makes paid model calls ({plan.provider} {plan.model}, at most "
+        f"{plan.max_model_calls} per attempt)"
+    ]
+    if plan.draft_pr_enabled:
+        actions.append("pushes a branch and opens a draft PR")
+    if plan.jira_report_enabled:
+        actions.append("posts a Jira report")
+    print(f"  This is not a dry run: it {', '.join(actions)}.")
     print(f"  Proceeding with {issue_key} as requested. DRY_RUN=1 (--dry-run) sends nothing.")
     secret = settings.jira_webhook_secret
     assert secret is not None  # noqa: S101 - checked by check_environment

@@ -44,7 +44,8 @@ CATALOG: tuple[GateSpec, ...] = (
         "Repository and environment safety",
         True,
         "safety",
-        "worktree is not the primary checkout, tree is clean, Floci is loopback, delivery is off",
+        "worktree is not the primary checkout, tree is clean, Floci is loopback, "
+        "no GitHub or Jira write is possible",
     ),
     _junit("G02", "Floci health", ("tests/integration/floci/test_floci_smoke.py",)),
     _junit(

@@ -9,9 +9,9 @@ from ai_code_change_agent.domain.changes.approval_seal import ApprovalAuthority
 
 
 def open_change_service(settings: Settings, uow: UowFactory) -> CodeChangeService:
-    """Staging, production, and any process with both delivery flags on must hold a signing key.
-    Without it the service is not constructed. Development and test with delivery off keep the
-    unsigned path so local tests that never publish stay unchanged."""
+    """Staging, production, and any process with Git host credentials configured must hold a
+    signing key. Without it the service is not constructed. Development and test without those
+    credentials cannot publish and keep the unsigned path."""
     authority: ApprovalAuthority | None = None
     secret = settings.approval_signing_key
     if secret is not None:
@@ -26,6 +26,6 @@ def open_change_service(settings: Settings, uow: UowFactory) -> CodeChangeServic
     if settings.approval_seal_required() and authority is None:
         raise ConfigurationError(
             "APPROVAL_SIGNING_KEY is required when APP_ENV is staging or production, "
-            "or when CODE_CHANGE_DELIVERY_ENABLED and GITHUB_PR_CREATE_ENABLED are both true"
+            "or when GITHUB_PAT_TOKENS or GITHUB_PAT_TOKEN is configured"
         )
     return CodeChangeService(uow, max_repairs=settings.max_repair_attempts, authority=authority)
