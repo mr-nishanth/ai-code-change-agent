@@ -2,10 +2,10 @@
 #
 #   make help                       list every target
 #   make local-prepare              Floci + bootstrap + webhook Lambda (no worker, no model, no ngrok)
-#   make run-story ISSUE=KAN-123    whole local E2E for one real Story: checks, preflight, signed
+#   make run-issue ISSUE=KAN-123    whole local E2E for one real Jira issue (any type): checks, preflight, signed
 #                                   webhook to local Floci, worker, progress (no key retyping;
 #                                   DRY_RUN=1 sends nothing)
-#   make run-story ISSUE=KAN-123 DRY_RUN=1   checks + read-only preflight only
+#   make run-issue ISSUE=KAN-123 DRY_RUN=1   checks + read-only preflight only
 #   make local-status               Floci resources, Lambda/API, queue depth, worker
 #   make repo-add KEY=shop REPO=owner/shop-service ROLE="..." DESC="..."   register a repository
 #                                   (repo-list, repo-update, repo-disable, repo-enable)
@@ -13,7 +13,7 @@
 # Local E2E needs no ngrok: the simulator posts straight to the Floci HTTP API on 127.0.0.1.
 # ngrok (tunnel-start) is only for the separate, optional test of real Jira Cloud delivery.
 #
-# Flow: Story -> simulator (fetch, sign) -> Floci API Gateway (HTTP API v2) -> webhook Lambda
+# Flow: issue -> simulator (fetch, sign) -> Floci API Gateway (HTTP API v2) -> webhook Lambda
 #       -> DynamoDB request + job + outbox -> worker relay -> SQS -> worker -> Jira re-read
 #       -> Deep Agent -> Docker sandbox -> validation -> GitHub draft PR -> Jira report.
 # Secrets come from .env through the Settings class; no target prints them.
@@ -57,7 +57,7 @@ uv-guard:
 # order-only so the guard never forces a rebuild; recipes of these targets are unchanged
 install lint typecheck test env-check github-verify acceptance infra-status lambda-build \
 	lambda-deploy-local lambda-delete lambda-status webhook-synthetic jira-sim worker worker-start \
-	queue-status run-story story-status tunnel-status local-up repo-list repo-add repo-update repo-disable \
+	queue-status run-issue issue-status tunnel-status local-up repo-list repo-add repo-update repo-disable \
 	repo-enable: | uv-guard
 
 .PHONY: help
@@ -144,7 +144,7 @@ lambda-status: ## webhook function state, HTTP API id, route, invoke URL (read-o
 webhook-synthetic: ## SENDS a signed SYNTHETIC delivery, no Jira call (ISSUE_KEY=KAN-999 optional; creates a job)
 	$(UV) run python scripts/send_test_webhook.py $(if $(ISSUE_KEY),--issue-key $(ISSUE_KEY))
 test-webhook: webhook-synthetic
-jira-sim: ## SENDS a signed delivery for REAL Story ISSUE=KAN-123 (reads Jira; DRY_RUN=1: no send); prefer run-story
+jira-sim: ## SENDS a signed delivery for a REAL Jira issue (any type), ISSUE=KAN-123 (reads Jira; DRY_RUN=1: no send); prefer run-issue
 	@if ! [[ "$(ISSUE)" =~ $(ISSUE_RE) ]]; then echo "usage: make jira-sim ISSUE=KAN-123 [DRY_RUN=1]"; exit 2; fi
 	$(UV) run python -m scripts.jira_webhook_simulator.cli --issue $(ISSUE) --target local-api $(if $(DRY_RUN),--dry-run)
 
@@ -163,7 +163,7 @@ image-status: ## execution and browser image: present or missing, tag and short 
 	@python3 scripts/check_execution_image.py status; python3 scripts/check_execution_image.py status --target browser; true
 image-check:
 	@python3 scripts/check_execution_image.py check
-worker worker-start run-story: image-check
+worker worker-start run-issue: image-check
 
 # ---- worker (runs agents, sandboxes, PRs, Jira reports; also the outbox relay) -------------------
 # Runs under caffeinate on macOS so the Mac does not sleep mid-run (a sleeping Mac loses the job lease).
@@ -192,7 +192,7 @@ queue-status: ## job queue and DLQ depth, waiting and in flight (read-only)
 logs: ## follow the worker log (Ctrl-C stops following)
 	tail -f $(WORKER_LOG)
 
-# ---- repositories: which [keyword] in a Story's Summary means which repository -------------------
+# ---- repositories: which [keyword] in an issue's Summary means which repository -------------------
 # KEY, REPO, ROLE and DESC reach the shell only as environment variables, taken verbatim with
 # $(value ...): quotes, $ and ; in them are text and run nothing. unexport matters: make would
 # otherwise expand them while building the recipe's environment.
@@ -216,24 +216,24 @@ repo-update: ## change a registration: KEY=shop plus any of REPO=, ROLE=, DESC=
 		echo 'usage: make repo-update KEY=shop [REPO=owner/name] [ROLE="..."] [DESC="..."]  (at least one of the three)'; exit 2; fi
 	@$(MAPPINGS) update $${ACCA_MAP_REPO:+"--repository=$$ACCA_MAP_REPO"} $${ACCA_MAP_ROLE:+"--role=$$ACCA_MAP_ROLE"} \
 		$${ACCA_MAP_DESC:+"--description=$$ACCA_MAP_DESC"} -- "$$ACCA_MAP_KEY"
-repo-disable: ## unregister: KEY=shop (Stories naming it are refused; repo-enable undoes it)
+repo-disable: ## unregister: KEY=shop (issues naming it are refused; repo-enable undoes it)
 	@if [ -z "$$ACCA_MAP_KEY" ]; then echo "usage: make repo-disable KEY=shop"; exit 2; fi
 	@$(MAPPINGS) disable -- "$$ACCA_MAP_KEY"
 repo-enable: ## register again a disabled keyword: KEY=shop
 	@if [ -z "$$ACCA_MAP_KEY" ]; then echo "usage: make repo-enable KEY=shop"; exit 2; fi
 	@$(MAPPINGS) enable -- "$$ACCA_MAP_KEY"
 
-# ---- end to end: one real Story, one command -----------------------------------------------------
+# ---- end to end: one real issue, one command -----------------------------------------------------
 
-.PHONY: run-story story-status
-run-story: ## E2E for ISSUE=KAN-123: checks, preflight, webhook, worker, progress (DRY_RUN=1: read-only; no key retyping) [LLM/GITHUB/JIRA per configured flags]
-	@if ! [[ "$(ISSUE)" =~ $(ISSUE_RE) ]]; then echo "usage: make run-story ISSUE=KAN-123 [DRY_RUN=1]"; exit 2; fi
+.PHONY: run-issue issue-status
+run-issue: ## E2E for one Jira issue (any type), ISSUE=KAN-123: checks, preflight, webhook, worker, progress (DRY_RUN=1: read-only; no key retyping) [LLM/GITHUB/JIRA per configured flags]
+	@if ! [[ "$(ISSUE)" =~ $(ISSUE_RE) ]]; then echo "usage: make run-issue ISSUE=KAN-123 [DRY_RUN=1]"; exit 2; fi
 	@$(MAKE) --no-print-directory infra-up infra-bootstrap >/dev/null
 	@$(UV) run python scripts/local_status.py lambda >/dev/null || $(MAKE) --no-print-directory lambda-deploy-local
-	@$(UV) run python scripts/run_story.py --issue $(ISSUE) $(if $(DRY_RUN),--dry-run)
-story-status: ## request and attempt state of ISSUE=KAN-123 (read-only)
-	@if ! [[ "$(ISSUE)" =~ $(ISSUE_RE) ]]; then echo "usage: make story-status ISSUE=KAN-123"; exit 2; fi
-	@$(UV) run python scripts/run_story.py --issue $(ISSUE) --status
+	@$(UV) run python scripts/run_issue.py --issue $(ISSUE) $(if $(DRY_RUN),--dry-run)
+issue-status: ## request and attempt state of one Jira issue (any type), ISSUE=KAN-123 (read-only)
+	@if ! [[ "$(ISSUE)" =~ $(ISSUE_RE) ]]; then echo "usage: make issue-status ISSUE=KAN-123"; exit 2; fi
+	@$(UV) run python scripts/run_issue.py --issue $(ISSUE) --status
 
 # ---- OPTIONAL: real Jira Cloud delivery (Level 3) through a pinned ngrok tunnel -------------------
 # Not part of the local E2E. Needs the owner's authorisation to expose a public URL.

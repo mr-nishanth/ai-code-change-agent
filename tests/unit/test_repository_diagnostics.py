@@ -1,14 +1,14 @@
-"""Operator guidance per unresolved-repository failure code, and the run-story preflight message."""
+"""Operator guidance per unresolved-repository failure code, and the run-issue preflight message."""
 
 import pytest
-from scripts import run_story
+from scripts import run_issue
 
 from ai_code_change_agent.application.git_providers.ports import RepositoryAccessError
 from ai_code_change_agent.application.repositories.diagnostics import live_guidance
 from ai_code_change_agent.cli.main import build_parser
 from ai_code_change_agent.domain.repositories.resolution import ResolutionOutcome as O
 from ai_code_change_agent.domain.repositories.resolution import ResolutionResult
-from tests.unit.test_run_story import _Github, _raw, _settings, _stores
+from tests.unit.test_run_issue import _Github, _raw, _settings, _stores
 
 
 def test_the_suggested_verify_command_parses_with_the_real_cli() -> None:
@@ -18,7 +18,7 @@ def test_the_suggested_verify_command_parses_with_the_real_cli() -> None:
 @pytest.mark.parametrize(
     ("code", "fix"),
     [
-        ("repository_declaration_missing", "Start the Story's Summary"),
+        ("repository_declaration_missing", "Start the issue's Summary"),
         ("repository_declaration_malformed", "Close the bracket"),
         ("repository_declaration_ambiguous", "one bracket group"),
         ("repository_keyword_empty", "empty entry"),
@@ -50,11 +50,11 @@ def test_live_guidance_for_an_unknown_code_uses_the_advice() -> None:
     assert live_guidance(result) == ["Do this."]
 
 
-async def test_run_story_preflight_prints_the_live_fix_without_registering() -> None:
+async def test_run_issue_preflight_prints_the_live_fix_without_registering() -> None:
     github = _Github(RepositoryAccessError("repository_not_accessible", advice="x"))
-    with pytest.raises(run_story.StopRun) as raised:
-        await run_story.preflight(_settings(), _stores(github=github), _raw())
+    with pytest.raises(run_issue.StopRun) as raised:
+        await run_issue.preflight(_settings(), _stores(github=github), _raw())
     message = str(raised.value)
     assert "repository_not_accessible" in message and "Only select repositories" in message
     assert "repositories register" not in message
-    assert raised.value.code == run_story.EXIT_REFUSED
+    assert raised.value.code == run_issue.EXIT_REFUSED

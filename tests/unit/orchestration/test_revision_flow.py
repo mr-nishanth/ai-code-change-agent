@@ -341,7 +341,7 @@ async def test_a_multi_repository_story_is_refused(tmp_path: Path) -> None:
     )
     revision = await ctx.revise()
     assert revision.reason == "revision_multirepo_unsupported"
-    assert "single-repository Stories only" in ctx.reporter.reports[-1][1]
+    assert "single-repository issues only" in ctx.reporter.reports[-1][1]
 
 
 # ----- the comment is re-read from Jira -----------------------------------------------------

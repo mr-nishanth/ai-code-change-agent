@@ -105,21 +105,21 @@ _EXPLAIN: dict[str, str] = {
     ),
     Rj.COMMENT_RESTRICTED: (
         "the comment is restricted to a role or group; a revision request must be visible to "
-        "everyone who can see the Story"
+        "everyone who can see the issue"
     ),
     Rj.MULTIREPO_UNSUPPORTED: (
-        "review revisions are supported for single-repository Stories only (this Story changed "
-        "several repositories); file a new Story for the follow-up"
+        "review revisions are supported for single-repository issues only (this issue changed "
+        "several repositories); file a new issue for the follow-up"
     ),
-    Rj.PR_MISSING: "no draft pull request delivered by ACCA is recorded for this Story",
-    Rj.PR_CLOSED: "the pull request is closed or merged; file a new Story for further changes",
+    Rj.PR_MISSING: "no draft pull request delivered by ACCA is recorded for this issue",
+    Rj.PR_CLOSED: "the pull request is closed or merged; file a new issue for further changes",
     Rj.PR_HEAD_CHANGED: (
         "the pull request's branch no longer points at the commit ACCA delivered (someone pushed "
         "to it); a person must review it first. Nothing was changed"
     ),
-    Rj.ALREADY_RUNNING: "another attempt or revision for this Story is still running; try again "
+    Rj.ALREADY_RUNNING: "another attempt or revision for this issue is still running; try again "
     "after it finishes",
-    Rj.REPOSITORY_NOT_ASSIGNED: "the Story never got a repository, so there is no pull request",
+    Rj.REPOSITORY_NOT_ASSIGNED: "the issue never got a repository, so there is no pull request",
     Rj.GITHUB_ACCESS: "GitHub refused access to the pull request with the owner's token",
     Rj.JOB_DEAD: "the revision job failed on every automatic retry (Jira or GitHub unavailable)",
 }

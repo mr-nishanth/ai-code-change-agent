@@ -203,8 +203,8 @@ class IntakeHandler:
                     issue.key,
                     REPOSITORY_IDENTITY_CHANGED,
                     stored.full_name,
-                    f"{stored.full_name} now names another repository than the one this Story "
-                    "was started for; file a new Story to work on it.",
+                    f"{stored.full_name} now names another repository than the one this issue "
+                    "was started for; file a new issue to work on it.",
                 )
                 raise await self._refused(request, REPOSITORY_IDENTITY_CHANGED, issue.key, text)
         attempt = await self._changes.start_attempt(request_id)
@@ -372,8 +372,8 @@ def _retries_exhausted_text(
         reason = f"GitHub's API was still unavailable or rate limited after {attempts} attempts"
     return (
         f"AI Code Change Agent could not start {issue_key}.\nReason: {code} ({result.detail}): "
-        f"{reason}.\nFix: {result.advice or 'wait, then file the Story again'} File a new Story "
-        "after that time (this one will not start again). If this repeats, run fewer Stories at "
+        f"{reason}.\nFix: {result.advice or 'wait, then file the issue again'} File a new issue "
+        "after that time (this one will not start again). If this repeats, run fewer issues at "
         "once or lower ACCA_GITHUB_MAX_REQUESTS_PER_JOB.\n"
         "Retryable: not automatically; its automatic retries were used up."
     )

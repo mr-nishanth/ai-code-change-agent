@@ -80,7 +80,7 @@ def add_parsers(top: argparse._SubParsersAction) -> None:  # type: ignore[type-a
     sub = changes.add_subparsers(dest="command", required=True)
     retry = sub.add_parser(
         "retry-child",
-        help="re-run one failed child of a multi-repository Story (and those it blocked)",
+        help="re-run one failed child of a multi-repository issue (and those it blocked)",
     )
     retry.add_argument("child", type=uuid.UUID)
     show = sub.add_parser("show", help="show an attempt and its approvals")

@@ -97,7 +97,7 @@ async def test_an_unknown_delivery_outcome_on_every_try_ends_failed_by_the_dead_
     assert queue.settled == [False] and queue.completed == []
     ((_, text),) = rig.reporter.reports  # reported once, by the dead-job hook
     assert "may exist" in text and "at the delivery stage" in text
-    assert "Retryable: yes" not in text and "file a new Story" in text
+    assert "Retryable: yes" not in text and "file a new issue" in text
 
 
 async def test_deliver_raises_the_retryable_error_and_leaves_the_attempt_delivering(
@@ -225,7 +225,7 @@ async def test_a_permanently_unreadable_failure_detail_falls_back_to_a_minimal_r
     await steps.cleanup(rig.attempt_id)
     ((_, text),) = rig.reporter.reports
     assert "Reason: delivery_outcome_unknown" in text and "may exist" in text
-    assert "an operator must investigate" in text and "file a new Story" in text
+    assert "an operator must investigate" in text and "file a new issue" in text
 
 
 async def test_a_dead_hook_whose_failure_report_cannot_be_saved_is_listed_again(

@@ -18,7 +18,7 @@ REQUIRED = {
     "local-prepare", "local-up", "local-down", "local-status",
     "infra-up", "infra-down", "infra-logs", "infra-status", "infra-bootstrap",
     "lambda-build", "lambda-deploy-local", "lambda-status",
-    "webhook-synthetic", "jira-sim", "run-story", "story-status",
+    "webhook-synthetic", "jira-sim", "run-issue", "issue-status",
     "worker", "worker-start", "worker-stop", "worker-status", "queue-status", "github-verify",
     "clean", "clean-floci-data",
     "repo-list", "repo-add", "repo-update", "repo-disable", "repo-enable",
@@ -119,7 +119,7 @@ def test_local_up_fails_closed_on_the_queue_check() -> None:
 
 
 def test_local_stack_never_starts_ngrok() -> None:
-    for target in ("local-prepare", "local-up", "up", "run-story"):
+    for target in ("local-prepare", "local-up", "up", "run-issue"):
         line = re.search(rf"^{re.escape(target)}:(.*)$", TEXT, re.MULTILINE)
         assert line and "tunnel-start" not in line.group(1), target
         assert "ngrok" not in _recipe(target), target
@@ -127,30 +127,30 @@ def test_local_stack_never_starts_ngrok() -> None:
 
 @pytest.mark.skipif(shutil.which("make") is None, reason="make not installed")
 @pytest.mark.parametrize("issue", ["", "kan-1", "KAN-0", "KAN-1;rm"])
-def test_run_story_rejects_a_missing_or_malformed_issue(issue: str) -> None:
+def test_run_issue_rejects_a_missing_or_malformed_issue(issue: str) -> None:
     # the image-check prerequisite runs first: name the current execution image so a local
     # WORKSPACE_IMAGE that predates the result protocol does not decide this test
     env = {**os.environ, "WORKSPACE_IMAGE": "ai-code-change-agent/execution-python:0.3.0"}
     result = subprocess.run(  # noqa: S603
-        ["make", "-s", "-C", str(MAKEFILE.parent), "run-story", f"ISSUE={issue}"],  # noqa: S607
+        ["make", "-s", "-C", str(MAKEFILE.parent), "run-issue", f"ISSUE={issue}"],  # noqa: S607
         capture_output=True,
         text=True,
         check=False,
         env=env,
     )
     assert result.returncode != 0
-    assert "usage: make run-story ISSUE=" in result.stdout
+    assert "usage: make run-issue ISSUE=" in result.stdout
 
 
 @pytest.mark.skipif(shutil.which("make") is None, reason="make not installed")
-def test_run_story_dry_run_passes_the_flag() -> None:
+def test_run_issue_dry_run_passes_the_flag() -> None:
     result = subprocess.run(  # noqa: S603
-        ["make", "-n", "-C", str(MAKEFILE.parent), "run-story", "ISSUE=KAN-123", "DRY_RUN=1"],  # noqa: S607
+        ["make", "-n", "-C", str(MAKEFILE.parent), "run-issue", "ISSUE=KAN-123", "DRY_RUN=1"],  # noqa: S607
         capture_output=True,
         text=True,
         check=True,
     )
-    assert "scripts/run_story.py --issue KAN-123 --dry-run" in result.stdout
+    assert "scripts/run_issue.py --issue KAN-123 --dry-run" in result.stdout
 
 
 # ---- repository mappings: thin wrappers over `ai-code-change mappings` ---------------------------

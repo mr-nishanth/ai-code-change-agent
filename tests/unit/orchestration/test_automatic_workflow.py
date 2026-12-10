@@ -295,7 +295,7 @@ async def test_a_dependency_failure_fails_the_attempt_without_a_pr(
     assert code in text and "No pull request was created" in text
     transient = "timeout" in code or "unavailable" in code
     assert (TRANSIENT_ADVICE if transient else FINAL_ADVICE) in text
-    assert "Retryable: yes" not in text and "file a new Story" in text
+    assert "Retryable: yes" not in text and "file a new issue" in text
 
 
 async def test_implement_with_dependency_lock_and_empty_bundle_fails_with_bundle_changed(

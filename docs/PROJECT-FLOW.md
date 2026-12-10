@@ -1,6 +1,6 @@
 # How the project works (end to end)
 
-AI Code Change Agent turns a Jira Story into reviewed-ready **draft pull requests**. It uses one LangGraph workflow, one Deep Agent (the coding agent) and one independent Python validation engine. No PR is ever merged automatically.
+AI Code Change Agent turns a Jira issue into reviewed-ready **draft pull requests**. It uses one LangGraph workflow, one Deep Agent (the coding agent) and one independent Python validation engine. No PR is ever merged automatically.
 
 ## Components
 
@@ -12,19 +12,19 @@ AI Code Change Agent turns a Jira Story into reviewed-ready **draft pull request
 | Repository resolution | `application/repositories/summary_selection.py`, `live_resolver.py`, `application/multirepo/preflight.py` | Keywords at the start of the Jira Summary, looked up in the mapping table (the description is never a selection), then every repository checked live with its owner's PAT (`GITHUB_PAT_TOKENS`), all or nothing; the authorised target and a resolution snapshot are stored on the request. No registry (ADR-020, ADR-021, ADR-023) |
 | Coding agent | `agents/coding` (Deep Agents) | Plans (read-only sandbox), then implements (writable sandbox). Has no network and no credentials |
 | Validation engine | `validation/` | Rebuilds a fresh workspace from the pinned commit plus the changeset and checks paths, limits and secrets. Runs the profile's test command offline and decides PR eligibility |
-| Multi-repo coordinator | `application/multirepo` | One child per repository of a Story: ordering, contracts, aggregation |
+| Multi-repo coordinator | `application/multirepo` | One child per repository of an issue: ordering, contracts, aggregation |
 
-## Single-repository Story
+## Single-repository issue
 
 ```
-Jira Story created (Summary: "[keyword] Title")
+Jira issue created (Summary: "[keyword] Title")
   -> webhook -> HTTP API -> Lambda: verify HMAC, dedupe, store, queue "intake" job
-  -> worker intake: re-read the Story from Jira (payload is never trusted)
+  -> worker intake: re-read the issue from Jira (payload is never trusted)
        -> look up the Summary keywords in the mapping table, authorise the repository live with the PAT
           (GET /repos/{owner}/{repo}); store the target (GitHub id, canonical name, default branch)
        -> create attempt -> start the LangGraph workflow (checkpointed in DynamoDB)
   1 prepare    pin the default branch to one commit (GitHub PAT; the repository is re-read first)
-               Story attachments (images, PDFs): downloaded by id, validated, stored once in S3,
+               issue attachments (images, PDFs): downloaded by id, validated, stored once in S3,
                given to both agent phases as untrusted evidence (ADR-017)
   2 plan       Deep Agent in a read-only, offline sandbox -> structured ImplementationPlan
                (may use search_docs / fetch_reference, which run in the worker)
@@ -47,7 +47,7 @@ Jira Story created (Summary: "[keyword] Title")
   9 report     one Jira comment with the PR link; LLM cost printed in the worker terminal
 ```
 
-## Multi-repository Story
+## Multi-repository issue
 
 Several repositories (`[backend, client] Title`) create a parent with one child per repository (description blocks only annotate them with `Role`, `Responsibility` and `Depends on`):
 - **Before anything runs:** every repository must resolve, and the dependency graph must have no cycle. Otherwise nothing runs and Jira gets one comment explaining why.
@@ -59,26 +59,26 @@ Details: [MULTI-REPOSITORY.md](MULTI-REPOSITORY.md).
 
 ## Local run from a fresh clone
 
-`make doctor`, `make install`, `make infra-up infra-bootstrap`, `make image-build`, grant the repository to its owner's PAT (`GITHUB_PAT_TOKENS`), map a keyword to it (`ai-code-change mappings add`) and start the Story's Summary with `[keyword]` ( see [GETTING-STARTED.md](GETTING-STARTED.md#naming-the-repository-in-a-story)), then `make run-story ISSUE=KAN-n DRY_RUN=1` and `make run-story ISSUE=KAN-n`. The run needs no terminal prompt; if delivery and Jira reporting are enabled the worker makes real draft-PR and Jira writes. Exact commands, the repository error codes and the corporate-CA setup: [GETTING-STARTED.md](GETTING-STARTED.md#fresh-clone-checklist).
+`make doctor`, `make install`, `make infra-up infra-bootstrap`, `make image-build`, grant the repository to its owner's PAT (`GITHUB_PAT_TOKENS`), map a keyword to it (`ai-code-change mappings add`) and start the issue's Summary with `[keyword]` ( see [GETTING-STARTED.md](GETTING-STARTED.md#naming-the-repository-in-an-issue)), then `make run-issue ISSUE=KAN-n DRY_RUN=1` and `make run-issue ISSUE=KAN-n`. The run needs no terminal prompt; if delivery and Jira reporting are enabled the worker makes real draft-PR and Jira writes. Exact commands, the repository error codes and the corporate-CA setup: [GETTING-STARTED.md](GETTING-STARTED.md#fresh-clone-checklist).
 
 ## Safety in one place
 
-- **Access:** the GitHub PAT's repository selection is the authority, checked live at intake, at each baseline read, before the push and before the PR. The Story only names the repository and never grants access. No static allowlist.
+- **Access:** the GitHub PAT's repository selection is the authority, checked live at intake, at each baseline read, before the push and before the PR. The issue only names the repository and never grants access. No static allowlist.
 - **Sandboxes:** no network, non-root user, read-only root filesystem, no capabilities, no Docker socket and no secrets. Dependencies come only from verified, read-only bundles.
 - **Validation:** independent of the model. Only validated changes are delivered, always as draft PRs.
 - **Cost:**
   - every model call is recorded and priced;
   - per phase run there are hard caps on model calls and USD, and bounded retries;
-  - reports are available per stage, attempt, repository, Story and worker session.
+  - reports are available per stage, attempt, repository, issue and worker session.
 
-## Optional: investigate a website the Story names
+## Optional: investigate a website the issue names
 
-When the Story text names a website (a labelled or lone URL) and `BROWSER_ENABLED=true`, each agent phase run gets a fresh, disposable browser behind a policy proxy; otherwise nothing starts and the flow is unchanged. The agent can open that site's pages, read their accessibility snapshot, interact read-only and take screenshots it can actually see (saved as `browser_screenshot` and `browser_evidence` artifacts of the attempt). If the Story's host has a credential reference in `BROWSER_CREDENTIALS_FILE`, `browser_login` signs in with it without the agent ever seeing the values; the login form's single POST is the only write the browser can make. Details and limits: [S2138-DYNAMIC-BROWSER-ARCHITECTURE.md](S2138-DYNAMIC-BROWSER-ARCHITECTURE.md), [SECURITY.md](SECURITY.md).
+When the issue text names a website (a labelled or lone URL) and `BROWSER_ENABLED=true`, each agent phase run gets a fresh, disposable browser behind a policy proxy; otherwise nothing starts and the flow is unchanged. The agent can open that site's pages, read their accessibility snapshot, interact read-only and take screenshots it can actually see (saved as `browser_screenshot` and `browser_evidence` artifacts of the attempt). If the issue's host has a credential reference in `BROWSER_CREDENTIALS_FILE`, `browser_login` signs in with it without the agent ever seeing the values; the login form's single POST is the only write the browser can make. Details and limits: [S2138-DYNAMIC-BROWSER-ARCHITECTURE.md](S2138-DYNAMIC-BROWSER-ARCHITECTURE.md), [SECURITY.md](SECURITY.md).
 
 ## Where to go next
 
 - **Set up and run:** [GETTING-STARTED.md](GETTING-STARTED.md); local POC commands and test levels: [LOCAL-POC.md](LOCAL-POC.md).
-- **Run a real Story locally (no ngrok):** `make run-story ISSUE=KAN-123`. It reads the Story you created, checks it and posts the signed `jira:issue_created` to the local Floci HTTP API. The worker then re-reads the Story itself and runs the whole flow. `make webhook-synthetic` sends a synthetic delivery without Jira.
+- **Run a real issue locally (no ngrok):** `make run-issue ISSUE=KAN-123`. It reads the issue you created, checks it and posts the signed `jira:issue_created` to the local Floci HTTP API. The worker then re-reads the issue itself and runs the whole flow. `make webhook-synthetic` sends a synthetic delivery without Jira.
 - **Configuration:** [CONFIGURATION.md](CONFIGURATION.md).
 - **Security:** [SECURITY.md](SECURITY.md).
 - **Architecture and decisions:** [ARCHITECTURE.md](ARCHITECTURE.md), [ARCHITECTURE-DECISIONS.md](ARCHITECTURE-DECISIONS.md).

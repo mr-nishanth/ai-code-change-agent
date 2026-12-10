@@ -74,7 +74,7 @@ resource "aws_iam_role" "webhook" {
 # so the policy lives in one file.
 #
 # DynamoDB: intake calls PutItem (an ignored delivery, a DUPLICATE_ISSUE delivery), GetItem (the
-# consistent read of the Story guard) and TransactWriteItems with five Put items. A transaction is
+# consistent read of the issue guard) and TransactWriteItems with five Put items. A transaction is
 # authorised per item by the underlying action ("Permissions for Put, Update, Delete, and Get
 # actions are governed by the permissions used for the underlying PutItem, UpdateItem, DeleteItem,
 # and GetItem operations"; ConditionCheck needs dynamodb:ConditionCheckItem, which intake does not

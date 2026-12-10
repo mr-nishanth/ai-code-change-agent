@@ -1002,7 +1002,7 @@ async def test_a_child_story_that_needs_clarification_asks_for_the_story_to_be_e
     text = entry(report, "backend-api")
     assert "Reason: story_needs_clarification" in text and "Retryable: yes" not in text
     assert (
-        "Retryable: after the Story is clarified (edit the Story to answer the questions below, "
+        "Retryable: after the issue is clarified (edit the issue to answer the questions below, "
         f"then ai-code-change changes retry-child {child.id})" in text
     )
     assert "Summary: The Story does not say which order states are shown" in text

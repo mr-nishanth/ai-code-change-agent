@@ -292,7 +292,7 @@ def test_other_refused_urls_are_noted_next_to_the_selected_target() -> None:
     )
     out = with_browser_targets(story, FakeProvider())
     assert [t.url for t in out.browser_targets] == ["http://ok.corp/"]
-    assert out.browser_notes == ("1 other URL(s) in the Story were refused.",)
+    assert out.browser_notes == ("1 other URL(s) in the issue were refused.",)
 
 
 async def test_credential_references_for_the_target_hosts_reach_the_story_and_evidence_scope(

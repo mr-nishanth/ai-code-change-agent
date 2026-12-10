@@ -34,7 +34,7 @@ A third, separate table maps Jira Summary keywords to repositories: name `ACCA_D
 
 | Access | Call | Who |
 |---|---|---|
-| Resolve a Story's keywords | consistent `BatchGetItem`, 100 keys per request, `UnprocessedKeys` retried with bounded jittered backoff | worker, `make run-story` |
+| Resolve an issue's keywords | consistent `BatchGetItem`, 100 keys per request, `UnprocessedKeys` retried with bounded jittered backoff | worker, `make run-issue` |
 | Start-up check | `DescribeTable` | worker |
 | `mappings add` | `PutItem`, condition `attribute_not_exists(keyword)` | operator |
 | `mappings update`, `enable`, `disable` | `BatchGetItem`, then `UpdateItem` conditional on `updated_at` | operator |
@@ -81,7 +81,7 @@ The webhook Lambda has no access. The result of a resolution is stored once as t
 | Entity | PK | SK | GSIs | Notes / example |
 |---|---|---|---|---|
 | Jira delivery | `DELIVERY#<delivery_id>` | `DELIVERY` | - | `DELIVERY#5b2c...-webhook-17`. Written once with final `processing_result`, `request_id`; TTL `expires_at` (`ACCA_JIRA_DELIVERY_RETENTION_DAYS`, default 30 days) |
-| Issue guard | `JIRAISSUE#<jira_issue_id>` | `GUARD` | - | `JIRAISSUE#10042` -> `request_id`. Unique Story |
+| Issue guard | `JIRAISSUE#<jira_issue_id>` | `GUARD` | - | `JIRAISSUE#10042` -> `request_id`. Unique issue |
 | Code change request | `REQ#<rid>` | `REQUEST` | GSI1 `ISSUEKEY#<jira_issue_key>` / `REQ#<created_at>#<rid>` | Status projection, assignment, `row_version`. `status`: RECEIVED until the first attempt, then that attempt's status; BLOCKED when no attempt will start from this intake (it refused the request, or its job ended DEAD by any path before any attempt, including a worker that died on the last attempt, `lease_expired_attempts_exhausted`; intake is never re-run, so this is terminal). See 8.5 |
 | Attempt | `REQ#<rid>` | `ATT#<aid>` | GSI2 `LIST#ATTEMPT` / `<created_at>#<aid>` | Attempt attributes, plus `request_id` |
 | Attempt pointer | `ATTEMPT#<aid>` | `PTR` | - | Immutable `request_id`, `number`. Cache forever in-process |
@@ -104,7 +104,7 @@ The webhook Lambda has no access. The result of a resolution is stored once as t
 | Jira report text | `JIRAREPORT#<report_id>` | `TEXT` | - | `text` as posted (with its marker line), `content_sha256`; written once with the report, never rewritten |
 | Job dedupe guard | `JOBKEY#<dedupe_key>` | `GUARD` | - | `JOBKEY#code_change.child:<cid>:2` -> `job_id`. Permanent |
 
-The change aggregate of one Story is a single item collection: `Query PK=REQ#<rid>` returns the request,
+The change aggregate of one issue is a single item collection: `Query PK=REQ#<rid>` returns the request,
 its attempts, approvals, active guards, parent and children (tens of items, one page).
 
 ## 5. Invariants: conditions and transactions
@@ -116,7 +116,7 @@ its attempts, approvals, active guards, parent and children (tens of items, one 
 | One attempt number per `(request, number)` | Numbers are allocated only in a transaction that conditions on the request's `row_version`; the attempt item is keyed by id |
 | One non-terminal attempt per `(request, repository)` | `ACTIVE#<repo>` guard: `Put` with `attribute_not_exists` on create, `Delete` in the transaction that makes the attempt terminal |
 | Base commit immutable once set; terminal attempts immutable | Every attempt `Update` carries `NOT #status IN (:COMPLETED, :BLOCKED, :FAILED, :CANCELLED, :REJECTED) AND (attribute_not_exists(base_commit_sha) OR base_commit_sha = :new)` |
-| Append-only / never-delete entities (approvals, usage, attempts, parents, children) | No update or delete code path. The code deletes only the `ACTIVE#<repo>` guard (partition `REQ#<rid>`) and a superseded `CHILDATT#<aid>` link; production IAM allows `DeleteItem` only on partitions `REQ#*` and `CHILDATT#*` and denies it on `APRX#*` and `APRU#*` (`access_policy.py`). `LeadingKeys` constrains only the partition key, so `REQ#*` still cannot tell the guard from other items of the Story. Revocation and consumption are not on `REQ#`. `JOB#` items expire by TTL and the outbox is cleared by `UpdateItem`, so neither needs `DeleteItem`. Floci does not enforce IAM by default, so this is checked only in AWS |
+| Append-only / never-delete entities (approvals, usage, attempts, parents, children) | No update or delete code path. The code deletes only the `ACTIVE#<repo>` guard (partition `REQ#<rid>`) and a superseded `CHILDATT#<aid>` link; production IAM allows `DeleteItem` only on partitions `REQ#*` and `CHILDATT#*` and denies it on `APRX#*` and `APRU#*` (`access_policy.py`). `LeadingKeys` constrains only the partition key, so `REQ#*` still cannot tell the guard from other items of the issue. Revocation and consumption are not on `REQ#`. `JOB#` items expire by TTL and the outbox is cleared by `UpdateItem`, so neither needs `DeleteItem`. Floci does not enforce IAM by default, so this is checked only in AWS |
 | Status enums, hex formats, ranges | Domain models and Pydantic already validate; the adapter re-validates enums on read |
 | Referential integrity | Nothing is deleted, and writes are created by services that hold the parent |
 
@@ -153,7 +153,7 @@ ALL: an index stores (and is written for) only what a listing needs to find its 
 
 **TTL.** Attribute `expires_at` on `acca-app`. Set on terminal job items (`SUCCEEDED`/`DEAD`;
 retention 90 days), on settled Jira reports (POSTED / FAILED_PERMANENT, 90 days) and on Jira delivery records (`ACCA_JIRA_DELIVERY_RETENTION_DAYS`, default 30
-days: Jira redelivers within hours, and the permanent Story guard keeps a late redelivery from creating
+days: Jira redelivers within hours, and the permanent issue guard keeps a late redelivery from creating
 anything). Never set on domain records, the usage ledger or dedupe guards
 (`JIRAISSUE#`, `JOBKEY#`, `LLMCALL#`, `LLMMSG#` stay forever). The checkpoint table uses the
 library's `ttl` attribute (`ACCA_CHECKPOINT_TTL_DAYS`, default 30 days, owner cost request; the
@@ -168,7 +168,7 @@ with S3 offload. Artifacts go to S3.
 
 **Hot partitions.** Writes per partition per second stay far below 1,000 WCU and 3,000 RCU. Watch these:
 `LIST#*` GSI2 partitions (one write per attempt or report creation; small), `DISPATCH` (one
-write per enqueue and per terminal transition; heartbeats do not touch it), and a long multi-repo Story's
+write per enqueue and per terminal transition; heartbeats do not touch it), and a long multi-repo issue's
 `REQ#<rid>` collection (child transitions are seconds apart). If the job rate ever reaches hundreds per
 second, shard `DISPATCH#<0..7>`.
 
@@ -480,12 +480,12 @@ Every write that adds, changes or removes an index entry is also charged as an i
 touches no projected attribute and no index key writes no index. Storage is charged per GB-month,
 indexes included. On-demand has no per-table or per-index fixed charge.
 
-**Billing mode: on-demand (`PAY_PER_REQUEST`) for both tables.** Traffic is bursty and low (a Story is
+**Billing mode: on-demand (`PAY_PER_REQUEST`) for both tables.** Traffic is bursty and low (an issue is
 tens of writes spread over minutes to hours; idle most of the day), so paying per request beats paying
 for provisioned capacity by the hour. Provisioned capacity with auto-scaling pays off only for steady,
 predictable traffic: compare `RRU/month * price_rru + WRU/month * price_wru` (on-demand) with
 `(RCU + WCU provisioned at the auto-scaling target utilisation) * hours * hourly price`; revisit for the
-production milestone once per-Story unit counts and real Story volume are known.
+production milestone once per-issue unit counts and real issue volume are known.
 
 **Table class: `STANDARD` for both tables** (`TableClass` in `infra/floci/schema/*.json`). Both tables
 are request-dominated (the checkpoint table is written on every graph step; the app table is read and
@@ -499,7 +499,7 @@ never will with a 30-day TTL. The class can be switched with `UpdateTable` (AWS 
 charged per GB-month of table size: worth it for `acca-app` (the only copy of requests, attempts and the
 ledger), optional for `acca-checkpoints` (30-day TTL; re-creatable only for finished attempts: an attempt paused at an approval gate cannot resume without its checkpoint and fails with `checkpoint_expired`).
 
-**Indexes: three, each serving real queries.** GSI1: U3 (cost report by Story: issue key -> request ids). GSI2: recent attempts and Jira
+**Indexes: three, each serving real queries.** GSI1: U3 (cost report by issue: issue key -> request ids). GSI2: recent attempts and Jira
 reports. GSI3: the outbox relay and the sweep (J8). Merging GSI2 into GSI1 would not
 save money: on-demand has no per-index charge, and the same items would be written to the merged index.
 Projections are minimal (section 6):
@@ -511,7 +511,7 @@ Projections are minimal (section 6):
 | GSI3 | KEYS_ONLY | The relay and the sweep re-read every hit consistently anyway | Heartbeats, claims and lease changes never write GSI3; only the DISPATCH -> SWEEP move and the terminal REMOVE do |
 
 The price is paid on listings: a page of 50 attempts reads about 1.5 RRU of index keys plus
-25 RRU (50 eventual `BatchGetItem` reads) instead of about 3.5 RRU from an ALL index. A Story's attempt
+25 RRU (50 eventual `BatchGetItem` reads) instead of about 3.5 RRU from an ALL index. An issue's attempt
 makes 10-20 transitions, each saving at least 2 index writes, so the trade pays off unless the attempt
 list is opened many times per attempt (it is listed on demand, never polled).
 

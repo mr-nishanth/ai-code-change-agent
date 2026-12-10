@@ -302,7 +302,7 @@ class AttachmentGuard(AgentMiddleware[Any, Any, Any]):
 
 _MAX_PENDING_GUARDS = 32
 _EVICTED_NOTE = (
-    "The Story's attachments were summarised out of the conversation during this run "
+    "The issue's attachments were summarised out of the conversation during this run "
     "(context limit); later steps did not see them"
 )
 

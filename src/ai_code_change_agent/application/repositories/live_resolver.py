@@ -62,7 +62,7 @@ from ai_code_change_agent.domain.repositories.templates import (
 )
 
 _FORM = "'[keyword] Task title' or '[keyword-a, keyword-b] Task title'"
-_FIX_SUMMARY = f"Start the Story's Summary with the repository keywords: {_FORM}."
+_FIX_SUMMARY = f"Start the issue's Summary with the repository keywords: {_FORM}."
 _FIX_MAPPING = "An operator can check it with 'ai-code-change mappings list'."
 SELECTION_ADVICE = {
     DECLARATION_MISSING: _FIX_SUMMARY + " ACCA has no default repository and never reads one "
@@ -71,13 +71,13 @@ SELECTION_ADVICE = {
     DECLARATION_AMBIGUOUS: _FIX_SUMMARY + " Use one bracket group.",
     KEYWORD_EMPTY: _FIX_SUMMARY + " Remove the empty entry.",
     KEYWORD_INVALID: _FIX_SUMMARY + " A keyword uses letters, digits, '-' and '_' only.",
-    KEYWORD_LIMIT: "The Summary names too many keywords; split the work into smaller Stories.",
+    KEYWORD_LIMIT: "The Summary names too many keywords; split the work into smaller issues.",
     KEYWORD_UNKNOWN: "No repository is mapped to this keyword. Correct it in the Summary or ask "
     "an operator to add it. " + _FIX_MAPPING,
     MAPPING_DISABLED: "The keyword's mapping is disabled. " + _FIX_MAPPING,
     MAPPING_INVALID: "The keyword's mapping is incomplete or invalid; an operator must fix it. "
     + _FIX_MAPPING,
-    REPOSITORY_SELECTION_AMBIGUOUS: "The Summary selects more repositories than one Story may "
+    REPOSITORY_SELECTION_AMBIGUOUS: "The Summary selects more repositories than one issue may "
     "change; declare fewer.",
     REPOSITORY_REFERENCE_INVALID: "A repository must be exactly owner/repo. " + _FIX_MAPPING,
 }
@@ -186,7 +186,7 @@ class LiveRepositoryResolver:
                 GITHUB_PUSH_PERMISSION_MISSING,
                 "The Git host reports no write (push) permission on this repository for the "
                 "owner's token user, so ACCA could not publish a branch. Grant write access (and "
-                "the token's Contents and Pull requests write), then file the Story again.",
+                "the token's Contents and Pull requests write), then file the issue again.",
                 detail=f"{full_name}: no push permission",
                 verification=record(GITHUB_PUSH_PERMISSION_MISSING, **seen),
             )

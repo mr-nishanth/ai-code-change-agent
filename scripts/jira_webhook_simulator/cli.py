@@ -1,13 +1,13 @@
-"""Send a signed `jira:issue_created` delivery built from a REAL, existing Jira Story.
+"""Send a signed `jira:issue_created` delivery built from a REAL, existing Jira issue.
 
     uv run python -m scripts.jira_webhook_simulator.cli --issue KAN-35 [--target local-api]
         [--url URL] [--delivery-id ID] [--dry-run]
 
 Unlike scripts/send_test_webhook.py (synthetic key, id and summary; no Jira call), this reads the
-Story from Jira Cloud with the same read-only REST client the worker uses
+issue from Jira Cloud with the same read-only REST client the worker uses
 (JIRA_BASE_URL/JIRA_EMAIL/JIRA_API_TOKEN from Settings) and puts its real id, key, project, issue
 type, summary, description and other fields into the event, the way Jira Cloud would. It never
-creates or edits a Jira issue, and it never falls back to a synthetic Story: when the fetch fails,
+creates or edits a Jira issue, and it never falls back to a synthetic issue: when the fetch fails,
 nothing is sent.
 
 The body is serialized exactly once and those bytes are signed
@@ -18,7 +18,7 @@ accepted), and its Summary declaration against the repository mapping table, lik
 URL of the HTTP API deployed on Floci by scripts/deploy_webhook_lambda_floci.py; --url overrides it
 (loopback only).
 
-The webhook stores only the delivery and a job; the worker later re-reads the authoritative Story
+The webhook stores only the delivery and a job; the worker later re-reads the authoritative issue
 by its key. Credentials and the secret are never printed. Exit codes: 0 accepted or duplicate
 (or dry run), 1 failure, 2 refused before sending (bad key, project or repository declaration).
 """
@@ -74,7 +74,7 @@ EXIT_OK, EXIT_FAILED, EXIT_REFUSED = 0, 1, 2
 
 
 class RefusedError(Exception):
-    """The Story or the request is not one the webhook would accept; nothing was sent."""
+    """The issue or the request is not one the webhook would accept; nothing was sent."""
 
 
 def fetch_issue(
@@ -131,7 +131,7 @@ def repository_mappings(settings: Settings) -> RepositoryMappingReader:
 
 def check_repositories(issue: dict[str, Any], settings: Settings) -> None:
     """The Summary declares only mapped, enabled repositories, decided exactly as the worker
-    does. A delivery it would BLOCK still uses up the Story, so it is not sent."""
+    does. A delivery it would BLOCK still uses up the issue, so it is not sent."""
     summary = issue["fields"].get("summary")
     try:
         asyncio.run(resolve_summary(summary, repository_mappings(settings)))
@@ -203,7 +203,7 @@ def describe_response(response: httpx.Response) -> tuple[int, str]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Fetch a real Jira Story and post a signed jira:issue_created delivery for it."
+        description="Fetch a real Jira issue and post a signed jira:issue_created delivery for it."
     )
     parser.add_argument("--issue", required=True, help="existing Jira issue key, e.g. KAN-35")
     parser.add_argument(
@@ -257,7 +257,7 @@ def main(argv: list[str] | None = None) -> int:
         "X-Atlassian-Webhook-Identifier": delivery_id,
     }
     print(
-        f"story {issue['key']} (id {issue['id']}, project {fields['project']['key']}, "
+        f"issue {issue['key']} (id {issue['id']}, project {fields['project']['key']}, "
         f"{fields['issuetype']['name']}): {printable(fields.get('summary'))}"
     )
     print(f"event {EVENT}, {len(body)} bytes, body sha256 {hashlib.sha256(body).hexdigest()[:16]}")

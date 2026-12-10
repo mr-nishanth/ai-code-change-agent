@@ -88,7 +88,7 @@ SSO_ADVICE = (
     "GitHub refused the token for this organisation: the organisation enforces SAML single "
     "sign-on or must approve fine-grained personal access tokens. An organisation owner must "
     "approve ACCA's token (Organisation settings > Personal access tokens > Pending requests), "
-    "or the token owner must authorise it for SSO; then file the Story again."
+    "or the token owner must authorise it for SSO; then file the issue again."
 )
 ADVICE = {
     GITHUB_OWNER_NOT_CONFIGURED: "ACCA has no GitHub credential for this repository's owner. An "
@@ -99,13 +99,13 @@ ADVICE = {
     GITHUB_GRANT_UNVERIFIABLE: "ACCA could not read the list of repositories the owner's token "
     "was granted (GET /user/repos), so it cannot prove this public repository is in the token's "
     "selection. An operator should check the token (organisation approval, SSO) and file the "
-    "Story again.",
+    "issue again.",
     GITHUB_CREDENTIAL_INVALID: "GitHub rejected the access token for this repository's owner "
     "(expired, revoked or mistyped). An operator must issue a new fine-grained personal access "
     "token for that owner and update GITHUB_PAT_TOKENS (or GITHUB_PAT_TOKEN).",
     GITHUB_PUSH_PERMISSION_MISSING: "GitHub reports no write (push) permission on this repository "
     "for the owner's token user, so ACCA could not publish a branch. Grant write access, then "
-    "file the Story again.",
+    "file the issue again.",
     GITHUB_ACCESS_DENIED: f"GitHub refused access to this repository. Check ACCA's {_SELECTION}; "
     "an organisation may also need to approve the token.",
     GITHUB_REQUIRED_PERMISSION_MISSING: "GitHub answered 'Resource not accessible by personal "
@@ -119,14 +119,14 @@ ADVICE = {
     "answered with a server error; the check is retried automatically.",
     REPOSITORY_IDENTITY_CHANGED: "The repository was renamed or transferred: GitHub redirects "
     "this name to another repository. ACCA never follows a redirect to another name; update the "
-    "keyword's repository mapping to the current owner/name and file the Story again.",
+    "keyword's repository mapping to the current owner/name and file the issue again.",
     PROVIDER_RESPONSE_UNEXPECTED: "GitHub (or a proxy in between) answered with a response ACCA "
     "cannot use (an unexpected status, an HTML page, truncated JSON or missing fields). An "
     "operator should check the network path to api.github.com.",
     GITHUB_REQUEST_BUDGET_EXCEEDED: "This job sent as many GitHub requests as one job may "
     "(ACCA_GITHUB_MAX_REQUESTS_PER_JOB). An operator should check why, or raise the limit.",
     REPOSITORY_EMPTY: "The repository is empty (no default branch or no commit). Push an initial "
-    "commit to its default branch, then file the Story again.",
+    "commit to its default branch, then file the issue again.",
 }
 _STATUS_ADVICE = {
     410: "GitHub reports the repository as gone (HTTP 410: deleted). Name an existing repository.",

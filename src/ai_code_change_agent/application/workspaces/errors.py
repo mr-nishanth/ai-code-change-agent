@@ -51,7 +51,7 @@ class WorkspaceDiskSpaceLowError(WorkspaceLimitError):
     code = "workspace_disk_space_low"
 
 
-# Plain-language operator hints for the workspace limit codes (Jira report and run-story output).
+# Plain-language operator hints for the workspace limit codes (Jira report and run-issue output).
 # They never name a host path.
 WORKSPACE_LIMIT_HINTS = {
     WorkspaceLimitError.code: (

@@ -17,7 +17,7 @@ from tests.support.workflow import Rig, make_rig
 
 S = AttemptStatus
 NOTE = AttachmentNote("a1", "design.psd", "image/vnd.adobe.photoshop", "unsupported_type")
-SKIPPED = "Story attachments not used by the agent:"
+SKIPPED = "Issue attachments not used by the agent:"
 SHOTS = "Browser screenshot evidence (stored attempt artifacts):"
 
 

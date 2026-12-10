@@ -20,7 +20,7 @@ Persistence is AWS-native ([ADR-015](decisions/ADR-015-dynamodb-sqs-s3-persisten
 | Validation | Python, independent of the agent | Fresh offline container; runs the profile's Python commands; a test command passes only on verified platform-captured evidence (ADR-024) |
 | Persistence | AWS DynamoDB, SQS, S3 (locally Floci) | DynamoDB: domain state (with the authorised repository targets), job state and outbox, cost ledger, checkpoints; SQS (+ DLQ): job delivery; S3: artifacts and large checkpoint payloads |
 
-**Scope:** multi-repository means several **Python** repositories per Story, each authorised by the same live check, (for example a backend API and a Python client, SDK or worker). Node.js, React/Next.js, Android, Kotlin/Java, Flutter and iOS/Swift repositories are out of scope.
+**Scope:** multi-repository means several **Python** repositories per issue, each authorised by the same live check, (for example a backend API and a Python client, SDK or worker). Node.js, React/Next.js, Android, Kotlin/Java, Flutter and iOS/Swift repositories are out of scope.
 
 ## Flow
 
@@ -41,7 +41,7 @@ sequenceDiagram
     W->>Q: SendMessage (job id only)
     Q-->>W: ReceiveMessage (long poll, visibility = lease)
     W->>DB: conditional claim (lease, heartbeat), DynamoDB decides ownership
-    W->>J: read Story (REST, read-only) and, per phase, its image/PDF attachments by id (validated, stored once in S3, ADR-017)
+    W->>J: read issue (REST, read-only) and, per phase, its image/PDF attachments by id (validated, stored once in S3, ADR-017)
     W->>GH: Summary keywords -> mapping table; check every repository live with its owner's PAT (read-only GET; ADR-023, ADR-021)
     W->>G: start(attempt)
     G->>GH: re-read repository (token access check) + pin default branch to one commit
@@ -117,7 +117,7 @@ Today the worker is a host process using the local Docker daemon, and the reposi
 
 Do not mount the Docker socket into a general-purpose container, and never into a sandbox. The one documented exception is the local-only (development and test) Floci AWS emulator ([ADR-014](decisions/ADR-014-floci-local-aws-emulator.md)).
 
-## Story attachments
+## Issue attachments
 
 Validated Jira image and PDF attachments are given to the existing Deep Agent as content blocks after the
 task text. They are untrusted evidence, never instructions. They are downloaded by id through the
@@ -126,10 +126,10 @@ agent with its reason. They never enter the Docker sandbox. Details:
 [ADR-017](decisions/ADR-017-multimodal-jira-attachments.md) and
 [S2137-MULTIMODAL-ATTACHMENTS.md](S2137-MULTIMODAL-ATTACHMENTS.md).
 
-## Multi-repository Stories and research
+## Multi-repository issues and research
 
 ```
-Jira Story --webhook--> Lambda --job--> worker: IntakeHandler
+Jira issue --webhook--> Lambda --job--> worker: IntakeHandler
    the Summary's [keyword, ...] declaration + the mapping table are the only selection (ADR-023);
    every repository is preflighted with its owner's PAT (GITHUB_PAT_TOKENS), all or nothing
    one repository          -> single attempt (unchanged)

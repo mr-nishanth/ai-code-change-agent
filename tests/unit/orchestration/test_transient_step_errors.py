@@ -366,7 +366,7 @@ async def test_a_transient_failure_on_every_try_ends_failed_by_the_dead_hook(
     ((_, text),) = rig.reporter.reports  # reported once, by the dead-job hook
     assert "Reason: job_attempts_exhausted" in text and "No pull request" in text
     assert "automatic retries were exhausted on a temporary cause" in text
-    assert "check the services" in text and "file a new Story" in text
+    assert "check the services" in text and "file a new issue" in text
     assert "fix the cause first" not in text
 
 

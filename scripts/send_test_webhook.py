@@ -12,7 +12,7 @@ local invoke URL of the HTTP API deployed by scripts/deploy_webhook_lambda_floci
 HTTP status and the response body.
 
 An accepted delivery records a request and an intake job in the application table; a running
-worker then picks the job up and reads the issue from Jira, so use a real Story's key and id when
+worker then picks the job up and reads the issue from Jira, so use a real issue's key and id when
 the worker runs, or expect that job to fail."""
 
 import argparse
@@ -61,7 +61,7 @@ def payload(project: str, issue_key: str, issue_id: str, issue_type: str) -> byt
                 "id": issue_id,
                 "key": issue_key,
                 "fields": {
-                    "summary": "Synthetic Story from scripts/send_test_webhook.py",
+                    "summary": "Synthetic issue from scripts/send_test_webhook.py",
                     "project": {"key": project},
                     "issuetype": {"name": issue_type},
                 },

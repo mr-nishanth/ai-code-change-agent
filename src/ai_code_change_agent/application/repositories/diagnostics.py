@@ -1,6 +1,6 @@
 """Operator guidance for an unresolved repository.
 
-`live_guidance` is the guidance for the live resolution the worker and `make run-story` use: one
+`live_guidance` is the guidance for the live resolution the worker and `make run-issue` use: one
 fixed fix per failure code (fix the Summary's repository keywords or their mapping, add a
 token for the repository's owner to GITHUB_PAT_TOKENS, grant the repository to that token's
 selected repositories). It is pure text from fixed codes; it never authorises anything and never
@@ -55,7 +55,7 @@ _LIVE_FIX: dict[str, tuple[str, ...]] = {
     REPOSITORY_PROFILE_UNSUPPORTED: (
         "ACCA supports active (not archived) Python repositories only; choose another repository.",
     ),
-    REPOSITORY_IDENTITY_CHANGED: ("The name now points to another repository; file a new Story.",),
+    REPOSITORY_IDENTITY_CHANGED: ("The name now points to another repository; file a new issue.",),
 }
 
 

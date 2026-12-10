@@ -70,7 +70,7 @@ code, not AWS behaviour.
 5. **Secrets Manager as the source for GitHub/Jira/webhook secrets.**
 6. **CloudWatch as a log/metric sink**, including the DLQ depth alarm.
 7. **Production table settings:** deletion protection on both tables, PITR on the application table (optional on the checkpoint table), encryption at rest, the
-   billing mode review once real Story volume is known (DYNAMODB-DATA-MODEL.md section 13).
+   billing mode review once real issue volume is known (DYNAMODB-DATA-MODEL.md section 13).
 8. **Confirming the wording of the Docker-socket exception** in ADR-014.
 9. **Review revisions (ADR-022):** the Jira admin webhook must add **Comment: created**; the worker's
    fine-grained PATs need no new permission (Contents write covers the fast-forward `PATCH git/refs`), but real

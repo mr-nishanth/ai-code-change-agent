@@ -39,12 +39,12 @@ _INFRA_HINT = (
 # workflow's own codes, workspace limits). Never derived from command output.
 BLOCKED_HINTS: dict[str, str] = {
     TASK_OPTION_UNRECOGNISED: (
-        "the Story's task-options field holds a value that is not one of the known options "
+        "the issue's task-options field holds a value that is not one of the known options "
         "(Skip validation, No new tests, No new test files, No test file changes); fix the field "
-        "and file a new Story"
+        "and file a new issue"
     ),
     VALIDATION_OPT_OUT_NOT_ENABLED: (
-        "the Story asked to skip validation, but unvalidated delivery is not allowed here "
+        "the issue asked to skip validation, but unvalidated delivery is not allowed here "
         "(ALLOW_UNVALIDATED_DELIVERY is off); remove the option, or an operator must enable it"
     ),
     VALIDATION_OPT_OUT_NOT_SUPPORTED_FOR_REVISION: (
@@ -56,11 +56,11 @@ BLOCKED_HINTS: dict[str, str] = {
         "asked for it; a person must investigate"
     ),
     "validation_opted_out": (
-        "validation was skipped on the Story's request (task option Skip validation): no command "
+        "validation was skipped on the issue's request (task option Skip validation): no command "
         "ran, which is never a pass"
     ),
     "task_option_violated": (
-        "the change creates, changes or adds tests although the Story's task options forbid it"
+        "the change creates, changes or adds tests although the issue's task options forbid it"
     ),
     "validation_infrastructure_unavailable": _INFRA_HINT,
     "validation_command_not_found": (
@@ -208,7 +208,7 @@ def clarification_detail(plan: ImplementationPlan) -> str:
     questions = "".join(f"- {safe_line(q, 300)}\n" for q in plan.clarification_questions[:10])
     return (
         f"Summary: {safe_line(plan.summary, 300)}\n"
-        f"Questions to answer in the Story before a new attempt:\n{questions}"
+        f"Questions to answer in the issue before a new attempt:\n{questions}"
     )
 
 

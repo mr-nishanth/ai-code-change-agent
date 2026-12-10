@@ -431,8 +431,8 @@ _TRANSIENT = (  # failure codes of a temporary cause (the comment names an opera
     "outcome",
 )
 _NEW_STORY = (
-    "This attempt has ended and this Story will not start another, even if it is edited or "
-    "moved; once the cause is resolved, file a new Story"
+    "This attempt has ended and this issue will not start another, even if it is edited or "
+    "moved; once the cause is resolved, file a new issue"
 )
 _FIX_FIRST = "no, fix the cause first. " + _NEW_STORY
 # Rate-limit codes of the GitHub adapters: a job that ran out of retries on one of them ends the
@@ -443,7 +443,7 @@ GITHUB_REQUEST_BUDGET_EXCEEDED = "github_request_budget_exceeded"
 # Dependency preparation failures with a known operator remedy (execution/docker/dependencies.py).
 _CODE_ADVICE = {
     "attachments_exceed_request_limit": (
-        "no, fix the cause first: the Story's attachments make the model request larger than the "
+        "no, fix the cause first: the issue's attachments make the model request larger than the "
         "provider accepts; remove or shrink attachments (or lower "
         "JIRA_ATTACHMENT_MAX_TOTAL_BYTES). " + _NEW_STORY
     ),
@@ -462,7 +462,7 @@ _CODE_ADVICE = {
     ),
 }
 _OPERATOR_REVALIDATE = (
-    "no, an operator must check the worker version and re-run the Story on a current worker: a "
+    "no, an operator must check the worker version and re-run the issue on a current worker: a "
     "validation report without verified platform test evidence bound to this attempt (one written "
     "before evidence capture, or altered) is never deliverable. " + _NEW_STORY
 )
@@ -480,7 +480,7 @@ _CODE_ADVICE.update(
         ),
         **dict.fromkeys(REFUSAL_CODES - {VALIDATION_NOT_PASSED}, _OPERATOR_REVALIDATE),
         TASK_OPTION_UNRECOGNISED: (
-            "no, fix the cause first: correct the Story's task-options field (only the listed "
+            "no, fix the cause first: correct the issue's task-options field (only the listed "
             "options are accepted). " + _NEW_STORY
         ),
         VALIDATION_OPT_OUT_NOT_ENABLED: (
@@ -488,7 +488,7 @@ _CODE_ADVICE.update(
             "ALLOW_UNVALIDATED_DELIVERY (unvalidated delivery needs both). " + _NEW_STORY
         ),
         VALIDATION_OPT_OUT_NOT_SUPPORTED_FOR_REVISION: (
-            "no: remove the Skip validation option from the Story, then post a new "
+            "no: remove the Skip validation option from the issue, then post a new "
             "'/acca revise <feedback>' comment (the revision limit applies)"
         ),
         "validation_opt_out_not_requested": _OPERATOR_REVALIDATE,
@@ -560,7 +560,7 @@ _CODE_ADVICE.update(
         GITHUB_RATE_LIMITED: (
             f"not automatically: GitHub's API rate limit for {_PAT} stayed exhausted through every "
             "automatic retry (JOB_MAX_ATTEMPTS). The primary limit resets within an hour of being "
-            "reached (GitHub's x-ratelimit-reset); fewer concurrent Stories, or a lower "
+            "reached (GitHub's x-ratelimit-reset); fewer concurrent issues, or a lower "
             "ACCA_GITHUB_MAX_REQUESTS_PER_JOB, keep the token within its quota. " + _NEW_STORY
         ),
         GITHUB_REQUEST_BUDGET_EXCEEDED: (
@@ -578,7 +578,7 @@ _CODE_ADVICE.update(
         },
         REPAIR_NO_PROGRESS: (
             "no, the agent's correction produced the same change and the same validation failure "
-            "again, so further repair cycles would repeat it; fix the cause first (the Story's "
+            "again, so further repair cycles would repeat it; fix the cause first (the issue's "
             "requirements, the repository profile or the tests). " + _NEW_STORY
         ),
         "agent_tool_call_limit": (
@@ -2129,7 +2129,7 @@ class CodeChangeSteps:
             "Delivery had started when the report was refused: this run wrote nothing to the Git "
             "host, but an earlier worker may have left the branch "
             f"{safe_line(manifest.branch, 200)} or a draft pull request on "
-            f"{await self._repository_name(a)}; check before filing a new Story.\n"
+            f"{await self._repository_name(a)}; check before filing a new issue.\n"
         )
 
     async def _pushed_branch(self, a: CodeChangeAttempt) -> str | None:
@@ -2421,7 +2421,7 @@ def _pull_request_line(a: CodeChangeAttempt, branch: str | None) -> str:
     if a.failure_code == DELIVERY_UNKNOWN:
         return (
             "A branch or draft pull request may exist for this attempt (its delivery outcome "
-            "is unknown); check the repository before filing a new Story."
+            "is unknown); check the repository before filing a new issue."
         )
     if branch:
         return (

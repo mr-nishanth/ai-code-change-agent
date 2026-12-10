@@ -79,7 +79,7 @@ async def test_every_skip_reason_reaches_the_prompt_input_and_the_jira_report(
         (n.attachment_id, n.reason) for n in implementation.unavailable_attachments
     }
     (report,) = [text for _, text in rig.reporter.reports]
-    assert "Story attachments not used by the agent:" in report
+    assert "Issue attachments not used by the agent:" in report
     for line in (
         "refused.png (image/png): rejected_by_model_provider",
         "broken.png (image/png): corrupt",

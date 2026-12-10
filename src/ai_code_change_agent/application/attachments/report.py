@@ -32,7 +32,7 @@ def attachment_report_section(
     shots = [a for a in artifacts if a.kind is ArtifactKind.BROWSER_SCREENSHOT]
     lines: list[str] = []
     if skipped:
-        lines.append("Story attachments not used by the agent:")
+        lines.append("Issue attachments not used by the agent:")
         lines += [
             "- " + safe_line(f"{n.name} ({_shown_type(n.mime_type)}): {n.reason}", 200)
             for n in skipped[:_MAX_ITEMS]

@@ -86,7 +86,7 @@ variable "jira_webhook_secret" {
 }
 
 variable "jira_project_keys" {
-  description = "JIRA_PROJECT_KEYS: Jira projects whose Stories are accepted."
+  description = "JIRA_PROJECT_KEYS: Jira projects whose issues are accepted."
   type        = list(string)
 }
 

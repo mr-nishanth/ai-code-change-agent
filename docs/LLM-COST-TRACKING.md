@@ -41,7 +41,7 @@ A local, untracked script under `var/` is run by hand; it makes real model calls
 
 ### Persistence and idempotency
 
-- **Store:** usage items in the DynamoDB application table (`persistence/dynamodb/usage_store.py`), written once with a condition and never updated or deleted; reports query them by attempt and by Story (GSI1).
+- **Store:** usage items in the DynamoDB application table (`persistence/dynamodb/usage_store.py`), written once with a condition and never updated or deleted; reports query them by attempt and by issue (GSI1).
 - **Unique keys:** the call id and the provider message id each have a uniqueness guard item written in the same transaction as the record. A replayed insert or a replayed response is therefore stored once.
 - **Retries:**
   - A LangGraph node that really re-runs after a crash makes new provider calls. These are billed, so they are recorded.
@@ -134,7 +134,7 @@ On KAN-9 the model kept sending one field in the wrong shape, and the SDK retrie
 - **Handler order:** `UsageTracker.handlers()` must keep `BudgetGuard` last. LangChain creates every handler's `on_chat_model_start` coroutine before awaiting them in order, so a handler placed after a guard that raises is never awaited (`RuntimeWarning: coroutine ... was never awaited`). `tests/unit/agents/test_coding_agent.py::test_a_tripped_cost_guard_leaves_no_unawaited_callback` pins this. It is last only among our own handlers: a handler the runtime appends after them (for example a LangSmith tracer when tracing is on) can still be skipped, which costs a warning and a missing trace start for a call that never ran, nothing more.
 
 - **Worst case per attempt:** an attempt has at most planning and `AGENT_MAX_REPAIR_CYCLES` implementation phases (the first and its corrections), so it costs at most (1 + AGENT_MAX_REPAIR_CYCLES) × the phase budget. The attempt record also keeps the summed `model_call_count` and `tool_call_count`.
-- **Worst case per Story:** a multi-repository Story costs at most that amount per child.
+- **Worst case per issue:** a multi-repository issue costs at most that amount per child.
 - **No automatic retry:** a guard-stopped attempt is FAILED, never re-run automatically.
 
 **Prices.** Providers return token counts only, never dollars. Opus 5.5 is now in the built-in table. Bedrock bills at its own (partner) prices:

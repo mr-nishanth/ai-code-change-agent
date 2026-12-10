@@ -96,7 +96,7 @@ uv run ai-code-change reports requeue attempt-<attempt-id>   # post a FAILED_PER
   (with `reason`), `job_dead_recovered` (a DEAD job found by the dispatcher, hook run now),
   `job_dead_hook_failed` / `job_dead_hook_abandoned`, `job_lease_released` and
   `job_shutdown_cancelled` (shutdown), `jira_report_retry_scheduled`, `jira_report_posted`,
-  `jira_report_failed_permanent`. Identifiers and codes only, never payloads, Story or comment text.
+  `jira_report_failed_permanent`. Identifiers and codes only, never payloads, issue or comment text.
 - `jobs dlq` adds one to each peeked message's receive count on the DLQ (harmless: the DLQ has no
   redrive policy of its own).
 - Also in the log: `job_maintenance_budget_exceeded` (a maintenance round of dead-job hooks and

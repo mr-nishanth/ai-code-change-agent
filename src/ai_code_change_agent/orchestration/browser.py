@@ -33,13 +33,13 @@ def with_browser_targets(story: StoryContext, provider: BrowserProvider | None) 
     notes: list[str] = []
     if found.outcome is Outcome.AMBIGUOUS:
         notes.append(
-            "The Story contains several URLs and none is labelled as the application, so the "
-            "browser is not used. If the website matters, the Story author must say which one."
+            "The issue contains several URLs and none is labelled as the application, so the "
+            "browser is not used. If the website matters, the issue author must say which one."
         )
     elif found.outcome is Outcome.REJECTED_ONLY:
-        notes.append(f"{len(found.rejected)} URL(s) in the Story were refused; no browser is used.")
+        notes.append(f"{len(found.rejected)} URL(s) in the issue were refused; no browser is used.")
     elif found.outcome is Outcome.SELECTED and found.rejected:
-        notes.append(f"{len(found.rejected)} other URL(s) in the Story were refused.")
+        notes.append(f"{len(found.rejected)} other URL(s) in the issue were refused.")
     targets = tuple(StoryBrowserTarget(t.url.url, t.label) for t in found.targets)
     refs = provider.credential_refs(t.url.host for t in found.targets) if found.targets else ()
     return replace(

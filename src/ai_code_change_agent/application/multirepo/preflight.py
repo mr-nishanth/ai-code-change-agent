@@ -1,5 +1,5 @@
 """The all-or-nothing repository preflight shared by the worker (`Coordinator.start`) and the
-read-only `make run-story` preflight (scripts/run_story.py), so both decide alike.
+read-only `make run-issue` preflight (scripts/run_issue.py), so both decide alike.
 
 For EVERY repository the Story's keywords map to, before any parent, child, branch, clone,
 push, pull request or model call: the owner's credential is resolved (an owner without one fails
@@ -79,7 +79,7 @@ def plan_dependencies(
 ) -> tuple[dict[str, list[str]], list[str], list[str], list[str]]:
     """Pure: the dependency edges (repository key -> upstream keys) and the deterministic order of
     declared, resolved repositories, or the problems and their codes (an undeclared dependency, a
-    cycle). Shared by the coordinator's start and the run-story preflight."""
+    cycle). Shared by the coordinator's start and the run-issue preflight."""
     keys = [r.repository_key for _, r in resolved]
     problems: list[str] = []
     codes: list[str] = []

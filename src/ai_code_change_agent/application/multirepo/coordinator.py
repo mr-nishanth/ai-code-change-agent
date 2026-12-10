@@ -1,7 +1,7 @@
 """Deterministic coordination of a multi-repository Story (no model decides anything here).
 
 * start: authorise EVERY declared repository with the live check of its owner's
-  credential (application/multirepo/preflight.py, shared with the run-story preflight) and
+  credential (application/multirepo/preflight.py, shared with the run-issue preflight) and
   validate the dependency graph before any child exists. One invalid, inaccessible or unsupported
   repository, or a bad graph, blocks the whole parent with that repository's code: no clone,
   workspace or model call happens. A temporary failure (rate limit, outage) stores nothing and
@@ -155,7 +155,7 @@ def _blocked_report(issue_key: str, problems: list[str]) -> str:
     return (
         f"AI Code Change Agent could not start {issue_key} (multi-repository).\n"
         "Nothing was cloned, changed or published: every repository is checked before any of "
-        "them starts, and one that fails stops them all. Fix the Story or the credentials:\n"
+        "them starts, and one that fails stops them all. Fix the issue or the credentials:\n"
         + "\n".join(f"- {p}" for p in problems)
         + "\nEach repository the Summary's keywords map to must "
         "have a credential for its owner (GITHUB_PAT_TOKENS: a fine-grained personal access token "
@@ -454,7 +454,7 @@ class Coordinator:
                     )
                 if c.failure_code == "story_needs_clarification":
                     retry = (
-                        "after the Story is clarified (edit the Story to answer the questions "
+                        "after the issue is clarified (edit the issue to answer the questions "
                         f"below, then ai-code-change changes retry-child {c.id})"
                     )
                 lines += [f"   Reason: {c.failure_code or '-'}", f"   Retryable: {retry}"]

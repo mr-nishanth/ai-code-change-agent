@@ -1,33 +1,33 @@
-"""Run one real Jira Story through the local ACCA stack with one command (no ngrok).
+"""Run one real Jira issue through the local ACCA stack with one command (no ngrok).
 
-    uv run python scripts/run_story.py --issue KAN-123 [--dry-run] [--timeout-minutes 90]
-    uv run python scripts/run_story.py --issue KAN-123 --status      # one-shot status, no writes
+    uv run python scripts/run_issue.py --issue KAN-123 [--dry-run] [--timeout-minutes 90]
+    uv run python scripts/run_issue.py --issue KAN-123 --status      # one-shot status, no writes
 
-Usually invoked as `make run-story ISSUE=KAN-123 [DRY_RUN=1]` (after the Makefile has ensured Floci,
-its resources and the webhook Lambda), or `make story-status ISSUE=KAN-123`.
+Usually invoked as `make run-issue ISSUE=KAN-123 [DRY_RUN=1]` (after the Makefile has ensured Floci,
+its resources and the webhook Lambda), or `make issue-status ISSUE=KAN-123`.
 
 Steps, all through the existing components:
  1. environment: .env present (never read here), Settings valid, Jira REST and webhook secret set,
     Docker up, Floci reachable, webhook Lambda Active with its route, job queue idle;
- 2. preflight (read-only): fetch the real Story (scripts/jira_webhook_simulator), check project and
-    issue type, refuse a Story already accepted (its per-Story guard exists), resolve the target
+ 2. preflight (read-only): fetch the real issue (scripts/jira_webhook_simulator), check project and
+    issue type, refuse an issue already accepted (its per-issue guard exists), resolve the target
     repositories exactly as the worker does (only the Summary's [keyword] declaration and the
     mapping table;
     the same all-or-nothing preflight with one read-only GET /repos/{owner}/{name} per repository
     with its owner's PAT);
- 3. print the execution summary: Story, repository and base branch, model, caps, and whether the
+ 3. print the execution summary: issue, repository and base branch, model, caps, and whether the
     configuration lets the worker open a draft PR and post a Jira comment;
  4. --dry-run stops here and sends nothing. Otherwise the requested issue key is the target: no
     terminal and no retyped key is needed (the summary above states what is enabled);
  5. send the signed jira:issue_created to the local Floci HTTP API (the simulator's code path) and
     require `accepted`;
  6. start the background worker if none runs (`make worker-start`); it relays the outbox, takes the
-    job from SQS, re-reads the Story from Jira and runs the workflow (Deep Agent, Docker sandbox,
+    job from SQS, re-reads the issue from Jira and runs the workflow (Deep Agent, Docker sandbox,
     validation, draft PR, Jira report) under its own approval policy and caps;
  7. follow the request and attempt states until a terminal state or the timeout (Ctrl-C stops only
     the monitoring; the worker keeps going), then print the result: status, failure code, draft PR
     (looked up read-only with `gh`), Jira report state and the attempt's model cost, and write it
-    to var/run-story/<KEY>.md.
+    to var/run-issue/<KEY>.md.
 
 Nothing here writes to GitHub or Jira itself, inserts jobs, or calls a model: the worker does, as
 configured. Secrets are never printed. Exit codes: 0 done (or dry run), 1 failure, 2 refused.
@@ -123,7 +123,7 @@ TERMINAL = frozenset(
 )
 AWAITING = frozenset({AttemptStatus.AWAITING_PLAN_APPROVAL, AttemptStatus.AWAITING_FINAL_APPROVAL})
 WORKER_PATTERN = "ai-code-change worker"
-REPORT_DIR = PROJECT_ROOT / "var" / "run-story"
+REPORT_DIR = PROJECT_ROOT / "var" / "run-issue"
 
 
 class StopRun(Exception):  # noqa: N818 - control flow: a refusal or failure with its exit code
@@ -150,7 +150,7 @@ class Plan:
     attachments: tuple[str, ...] = ()  # preview lines: what the worker would send or skip
     # (owner/name, base branch) of every repository, in dependency order; empty for one repository
     repositories: tuple[tuple[str, str], ...] = ()
-    task_options: tuple[str, ...] = ()  # the Story's task-option labels (JIRA_OPTIONS_FIELD)
+    task_options: tuple[str, ...] = ()  # the issue's task-option labels (JIRA_OPTIONS_FIELD)
 
     @property
     def targets(self) -> tuple[tuple[str, str], ...]:
@@ -225,9 +225,9 @@ async def preflight(settings: Settings, stores: CliStores, raw: dict[str, Any]) 
         raise StopRun(
             EXIT_REFUSED,
             f"{issue.key} was already accepted (request {guard.get('request_id')}); a new delivery "
-            "would be a duplicate. Create a new Story.",
+            "would be a duplicate. Create a new issue.",
         )
-    try:  # the worker BLOCKs such a Story before any agent run: refuse it here too
+    try:  # the worker BLOCKs such an issue before any agent run: refuse it here too
         options = parse_task_options(issue)
     except TaskOptionError as exc:
         raise StopRun(
@@ -362,7 +362,7 @@ def attachment_preview(settings: Settings, issue: Any) -> tuple[str, ...]:
 def summary(plan: Plan) -> list[str]:
     yes = {True: "yes (enabled in configuration)", False: "no (disabled in configuration)"}
     return [
-        f"Story:        {plan.issue_key} (id {plan.issue_id}, project {plan.project}): "
+        f"Issue:        {plan.issue_key} (id {plan.issue_id}, project {plan.project}): "
         f"{plan.summary}",
         f"Repositories: {plan.repository_list}"
         if plan.multi
@@ -382,7 +382,7 @@ def summary(plan: Plan) -> list[str]:
 
 
 def send(raw: dict[str, Any], secret: str) -> str:
-    """POST the signed event for the real Story; returns the delivery id. Only `accepted` passes."""
+    """POST the signed event for the real issue; returns the delivery id. Only `accepted` passes."""
     body = sim.serialize(sim.build_event(raw))
     delivery_id = str(uuid.uuid4())
     headers = {
@@ -398,7 +398,7 @@ def send(raw: dict[str, Any], secret: str) -> str:
         status = None
     if response.status_code not in (200, 202) or status != "accepted":
         raise StopRun(
-            EXIT_FAILED, f"webhook did not accept the Story: HTTP {response.status_code}: {line}"
+            EXIT_FAILED, f"webhook did not accept the issue: HTTP {response.status_code}: {line}"
         )
     return delivery_id
 
@@ -435,7 +435,7 @@ class Snapshot:
     attempt_id: str | None
     attempt_status: AttemptStatus | None
     failure_code: str | None
-    parent_status: str | None = None  # a multi-repository Story: its parent's status
+    parent_status: str | None = None  # a multi-repository issue: its parent's status
     children: tuple[str, ...] = ()  # "owner/name: STATUS" per child
 
     @property
@@ -495,8 +495,8 @@ async def snapshot(stores: CliStores, issue_id: str) -> Snapshot:
     )
 
 
-async def story_status(stores: CliStores, issue_key: str) -> list[str]:
-    """Read-only answer to "what happened to this Story", from DynamoDB alone (the issue-key
+async def issue_status(stores: CliStores, issue_key: str) -> list[str]:
+    """Read-only answer to "what happened to this issue", from DynamoDB alone (the issue-key
     index, the intake job, the attempt and its Jira report row): no Jira or GitHub call."""
     rows = await stores.table.query(
         key_condition="GSI1PK = :pk", values={":pk": keys.issue_key_gsi1pk(issue_key)}, index="GSI1"
@@ -596,7 +596,7 @@ class RecordedPr:
 
 async def recorded_prs(stores: CliStores, plan: Plan, result: Snapshot) -> list[RecordedPr]:
     """The PR of every target repository from DynamoDB and the artifact store: the child rows of a
-    multi-repository Story, else the attempt's latest delivery result. Read-only."""
+    multi-repository issue, else the attempt's latest delivery result. Read-only."""
     if plan.multi:
         found = (
             await DynamoMultiRepoStore(stores.table).find_by_request(uuid.UUID(result.request_id))
@@ -693,10 +693,10 @@ def final_lines(plan: Plan, result: Snapshot, delivery_id: str, pr_lines: list[s
     ]
     cost = _run(["uv", "run", "ai-code-change", "costs", "--issue", plan.issue_key])
     if plan.multi:
-        story = f"Story:        {plan.issue_key} -> {plan.repository_list}"
+        story = f"Issue:        {plan.issue_key} -> {plan.repository_list}"
         attempt = f"Parent:       {result.parent_status or ''}"
     else:
-        story = f"Story:        {plan.issue_key} -> {plan.repository} ({plan.base_branch})"
+        story = f"Issue:        {plan.issue_key} -> {plan.repository} ({plan.base_branch})"
         attempt = f"Attempt:      {result.attempt_id} {result.attempt_status or ''}"
     return [
         story,
@@ -721,7 +721,7 @@ def run(args: argparse.Namespace) -> int:
     settings = load_settings()
     stores = CliStores(settings)
     if args.status:
-        for line in asyncio.run(story_status(stores, issue_key)):
+        for line in asyncio.run(issue_status(stores, issue_key)):
             print(line)
         return EXIT_OK
 
@@ -799,15 +799,15 @@ def run(args: argparse.Namespace) -> int:
     REPORT_DIR.mkdir(parents=True, exist_ok=True)
     report = REPORT_DIR / f"{issue_key}.md"
     report.write_text(
-        "# run-story " + issue_key + "\n\n" + "\n".join(f"- {line}" for line in lines) + "\n"
+        "# run-issue " + issue_key + "\n\n" + "\n".join(f"- {line}" for line in lines) + "\n"
     )
     print(f"  report: {report.relative_to(PROJECT_ROOT)}")
     return EXIT_OK if result.succeeded else EXIT_FAILED
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run one real Jira Story through local ACCA.")
-    parser.add_argument("--issue", required=True, help="existing Jira Story key, e.g. KAN-123")
+    parser = argparse.ArgumentParser(description="Run one real Jira issue through local ACCA.")
+    parser.add_argument("--issue", required=True, help="existing Jira issue key, e.g. KAN-123")
     parser.add_argument("--dry-run", action="store_true", help="checks and preflight only")
     parser.add_argument("--status", action="store_true", help="one-shot request/attempt status")
     parser.add_argument("--timeout-minutes", type=float, default=90.0)
@@ -831,7 +831,7 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_FAILED
     except KeyboardInterrupt:
         print(
-            "\nstopped watching; the worker keeps running ('make story-status ISSUE=...')",
+            "\nstopped watching; the worker keeps running ('make issue-status ISSUE=...')",
             file=sys.stderr,
         )
         return EXIT_FAILED

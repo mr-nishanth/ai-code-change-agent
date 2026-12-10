@@ -1,6 +1,6 @@
 # AI Code Change Agent
 
-Turns a Jira Story into **draft pull requests**, for one repository or several. One LangGraph workflow, one Deep Agent and one independent Python validation engine. The coding agent works in an offline, hardened Docker sandbox, every change is validated independently, and nothing is merged automatically.
+Turns a Jira issue of any type (Story, Bug, Task, Epic, Sub-task or a custom type) into **draft pull requests**, for one repository or several. One LangGraph workflow, one Deep Agent and one independent Python validation engine. The coding agent works in an offline, hardened Docker sandbox, every change is validated independently, and nothing is merged automatically.
 
 **Status (2026-11-26):** verified end to end with claude-haiku-5-5:
 - KAN-7 and KAN-8: single repository;
@@ -12,25 +12,25 @@ Turns a Jira Story into **draft pull requests**, for one repository or several. 
 |---|---|---|
 | Webhook ingress | API Gateway HTTP API → native Python Lambda | Jira webhook intake only; never runs agents ([ADR-016](docs/decisions/ADR-016-native-lambda-webhook-ingress.md)) |
 | Workflow | Python / LangGraph | One workflow per attempt, gates, retries |
-| Coding agent | Python / Deep Agents | Plans and implements inside the sandbox; also sees the Story's validated image/PDF attachments as untrusted evidence ([ADR-017](docs/decisions/ADR-017-multimodal-jira-attachments.md)) and, when a Story names a website and the browser is enabled, investigates it through read-only browser tools with real screenshots and host-bound login ([ADR-018](docs/decisions/ADR-018-browser-credentials-login-and-screenshot-evidence.md)) |
+| Coding agent | Python / Deep Agents | Plans and implements inside the sandbox; also sees the issue's validated image/PDF attachments as untrusted evidence ([ADR-017](docs/decisions/ADR-017-multimodal-jira-attachments.md)) and, when an issue names a website and the browser is enabled, investigates it through read-only browser tools with real screenshots and host-bound login ([ADR-018](docs/decisions/ADR-018-browser-credentials-login-and-screenshot-evidence.md)) |
 | Execution sandbox | Python Docker image (`execution-python:0.3.0`) | Offline, hardened; runs **Python repositories only** |
 | Validation | Python, independent of the agent | Fresh offline container; runs the profile's Python commands |
 | Persistence | AWS DynamoDB, SQS, S3 (locally the Floci emulator) | DynamoDB: requests, attempts (with the authorised repository target), job state, cost ledger, LangGraph checkpoints; SQS (+ DLQ): job delivery; S3: artifacts and large checkpoints ([ADR-015](docs/decisions/ADR-015-dynamodb-sqs-s3-persistence.md)) |
 
-**Scope:** a Story names its repositories with keywords at the start of its Jira Summary (`[billing] Title`, `[automation, billing] Title`), mapped to repositories in a DynamoDB table (`ai-code-change mappings`, [docs/MULTI-REPOSITORY.md](docs/MULTI-REPOSITORY.md#choosing-repositories-summary-keywords)). Each repository is authorised live with its owner's GitHub token (`GITHUB_PAT_TOKENS`, one per owner, fine-grained recommended; legacy single token: `GITHUB_PAT_TOKEN` + `GITHUB_PAT_TOKEN_OWNER`; examples in [docs/CONFIGURATION.md](docs/CONFIGURATION.md#repository-mapping-and-github-tokens-how-to-configure)). Multi-repository means several **Python** repositories per Story, possibly of different owners, all or nothing (for example a backend API and a Python client, SDK or worker). Node.js, React/Next.js, Android, Kotlin/Java, Flutter and iOS/Swift repositories are out of scope.
+**Scope:** an issue names its repositories with keywords at the start of its Jira Summary (`[billing] Title`, `[automation, billing] Title`), mapped to repositories in a DynamoDB table (`ai-code-change mappings`, [docs/MULTI-REPOSITORY.md](docs/MULTI-REPOSITORY.md#choosing-repositories-summary-keywords)). Each repository is authorised live with its owner's GitHub token (`GITHUB_PAT_TOKENS`, one per owner, fine-grained recommended; legacy single token: `GITHUB_PAT_TOKEN` + `GITHUB_PAT_TOKEN_OWNER`; examples in [docs/CONFIGURATION.md](docs/CONFIGURATION.md#repository-mapping-and-github-tokens-how-to-configure)). Multi-repository means several **Python** repositories per issue, possibly of different owners, all or nothing (for example a backend API and a Python client, SDK or worker). Node.js, React/Next.js, Android, Kotlin/Java, Flutter and iOS/Swift repositories are out of scope.
 
 ## Start here
 
 | Doc | What |
 |---|---|
 | [docs/architecture/README.md](docs/architecture/README.md) · [docs/architecture/HLD.md](docs/architecture/HLD.md) · [docs/architecture/LLD.md](docs/architecture/LLD.md) | **Authoritative current architecture** (high-level and low-level design, diagrams) |
-| [docs/PROJECT-FLOW.md](docs/PROJECT-FLOW.md) | How the whole flow works, Story to PR |
+| [docs/PROJECT-FLOW.md](docs/PROJECT-FLOW.md) | How the whole flow works, issue to PR |
 | [docs/GETTING-STARTED.md](docs/GETTING-STARTED.md) | Setup and run guide |
 | [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | Every environment variable |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [docs/ARCHITECTURE-DECISIONS.md](docs/ARCHITECTURE-DECISIONS.md) | Architecture summary and decisions (ADRs) |
 | [docs/SECURITY.md](docs/SECURITY.md) | Security model |
 | [docs/AUTOMATED-PIPELINE.md](docs/AUTOMATED-PIPELINE.md) | Automatic gates, retries, onboarding |
-| [docs/MULTI-REPOSITORY.md](docs/MULTI-REPOSITORY.md) | Stories across several repositories |
+| [docs/MULTI-REPOSITORY.md](docs/MULTI-REPOSITORY.md) | Issues across several repositories |
 | [docs/PYTHON-EXECUTION-AND-RESEARCH.md](docs/PYTHON-EXECUTION-AND-RESEARCH.md) | Python execution image, sandbox, documentation search |
 | [docs/DYNAMIC-DEPENDENCY-PROVISIONING.md](docs/DYNAMIC-DEPENDENCY-PROVISIONING.md) | Offline dependency bundles |
 | [docs/LLM-COST-TRACKING.md](docs/LLM-COST-TRACKING.md) | Cost ledger, reports, runaway-cost guards |
@@ -41,14 +41,14 @@ Turns a Jira Story into **draft pull requests**, for one repository or several. 
 
 ## Quick start
 
-New machine: [fresh-clone checklist](docs/GETTING-STARTED.md#fresh-clone-checklist) (`make doctor`, `make install`, `make infra-up infra-bootstrap`, `make image-build`; grant the repository to its owner's token, map a keyword to it with `make repo-add`, and start the Story's Summary with `[keyword]`). [Register repositories and make a real run](docs/LOCAL-POC.md#register-repositories-and-make-a-real-run) lists the commands and the `.env` settings. One command per service (see `make help`):
+New machine: [fresh-clone checklist](docs/GETTING-STARTED.md#fresh-clone-checklist) (`make doctor`, `make install`, `make infra-up infra-bootstrap`, `make image-build`; grant the repository to its owner's token, map a keyword to it with `make repo-add`, and start the issue's Summary with `[keyword]`). [Register repositories and make a real run](docs/LOCAL-POC.md#register-repositories-and-make-a-real-run) lists the commands and the `.env` settings. One command per service (see `make help`):
 
 ```bash
 make local-prepare                     # Floci + bootstrap + webhook Lambda/HTTP API (no worker, no ngrok)
 make repo-add KEY=shop REPO=owner/shop-service ROLE="Shop backend" DESC="Orders API"  # once per repository
-make run-story ISSUE=KAN-123 DRY_RUN=1 # checks + read-only preflight of a Story you created in Jira
-make run-story ISSUE=KAN-123           # no prompt: webhook -> worker -> draft PR -> Jira report (real writes if enabled; use DRY_RUN=1 first)
-make story-status ISSUE=KAN-123        # where that Story is now
+make run-issue ISSUE=KAN-123 DRY_RUN=1 # checks + read-only preflight of an issue you created in Jira
+make run-issue ISSUE=KAN-123           # no prompt: webhook -> worker -> draft PR -> Jira report (real writes if enabled; use DRY_RUN=1 first)
+make issue-status ISSUE=KAN-123        # where that issue is now
 make local-status                      # Floci resources, Lambda/API id, queue depth, worker
 make help                              # every target
 ```

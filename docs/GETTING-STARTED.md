@@ -14,20 +14,22 @@ cp .env.example .env && chmod 600 .env   # fill in values (section 2); never com
 make infra-up infra-bootstrap            # Floci, then tables, queue + DLQ, bucket (idempotent); `make local-prepare` also deploys the webhook Lambda
 make image-build                         # execution image; skipped when the tag exists, FORCE=1 rebuilds; behind TLS inspection see "Corporate CA" below
 make repo-add KEY=<keyword> REPO=<owner>/<repo> ROLE="<role>" DESC="<what it does>"   # once per repository; its owner's token must grant it
-make worker-start                        # optional: make run-story starts the worker itself when none runs
-make run-story ISSUE=KAN-123 DRY_RUN=1   # checks + read-only preflight; sends nothing
-make run-story ISSUE=KAN-123             # sends the signed event; no terminal prompt, no retyped key
+make worker-start                        # optional: make run-issue starts the worker itself when none runs
+make run-issue ISSUE=KAN-123 DRY_RUN=1   # checks + read-only preflight; sends nothing
+make run-issue ISSUE=KAN-123             # sends the signed event; no terminal prompt, no retyped key
 ```
 
 Notes:
 - `make doctor` and the `uv` targets tell you what to do when `uv` is missing (`brew install uv` or the official instructions) instead of failing with `make: uv: No such file`. `python3 scripts/doctor.py --explain "<error text>"` classifies a pasted error (missing uv, TLS verification, missing Python, network). The minimum `uv` version doctor checks is 0.9.0; that number is not yet verified against this lock file.
-- `make image-check` runs before `worker`, `worker-start` and `run-story` (including `DRY_RUN=1`). With the image missing they stop with `Run: make image-build`. `make image-status` shows the execution and browser image, tag and short id. `make image-build-browser` builds the optional browser image.
+- `make image-check` runs before `worker`, `worker-start` and `run-issue` (including `DRY_RUN=1`). With the image missing they stop with `Run: make image-build`. `make image-status` shows the execution and browser image, tag and short id. `make image-build-browser` builds the optional browser image.
 - **Storage paths.** `WORKSPACE_ROOT` and `ARTIFACT_ROOT` take an absolute path, `~/...` or an explicit `./...` relative to the checkout (not to the current directory). `.env.example` ships `./var/workspaces` and `./var/artifacts`, so a fresh clone needs no edit. A bare `var/x`, `..` and `~otheruser` are refused. `REFERENCE_SOURCES_FILE` and `LLM_PRICING_FILE` also resolve relative to the checkout. `BROWSER_CREDENTIALS_FILE` stays absolute only. An absolute path copied from another laptop fails with `storage_root_parent_missing`; use the `./var/...` form.
-- **`make run-story` and external writes.** It no longer asks you to retype the key: `ISSUE=` is the target and `DRY_RUN=1` is the way to inspect first. With GitHub credentials and Jira REST configured (both needed for a run), the worker **opens a real draft PR and posts a real Jira comment**; there is no switch to turn this off, and the summary prints "External writes enabled by configuration" first. The workflow's own approval gates and budget still apply.
+- **`make run-issue` and external writes.** It no longer asks you to retype the key: `ISSUE=` is the target and `DRY_RUN=1` is the way to inspect first. With GitHub credentials and Jira REST configured (both needed for a run), the worker **opens a real draft PR and posts a real Jira comment**; there is no switch to turn this off, and the summary prints "External writes enabled by configuration" first. The workflow's own approval gates and budget still apply.
 
-### Naming the repository in a Story
+<a id="naming-the-repository-in-a-story"></a>
 
-A Story names its repositories with keywords at the start of its **Summary**, and each keyword is looked up in the repository mapping table. The token **of each repository's owner** then decides whether ACCA may touch it (setup: [SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md)). The description never selects a repository ([ADR-023](decisions/ADR-023-summary-keyword-repository-mapping.md)).
+### Naming the repository in an issue
+
+An issue names its repositories with keywords at the start of its **Summary**, and each keyword is looked up in the repository mapping table. The token **of each repository's owner** then decides whether ACCA may touch it (setup: [SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md)). The description never selects a repository ([ADR-023](decisions/ADR-023-summary-keyword-repository-mapping.md)).
 
 ```text
 Summary: [shop] Reject negative quantities in the cart API
@@ -36,9 +38,9 @@ Adding a negative quantity to the cart must return HTTP 422 instead of silently 
 Acceptance: a test in tests/test_cart.py covers it; existing tests still pass.
 ```
 
-with the mapping `shop` -> `acme/shop-service`. **One** repository is a single-repository run; several (`[shop, billing] Title`) are a multi-repository Story in declared order. Format, mapping commands, aliases, snapshot behaviour and the declaration and mapping failure codes: [MULTI-REPOSITORY.md](MULTI-REPOSITORY.md#choosing-repositories-summary-keywords).
+with the mapping `shop` -> `acme/shop-service`. **One** repository is a single-repository run; several (`[shop, billing] Title`) are a multi-repository issue in declared order. Format, mapping commands, aliases, snapshot behaviour and the declaration and mapping failure codes: [MULTI-REPOSITORY.md](MULTI-REPOSITORY.md#choosing-repositories-summary-keywords).
 
-**Migrating existing Stories:** the Jira repository field is no longer read, and neither is a `Repository:` description line. Add the mappings, then file a new Story whose Summary starts with the declaration.
+**Migrating existing issues:** the Jira repository field is no longer read, and neither is a `Repository:` description line. Add the mappings, then file a new issue whose Summary starts with the declaration.
 
 If intake cannot start, the Jira comment says `Reason: <code> (<detail>)`, `Fix: ...` and `Retryable: no`. Repository access codes and fixes:
 
@@ -55,11 +57,11 @@ If intake cannot start, the Jira comment says `Reason: <code> (<detail>)`, `Fix:
 | `github_rate_limited` | 429, or 403 with a rate-limit signal | **retried automatically**; `Retry-After` / `x-ratelimit-reset` honoured (cap 900 s) |
 | `github_unavailable` | 5xx, timeout, transport error, unusable body | **retried automatically** |
 | `repository_profile_unsupported` | repository archived, or its primary language is reported as not Python | unarchive it or name a Python repository (a repository reporting no language is accepted) |
-| `repository_identity_changed` | a retry found the stored name now answering with another repository id | file a new Story |
+| `repository_identity_changed` | a retry found the stored name now answering with another repository id | file a new issue |
 
 Retries (`JOB_MAX_ATTEMPTS`, default 3) re-check live but keep the stored identity (provider, owner/name, GitHub repository id, default branch). A Summary or mapping edited after intake does not change the target. The terminal codes `repository_operation_not_authorized`, `github_required_permission_missing`, `github_token_invalid`, `repository_identity_changed` and `repository_archived` can also appear later, from the baseline read or delivery; see [SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md#diagnosing-github-permission-errors).
 
-There is no repository registry (ADR-020): a mapping only names a repository and never authorises it, and `make run-story` runs the same live check in its preflight. An attempt that has no stored target (it can only be an old local row) fails closed with `repository_target_missing`; file the Story again.
+There is no repository registry (ADR-020): a mapping only names a repository and never authorises it, and `make run-issue` runs the same live check in its preflight. An attempt that has no stored target (it can only be an old local row) fails closed with `repository_target_missing`; file the issue again.
 
 ### Corporate CA and TLS inspection (Netskope and similar)
 
@@ -150,13 +152,20 @@ caffeinate -i uv run ai-code-change worker     # or in the foreground; Ctrl+C st
 
 The worker refuses to start when the execution image is missing (`Run: make image-build`). It prints a cost report per attempt and a session summary when it stops. Each job it claims is logged as `job_claimed` with `job_id`, `kind`, `attempt` and `max_attempts` (never the payload).
 
-## 7. Create a Story
+## 7. Create an issue
 
-Single repository: start the Summary with its keyword and describe the change:
+Create a Jira issue of any type (Story, Bug, Task, Epic, Sub-task or custom). Single repository: start the Summary with its keyword and describe the change:
 
 ```text
 Summary: [shop] Add a health endpoint
 Description: Add a /health endpoint with a test.
+```
+
+A Bug works the same way:
+
+```text
+Summary: [shop] Checkout fails with a 500 on an empty cart
+Description: POST /checkout with no items returns 500; return 400 with a message and add a test.
 ```
 
 Several repositories ([MULTI-REPOSITORY.md](MULTI-REPOSITORY.md)): declare each keyword (`[backend, client] Title`; the order is kept); the description may annotate them:
@@ -171,12 +180,12 @@ Repositories:
   Depends on: backend
 ```
 
-Result: the Story gets a Jira comment and each repository gets a draft PR to review.
+Result: the issue gets a Jira comment and each repository gets a draft PR to review.
 
-Attachments: screenshots (PNG, JPEG, GIF, WebP) and PDF specifications attached to the Story are given to
-the agent as evidence. Each file may be up to 5 MiB, with at most 5 files and 13,000,000 bytes per Story
+Attachments: screenshots (PNG, JPEG, GIF, WebP) and PDF specifications attached to the issue are given to
+the agent as evidence. Each file may be up to 5 MiB, with at most 5 files and 13,000,000 bytes per issue
 (`JIRA_ATTACHMENT_*` in [CONFIGURATION.md](CONFIGURATION.md)). Other files are skipped, and the agent is
-told which ones and why. `make run-story ISSUE=.. DRY_RUN=1` previews which attachments would be sent or
+told which ones and why. `make run-issue ISSUE=.. DRY_RUN=1` previews which attachments would be sent or
 skipped ([S2137-MULTIMODAL-ATTACHMENTS.md](S2137-MULTIMODAL-ATTACHMENTS.md)).
 
 ## 8. Operate
@@ -185,7 +194,7 @@ skipped ([S2137-MULTIMODAL-ATTACHMENTS.md](S2137-MULTIMODAL-ATTACHMENTS.md)).
 uv run ai-code-change costs --issue <KEY>               # LLM cost per stage, attempt, repository
 uv run ai-code-change changes show <attempt-id>
 uv run ai-code-change changes reject <attempt-id> --gate PLAN --sha256 <hash> --reason "why"  # manual mode
-uv run ai-code-change changes retry-child <child-id>    # re-run one failed repository of a Story
+uv run ai-code-change changes retry-child <child-id>    # re-run one failed repository of an issue
 ```
 
 ## 9. Quality checks
@@ -199,13 +208,13 @@ uv run ruff check . && uv run ruff format --check . && uv run mypy
 
 ## 10. Local POC demo on Floci
 
-Shortcut: the `Makefile` runs the steps below. `make local-prepare` does steps 1 and 2, and `make run-story ISSUE=..` does a whole local run without ngrok. For the optional Jira Cloud test (step 3), `make tunnel-start` opens the pinned tunnel and `make tunnel-status` prints the Jira webhook URL. `make local-down` stops the worker and the tunnel.
+Shortcut: the `Makefile` runs the steps below. `make local-prepare` does steps 1 and 2, and `make run-issue ISSUE=..` does a whole local run without ngrok. For the optional Jira Cloud test (step 3), `make tunnel-start` opens the pinned tunnel and `make tunnel-status` prints the Jira webhook URL. `make local-down` stops the worker and the tunnel.
 
 ```bash
 make local-prepare                     # Floci + bootstrap + webhook Lambda/HTTP API (no worker, no ngrok)
-make run-story ISSUE=KAN-123 DRY_RUN=1 # environment checks + read-only preflight
-make run-story ISSUE=KAN-123           # sends the event, starts the worker and follows the run (no key retyping; real PR and Jira writes if enabled)
-make story-status ISSUE=KAN-123        # state of that Story's request and attempt
+make run-issue ISSUE=KAN-123 DRY_RUN=1 # environment checks + read-only preflight
+make run-issue ISSUE=KAN-123           # sends the event, starts the worker and follows the run (no key retyping; real PR and Jira writes if enabled)
+make issue-status ISSUE=KAN-123        # state of that issue's request and attempt
 make local-status                      # Floci resources, Lambda/API, queue depth, worker
 make local-down                        # stop the worker; `make infra-down` stops Floci
 ```
@@ -261,7 +270,7 @@ The whole flow runs locally with no real AWS: Jira → ngrok → Floci HTTP API 
    uv run python scripts/send_test_webhook.py --url https://<id>.ngrok-free.dev/webhooks/jira   # through the tunnel
    ```
 
-   Options: `--project` (default: the alphabetically first of `JIRA_PROJECT_KEYS`), `--issue-key`, `--issue-id`, `--issue-type` (default `Story`; any type is accepted). The script never calls Jira or GitHub. The worker does: it reads the issue from Jira. With the worker running, pass a real Story's key and id. A random issue key gives a job that fails.
+   Options: `--project` (default: the alphabetically first of `JIRA_PROJECT_KEYS`), `--issue-key`, `--issue-id`, `--issue-type` (default `Story`; any type is accepted). The script never calls Jira or GitHub. The worker does: it reads the issue from Jira. With the worker running, pass a real issue's key and id. A random issue key gives a job that fails.
 
 6. **Watch the job.** The worker logs `job_claimed` for the `code_change.intake` job, and the request is in DynamoDB on Floci:
 

@@ -80,7 +80,7 @@ def build_pull_request(
         for c in report.commands
     ]
     validated = (
-        "- NOT validated: the Story asked to skip validation and the operator allowed it "
+        "- NOT validated: the issue asked to skip validation and the operator allowed it "
         "(ALLOW_UNVALIDATED_DELIVERY)"
         if unvalidated
         else "- Validated independently by the platform"
