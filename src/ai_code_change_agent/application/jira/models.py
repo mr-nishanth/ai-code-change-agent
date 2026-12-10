@@ -74,6 +74,7 @@ class JiraIssue(_Model):
     key: str
     summary: str | None = None
     description: JiraRichText | None = None
+    environment: JiraRichText | None = None
     issue_type: str | None = None
     project: JiraProject | None = None
     status: str | None = None

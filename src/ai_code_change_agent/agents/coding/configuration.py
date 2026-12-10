@@ -96,6 +96,8 @@ class StoryContext:
     validation_commands: tuple[str, ...] = ()
     multi_repo: MultiRepoBrief | None = None
     repository_dependencies: tuple[str, ...] = ()
+    # Jira's Environment field: read for browser targets only.
+    environment: str | None = None
     attachments: tuple[StoryAttachment, ...] = ()
     unavailable_attachments: tuple[StoryAttachmentNote, ...] = ()
     # Websites the agent may inspect with the browser tools (empty: no browser for this Story) and

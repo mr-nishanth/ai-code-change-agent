@@ -171,11 +171,8 @@ def settings(**env: str) -> Settings:
 def test_browser_is_off_by_default_and_has_no_website_allowlist() -> None:
     s = settings()
     assert s.browser_enabled is False and build_browser_provider(s) is None
-    # no list of permitted websites: the only "allow" setting opens PRIVATE address ranges that the
-    # staging/production default refuses (BROWSER_ALLOW_CIDRS); public sites are never listed
-    assert {f for f in Settings.model_fields if f.startswith("browser_") and "allow" in f} == {
-        "browser_allow_cidrs"
-    }
+    # no list of permitted websites or networks: the Jira issue is the only source of targets
+    assert not [f for f in Settings.model_fields if f.startswith("browser_") and "allow" in f]
 
 
 @pytest.mark.parametrize(

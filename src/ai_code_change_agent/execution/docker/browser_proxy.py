@@ -77,9 +77,15 @@ async def system_resolver(host: str, port: int) -> list[str]:
 
 
 async def decide(
-    host: str, port: int, policy: destinations.DestinationPolicy, resolver: Resolver
+    host: str,
+    port: int,
+    policy: destinations.DestinationPolicy,
+    resolver: Resolver,
+    pins: dict[str, frozenset[str]] | None = None,
 ) -> Verdict:
-    """Allowed (with the checked addresses to connect to) or a refusal code."""
+    """Allowed (with the checked addresses to connect to) or a refusal code. `pins` holds the
+    private addresses each target host gave first: it may not move to others later (DNS
+    rebinding), and a host that first answered publicly may not turn private."""
     code = policy.check_name(host) or policy.check_port(port)
     if code is not None:
         return Verdict(code=code)
@@ -100,6 +106,14 @@ async def decide(
         code = policy.check_address(address)
         if code is not None:
             return Verdict(code=code)
+    code = policy.check_private(host, port, addresses)
+    if code is not None:
+        return Verdict(code=code)
+    name = destinations.canonical_host(host)
+    if pins is not None and (name, port) in policy.targets:
+        private = frozenset(a for a in addresses if destinations.is_private(a))
+        if not private <= pins.setdefault(name, private):
+            return Verdict(code="private_address")
     return Verdict(addresses=tuple(addresses))
 
 
@@ -307,6 +321,7 @@ class BrowserProxy:
         host_addresses: HostAddresses | None = None,
     ) -> None:
         self.policy = policy
+        self.pins: dict[str, frozenset[str]] = {}  # bounded: only the job's own target hosts
         # When given, every request is refused (503 not_ready) until its first lookup completed,
         # and its addresses are refused like the gateways afterwards.
         self._hosts = host_addresses
@@ -381,7 +396,7 @@ class BrowserProxy:
             found = found + self._hosts.addresses()
         if found:
             policy = policy.with_additions(ips=found)
-        verdict = await decide(request.host, request.port, policy, self._resolver)
+        verdict = await decide(request.host, request.port, policy, self._resolver, self.pins)
         if verdict.code is not None:
             log("deny", verdict.code, f"{request.host}:{request.port}")
             await self._reply(writer, "403 Forbidden", "X-ACCA-Deny", verdict.code)
@@ -590,8 +605,7 @@ def _policy_parser() -> argparse.ArgumentParser:
     p.add_argument("--deny-host", action="append", default=[])
     p.add_argument("--deny-cidr", action="append", default=[])
     p.add_argument("--deny-ip", action="append", default=[])
-    p.add_argument("--deny-private", action="store_true")
-    p.add_argument("--allow-cidr", action="append", default=[])
+    p.add_argument("--target", action="append", default=[])  # host:port of the job's issue
     return p
 
 
@@ -602,14 +616,19 @@ def parse_policy_args(argv: list[str]) -> destinations.DestinationPolicy:
 
 
 def _policy(a: argparse.Namespace) -> destinations.DestinationPolicy:
+    sites: list[tuple[str, int]] = []
+    for value in a.target:
+        site = split_authority(value)
+        if site is None:
+            raise SystemExit("a --target argument is not host:port")
+        sites.append(site)
     try:
         policy = destinations.DestinationPolicy().with_additions(
             ports=_ports(a.deny_port), hosts=a.deny_host, networks=a.deny_cidr, ips=a.deny_ip
         )
-        allowed = policy.with_private_denied(a.allow_cidr)  # validated even when not used
-        return allowed if a.deny_private else policy
     except ValueError:
         raise SystemExit("a network argument is not a valid CIDR") from None
+    return policy.with_targets(sites)
 
 
 async def main(argv: list[str] | None = None) -> None:
@@ -620,8 +639,7 @@ async def main(argv: list[str] | None = None) -> None:
     p.add_argument("--connect-timeout", type=float, default=10.0)
     p.add_argument("--max-bytes", type=int, default=200 * 1024 * 1024)
     p.add_argument("--max-connections", type=int, default=64)
-    p.add_argument("--deny-private", action="store_true")
-    p.add_argument("--allow-cidr", action="append", default=[])
+    p.add_argument("--target", action="append", default=[])
     p.add_argument("--deny-port", action="append", default=[])
     p.add_argument("--deny-host", action="append", default=[])
     p.add_argument("--deny-cidr", action="append", default=[])

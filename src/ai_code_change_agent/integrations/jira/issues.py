@@ -23,6 +23,7 @@ _ISSUE_REF = re.compile(r"[A-Z][A-Z0-9_]{1,31}-[1-9][0-9]{0,9}|[1-9][0-9]{0,18}"
 BASE_FIELDS = (
     "summary",
     "description",
+    "environment",
     "issuetype",
     "project",
     "status",

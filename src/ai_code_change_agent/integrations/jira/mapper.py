@@ -225,6 +225,7 @@ def map_issue(raw: object, field_map: dict[str, str]) -> JiraIssue:
         key=raw["key"],
         summary=_str(fields.get("summary")),
         description=description,
+        environment=to_rich_text(fields.get("environment")),
         issue_type=_name(fields.get("issuetype")),
         project=map_project(fields.get("project")),
         status=_name(fields.get("status")),

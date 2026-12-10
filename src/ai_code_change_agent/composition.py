@@ -267,8 +267,6 @@ def build_browser_provider(
         deny_ports=tuple(sorted(ports)),
         deny_ips=tuple(sorted(ips)),
         deny_cidrs=tuple(sorted(settings.browser_deny_cidrs)),
-        deny_private=settings.browser_denies_private_networks,
-        allow_cidrs=tuple(sorted(settings.browser_allow_cidrs)),
         credentials=credentials,
         artifacts=artifacts,
         screenshots_enabled=settings.browser_screenshot_enabled,
@@ -298,14 +296,9 @@ def require_trace_privacy(settings: Settings) -> None:
 def _browser_policy(
     settings: Settings, ports: frozenset[int], names: frozenset[str], ips: frozenset[str]
 ) -> DestinationPolicy:
-    policy = DestinationPolicy().with_additions(
+    return DestinationPolicy().with_additions(
         ports=ports, hosts=names, ips=ips, networks=settings.browser_deny_cidrs
     )
-    if settings.browser_denies_private_networks:
-        policy = policy.with_private_denied(settings.browser_allow_cidrs)
-    elif settings.app_env in ("staging", "production"):  # a deliberate, reviewed choice
-        _log.warning("browser_private_networks_allowed", app_env=settings.app_env)
-    return policy
 
 
 def _browser_image(settings: Settings) -> str:

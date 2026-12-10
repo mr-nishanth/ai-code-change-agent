@@ -42,6 +42,11 @@ Rules for any coding agent working in this repository. Product: **AI Code Change
 - **Jira writes:** only `integrations/jira/reporting.py` (one outcome comment), off unless `JIRA_REPORTING_ENABLED`.
 - **SDK confinement:** `deepagents`, `langgraph`, `langchain_anthropic`, `langchain_aws`, `langgraph_checkpoint_aws`, `boto3`/`botocore` stay in their packages; `jwt` and `cryptography` are not used by the application. `tests/unit/test_architecture.py` guards this.
 
+## Browser targets
+- Targets come only from the Jira issue (any type): description, acceptance criteria and the Environment field. The agent can open only those origins.
+- A job reaches a private address only for the host:port pairs its issue names; enforced by the policy proxy (`domain/browser/destinations.py`). Never add a hostname or CIDR allowlist, and never let a target override a hard deny.
+- Details: `docs/S2138-DYNAMIC-BROWSER-ARCHITECTURE.md` section 20.
+
 ## Code graph
 - `graphify-out/` (`graph.json`, `GRAPH_REPORT.md`, `graph.html`) is a committed knowledge graph of this repository. For architecture questions, query it first (`graphify query "..."`), then confirm in the source.
 - It is generated: never edit it by hand. The pre-commit hook (`make graphify-setup`, once per clone) rebuilds it from the staged files into the same commit. Do not bypass the hook with `--no-verify`, and do not run `graphify hook install`.

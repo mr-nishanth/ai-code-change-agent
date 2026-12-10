@@ -92,7 +92,8 @@ def test_application_ports_are_allowed(port: int) -> None:
 
 
 def test_every_resolved_address_is_checked_so_a_mixed_answer_is_refused() -> None:
-    assert POLICY.check("app.corp", 443, ["10.0.0.5", "192.168.1.5"]) is None
+    named = POLICY.with_targets({("app.corp", 443)})
+    assert named.check("app.corp", 443, ["10.0.0.5", "192.168.1.5"]) is None
     assert POLICY.check("app.corp", 443, ["10.0.0.5", "169.254.169.254"]) == "metadata_address"
     assert POLICY.check("app.corp", 4566, ["10.0.0.5"]) == "denied_port"
     assert POLICY.check("metadata", 80, ["10.0.0.5"]) == "denied_host_name"

@@ -12,7 +12,8 @@ infrastructure itself and the places where a browser must never go:
 - the ports of Floci (the AWS emulator and the webhook API behind it) and of the Docker daemon;
 - anything the owner adds (BROWSER_DENY_*).
 
-Private ranges (10/8, 172.16/12, 192.168/16, fc00::/7) are NOT denied.
+Private ranges (RFC 1918, CGNAT, unique-local) are reachable only for the host and port pairs the
+job's own Jira issue names (`targets`). Naming a destination never lifts one of the denies above.
 
 The same module is imported by the worker (URL checks before navigation) and mounted next to the
 policy proxy container, so both sides decide identically. Standard library only. Pure functions,
@@ -51,29 +52,26 @@ _METADATA_NETWORKS: tuple[IPNetwork, ...] = tuple(
         "192.0.0.192/32",  # legacy Oracle Cloud metadata
     )
 )
-# Refused when private destinations are denied. An explicit list: `is_private` differs between
+# Reachable only as a target of the job. An explicit list: `is_private` differs between
 # Python versions and includes ranges (documentation) that are not "internal sites". Beyond
 # RFC 1918, CGNAT and unique-local it holds benchmarking (198.18/15), IETF protocol (192.0.0.0/24)
 # and site-local (fec0::/10).
 _PRIVATE_RANGES = (
     "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7",
     "198.18.0.0/15", "192.0.0.0/24", "fec0::/10",
+    "240.0.0.0/4",  # reserved, but internal clusters use it
 )  # fmt: skip
 _PRIVATE: tuple[IPNetwork, ...] = tuple(ipaddress.ip_network(n) for n in _PRIVATE_RANGES)
-# What an operator may open with BROWSER_ALLOW_CIDRS: real internal ranges only.
-ALLOWABLE_PRIVATE: tuple[IPNetwork, ...] = tuple(
-    ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")
-)
 _NAT64 = ipaddress.ip_network("64:ff9b::/96")
 _SIIT = ipaddress.ip_network("::ffff:0:0:0/96")  # IPv4-translated: ::ffff:0:a.b.c.d
 # Not web hosts at all (and a route to some of them reaches the metadata address): refused whatever
-# they resolve from. Private ranges are NOT here: internal sites are allowed on purpose.
+# they resolve from. Private ranges are NOT here: a job may target an internal site.
 _NON_ROUTABLE: tuple[IPNetwork, ...] = tuple(
     ipaddress.ip_network(n)
     for n in (
         "0.0.0.0/8",  # "this network"
         "224.0.0.0/4",  # multicast
-        "255.255.255.255/32",  # limited broadcast (240/4 is allowed: internal clusters use it)
+        "255.255.255.255/32",  # limited broadcast (the rest of 240/4 counts as private)
         "ff00::/8",  # IPv6 multicast
         "64:ff9b:1::/48",  # local-use NAT64 (RFC 8215): embeds any IPv4 address
         "2001::/32",  # Teredo: embeds an obfuscated IPv4 address
@@ -121,10 +119,8 @@ class DestinationPolicy:
     deny_hosts: frozenset[str] = frozenset()
     deny_networks: tuple[IPNetwork, ...] = ()
     deny_ips: frozenset[str] = frozenset()  # canonical addresses, e.g. the Docker host gateway
-    # Private ranges are refused (staging/production default) except inside `allow_networks`.
-    # Only `_address_code`'s hard denies come first: an allowed range never unblocks them.
-    deny_private: bool = False
-    allow_networks: tuple[IPNetwork, ...] = ()
+    # (canonical host, port) pairs of the job's Jira issue: the only way to a private address.
+    targets: frozenset[tuple[str, int]] = frozenset()
     # Test seam only: a test server on the test host's loopback. Never set in production code.
     allow_loopback: bool = False
 
@@ -136,26 +132,28 @@ class DestinationPolicy:
         networks: Iterable[str] = (),
         ips: Iterable[str] = (),
     ) -> DestinationPolicy:
-        return DestinationPolicy(
+        return replace(
+            self,
             deny_ports=self.deny_ports | frozenset(ports),
             deny_hosts=self.deny_hosts | frozenset(canonical_host(h) for h in hosts),
             deny_networks=self.deny_networks
             + tuple(ipaddress.ip_network(n, strict=False) for n in networks),
             deny_ips=self.deny_ips | frozenset(canonical_host(i) for i in ips),
-            deny_private=self.deny_private,
-            allow_networks=self.allow_networks,
-            allow_loopback=self.allow_loopback,
         )
 
-    def with_private_denied(self, allow: Iterable[str] = ()) -> DestinationPolicy:
-        """Refuse private addresses (RFC 1918, CGNAT, IPv6 unique-local, whatever form carries
-        them) except the explicitly allowed networks."""
-        return replace(
-            self,
-            deny_private=True,
-            allow_networks=self.allow_networks
-            + tuple(ipaddress.ip_network(n, strict=False) for n in allow),
-        )
+    def with_targets(self, sites: Iterable[tuple[str, int]]) -> DestinationPolicy:
+        """The same policy for a job whose Jira issue names these (host, port) pairs."""
+        return replace(self, targets=frozenset((canonical_host(h), p) for h, p in sites))
+
+    def check_private(self, host: str, port: int, addresses: Sequence[str]) -> str | None:
+        """Refusal code when an address is private and the job may not reach it. A target that
+        also resolves to a public address is a public site: its private answers are refused."""
+        private = [a for a in addresses if is_private(a)]
+        if not private:
+            return None
+        if (canonical_host(host), port) in self.targets and len(private) == len(addresses):
+            return None
+        return "private_address"
 
     def check_name(self, host: str) -> str | None:
         """Refusal code for a host name or address literal, before any DNS lookup."""
@@ -199,12 +197,6 @@ class DestinationPolicy:
             return "metadata_address"
         if any(ip in net for net in self.deny_networks):
             return "denied_network"
-        if (
-            self.deny_private
-            and any(ip in net for net in _PRIVATE)
-            and not any(ip in net for net in self.allow_networks)
-        ):
-            return "private_address"
         return None
 
     def check(self, host: str, port: int, addresses: Sequence[str]) -> str | None:
@@ -216,7 +208,31 @@ class DestinationPolicy:
             code = self.check_address(address)
             if code is not None:
                 return code
-        return None
+        return self.check_private(host, port, addresses)
+
+
+def is_private(address: str) -> bool:
+    """Whether an address, or the IPv4 address it carries, is in a private range."""
+    ip = parse_ip(address)
+    if ip is None:
+        return False
+    return any(c in net for c in (*_embedded_ipv4(ip), ip) for net in _PRIVATE)
+
+
+def target_sites(urls: Iterable[str]) -> frozenset[tuple[str, int]]:
+    """(canonical host, port) of the job's target URLs. An http site on port 80 may upgrade to
+    https on 443."""
+    sites: set[tuple[str, int]] = set()
+    for url in urls:
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            continue
+        host = canonical_host(parts.hostname)
+        port = parts.port or (80 if parts.scheme == "http" else 443)
+        sites.add((host, port))
+        if (parts.scheme, port) == ("http", 80):
+            sites.add((host, 443))
+    return frozenset(sites)
 
 
 def _embedded_ipv4(ip: IPAddress) -> list[ipaddress.IPv4Address]:

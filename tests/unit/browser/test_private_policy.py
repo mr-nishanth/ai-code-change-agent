@@ -1,6 +1,6 @@
-"""Private destinations: a staging/production browser refuses them unless an explicit CIDR is
-allowed. Hard denies (metadata, loopback, the Docker host and gateways, daemon ports) always win,
-and a name that resolves to a private address is refused as well (rebinding to an internal host)."""
+"""Private destinations are authorised per job: the browser reaches a private address only for a
+host and port its own Jira issue names. Hard denies (metadata, loopback, the Docker host and
+gateways, daemon ports, owner additions) always win. There is no CIDR or hostname setting."""
 
 from __future__ import annotations
 
@@ -9,13 +9,14 @@ from typing import Any
 import pytest
 
 from ai_code_change_agent.core.config import Settings
-from ai_code_change_agent.domain.browser.destinations import DestinationPolicy
+from ai_code_change_agent.domain.browser.destinations import DestinationPolicy, target_sites
 from ai_code_change_agent.execution.docker import browser_proxy as proxy
+from tests.unit.browser.test_proxy import fake_dns
 from tests.unit.browser.test_session import Docker, Spawner, _open_and_close, _value
 
 PRIVATE = [
     "10.0.0.1", "10.255.255.254", "172.16.0.9", "172.31.255.1", "192.168.1.5", "100.64.0.1",
-    "fd12:3456::1", "fc00::1",
+    "fd12:3456::1", "fc00::1", "198.18.0.1", "198.19.255.1", "192.0.0.5", "fec0::1",
     "::ffff:10.1.2.3", "::ffff:192.168.1.1",  # IPv4-mapped
     "64:ff9b::a01:203",  # NAT64 carrying 10.1.2.3
 ]  # fmt: skip
@@ -28,112 +29,153 @@ PUBLIC = [
 ]
 
 
-def test_by_default_private_addresses_stay_allowed_as_before() -> None:
-    policy = DestinationPolicy()
-    assert all(policy.check_address(a) is None for a in PRIVATE)
+def policy_for(*urls: str) -> DestinationPolicy:
+    return DestinationPolicy().with_targets(target_sites(urls))
 
 
 @pytest.mark.parametrize("address", PRIVATE)
-def test_denying_private_refuses_every_private_form(address: str) -> None:
-    policy = DestinationPolicy().with_private_denied()
-    assert policy.check_address(address) == "private_address"
-    assert policy.check("example.test", 443, [address]) == "private_address"  # a name rebinding
+def test_a_private_address_the_issue_does_not_name_is_refused(address: str) -> None:
+    other = policy_for("http://app.corp:8080/")
+    assert other.check("example.test", 443, [address]) == "private_address"
+    assert DestinationPolicy().check("example.test", 443, [address]) == "private_address"
+
+
+@pytest.mark.parametrize("address", PRIVATE)
+def test_a_target_of_the_issue_may_resolve_to_any_private_form(address: str) -> None:
+    assert policy_for("https://app.corp/").check("app.corp", 443, [address]) is None
 
 
 @pytest.mark.parametrize("address", PUBLIC)
-def test_denying_private_leaves_public_addresses_alone(address: str) -> None:
-    assert DestinationPolicy().with_private_denied().check_address(address) is None
-
-
-def test_an_allowed_cidr_opens_exactly_that_range() -> None:
-    policy = DestinationPolicy().with_private_denied(["10.5.0.0/16", "fd12:3456::/32"])
-    assert policy.check_address("10.5.9.9") is None
-    assert policy.check_address("::ffff:10.5.9.9") is None  # the same host in mapped form
-    assert policy.check_address("fd12:3456::7") is None
-    assert policy.check_address("10.6.0.1") == "private_address"
-    assert policy.check_address("192.168.0.1") == "private_address"
+def test_public_addresses_need_no_authorisation(address: str) -> None:
+    assert DestinationPolicy().check("example.test", 443, [address]) is None
 
 
 @pytest.mark.parametrize(
-    "address", ["169.254.169.254", "127.0.0.1", "::1", "fd00:ec2::254", "0.0.0.0", "64:ff9b::a9fe:a9fe"]  # noqa: S104
-)  # fmt: skip
-def test_an_allowed_cidr_never_unblocks_a_hard_deny(address: str) -> None:
-    broad = ["0.0.0.0/0", "::/0", "169.254.0.0/16", "127.0.0.0/8", "fd00::/8"]
-    policy = DestinationPolicy().with_private_denied(broad)
-    assert policy.check_address(address) is not None
+    ("url", "host", "port"),
+    [
+        ("http://10.0.0.25:8080/", "10.0.0.25", 8080),
+        ("http://192.168.1.50:3000/x?y=1", "192.168.1.50", 3000),
+        ("http://[fd12:3456::7]:8080/", "fd12:3456::7", 8080),
+        ("https://Internal-Dashboard.Corp./", "internal-dashboard.corp", 443),
+    ],
+)
+def test_ip_literal_and_dns_targets(url: str, host: str, port: int) -> None:
+    address = host if host[0].isdigit() or ":" in host else "10.1.1.1"
+    assert policy_for(url).check(host, port, [address]) is None
 
 
-def test_an_allowed_cidr_never_unblocks_a_denied_gateway_or_owner_deny() -> None:
+def test_authorisation_is_for_the_host_and_port_only() -> None:
+    policy = policy_for("http://app.corp:8080/")
+    assert policy.check("app.corp", 8080, ["10.0.0.5"]) is None
+    assert policy.check("app.corp", 8081, ["10.0.0.5"]) == "private_address"
+    assert policy.check("api.corp", 8080, ["10.0.0.5"]) == "private_address"
+    assert policy.check("10.0.0.5", 8080, ["10.0.0.5"]) == "private_address"  # another name for it
+
+
+def test_every_target_of_the_issue_is_authorised() -> None:
+    policy = policy_for("https://web.corp/", "http://api.corp:9000/v1")
+    assert policy.check("web.corp", 443, ["10.0.0.5"]) is None
+    assert policy.check("api.corp", 9000, ["10.0.0.6"]) is None
+
+
+def test_an_http_target_may_upgrade_to_https_but_not_the_reverse() -> None:
+    assert policy_for("http://app.corp/").check("app.corp", 443, ["10.0.0.5"]) is None
+    assert policy_for("https://app.corp/").check("app.corp", 80, ["10.0.0.5"]) == "private_address"
+
+
+def test_a_target_that_also_resolves_publicly_may_not_reach_private_addresses() -> None:
+    policy = policy_for("https://app.example/")
+    assert policy.check("app.example", 443, ["93.184.216.34", "10.0.0.5"]) == "private_address"
+
+
+@pytest.mark.parametrize(
+    ("url", "host", "port", "code"),
+    [
+        ("http://169.254.169.254/", "169.254.169.254", 80, "metadata_address"),
+        ("http://127.0.0.1/", "127.0.0.1", 80, "loopback_address"),
+        ("http://[::1]/", "::1", 80, "loopback_address"),
+        ("http://[fd00:ec2::254]/", "fd00:ec2::254", 80, "metadata_address"),
+        ("http://metadata.google.internal/", "metadata.google.internal", 80, "denied_host_name"),
+        ("http://host.docker.internal/", "host.docker.internal", 80, "denied_host_name"),
+        ("http://10.0.0.9:4566/", "10.0.0.9", 4566, "denied_port"),
+        ("http://10.0.0.9:2375/", "10.0.0.9", 2375, "denied_port"),
+    ],
+)
+def test_naming_a_protected_destination_never_unblocks_it(
+    url: str, host: str, port: int, code: str
+) -> None:
+    address = host if host[0].isdigit() or ":" in host else "10.1.1.1"
+    assert policy_for(url).check(host, port, [address]) == code
+
+
+def test_naming_a_gateway_or_an_owner_denied_network_never_unblocks_it() -> None:
     policy = (
         DestinationPolicy()
         .with_additions(ips=["10.5.0.1"], networks=["10.5.7.0/24"])
-        .with_private_denied(["10.5.0.0/16"])
+        .with_targets(target_sites(["http://app.corp/"]))
     )
-    assert policy.check_address("10.5.0.1") == "host_gateway_address"
-    assert policy.check_address("10.5.7.9") == "denied_network"
-    assert policy.check_address("10.5.8.9") is None
+    assert policy.check("app.corp", 80, ["10.5.0.1"]) == "host_gateway_address"
+    assert policy.check("app.corp", 80, ["10.5.7.9"]) == "denied_network"
+    assert policy.check("app.corp", 80, ["10.5.8.9"]) is None
+
+
+async def judged(server: proxy.BrowserProxy, name: str, *answers: list[str]) -> list[str | None]:
+    codes = []
+    for answer in answers:
+        resolver = fake_dns({name: answer})[0]
+        verdict = await proxy.decide(name, 443, server.policy, resolver, server.pins)
+        codes.append(verdict.code)
+    return codes
+
+
+async def test_a_named_host_cannot_move_to_other_private_addresses_during_the_session() -> None:
+    server = proxy.BrowserProxy(policy_for("https://app.example/"))
+    codes = await judged(
+        server, "app.example",
+        ["10.0.0.1", "10.0.0.2"], ["10.0.0.2"], ["10.0.0.3"], ["10.0.0.1", "192.168.1.1"],
+    )  # fmt: skip
+    assert codes == [None, None, "private_address", "private_address"]
+
+
+@pytest.mark.parametrize("address", ["240.0.0.5", "250.1.2.3"])
+def test_the_reserved_range_internal_clusters_use_needs_a_target_too(address: str) -> None:
+    assert DestinationPolicy().check("x.test", 443, [address]) == "private_address"
+    assert policy_for("https://x.test/").check("x.test", 443, [address]) is None
+
+
+async def test_the_proxy_refuses_a_public_target_that_rebinds_to_a_private_address() -> None:
+    server = proxy.BrowserProxy(policy_for("https://app.example/"))
+    codes = await judged(server, "app.example", ["93.184.216.34"], ["10.0.0.5"])
+    assert codes == [None, "private_address"]
 
 
 def test_the_proxy_builds_the_same_policy_from_its_arguments() -> None:
-    a = proxy.parse_policy_args(["--deny-private", "--allow-cidr", "10.5.0.0/16"])
-    assert a.check_address("10.5.1.1") is None and a.check_address("10.6.1.1") == "private_address"
-    plain = proxy.parse_policy_args([])
-    assert plain.check_address("10.6.1.1") is None  # unchanged without the flag
+    policy = proxy.parse_policy_args(["--target", "app.corp:8080", "--target", "[fd00::25]:80"])
+    assert policy.check("app.corp", 8080, ["10.0.0.5"]) is None
+    assert policy.check("fd00::25", 80, ["fd00::25"]) is None
+    assert policy.check("other.corp", 8080, ["10.0.0.5"]) == "private_address"
+    assert proxy.parse_policy_args([]).check("app.corp", 80, ["10.0.0.5"]) == "private_address"
     with pytest.raises(SystemExit):
-        proxy.parse_policy_args(["--allow-cidr", "not-a-network"])
+        proxy.parse_policy_args(["--target", "no-port"])
 
 
-async def test_the_session_passes_the_mode_and_exceptions_to_the_proxy_container() -> None:
+async def test_the_session_passes_only_this_jobs_targets_to_the_proxy_container() -> None:
     docker = Docker()
-    await _open_and_close(docker, Spawner(), deny_private=True, allow_cidrs=["10.5.0.0/16"])
-    run = docker.sub("run")[0]
-    assert "--deny-private" in run and _value(run, "--allow-cidr") == ["10.5.0.0/16"]
+    await _open_and_close(
+        docker, Spawner(), targets=["http://app.corp:8080/x", "http://[fd00::25]/"]
+    )
+    run: Any = docker.sub("run")[0]
+    assert sorted(_value(run, "--target")) == [
+        "[fd00::25]:443",
+        "[fd00::25]:80",
+        "app.corp:8080",
+    ]
     other = Docker()
     await _open_and_close(other, Spawner())
-    assert "--deny-private" not in other.sub("run")[0]
+    assert "--target" not in other.sub("run")[0]
 
 
-@pytest.mark.parametrize(
-    ("env", "mode", "expected"),
-    [
-        ("development", None, False), ("test", None, False),
-        ("staging", None, True), ("production", None, True),
-        ("production", "allow", False), ("development", "deny", True),
-    ],
-)  # fmt: skip
-def test_private_destinations_are_denied_by_default_in_staging_and_production(
-    env: str, mode: str | None, expected: bool
-) -> None:
-    kw: dict[str, Any] = {} if mode is None else {"browser_private_networks": mode}
-    s = Settings(_env_file=None, **kw).model_copy(update={"app_env": env})
-    assert s.browser_denies_private_networks is expected
-
-
-def test_allowed_cidrs_are_parsed_and_validated() -> None:
-    ok = Settings(_env_file=None, browser_allow_cidrs="10.5.0.0/16, 192.168.1.7")
-    assert ok.browser_allow_cidrs == frozenset({"10.5.0.0/16", "192.168.1.7/32"})
-    with pytest.raises(ValueError):
-        Settings(_env_file=None, browser_allow_cidrs="not-a-network")
-    with pytest.raises(ValueError):
-        Settings(_env_file=None, browser_private_networks="maybe")
-
-
-@pytest.mark.parametrize("address", ["198.18.0.1", "198.19.255.1", "192.0.0.5", "fec0::1"])
-def test_the_remaining_non_public_ranges_are_refused_too(address: str) -> None:
-    assert DestinationPolicy().with_private_denied().check_address(address) == "private_address"
-
-
-@pytest.mark.parametrize(
-    "value",
-    ["0.0.0.0/0", "::/0", "10.0.0.0/8", "10.0.0.0/15", "8.8.8.0/24", "93.184.216.0/24", "fd00::/8", "169.254.0.0/16"],
-)  # fmt: skip
-def test_an_allowed_cidr_must_be_a_narrow_private_range(value: str) -> None:
-    with pytest.raises(ValueError, match="BROWSER_ALLOW_CIDRS"):
-        Settings(_env_file=None, browser_allow_cidrs=value)
-
-
-@pytest.mark.parametrize(
-    "value", ["10.5.0.0/16", "172.16.4.0/24", "192.168.1.7", "fd12:3456:789a::/48"]
-)
-def test_a_narrow_private_range_is_accepted(value: str) -> None:
-    assert Settings(_env_file=None, browser_allow_cidrs=value).browser_allow_cidrs
+def test_there_is_no_private_network_setting() -> None:
+    fields = Settings.model_fields
+    assert "browser_allow_cidrs" not in fields and "browser_private_networks" not in fields
+    assert not [f for f in fields if f.startswith("browser_") and "allow" in f]

@@ -48,6 +48,7 @@ class UrlSource(StrEnum):
     FIELD = "field"
     DESCRIPTION = "description"
     ACCEPTANCE_CRITERIA = "acceptance_criteria"
+    ENVIRONMENT = "environment"
 
 
 class UrlRole(StrEnum):
@@ -176,7 +177,12 @@ def _canonical_target_host(raw_host: str, *, bracketed: bool) -> str | None:
     if not name:
         return None
     try:
-        name = name.encode("idna").decode("ascii")
+        encoded = name.encode("idna")
+        # Python's codec follows IDNA 2003 and turns some names into another domain (ß becomes
+        # ss) where a browser does not: refuse a name that does not survive the round trip.
+        if not name.isascii() and encoded.decode("idna") != name:
+            return None
+        name = encoded.decode("ascii")
     except UnicodeError:
         return None
     return name if valid_host_name(name) else None
@@ -234,11 +240,13 @@ def _scan(
             raw = _strip_trailing(m.group(0))
             spans.append((m.start(), m.end()))
             label = _label_before(text, m.start())
+            # Jira's Environment field describes where the application runs.
+            context = f"environment {label}" if source is UrlSource.ENVIRONMENT else label
             result = normalize_url(raw)
             if isinstance(result, Rejection):
                 found.append((RejectedUrl(_redacted(raw), result), source, label, None))
                 continue
-            role = _role(label)
+            role = _role(context)
             if result.host in ignore_hosts:
                 role = UrlRole.REFERENCE
             found.append((result, source, label, role))
@@ -253,17 +261,19 @@ def extract_targets(
     *,
     description: str | None,
     acceptance_criteria: Sequence[str] = (),
+    environment: str | None = None,
     field_values: Iterable[str] = (),
     ignore_hosts: Iterable[str] = (),
     policy: DestinationPolicy | None = None,
 ) -> TargetExtraction:
-    """The browser targets of a Story.
+    """The browser targets of a Jira issue.
 
     - `field_values`: text of an explicitly configured Jira field; every URL in it is a target.
     - URLs in the description and acceptance criteria are targets when labelled as the application
       (`Website:`, `Staging URL`, `Test at`...), references when labelled as documentation, and
       candidates when unlabelled. A lone candidate is a target; several candidates with no
       labelled target are AMBIGUOUS and nothing is selected.
+    - URLs in the Environment field are targets unless labelled as documentation.
     - `ignore_hosts`: hosts that are references whatever their label (the Jira site itself).
     - `policy`: literal destinations (an IP, a name, a port) that the hard-deny policy refuses are
       rejected here already; the proxy judges the resolved addresses at connection time.
@@ -279,6 +289,7 @@ def extract_targets(
     scanned += _scan(description or "", UrlSource.DESCRIPTION, ignored)
     for criterion in acceptance_criteria:
         scanned += _scan(criterion, UrlSource.ACCEPTANCE_CRITERIA, ignored)
+    scanned += _scan(environment or "", UrlSource.ENVIRONMENT, ignored)
 
     rejected: list[RejectedUrl] = []
     merged: dict[str, BrowserTarget] = {}

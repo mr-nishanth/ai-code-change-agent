@@ -108,7 +108,9 @@ class OfflineProvider:
         return self.store.refs_for_hosts(hosts)
 
     @asynccontextmanager
-    async def open(self, evidence: BrowserEvidenceContext | None = None) -> AsyncIterator[Any]:
+    async def open(
+        self, evidence: BrowserEvidenceContext | None = None, *, targets: Any = ()
+    ) -> AsyncIterator[Any]:
         self.opened += 1
         session = FakeSession(self.hang)
         self.sessions.append(session)

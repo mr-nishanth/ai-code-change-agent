@@ -137,7 +137,7 @@ async def session_tools(
 ) -> AsyncIterator[tuple[dict[str, Any], BrowserPort, str]]:
     """The agent's real tools over one real session; yields (tools, port, session id) and
     checks on exit that the session left nothing behind."""
-    async with prov.open(evidence) as port:
+    async with prov.open(evidence, targets=[f"{s.base}/", f"{s.other}/"]) as port:
         (session_id,) = live_session_ids()
         tools = browser_tools(
             port, [f"{s.base}/"], credentials=refs, max_screenshots=max_screenshots
@@ -160,7 +160,8 @@ async def run_agent(
     agent = CodingAgent(model(), callbacks=lambda _thread: [trace])
     work = tmp_path / f"work-{uuid.uuid4().hex[:6]}"
     work.mkdir()
-    async with prov.open(evidence) as port:
+    targets = [t.url for t in story.browser_targets]
+    async with prov.open(evidence, targets=targets) as port:
         (session_id,) = live_session_ids()
         plan = await agent.plan(
             story, sandbox(work, False), thread_id="attempt:e2e:planning:1", browser=port

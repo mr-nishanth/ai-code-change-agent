@@ -26,6 +26,7 @@ def with_browser_targets(story: StoryContext, provider: BrowserProvider | None) 
     found = extract_targets(
         description=story.description,
         acceptance_criteria=story.acceptance_criteria,
+        environment=story.environment,
         ignore_hosts=provider.ignore_hosts,
         policy=provider.policy,
     )
@@ -64,7 +65,9 @@ async def browser_for_phase(
         async with AsyncExitStack() as stack:
             port: BrowserPort | None = None
             try:
-                port = await stack.enter_async_context(provider.open(evidence))
+                port = await stack.enter_async_context(
+                    provider.open(evidence, targets=tuple(t.url for t in story.browser_targets))
+                )
             except Exception as exc:  # Docker or the image unavailable: carry on without a browser
                 _log.warning(
                     "browser_session_unavailable",

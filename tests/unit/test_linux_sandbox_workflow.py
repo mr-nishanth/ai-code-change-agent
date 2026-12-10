@@ -46,17 +46,24 @@ def test_checkout_does_not_keep_the_token() -> None:
     assert checkout["with"]["persist-credentials"] is False
 
 
-def test_it_runs_the_existing_harness_and_requires_linux() -> None:
-    runs = [s["run"] for s in STEPS if "run" in s]
-    harness = [r for r in runs if "scripts/linux_sandbox_acceptance.py" in r]
-    assert len(harness) == 1
-    assert "--require-linux" in harness[0]
-    assert harness[0].count("pytest") == 0  # no custom command bypasses the harness
+HARNESS = [s for s in STEPS if "scripts/linux_sandbox_acceptance.py" in s.get("run", "")]
 
 
-def test_the_evidence_says_the_pin_was_built_in_this_run() -> None:
-    step = next(s for s in STEPS if "linux_sandbox_acceptance.py" in s.get("run", ""))
-    assert step["env"] == {"ACCA_IMAGE_PIN_SOURCE": "built-in-this-run"}
+def test_it_runs_the_existing_harness_for_both_runtimes_and_requires_linux() -> None:
+    assert len(HARNESS) == 2
+    for step, profile in zip(HARNESS, ("python", "browser"), strict=True):
+        assert "--require-linux" in step["run"] and f"--profile {profile}" in step["run"]
+        assert step["run"].count("pytest") == 0  # no custom command bypasses the harness
+
+
+def test_the_evidence_says_the_images_were_pulled_by_digest() -> None:
+    for step in HARNESS:
+        assert step["env"] == {"ACCA_IMAGE_PIN_SOURCE": "pulled-by-digest"}
+
+
+def test_it_checks_the_boundary_between_the_two_runtimes() -> None:
+    step = next(s for s in STEPS if "test_cross_runtime_docker.py" in s.get("run", ""))
+    assert step["env"] == {"ACCA_REQUIRE_DOCKER": "1"}  # it cannot skip there
 
 
 def test_the_harness_exit_code_is_the_step_exit_code() -> None:
@@ -70,15 +77,15 @@ def test_the_harness_exit_code_is_the_step_exit_code() -> None:
     assert "exit 0" not in TEXT
 
 
-def test_the_image_is_built_by_the_project_script_and_pinned_by_its_id_not_its_tag() -> None:
+def test_both_approved_images_are_pulled_by_digest_and_never_built() -> None:
     runs = "\n".join(s["run"] for s in STEPS if "run" in s)
-    assert "scripts/check_execution_image.py build" in runs
-    assert re.search(r"WORKSPACE_IMAGE_ID=\$\{?\w+\}?\"? *>> *\"?\$GITHUB_ENV", runs)
-    assert "sha256:[0-9a-f]{64}" in runs  # the captured id is validated before it is used
-    assert not re.search(
-        r"sha256:[0-9a-f]{64}\b(?!\])", re.sub(r"sha256:\[0-9a-f\]\{64\}", "", TEXT)
-    )
-    assert "docker pull" not in TEXT
+    assert "release/execution-image.json" in runs and "release/browser-image.json" in runs
+    assert "docker pull" in runs and "sha256:[0-9a-f]{64}" in runs  # validated before the pull
+    assert ".image_id" in runs  # the pulled image must be the manifest's, not merely present
+    assert "build" not in runs.replace("docker buildx", "")
+    # no digest or tag is typed into the workflow: the reviewed manifests are the only source
+    assert not re.search(r"sha256:[0-9a-f]{64}", TEXT)
+    assert not re.search(r"acca-(execution-python|browser):", TEXT)
 
 
 def test_it_uploads_the_evidence_even_when_the_run_fails_and_fails_when_it_is_missing() -> None:
@@ -86,6 +93,7 @@ def test_it_uploads_the_evidence_even_when_the_run_fails_and_fails_when_it_is_mi
     assert up["if"] == "${{ always() }}"
     assert up["with"]["if-no-files-found"] == "error"
     assert "var/linux-sandbox-evidence.json" in up["with"]["path"]
+    assert "var/linux-browser-evidence.json" in up["with"]["path"]
 
 
 @pytest.mark.parametrize(
@@ -98,5 +106,5 @@ def test_it_touches_no_secret_deployment_or_repository_write_path(needle: str) -
 
 
 def test_the_harness_runs_from_the_locked_environment() -> None:
-    step = next(s for s in STEPS if "linux_sandbox_acceptance.py" in s.get("run", ""))
-    assert "uv run --frozen python scripts/linux_sandbox_acceptance.py" in step["run"]
+    for step in HARNESS:
+        assert "uv run --frozen python scripts/linux_sandbox_acceptance.py" in step["run"]

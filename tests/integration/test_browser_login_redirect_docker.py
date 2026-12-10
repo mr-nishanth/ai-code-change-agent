@@ -24,6 +24,7 @@ from tests.support.browser_e2e import (
     Site,
     docker,
     left_over,
+    reach,
     require_browser_runtime,
     site,
     unique_password,
@@ -51,7 +52,10 @@ def bodies(s: Site) -> list[str]:
 @asynccontextmanager
 async def website_and_browser() -> AsyncIterator[tuple[Site, BrowserSession, str]]:
     password = unique_password()
-    async with site(password) as s, BrowserSession.open(image=IMAGE, runner=RUNNER) as b:
+    async with (
+        site(password) as s,
+        BrowserSession.open(image=IMAGE, runner=RUNNER, targets=reach(s.ip)) as b,
+    ):
         yield s, b, password
     assert left_over(b) == []
 

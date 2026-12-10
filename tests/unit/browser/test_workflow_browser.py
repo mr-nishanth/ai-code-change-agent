@@ -50,7 +50,8 @@ class FakeProvider:
         return self.refs
 
     @asynccontextmanager
-    async def open(self, evidence: Any = None) -> Any:
+    async def open(self, evidence: Any = None, *, targets: Any = ()) -> Any:
+        self.targets = list(targets)
         self.evidence.append(evidence)
         self.opened += 1
         if self.fail is not None:
@@ -210,8 +211,8 @@ async def test_a_cleanup_failure_after_the_agent_finished_keeps_the_result() -> 
 
     class Flaky(FakeProvider):
         @asynccontextmanager
-        async def open(self, evidence: Any = None) -> Any:
-            async with super().open(evidence) as port:
+        async def open(self, evidence: Any = None, *, targets: Any = ()) -> Any:
+            async with super().open(evidence, targets=targets) as port:
                 yield port
             raise RuntimeError("docker rm failed")  # cleanup problem after the phase
 
@@ -252,9 +253,9 @@ async def test_each_repair_run_opens_its_own_session_after_the_previous_closed(
 
     class Ordered(FakeProvider):
         @asynccontextmanager
-        async def open(self, evidence: Any = None) -> Any:
+        async def open(self, evidence: Any = None, *, targets: Any = ()) -> Any:
             events.append("open")
-            async with super().open(evidence) as port:
+            async with super().open(evidence, targets=targets) as port:
                 yield port
             events.append("close")
 

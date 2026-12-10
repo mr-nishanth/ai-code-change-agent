@@ -977,6 +977,7 @@ class CodeChangeSteps:
                 summary=story.summary,
                 description=story.description,
                 acceptance_criteria=story.acceptance_criteria,
+                environment=story.environment,
                 # the authorised target's canonical owner/name (a label only: the agent cannot
                 # choose or change the repository); the profile key for a legacy attempt
                 repository_key=a.target.full_name if a.target else loaded.profile.repository_key,

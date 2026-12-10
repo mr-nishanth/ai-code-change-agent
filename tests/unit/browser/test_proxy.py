@@ -182,7 +182,8 @@ async def test_a_websocket_upgrade_keeps_its_headers(make_proxy: MakeProxy) -> N
 )
 async def test_public_and_private_addresses_are_allowed(addresses: list[str]) -> None:
     resolver, _ = fake_dns({"app.corp": addresses})
-    verdict = await decide("app.corp", 8080, DestinationPolicy(), resolver)
+    policy = DestinationPolicy().with_targets({("app.corp", 8080)})
+    verdict = await decide("app.corp", 8080, policy, resolver)
     assert verdict.code is None and list(verdict.addresses) == addresses
 
 
@@ -255,7 +256,10 @@ async def test_the_connection_goes_to_the_checked_private_address(
         raise OSError("unreachable in the test")
 
     monkeypatch.setattr(asyncio, "open_connection", fake_open)
-    _, proxy_port = await make_proxy({"erp.corp": ["10.0.0.25", "10.0.0.26"]}, DestinationPolicy())
+    _, proxy_port = await make_proxy(
+        {"erp.corp": ["10.0.0.25", "10.0.0.26"]},
+        DestinationPolicy().with_targets({("erp.corp", 8080)}),
+    )
     status, headers, _ = await fetch(proxy_port, get("http://erp.corp:8080/"))
     assert seen == [
         ("10.0.0.25", 8080),
@@ -339,7 +343,11 @@ async def test_acca_configured_endpoints_are_protected_on_custom_ports_and_names
 
 
 async def test_the_docker_host_gateway_is_unreachable(make_proxy: MakeProxy) -> None:
-    policy = DestinationPolicy().with_additions(ips=["172.17.0.1"])
+    policy = (
+        DestinationPolicy()
+        .with_additions(ips=["172.17.0.1"])
+        .with_targets({("gw.corp", 80), ("app.corp", 80)})
+    )
     _, proxy_port = await make_proxy(
         {"gw.corp": ["172.17.0.1"], "app.corp": ["172.17.0.9"]}, policy
     )
@@ -390,9 +398,8 @@ async def test_a_connect_timeout_is_a_502_not_a_hang(
         await asyncio.sleep(30)
 
     monkeypatch.setattr(asyncio, "open_connection", never)
-    _, proxy_port = await make_proxy(
-        {"slow.corp": ["10.0.0.9"]}, DestinationPolicy(), connect_timeout=0.1
-    )
+    policy = DestinationPolicy().with_targets({("slow.corp", 8080)})
+    _, proxy_port = await make_proxy({"slow.corp": ["10.0.0.9"]}, policy, connect_timeout=0.1)
     status, headers, _ = await fetch(proxy_port, get("http://slow.corp:8080/"))
     assert status == 502 and headers["x-acca-error"] == "connect_failed"
 

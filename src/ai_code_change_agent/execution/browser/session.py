@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from ai_code_change_agent.core.logging import get_logger
+from ai_code_change_agent.domain.browser.destinations import target_sites
 from ai_code_change_agent.execution.browser import protocol
 from ai_code_change_agent.execution.docker.process import ENV_PASSTHROUGH, ProcessRunner
 from ai_code_change_agent.execution.docker.resolver_network import OWNER_HOST, pid_alive
@@ -290,8 +291,7 @@ class BrowserSession:
         deny_ports: Sequence[int] = (),
         deny_ips: Sequence[str] = (),
         deny_cidrs: Sequence[str] = (),
-        deny_private: bool = False,
-        allow_cidrs: Sequence[str] = (),
+        targets: Sequence[str] = (),
     ) -> None:
         self.id = uuid.uuid4().hex[:24]  # 96 bits: a name collision would remove another session
         self.network = f"{_NAME_PREFIX}net-{self.id}"
@@ -309,8 +309,11 @@ class BrowserSession:
             *(a for p in deny_ports for a in ("--deny-port", str(p))),
             *(a for i in deny_ips for a in ("--deny-ip", i)),
             *(a for c in deny_cidrs for a in ("--deny-cidr", c)),
-            *(["--deny-private"] if deny_private else []),
-            *(a for c in allow_cidrs for a in ("--allow-cidr", c)),
+            *(
+                a
+                for host, port in sorted(target_sites(targets))
+                for a in ("--target", f"[{host}]:{port}" if ":" in host else f"{host}:{port}")
+            ),
         ]
         self._duplex: Duplex | None = None
         # Set BEFORE the corresponding docker command: a cancelled "docker run" may still have
@@ -336,15 +339,14 @@ class BrowserSession:
         deny_ports: Sequence[int] = (),
         deny_ips: Sequence[str] = (),
         deny_cidrs: Sequence[str] = (),
-        deny_private: bool = False,
-        allow_cidrs: Sequence[str] = (),
+        targets: Sequence[str] = (),
     ) -> AsyncIterator[BrowserSession]:
         session = cls(
             runner=runner, image=image, limits=limits, ignore_https_errors=ignore_https_errors,
             spawner=spawn or SubprocessSpawner(), docker=docker,
             deny_hosts=deny_hosts, deny_ports=deny_ports,
             deny_ips=deny_ips, deny_cidrs=deny_cidrs,
-            deny_private=deny_private, allow_cidrs=allow_cidrs,
+            targets=targets,
         )  # fmt: skip
         try:
             await session._start()

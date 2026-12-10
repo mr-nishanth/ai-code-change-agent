@@ -5,7 +5,7 @@ One port instance is one disposable session for one agent phase: after the provi
 exits every call fails with `session_closed`.
 """
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from contextlib import AbstractAsyncContextManager
 from typing import Any, Protocol
 
@@ -42,13 +42,14 @@ class BrowserPort(Protocol):
 
 
 class BrowserProvider(Protocol):
-    """Opens a fresh disposable browser session; the context exit removes everything."""
+    """Opens a fresh disposable browser session; the context exit removes everything. `targets`
+    are the job's own URLs: the only private destinations the session may reach."""
 
     policy: DestinationPolicy  # the hard-deny rules a Story's URLs are checked against
     ignore_hosts: frozenset[str]  # hosts that are never application targets (the Jira site)
 
     def open(
-        self, evidence: BrowserEvidenceContext | None = None
+        self, evidence: BrowserEvidenceContext | None = None, *, targets: Sequence[str] = ()
     ) -> AbstractAsyncContextManager[BrowserPort]: ...
 
     def credential_refs(self, hosts: Iterable[str]) -> tuple[str, ...]:

@@ -142,6 +142,12 @@ async def app() -> AsyncIterator[str]:
         yield s.ip
 
 
+def reach(ip: str) -> list[str]:
+    """Every origin of the test website, as job targets: the tests that prove nothing leaks to the
+    second origin must be able to reach it over the network."""
+    return [f"http://{ip}:{port}/" for port in (APP_PORT, 8081, OTHER_PORT)]
+
+
 def left_over(session: BrowserSession | str) -> list[str]:
     """Containers and networks still labelled with this session id."""
     session_id = session if isinstance(session, str) else session.id
