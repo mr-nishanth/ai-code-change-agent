@@ -93,7 +93,6 @@ Full per-variable reference: [Jira REST](#jira-rest) and [GitHub](#github) below
 | Variable | Default | Secret | Read by | Purpose |
 |---|---|---|---|---|
 | `APP_ENV` | `development` |  | all | Deployment environment: development, test, staging, production. development/test need the local Floci endpoint; staging/production refuse every local endpoint override, the worker there needs LLM_PROVIDER=bedrock and the Lambda the webhook secret and project keys. |
-| `APP_NAME` | `ai-code-change-agent` |  | worker | Application name; the LangSmith project when LANGSMITH_PROJECT and LANGSMITH_AGENT_ID are unset. |
 | `LOG_LEVEL` | `INFO` |  | all | Log level: DEBUG, INFO, WARNING, ERROR. |
 | `LOG_JSON` | `true` |  | all | true: JSON log lines (structlog); false: console format. |
 
@@ -312,23 +311,6 @@ These variables carry the `ACCA_` prefix so the standard `AWS_*` variables of a 
 | `ACCA_SQS_JOB_QUEUE_NAME` | `acca-local-jobs` |  | worker, CLI | Job queue (standard queue with a DLQ). Its URL is resolved once with `GetQueueUrl`. |
 | `ACCA_S3_BUCKET_NAME` | `acca-local-artifacts` |  | worker, CLI | Artifact bucket (`artifacts/` and offloaded `checkpoints/`). `checkpoints/` holds checkpoint payloads over 358,400 bytes. |
 | `ACCA_CHECKPOINT_TTL_DAYS` | `30` |  | worker | Workflow checkpoint retention (DynamoDB TTL and S3 lifecycle, 1..365); the coding agent itself is not checkpointed, so screenshots and attachment images never land here. An attempt left at an approval gate longer than this cannot resume: approving it fails the attempt with `checkpoint_expired` (job DEAD, active guard released, one Jira failure comment; a multi-repository child is reported in its parent's comment instead), so start a new attempt. |
-
-
-## LangSmith tracing (worker only)
-
-The worker exports exactly these variables at start-up (`core/tracing.py`), removes legacy `LANGCHAIN_PROJECT`/`LANGCHAIN_SESSION` destinations and flushes traces at shutdown. Agent runs are named `coding-agent-<phase>` and carry `thread_id` (`attempt:<id>:planning:<8 hex>` or `attempt:<id>:implementation:<repair count>:<8 hex>`), `phase` metadata and tags, which child runs inherit. The Lambda never traces.
-
-| Variable | Default | Secret | Read by | Purpose |
-|---|---|---|---|---|
-| `LANGSMITH_TRACING` | `false` |  | worker | Trace Deep Agents, LangChain and LangGraph runs. Requires `LANGSMITH_API_KEY`. |
-| `LANGSMITH_API_KEY` | - | **yes** | worker | Required: when LANGSMITH_TRACING=true. LangSmith API key. |
-| `LANGSMITH_ENDPOINT` | (US cloud) |  | worker | Region or self-hosted API URL (https). |
-| `LANGSMITH_WORKSPACE_ID` | - |  | worker | Workspace, when the key can reach several. |
-| `LANGSMITH_AGENT_ID` | - |  | worker | Agent-based workspace destination (with LANGSMITH_AGENT_ENVIRONMENT). |
-| `LANGSMITH_AGENT_ENVIRONMENT` | `local` |  | worker | local, development, staging, production. |
-| `LANGSMITH_PROJECT` | (APP_NAME) |  | worker | Project-based workspace destination; never together with LANGSMITH_AGENT_ID. |
-| `LANGSMITH_HIDE_INPUTS` | `false` |  | worker | Keep run inputs (issue and repository content) out of LangSmith. With `BROWSER_ENABLED` and `LANGSMITH_TRACING` in staging/production both hide flags are required (the worker refuses to start otherwise): browser snapshots, screenshots, typed text and URLs are tool outputs. |
-| `LANGSMITH_HIDE_OUTPUTS` | `false` |  | worker | Keep run outputs out of LangSmith. |
 
 
 ## Budgets and limits

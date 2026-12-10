@@ -61,7 +61,6 @@ from ai_code_change_agent.application.workspaces.target_baseline import TargetBa
 from ai_code_change_agent.core.config import Settings
 from ai_code_change_agent.core.errors import ConfigurationError
 from ai_code_change_agent.core.logging import get_logger
-from ai_code_change_agent.core.tracing import configure_tracing, flush_traces
 from ai_code_change_agent.domain.attachments import Limits, request_limit
 from ai_code_change_agent.domain.browser.destinations import (
     DestinationPolicy,
@@ -244,14 +243,6 @@ def build_browser_provider(
     ips = frozenset(h for h in extra_hosts if parse_ip(h) is not None) | own_ips
     ports = (own_ports - {80, 443}) | settings.browser_deny_ports  # never all web browsing
     jira_host = urlsplit(settings.jira_base_url).hostname if settings.jira_base_url else None
-    require_trace_privacy(settings)
-    if (
-        settings.browser_credentials_file is not None
-        and settings.langsmith_tracing
-        and not (settings.langsmith_hide_inputs and settings.langsmith_hide_outputs)
-    ):  # a logged-in page would be sent to a third party
-        msg = "BROWSER_CREDENTIALS_FILE needs LANGSMITH_HIDE_INPUTS and LANGSMITH_HIDE_OUTPUTS"
-        raise ConfigurationError(msg)
     credentials = None
     if settings.browser_credentials_file is not None:
         try:  # a configured file that cannot be trusted stops the worker at start-up
@@ -276,24 +267,6 @@ def build_browser_provider(
         screenshot_max_bytes=settings.browser_screenshot_max_bytes,
         max_screenshots=settings.browser_max_screenshots_per_attempt,
     )
-
-
-def require_trace_privacy(settings: Settings) -> None:
-    """Browser tool outputs (page snapshots, screenshots, typed text, URLs) must not go to a
-    third-party trace service in staging/production: tracing a browser there needs both LangSmith
-    hide flags. Development only warns. The flags hide ALL inputs and outputs of the traces:
-    there is no selective redaction."""
-    if not settings.browser_enabled or not settings.langsmith_tracing:
-        return
-    if settings.langsmith_hide_inputs and settings.langsmith_hide_outputs:
-        return
-    if settings.app_env in ("staging", "production"):
-        msg = (
-            "LANGSMITH_TRACING with BROWSER_ENABLED in staging/production needs "
-            "LANGSMITH_HIDE_INPUTS and LANGSMITH_HIDE_OUTPUTS: page content must not reach traces"
-        )
-        raise ConfigurationError(msg)
-    _log.warning("browser_page_content_reaches_langsmith_traces")
 
 
 def _browser_policy(
@@ -909,7 +882,6 @@ async def worker_app(settings: Settings, aws: AwsClients | None = None) -> Async
     and production also on a provider other than bedrock) and on a missing application or
     checkpoint table."""
     require_worker_environment(settings)
-    tracing = configure_tracing(settings)  # LangSmith: worker only, off unless configured
     clients = aws or AwsClients(settings)
     jira = build_jira_reader(settings)
     if jira is None:
@@ -1095,8 +1067,6 @@ async def worker_app(settings: Settings, aws: AwsClients | None = None) -> Async
         ):  # a cancelled phase's cleanup, not abandoned
             _log.warning("sandbox_teardown_unfinished_at_shutdown")
         await jira.aclose()
-        if tracing:
-            flush_traces()
 
 
 def note_manual_final_approval(settings: Settings) -> None:

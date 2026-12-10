@@ -11,7 +11,6 @@
 | Docker | Sandboxes and validation containers (offline, hardened) | `WORKSPACE_*` | Docker integration tests |
 | Websites named by an issue (optional, off by default) | Disposable Playwright browser behind a policy proxy: read-only browsing, one narrow login, screenshots the model can see, evidence artifacts ([ADR-018](decisions/ADR-018-browser-credentials-login-and-screenshot-evidence.md), [S2138](S2138-DYNAMIC-BROWSER-ARCHITECTURE.md)) | `BROWSER_*`, `BROWSER_CREDENTIALS_FILE` | Real-Docker browser tests; no real site, no real issue yet |
 | AWS DynamoDB, SQS, S3 (locally Floci) | All state, job state and delivery, checkpoints, cost ledger, artifacts ([ADR-015](decisions/ADR-015-dynamodb-sqs-s3-persistence.md)) | `ACCA_*` ([CONFIGURATION.md](CONFIGURATION.md#aws-services-dynamodb-sqs-s3)) | Floci integration tests; real AWS not yet |
-| LangSmith (optional) | Tracing (off by default) | `LANGSMITH_*` | Configuration tests |
 
 Variable names and defaults: [CONFIGURATION.md](CONFIGURATION.md). Approval and delivery rules: [architecture/HLD.md](architecture/HLD.md#61-approval-gates). STS caller identity is attribution, not authorisation: [SECURITY.md](SECURITY.md).
 

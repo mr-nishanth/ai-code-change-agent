@@ -463,15 +463,9 @@ class CodingAgent:
         """`retask(dropped)` rebuilds the task text without the attachments the provider refused
         (they are listed as not available instead), for the one retry after a drop."""
         guard = self._guards.pop(thread_id, None)
-        phase = thread_id.split(":")[2] if thread_id.count(":") >= 2 else "agent"
         config: dict[str, Any] = {
             "recursion_limit": self._config.recursion_limit,
             "configurable": {"thread_id": thread_id},
-            # Tracing (LangSmith, when enabled): one thread per attempt phase; metadata is
-            # inherited by every child run (model, tools, subagents).
-            "run_name": f"coding-agent-{phase}",
-            "tags": ["ai-code-change-agent", f"phase:{phase}"],
-            "metadata": {"thread_id": thread_id, "phase": phase},
         }
         if self._callbacks is not None:
             config["callbacks"] = list(self._callbacks(thread_id))

@@ -84,11 +84,6 @@ _EMPTY_IS_UNSET = (
     "llm_fallback_model",
     "anthropic_api_key",
     "bedrock_region",
-    "langsmith_api_key",
-    "langsmith_endpoint",
-    "langsmith_workspace_id",
-    "langsmith_agent_id",
-    "langsmith_project",
     "bedrock_credentials_profile",
     "workspace_root",
     "artifact_root",
@@ -255,7 +250,6 @@ class Settings(BaseSettings):
 
     # ---- application ----------------------------------------------------------------------
     app_env: Environment = "development"
-    app_name: str = Field(default="ai-code-change-agent", pattern=r"^[a-z][a-z0-9-]{1,62}$")
     log_level: LogLevel = "INFO"
     log_json: bool = True
 
@@ -471,20 +465,6 @@ class Settings(BaseSettings):
     browser_screenshot_enabled: bool = True
     browser_screenshot_max_bytes: int = Field(default=3_750_000, ge=10_000, le=3_750_000)
     browser_max_screenshots_per_attempt: int = Field(default=10, ge=1, le=50)
-
-    # ---- LangSmith tracing (worker only; off by default) ---------------------------------------
-    # Story text and repository content appear in traces unless the hide flags are set.
-    langsmith_tracing: bool = False
-    langsmith_api_key: SecretStr | None = None
-    langsmith_endpoint: str | None = None  # region or self-hosted API URL (default: US cloud)
-    langsmith_workspace_id: str | None = None
-    langsmith_agent_id: str | None = (
-        None  # agent-based workspace (with LANGSMITH_AGENT_ENVIRONMENT)
-    )
-    langsmith_agent_environment: Literal["local", "development", "staging", "production"] = "local"
-    langsmith_project: str | None = None  # project-based workspace (never with an agent id)
-    langsmith_hide_inputs: bool = False
-    langsmith_hide_outputs: bool = False
 
     # ---- jobs and workflow -------------------------------------------------------------------
     # automatic: PLAN and FINAL gates are decided by deterministic policy (hash-bound records,
@@ -828,15 +808,6 @@ class Settings(BaseSettings):
         rest = [self.jira_base_url, self.jira_email, self.jira_api_token]
         if any(rest) and not all(rest):
             msg = "JIRA_BASE_URL, JIRA_EMAIL and JIRA_API_TOKEN must be set together"
-            raise ValueError(msg)
-        if self.langsmith_tracing and self.langsmith_api_key is None:
-            msg = "LANGSMITH_TRACING=true needs LANGSMITH_API_KEY"
-            raise ValueError(msg)
-        if self.langsmith_agent_id and self.langsmith_project:
-            msg = "set LANGSMITH_AGENT_ID or LANGSMITH_PROJECT, not both"
-            raise ValueError(msg)
-        if self.langsmith_endpoint and not self.langsmith_endpoint.startswith("https://"):
-            msg = "LANGSMITH_ENDPOINT must be an https:// URL"
             raise ValueError(msg)
         if self.job_heartbeat_seconds * 2 > self.job_lease_seconds:
             msg = "JOB_HEARTBEAT_SECONDS must be at most half of JOB_LEASE_SECONDS"

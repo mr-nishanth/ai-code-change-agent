@@ -36,7 +36,7 @@ src/ai_code_change_agent/
     lambda_handler.py     Lambda entry point: HTTP API payload 2.0 event -> ReceiveJiraWebhook -> response
     http.py               the webhook's HTTP contract (rejection code -> status and error code, JSON bodies)
     intake.py             intake-only wiring (app table, build_webhook_service), re-used by composition
-  core/                   config.py (Settings), logging.py, tracing.py, reference_hosts.py, errors.py
+  core/                   config.py (Settings), logging.py, reference_hosts.py, errors.py
   domain/
     changes/              request, attempt, approval models; attempt state machine; multi-repo declarations
     repositories/         selection (extractor), target, profile, command policy, resolution outcomes, templates
@@ -120,12 +120,12 @@ Main package responsibilities:
 
 Startup order:
 
-1. `require_worker_environment`: in staging/production `LLM_PROVIDER` must be `bedrock` (`ConfigurationError`; a worker-only rule, not in Settings). Then `configure_tracing` (LangSmith, worker only) (`:521`), `AwsClients` (`:522`).
+1. `require_worker_environment`: in staging/production `LLM_PROVIDER` must be `bedrock` (`ConfigurationError`; a worker-only rule, not in Settings). Then `AwsClients` (`:522`).
 2. Fail fast: Jira REST configured (`:523-526`); a GitHub token configured (`GITHUB_PAT_TOKENS` or `GITHUB_PAT_TOKEN`, `build_github_credentials`); `WORKSPACE_ROOT` and `WORKSPACE_IMAGE` (`:292-297`, `:533`); `ARTIFACT_ROOT` for the dependency preparer (`:316-320`, `:603`); a commit identity (`commit_identity`); the approval signing key (`open_change_service`); app, checkpoint and repository-mapping tables `ACTIVE` (`require_tables`). The model factory raises when `LLM_MODEL` and the provider's key or region are missing (`providers/llm/factory.py:47-81`).
 3. Build: `CodeChangeService(max_repairs)` (`:489-493`), `DockerWorkspaceRuntime` (`:299-313`), `DynamoUsageStore`, `DynamoSqsJobQueue` with separate heartbeat clients (`:137-149`), `CostReporter`, `PriceTable`, `UsageTracker` with the phase budget (`:545-552`), `DynamoDBSaver` (`:555`), `ArtifactService` on S3 (`:279-289`, `:556`), `DurableJiraReporter` (`:558-561`), `LiveRepositoryResolver` (`:562`), multi-repo `Coordinator` (`:563-572`), the dependency preparer plus a best-effort cleanup of dependency containers and build directories a dead worker left behind (`_reap_dependency_orphans`, `:323-333`, `:573-574`), `StepDependencies` including `CodingAgent` (`:575-609`), `ValidationEngine` (`:709-712`), delivery publishers (the GitHub publisher for the configured credentials, `build_delivery_publishers`).
 4. Graph: `WorkflowRunner(build_graph(CodeChangeSteps(deps), saver))` (`:610-611`); `AttemptRecovery` (`:613-619`).
 5. Handlers per job kind (`:630-643`), dead hooks (`:652-657`), periodic task `("jira_report_retry", reporter.retry_due)` (`:658`), `Worker(...)` (`:644-659`).
-6. Shutdown (`finally`): close the Jira client; flush traces when tracing is on (`:661-664`).
+6. Shutdown (`finally`): close the Jira client.
 
 Execution images: `{"python": WORKSPACE_IMAGE}` only (`composition.py:421-424`).
 
@@ -468,7 +468,7 @@ Optional fallback (`LLM_FALLBACK_MODEL`, same provider): `composition.build_fall
 
 ### 6.7 Tracing
 
-LangSmith, worker only, off by default. `configure_tracing` exports `LANGSMITH_*`, removes legacy `LANGCHAIN_*` variables, uses `APP_NAME` as the default project, honours hide-inputs/outputs, and traces are flushed on exit (`core/tracing.py:1-55`; `composition.py:521`, `:661-664`). Agent runs are tagged `ai-code-change-agent` and `phase:<phase>` (`agents/coding/agent.py:175-183`).
+None. LangChain would export every run to LangSmith if the process environment asked for it, and prompts carry Jira and repository content, so importing the package turns that off (`src/ai_code_change_agent/__init__.py`).
 
 ## 7. Docker execution
 
@@ -914,7 +914,6 @@ Env names are case-insensitive. No values of secrets are shown; secrets are `Sec
 | Env var | Default | Required | Secret | Process | Purpose |
 |---|---|---|---|---|---|
 | `APP_ENV` | `development` | no | no | all | `development`, `test`, `staging` or `production`; drives the guards in 12.2 (:69) |
-| `APP_NAME` | `ai-code-change-agent` | no | no | W | default LangSmith project (:70) |
 | `LOG_LEVEL` | `INFO` | no | no | all | log level (:73) |
 | `LOG_JSON` | `true` | no | no | all | JSON logs (:74) |
 
@@ -1028,20 +1027,6 @@ Env names are case-insensitive. No values of secrets are shown; secrets are `Sec
 | `REFERENCE_MAX_BYTES` | 1 MiB | no | no | W | response cap (:204) |
 | `REFERENCE_TIMEOUT_SECONDS` | `20.0` | no | no | W | fetch timeout (:205) |
 
-**LangSmith**
-
-| Env var | Default | Required | Secret | Process | Purpose |
-|---|---|---|---|---|---|
-| `LANGSMITH_TRACING` | `false` | no | no | W | enable tracing (:209) |
-| `LANGSMITH_API_KEY` | none | when tracing | yes | W | API key (:210) |
-| `LANGSMITH_ENDPOINT` | none | no | no | W | https API URL (:211) |
-| `LANGSMITH_WORKSPACE_ID` | none | no | no | W | workspace (:212) |
-| `LANGSMITH_AGENT_ID` | none | no (exclusive with project) | no | W | agent-based workspace (:213-215) |
-| `LANGSMITH_AGENT_ENVIRONMENT` | `local` | no | no | W | `local`, `development`, `staging` or `production` (:216) |
-| `LANGSMITH_PROJECT` | none (tracing falls back to `APP_NAME`) | no (exclusive with agent id) | no | W | project (:217) |
-| `LANGSMITH_HIDE_INPUTS` | `false` | no | no | W | hide inputs in traces (:218) |
-| `LANGSMITH_HIDE_OUTPUTS` | `false` | no | no | W | hide outputs in traces (:219) |
-
 **Jobs and workflow**
 
 | Env var | Default | Required | Secret | Process | Purpose |
@@ -1063,7 +1048,6 @@ Env names are case-insensitive. No values of secrets are shown; secrets are `Sec
 
 - `GITHUB_PAT_TOKEN` and every `GITHUB_PAT_TOKENS` value must be fine-grained or classic personal access tokens; `GITHUB_PAT_TOKENS` must be a non-empty JSON object of valid, unique owners, with no fine-grained token under two owners; the same owner in `GITHUB_PAT_TOKENS` and `GITHUB_PAT_TOKEN_OWNER` is refused; `JIRA_OPTIONS_FIELD` must match `customfield_<number>`; the commit identity values are validated. Settings errors hide input values (`hide_input_in_errors`).
 - Jira base URL, email and token: all or none.
-- `LANGSMITH_TRACING` needs the key; agent id and project are mutually exclusive; the endpoint must be https.
 - `JOB_HEARTBEAT_SECONDS * 2 <= JOB_LEASE_SECONDS`; `JOB_SWEEP_SECONDS >= JOB_RELAY_SECONDS`.
 - `staging`/`production`: process-specific, not in Settings. The worker requires `LLM_PROVIDER=bedrock` (`composition.require_worker_environment`, `ConfigurationError`); the webhook Lambda requires `JIRA_WEBHOOK_SECRET` and `JIRA_PROJECT_KEYS` (`WebhookHandler.from_settings`, `WebhookNotConfiguredError`, answered 503 `webhook_not_configured`).
 - `development`/`test` require `ACCA_AWS_ENDPOINT_URL` (http, loopback or single-label Docker host, no path or credentials); `staging`/`production` forbid it (`:403-427`, `:497-512`). Ambient AWS profile and config files are disabled locally and `AWS_ENDPOINT_URL*` is ignored (`integrations/aws/clients.py:38-53`).
@@ -1092,7 +1076,7 @@ Program `ai-code-change`, global `--json` (`cli/main.py:65-73`). There is no HTT
 - **Event names** include `webhook_processed`, `job_claimed`, `job_succeeded`, `job_dead`, `job_lease_lost`, `automatic_decision`, `workflow_finished`, `jira_report_cancelled`.
 - **Request ids:** the webhook Lambda takes the first value matching `^[A-Za-z0-9._-]{1,128}$` from the `X-Request-ID` header, the API Gateway `requestContext.requestId` or the Lambda `aws_request_id`, else generates one; it binds it to the log context and returns it in the `x-request-id` response header and in error bodies (`ingress/lambda_handler.py` `_request_id`).
 - **Health:** none. FastAPI, its `/health/live` and `/health/ready` routes and the API container were removed (ADR-016).
-- **Tracing:** LangSmith, worker only (6.7).
+- **Tracing:** none (6.7).
 - **Costs:** per-attempt and session reports (6.6), `ai-code-change costs`.
 - **Metrics and alarms:** none in code. No log shipping in code (UNVERIFIED for production).
 
