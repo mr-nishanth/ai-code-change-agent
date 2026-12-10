@@ -9,6 +9,8 @@ vpc_id        = "vpc-default-us-east-1"
 subnet_id     = "subnet-default-us-east-1-a"
 ami_id        = "ami-acca-ubuntu2404"
 instance_type = "t4g.medium"
+# The approved browser image is linux/amd64.
+browser_enabled = false
 
 jira_project_keys         = ["SHOP"]
 jira_base_url             = "https://jira.invalid"

@@ -113,9 +113,9 @@ variable "root_volume_gb" {
 }
 
 variable "browser_enabled" {
-  description = "BROWSER_ENABLED: also load the approved browser image (release/browser-image.json)."
+  description = "BROWSER_ENABLED (on by default, as in the application): also load the approved browser image (release/browser-image.json)."
   type        = bool
-  default     = false
+  default     = true
 }
 
 variable "worker_environment" {

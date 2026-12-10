@@ -4,6 +4,7 @@ aws_region = "us-east-1"
 vpc_id    = "vpc-0123456789abcdef0"
 subnet_id = "subnet-0123456789abcdef0"
 # associate_public_ip_address = true  # public subnet without a NAT gateway
+# browser_enabled = false             # the browser is on by default
 
 jira_project_keys         = ["SHOP"]
 jira_base_url             = "https://your-site.atlassian.net"
