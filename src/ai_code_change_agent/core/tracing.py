@@ -1,4 +1,4 @@
-"""LangSmith tracing for the worker (the API never traces).
+"""LangSmith tracing for the worker (the webhook Lambda never traces).
 
 LangChain, LangGraph and Deep Agents trace automatically through the LangSmith SDK, which reads the
 process environment. Settings load `.env` without exporting it, so the worker exports exactly the

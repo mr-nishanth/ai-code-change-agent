@@ -45,7 +45,6 @@ except ImportError:  # standalone in the browser container: protocol.py is mount
 Result = dict[str, Any]
 Write = Callable[[bytes], None]
 _READ_CHUNK = 65_536
-_MAX_URL_CHARS = 8_192
 _WHEEL_STEP = int(protocol.VIEWPORT[1] * 0.8)
 _E = protocol.ErrorCode
 _VALID_HOST = re.compile(r"[a-z0-9.:\[\]_-]{1,255}")  # the worker sends the canonical host

@@ -40,7 +40,7 @@ from ai_code_change_agent.persistence.dynamodb.errors import CorruptItemError, I
 from ai_code_change_agent.persistence.dynamodb.table import Table
 
 _FIELDS = frozenset({"number", "feedback", "attempt_id", "parent_attempt_id", "reason"})
-MAX_FEEDBACK_CHARS = 8000
+MAX_STORED_FEEDBACK_CHARS = 8000
 SLOT_RESERVED = "reserved"
 SLOT_STARTED = "started"
 _TERMINAL = sorted(s.value for s in REVISION_TERMINAL)
@@ -147,7 +147,7 @@ class DynamoRevisionStore:
             if value is None:
                 continue
             if name == "feedback":
-                value = str(value)[:MAX_FEEDBACK_CHARS]
+                value = str(value)[:MAX_STORED_FEEDBACK_CHARS]
             elif isinstance(value, uuid.UUID):
                 value = str(value)
             values[f":{name}"] = value

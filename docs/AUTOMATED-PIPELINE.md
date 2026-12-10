@@ -5,7 +5,7 @@ An Ops user creates a Jira Story that names a repository. The platform plans, pr
 ## Flow
 
 ```
-Jira issue_created ─► API (HMAC, dedupe) ─► intake job (DynamoDB + SQS)
+Jira issue_created ─► webhook Lambda (HMAC, dedupe) ─► intake job (DynamoDB + SQS)
    ─► Jira GET issue ─► "Target Repositories" field (JIRA_REPOSITORY_FIELD) ─► live GET per repository
       with its owner's PAT (GITHUB_PAT_TOKENS; selected repositories are the authority; all or
       nothing; active, writable Python repo; built-in profile)
@@ -114,4 +114,4 @@ There is no repository registry (removed, ADR-020). The PLAN gate still rejects 
 
 ## Several repositories in one Story
 
-Declare each repository with its own `Repository:` line, optionally with `Role:`, `Responsibility:` and `Depends on:`. The worker runs one isolated child per repository in dependency order, hands upstream contracts to dependents and posts one aggregated Jira comment. See [MULTI-REPOSITORY.md](MULTI-REPOSITORY.md).
+Select several values in the "Target Repositories" field; they create a parent. Description blocks only annotate them (`Role:`, `Responsibility:`, `Depends on:`). The worker runs one isolated child per repository in dependency order, hands upstream contracts to dependents and posts one aggregated Jira comment. See [MULTI-REPOSITORY.md](MULTI-REPOSITORY.md).

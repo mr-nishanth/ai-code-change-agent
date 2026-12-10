@@ -20,7 +20,7 @@ AI Code Change Agent turns a Jira Story into reviewed-ready **draft pull request
 Jira Story created ("Target Repositories" field: owner/repo, ...)
   -> webhook -> HTTP API -> Lambda: verify HMAC, dedupe, store, queue "intake" job
   -> worker intake: re-read the Story from Jira (payload is never trusted)
-       -> extract exactly one `owner/repo` (`Repository:` line), authorise it live with the PAT
+       -> read `owner/repo` from the "Target Repositories" field, authorise it live with the PAT
           (GET /repos/{owner}/{repo}); store the target (GitHub id, canonical name, default branch)
        -> create attempt -> start the LangGraph workflow (checkpointed in DynamoDB)
   1 prepare    pin the default branch to one commit (GitHub PAT; the repository is re-read first)
@@ -49,7 +49,7 @@ Jira Story created ("Target Repositories" field: owner/repo, ...)
 
 ## Multi-repository Story
 
-Several `Repository:` lines (with optional `Role`, `Responsibility` and `Depends on`) create a parent with one child per repository:
+Several values in the "Target Repositories" field create a parent with one child per repository (description blocks only annotate them with `Role`, `Responsibility` and `Depends on`):
 - **Before anything runs:** every repository must resolve, and the dependency graph must have no cycle. Otherwise nothing runs and Jira gets one comment explaining why.
 - **Isolation:** each child runs the full single-repository flow above, in its own workspace, sandbox, agent thread and branch, with its own PR.
 - **Order:** children start in dependency order. An upstream child publishes its API contract (an immutable, hashed artifact), and its dependents receive it as read-only context.
@@ -78,7 +78,7 @@ When the Story text names a website (a labelled or lone URL) and `BROWSER_ENABLE
 ## Where to go next
 
 - **Set up and run:** [GETTING-STARTED.md](GETTING-STARTED.md); local POC commands and test levels: [LOCAL-POC.md](LOCAL-POC.md).
-- **Run a real Story locally (no ngrok):** `make run-story ISSUE=KAN-123`. It reads the Story you created, checks it, asks you to confirm and posts the signed `jira:issue_created` to the local Floci HTTP API. The worker then re-reads the Story itself and runs the whole flow. `make webhook-synthetic` sends a synthetic delivery without Jira.
+- **Run a real Story locally (no ngrok):** `make run-story ISSUE=KAN-123`. It reads the Story you created, checks it and posts the signed `jira:issue_created` to the local Floci HTTP API. The worker then re-reads the Story itself and runs the whole flow. `make webhook-synthetic` sends a synthetic delivery without Jira.
 - **Configuration:** [CONFIGURATION.md](CONFIGURATION.md).
 - **Security:** [SECURITY.md](SECURITY.md).
 - **Architecture and decisions:** [ARCHITECTURE.md](ARCHITECTURE.md), [ARCHITECTURE-DECISIONS.md](ARCHITECTURE-DECISIONS.md).

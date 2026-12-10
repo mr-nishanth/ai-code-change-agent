@@ -4,8 +4,9 @@ Design: docs/S2138-DYNAMIC-BROWSER-ARCHITECTURE.md.
 
 Sibling of egress_proxy.py (the pip resolver's proxy, ADR-010), which is left untouched: that
 proxy permits a fixed list of public hosts on port 443; this one permits ANY destination except
-ACCA infrastructure (destinations.py). Same deployment pattern: a short-lived container with the
-standard library only, attached to the browser's `--internal` network and to the default bridge.
+ACCA infrastructure and any private address the issue does not name (destinations.py). Same
+deployment pattern: a short-lived container with the standard library only, attached to the
+browser's `--internal` network and to the default bridge.
 The browser container is attached ONLY to the internal network, so this proxy is its single path
 out; a process that ignores it has no route at all.
 
@@ -632,18 +633,13 @@ def _policy(a: argparse.Namespace) -> destinations.DestinationPolicy:
 
 
 async def main(argv: list[str] | None = None) -> None:
-    p = argparse.ArgumentParser()
+    p = _policy_parser()
     p.add_argument("--port", type=int, default=3128)
     p.add_argument("--lifetime", type=float, default=3600.0)
     p.add_argument("--idle", type=float, default=120.0)
     p.add_argument("--connect-timeout", type=float, default=10.0)
     p.add_argument("--max-bytes", type=int, default=200 * 1024 * 1024)
     p.add_argument("--max-connections", type=int, default=64)
-    p.add_argument("--target", action="append", default=[])
-    p.add_argument("--deny-port", action="append", default=[])
-    p.add_argument("--deny-host", action="append", default=[])
-    p.add_argument("--deny-cidr", action="append", default=[])
-    p.add_argument("--deny-ip", action="append", default=[])
     p.add_argument("--no-detect-gateway", action="store_true")
     a = p.parse_args(argv)
     policy = _policy(a)

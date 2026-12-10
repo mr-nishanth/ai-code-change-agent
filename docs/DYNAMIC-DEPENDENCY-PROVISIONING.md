@@ -22,7 +22,7 @@ Sandbox network is `--network none` in code. The removed name `WORKSPACE_NETWORK
 
 ## Workspace cleanup is a different mechanism
 
-`destroy_attempt_workspaces` removes workspaces and sandbox containers that belong to the attempt currently opening a workspace. Workspaces of other attempts are handled by the workspace reaper (`DockerWorkspaceRuntime.reap_stale_workspaces`, worker start-up and every maintenance round), which decides from the job item's lease and the attempt's status, never from age alone. Dependency `reap_orphans` covers only resolver, installer and egress-proxy containers. See [OPERATIONS-RUNBOOK.md](OPERATIONS-RUNBOOK.md#workspace-limits-and-the-workspace-reaper).
+`destroy_attempt_workspaces` removes workspaces and sandbox containers that belong to the attempt currently opening a workspace. Workspaces of other attempts are handled by the workspace reaper (`DockerWorkspaceRuntime.reap_stale_workspaces`, worker start-up and every maintenance round), which decides from the job item's lease and the attempt's status, never from age alone. Dependency `reap_orphans` covers only resolver, installer and egress-proxy containers. See [OPERATIONS-RUNBOOK.md](OPERATIONS-RUNBOOK.md#6-workspace-limits-and-the-workspace-reaper).
 
 ## Failure codes
 

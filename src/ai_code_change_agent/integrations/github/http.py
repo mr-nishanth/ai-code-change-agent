@@ -1,7 +1,8 @@
 """Every api.github.com request of the worker goes through `GitHubRequestPolicy.send`.
 
 One policy object per process (built in the composition root, shared by the live repository
-check, the baseline reader and the publisher, which all use the one fine-grained PAT) applies:
+check, the baseline reader and the publisher, which use the repository owner's fine-grained PAT)
+applies:
 
 * **Rate limits.** A 403 or 429 is a rate limit when GitHub says so: the primary limit
   (`x-ratelimit-remaining: 0`, reset at the epoch in `x-ratelimit-reset`), the secondary

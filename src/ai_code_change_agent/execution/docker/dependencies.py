@@ -64,8 +64,6 @@ TLS_CERTIFICATE_ERROR = "dependency_tls_certificate_error"
 DEPENDENCY_NETWORK_ERROR = "dependency_network_error"
 # "No matching distribution" only means a missing wheel when no TLS or network marker explains it.
 WHEEL_UNAVAILABLE = DependencyFailureCode.WHEEL_UNAVAILABLE
-# Any other resolver (pip download) failure.
-DEPENDENCY_RESOLUTION_FAILED = DependencyFailureCode.PREPARATION_FAILED
 
 # A host the resolver egress proxy refused: a policy decision, not an outage.
 EGRESS_DENIED_DETAIL = "host not on the resolver allow-list; do not widen egress without review"

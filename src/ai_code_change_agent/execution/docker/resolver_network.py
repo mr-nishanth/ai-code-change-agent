@@ -48,9 +48,6 @@ def pid_alive(pid: int) -> bool:
     return True
 
 
-_pid_alive = pid_alive
-
-
 @dataclass(frozen=True)
 class ResolverRoute:
     """Where the resolver container runs and the proxy it must use."""

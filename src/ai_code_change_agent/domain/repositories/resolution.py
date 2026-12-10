@@ -23,23 +23,6 @@ class ResolutionOutcome(StrEnum):
     PROFILE_UNSUPPORTED = "PROFILE_UNSUPPORTED"  # archived, or not a Python repository
 
 
-class FollowUp(StrEnum):
-    NONE = "NONE"
-    CLARIFICATION = "CLARIFICATION"
-    OPERATIONS_REVIEW = "OPERATIONS_REVIEW"
-
-
-FOLLOW_UP: dict[ResolutionOutcome, FollowUp] = {
-    ResolutionOutcome.RESOLVED: FollowUp.NONE,
-    ResolutionOutcome.MISSING_REFERENCE: FollowUp.CLARIFICATION,
-    ResolutionOutcome.AMBIGUOUS_REFERENCE: FollowUp.CLARIFICATION,
-    ResolutionOutcome.REFERENCE_INVALID: FollowUp.CLARIFICATION,
-    ResolutionOutcome.ACCESS_REFUSED: FollowUp.OPERATIONS_REVIEW,
-    ResolutionOutcome.PROVIDER_UNAVAILABLE: FollowUp.NONE,
-    ResolutionOutcome.PROFILE_UNSUPPORTED: FollowUp.CLARIFICATION,
-}
-
-
 @dataclass(frozen=True)
 class ResolutionRequest:
     """Untrusted inputs from a Jira Story: the project and the configured reference value(s)."""
@@ -108,7 +91,3 @@ class ResolutionResult:
     @property
     def resolved(self) -> bool:
         return self.outcome is ResolutionOutcome.RESOLVED
-
-    @property
-    def follow_up(self) -> FollowUp:
-        return FOLLOW_UP[self.outcome]

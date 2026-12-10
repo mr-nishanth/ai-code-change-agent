@@ -73,7 +73,6 @@ from ai_code_change_agent.application.jira.comment_lines import (
     BLOCKED_HINTS,
     NO_EXECUTION_IMAGE,
     PLANNING_BLOCKS,
-    TASK_OPTION_UNRECOGNISED,
     VALIDATION_OPT_OUT_NOT_ENABLED,
     VALIDATION_OPT_OUT_NOT_SUPPORTED_FOR_REVISION,
     blocked_by_validation,
@@ -86,6 +85,7 @@ from ai_code_change_agent.application.jira.comment_lines import (
 from ai_code_change_agent.application.jira.ports import JiraIssueReader
 from ai_code_change_agent.application.jira.story import story_of
 from ai_code_change_agent.application.jira.task_options import (
+    TASK_OPTION_UNRECOGNISED,
     TaskOptionError,
     TaskOptions,
     parse_task_options,

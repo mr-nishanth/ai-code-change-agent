@@ -71,7 +71,7 @@ code, not AWS behaviour.
    `s3:DeleteObject` on `artifacts/`.
 3. **Real Bedrock:** model access, the model or inference-profile id and its prices (`LLM_PRICING_FILE`).
    Streaming, prompt caching and error mapping through Bedrock are unverified.
-4. **EC2 with Docker for the worker host process** (it drives the local Docker daemon for the sandbox and the browser). Fargate and Lambda cannot run it (no privileged mode, no host container runtime), and ECS on EC2 would need the Docker socket mounted into the worker, which the architecture forbids. Security re-review of the ADR C2 controls still applies. See [S2138 AWS deployment notes](../S2138-DYNAMIC-BROWSER-ARCHITECTURE.md#aws-deployment-notes-browser).
+4. **EC2 with Docker for the worker host process** (it drives the local Docker daemon for the sandbox and the browser). Fargate and Lambda cannot run it (no privileged mode, no host container runtime), and ECS on EC2 would need the Docker socket mounted into the worker, which the architecture forbids. Security re-review of the ADR C2 controls still applies. See [S2138 AWS deployment notes](../S2138-DYNAMIC-BROWSER-ARCHITECTURE.md#18-aws-deployment-notes-browser).
 5. **Secrets Manager as the source for GitHub/Jira/webhook secrets.**
 6. **CloudWatch as a log/metric sink**, including the DLQ depth alarm.
 7. **Production table settings:** deletion protection on both tables, PITR on the application table (optional on the checkpoint table), encryption at rest, the

@@ -42,7 +42,7 @@ sequenceDiagram
     Q-->>W: ReceiveMessage (long poll, visibility = lease)
     W->>DB: conditional claim (lease, heartbeat), DynamoDB decides ownership
     W->>J: read Story (REST, read-only) and, per phase, its image/PDF attachments by id (validated, stored once in S3, ADR-017)
-    W->>GH: resolve the Story's one owner/repo live with the PAT (read-only GET; PAT selection is the authority, ADR-019)
+    W->>GH: resolve every repository in the Jira field live with its owner's PAT (read-only GET; PAT selection is the authority, ADR-021)
     W->>G: start(attempt)
     G->>GH: re-read repository (token access check) + pin default branch to one commit
     G->>A: planning phase (read-only sandbox) -> plan

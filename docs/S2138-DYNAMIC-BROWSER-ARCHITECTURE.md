@@ -1,8 +1,8 @@
 # S2138: dynamic browser access (architecture)
 
-Status: slices 1 and 2 implemented on `feature/dynamic-browser-access` (base 17e34ea): URL extraction, hard-deny policy, policy proxy,
-the Playwright runner and the disposable Docker session (section 14). Not built yet: agent tools, settings, credentials, artifacts,
-worker wiring. Local POC only; nothing here is production-ready.
+Status: implemented (first built on `feature/dynamic-browser-access`, base 17e34ea): URL extraction, hard-deny policy, policy proxy,
+the Playwright runner and the disposable Docker session (section 14); agent tools, settings and worker wiring (section 15); credentials
+and evidence artifacts (section 17); private destinations (section 20). Local POC only; nothing here is production-ready.
 
 ## 1. Goal and non-goals
 
@@ -56,7 +56,8 @@ The Story is the source. Extraction (`domain/browser/targets.py`, pure):
   numeric hosts (`2130706433`, `0x7f.1`, `017700000001`) are canonicalised to the address a browser would use;
   port 1-65535; fragment dropped; at most 2048 characters. Anything else is rejected with a reason code.
 
-Private IPv4/IPv6 addresses, internal DNS names and plain http are accepted. That is the main use case.
+Private IPv4/IPv6 addresses, internal DNS names and plain http are accepted. That is the main use case. A private
+address is reachable only for the host:port pairs the issue names (section 20).
 
 ## 5. Network boundary
 
@@ -65,7 +66,7 @@ reach other destinations). The boundary is the network:
 
 1. The browser container joins only a Docker `--internal` network (no route to the internet, the host or
    metadata). Its only reachable peer is the **policy proxy** container.
-2. The proxy (stdlib only, `execution/browser/policy_proxy.py`) is attached to that network and to the default
+2. The proxy (stdlib only, `execution/docker/browser_proxy.py`) is attached to that network and to the default
    bridge. Chromium is started with `--proxy-server` pointing at it and `--proxy-bypass-list=<-loopback>` is not
    used; a process that ignores the proxy has no route at all.
 3. For every CONNECT and every plain HTTP request the proxy resolves the name **itself**, checks **every**
@@ -95,8 +96,9 @@ Facts taken from the official documentation (and re-tested here, `scripts/check_
   decides between Chromium's sandbox with that profile and `--no-sandbox` inside our hardened container
   (read-only, non-root, all capabilities dropped, no-new-privileges, internal network), and verifies it on Docker.
 
-What is **not** enforced: which private host a Story points at. A Story author can send the browser to any
-internal website the worker's network can reach. The mitigations are the hard-deny list, no credentials without a
+What is **not** enforced: which private host a Story points at. Private addresses are reachable only for the
+host:port pairs the issue names (section 20), but a Story author can name any internal website the worker's
+network can reach. The mitigations are the hard-deny list, no credentials without a
 bound reference (section 8), and approval for sensitive actions. This is a deliberate decision of the owner.
 
 ## 6. Session lifecycle (per job)

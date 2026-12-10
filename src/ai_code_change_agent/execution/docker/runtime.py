@@ -477,29 +477,6 @@ class DockerWorkspaceRuntime:
             return None  # a copied or forged meta.json: never act on another workspace's behalf
         return meta
 
-    def _handle_from_dir(self, entry: Path) -> WorkspaceHandle | None:
-        if entry.is_symlink() or not entry.is_dir() or not _WORKSPACE_ID.fullmatch(entry.name):
-            return None
-        try:
-            meta = self._read_meta(entry)
-            attempt_id = uuid.UUID(meta["attempt_id"])
-            if str(meta["id"]) != entry.name or str(attempt_id) != entry.parent.name:
-                return None  # a copied or forged meta.json: never act on another workspace
-            if meta.get("status", WorkspaceStatus.ACTIVE.value) != WorkspaceStatus.ACTIVE.value:
-                return None
-            return WorkspaceHandle(
-                id=str(meta["id"]),
-                request_id=uuid.UUID(meta["request_id"]),
-                attempt_id=attempt_id,
-                repository_id=uuid.UUID(meta["repository_id"]),
-                profile_version_id=uuid.UUID(meta["profile_version_id"]),
-                base_commit_sha=str(meta["base_commit_sha"]),
-                baseline_tree_hash=str(meta["baseline_tree_hash"]),
-                created_at=datetime.fromisoformat(str(meta["created_at"])),
-            )
-        except (e.WorkspaceError, KeyError, ValueError, TypeError):
-            return None
-
     # ----- reaper ---------------------------------------------------------------------------
     @property
     def _quarantine_root(self) -> Path:

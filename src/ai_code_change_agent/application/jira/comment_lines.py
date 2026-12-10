@@ -5,6 +5,7 @@ quote ends an assigned value early); a comment holds the decoded text, so it is 
 
 from ai_code_change_agent.agents.coding.schemas import ImplementationPlan
 from ai_code_change_agent.application.artifacts.redaction import find_secrets
+from ai_code_change_agent.application.jira.task_options import TASK_OPTION_UNRECOGNISED
 from ai_code_change_agent.application.workspaces.errors import WORKSPACE_LIMIT_HINTS
 from ai_code_change_agent.validation.decision import command_outcome
 from ai_code_change_agent.validation.schemas import CheckStatus, CommandRecord, ValidationReport
@@ -20,7 +21,6 @@ BLOCKED_HEADLINE = (
 NO_EXECUTION_IMAGE = "no_execution_image_for_toolchain"
 # A BLOCKED attempt that planning ended before any agent run because of the Story's task options
 # (orchestration.steps.CodeChangeSteps.plan): not validation's either.
-TASK_OPTION_UNRECOGNISED = "task_option_unrecognised"
 VALIDATION_OPT_OUT_NOT_ENABLED = "validation_opt_out_not_enabled"
 VALIDATION_OPT_OUT_NOT_SUPPORTED_FOR_REVISION = "validation_opt_out_not_supported_for_revision"
 PLANNING_BLOCKS = frozenset(

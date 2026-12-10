@@ -7,11 +7,12 @@ The same agent runs in two controlled phases:
   read-only mount is the actual boundary;
 - implementation: writable sandbox, structured `ImplementationReport`.
 
-The SDK's built-in tools (ls, read_file, write_file, edit_file, glob, grep, execute, write_todos,
-task) all operate on the `DockerSandbox` backend. The only other tools are the injected,
-harness-side research tools: `fetch_reference` (allow-listed documentation over https, executed
-by the worker, ADR-011) and `search_docs` (injected only with the Anthropic provider and
-REFERENCE_SEARCH_ENABLED). There is no Git, GitHub or Jira access and the sandbox has no network.
+The SDK's built-in tools (ls, read_file, write_file, edit_file, delete, glob, grep, execute, and
+write_todos in the implementation phase; no `task`) all operate on the `DockerSandbox` backend.
+The only other tools are the injected, harness-side research tools: `fetch_reference`
+(allow-listed documentation over https, executed by the worker, ADR-011) and `search_docs`
+(injected only with the Anthropic provider and REFERENCE_SEARCH_ENABLED). There is no Git,
+GitHub or Jira access and the sandbox has no network.
 The agent's own graph has no checkpointer: screenshots and attachment images stay in
 memory and are never written to DynamoDB or S3. Every phase run uses a fresh thread id and
 nothing resumes an agent thread; only the parent workflow graph is checkpointed.

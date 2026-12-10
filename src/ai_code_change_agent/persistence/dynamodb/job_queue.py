@@ -4,8 +4,9 @@ DynamoDB is authoritative; SQS only says "look at job <id>". The job item (`JOB#
 carries the state machine of the former `jobs` table (`QUEUED -> RUNNING -> SUCCEEDED | QUEUED |
 DEAD`) and, through the sparse GSI3, the transactional outbox:
 
-- `GSI3PK = DISPATCH`: the job's message was never sent (a fresh job; the API's intake jobs
-  always start here, since the API never calls SQS). The relay (`dispatch_pending`) sends it.
+- `GSI3PK = DISPATCH`: the job's message was never sent (a fresh job; the webhook Lambda's
+  intake jobs always start here, since the Lambda never calls SQS). The relay (`dispatch_pending`)
+  sends it.
 - `GSI3PK = SWEEP`: the job is not terminal and its message was sent (`dispatched_at`). The sweep
   re-sends a message for such a job when it is overdue: QUEUED and due, or RUNNING with an expired
   lease, by more than the grace period, and not re-sent within it (a lost or dead-lettered message).

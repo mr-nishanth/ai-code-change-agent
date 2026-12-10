@@ -1,5 +1,5 @@
-"""LangGraph checkpoints. The coding agent's runs checkpoint under their own thread ids in the same
-saver as the parent workflow.
+"""LangGraph checkpoints. Only the parent workflow is checkpointed; the coding agent's runs are
+not (agents/coding/agent.py).
 
 `dynamodb_checkpointer` is the DynamoDB saver (`langgraph-checkpoint-aws`, DM 9.4): the checkpoint
 table, strongly consistent reads (a resume job may run on another worker right after the checkpoint
