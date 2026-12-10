@@ -106,6 +106,7 @@ macOS ignores letter case in file names and Linux does not. Graphify resolves im
 |---|---|
 | `build failed (if Graphify ... is not downloaded yet` | `make graphify-setup` |
 | `resolve the source merge conflicts first` | follow [Merge conflicts](#merge-conflicts) |
+| `this clone already has .git/hooks/...` | that hook would stop running; move it away, or call it and `sh scripts/graphify.sh hook` from your own hook setup |
 | `core.hooksPath is already ...` | you use another hook manager; call `sh scripts/graphify.sh hook` from its pre-commit hook |
 | CI says `stale` | `make graphify-refresh`, commit, push |
 

@@ -117,6 +117,17 @@ def test_setup_refuses_to_replace_another_hooks_path(repo: Repo) -> None:
     assert repo.git("config", "core.hooksPath").strip() == ".husky"
 
 
+def test_setup_refuses_to_silence_hooks_already_installed(repo: Repo) -> None:
+    repo.git("config", "--unset", "core.hooksPath")
+    repo.write(".git/hooks/pre-push", "#!/bin/sh\n")
+
+    done = repo.run("sh", "scripts/graphify.sh", "setup")
+
+    assert done.returncode != 0
+    assert "pre-push" in done.stderr
+    assert repo.run("git", "config", "core.hooksPath").stdout == ""
+
+
 def test_first_commit_contains_source_and_only_the_three_artifacts(repo: Repo) -> None:
     assert {"app.py", *ARTIFACTS} <= repo.committed()
     assert {p for p in repo.committed() if p.startswith("graphify-out/")} == set(ARTIFACTS)
@@ -140,6 +151,32 @@ def test_graph_describes_the_staged_version_not_the_working_tree(repo: Repo) -> 
     assert "scratch.py" not in repo.graph()
     assert (repo.path / "app.py").read_text() == "unstaged\n"
     assert repo.git("status", "--porcelain").splitlines() == [" M app.py", "?? scratch.py"]
+
+
+def test_intent_to_add_files_are_not_indexed(repo: Repo) -> None:
+    repo.write("later.py", "not committed yet\n")
+    repo.git("add", "-N", "later.py")
+    repo.write("app.py", "two\n")
+    repo.git("add", "app.py")
+
+    assert repo.commit().returncode == 0
+
+    assert "later.py" not in repo.graph()
+    assert repo.git("status", "--porcelain").splitlines() == [" A later.py"]
+
+
+def test_sparse_checkout_can_still_commit_and_indexes_every_tracked_file(repo: Repo) -> None:
+    repo.write("far/away.py", "far\n")
+    repo.git("add", "-A")
+    assert repo.commit().returncode == 0
+    repo.git("sparse-checkout", "set", "scripts", ".githooks", "graphify-out")
+
+    repo.write("app.py", "sparse\n")
+    repo.git("add", "app.py")
+    done = repo.commit()
+
+    assert done.returncode == 0, done.stderr
+    assert "./far/away.py" in repo.graph()
 
 
 def test_added_renamed_and_deleted_files_are_reflected(repo: Repo) -> None:

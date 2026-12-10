@@ -42,7 +42,10 @@ build() {
   site="$PWD/scripts/graphify_site"
   mkdir "$work/repo"
   # The old graph is left out, so every build starts clean: deletes and renames need no care.
-  git ls-files -z -- . ":(exclude)$OUT" | git checkout-index -z --stdin --prefix="$work/repo/"
+  git ls-files -z -- . ":(exclude)$OUT" |
+    git checkout-index -z --stdin --ignore-skip-worktree-bits --prefix="$work/repo/"
+  # `git add -N` entries are listed (as empty files) but are not part of the commit.
+  git diff -z --name-only --no-renames --diff-filter=A | (cd "$work/repo" && xargs -0 rm -f --)
   (
     # shellcheck disable=SC2046
     unset $(git rev-parse --local-env-vars) $(env | sed -n 's/^\(GRAPHIFY_[A-Z_]*\)=.*/\1/p')
@@ -79,7 +82,16 @@ case "${1:-}" in
 setup)
   current=$(git config --get core.hooksPath || true)
   case "$current" in
-  "" | .githooks) ;;
+  .githooks) ;;
+  "")
+    # Setting core.hooksPath silences everything in .git/hooks.
+    for existing in "$(git rev-parse --git-common-dir)"/hooks/*; do
+      case "$existing" in
+      *.sample | *"/hooks/*") ;;
+      *) die "this clone already has $existing, which would stop running; move it first" ;;
+      esac
+    done
+    ;;
   *) die "core.hooksPath is already '$current'; not replacing it" ;;
   esac
   fetch
