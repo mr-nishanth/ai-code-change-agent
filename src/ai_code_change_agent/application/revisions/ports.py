@@ -60,8 +60,8 @@ class RevisionStore(Protocol):
     ) -> bool:
         """Give back the revision's reservation: deletes its slot (still this revision's and still
         "reserved") and sets the record's `slot_released_at` (and `reason` when given), only
-        while the record has no `agent_started_at`. A started slot, or a slot written before
-        slot states existed, is never released. False when nothing was released."""
+        while the record has no `agent_started_at`: a started slot is never released. False when
+        nothing was released."""
         ...
 
 

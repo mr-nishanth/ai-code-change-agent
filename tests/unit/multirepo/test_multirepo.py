@@ -1027,7 +1027,7 @@ async def test_a_child_that_failed_validation_reports_the_bounded_validation_det
         ],
         "commands": [
             {"command_id": "test", "kind": "test", "status": "FAILED", "exit_code": 1,
-             "duration_ms": 5, "output_tail": "COMMAND OUTPUT NEVER POSTED"},
+             "outcome": "FAILED", "duration_ms": 5, "output_tail": "COMMAND OUTPUT NEVER POSTED"},
         ],
     }  # fmt: skip
     await fail_with_artifact(

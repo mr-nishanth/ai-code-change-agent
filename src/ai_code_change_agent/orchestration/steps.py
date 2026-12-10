@@ -163,7 +163,7 @@ from ai_code_change_agent.orchestration.repair import (
 )
 from ai_code_change_agent.orchestration.transient import GITHUB_TRANSIENT_CODES, transient_cause
 from ai_code_change_agent.validation.classification import ReasonCode
-from ai_code_change_agent.validation.decision import blocking_reason, command_outcome
+from ai_code_change_agent.validation.decision import blocking_reason
 from ai_code_change_agent.validation.eligibility import (
     OPT_OUT_REFUSAL_CODES,
     REFUSAL_CODES,
@@ -988,7 +988,7 @@ class CodeChangeSteps:
                 repository_role=mapped.role if mapped else None,
                 repository_description=mapped.description if mapped else None,
                 # the authorised target's canonical owner/name (a label only: the agent cannot
-                # choose or change the repository); the profile key for a legacy attempt
+                # choose or change the repository); the profile key without a stored target
                 repository_key=a.target.full_name if a.target else profile.repository_key,
                 base_commit_sha=a.base_commit_sha,
                 validation_commands=tuple(" ".join(c.argv) for c in profile.commands),
@@ -1352,7 +1352,7 @@ class CodeChangeSteps:
         tests = [c for c in report.commands if c.kind == "test"]
         # every test command executed and passed: its outcome, not only its exit status (a run
         # that exited 0 but executed nothing is BLOCKED no_tests_executed)
-        executed = tests and all(command_outcome(c) is CheckStatus.PASSED for c in tests)
+        executed = tests and all(c.outcome is CheckStatus.PASSED for c in tests)
         if not report.opted_out and not executed:
             reasons.append("tests_not_executed_and_passed")
         doc = await load_verified(
@@ -1904,8 +1904,8 @@ class CodeChangeSteps:
         # exited 0 without executing anything must not read as PASSED
         commands = (
             ", ".join(
-                f"{c.command_id} {command_outcome(c).value}"
-                + (f" ({c.reason_code})" if command_outcome(c) is not CheckStatus.PASSED else "")
+                f"{c.command_id} {c.outcome.value}"
+                + (f" ({c.reason_code})" if c.outcome is not CheckStatus.PASSED else "")
                 + (f" ({summary})" if (summary := evidence_summary(c)) else "")
                 for c in validation.commands
             )
@@ -2288,7 +2288,7 @@ def report_id_of(a: CodeChangeAttempt) -> str:
 async def end_revision_record(revisions: Any, a: CodeChangeAttempt) -> None:
     """Mirror a terminal revision attempt on its record, shared by the steps and the revision
     handler (ADR-022). An undelivered attempt first releases its reservation (a no-op when the
-    agent started, the slot is legacy, or it was released already); the record becomes terminal
+    agent started, or it was released already); the record becomes terminal
     only after that succeeded. `reason` is the attempt's failure code. Raises what the store
     raises (RevisionConflictError: the record is final already)."""
     if a.revision_id is None or not a.terminal:

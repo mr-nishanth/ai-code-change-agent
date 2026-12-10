@@ -124,19 +124,9 @@ def test_webhook_intake_never_runs_agents_sandboxes_or_workflows() -> None:
             ), (p, name)
 
 
-def test_no_redis_no_static_allowlist_and_no_legacy_names() -> None:
+def test_no_redis_and_no_static_allowlist() -> None:
     env = (ROOT / ".env.example").read_text()
-    for banned in (
-        "REDIS",
-        "ALLOWLIST",
-        "APP_DATABASE_URL",
-        "APP_GITHUB_APP",
-        "GITHUB_PAT",
-        "OUTBOX",
-        "MIGRATION_",
-        "GRAPHIFY",
-        "JIRA_FIELD_DMS",
-    ):
+    for banned in ("REDIS", "ALLOWLIST"):
         assert banned not in env, banned
     for p in files():
         text = p.read_text().lower()

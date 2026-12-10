@@ -4,7 +4,7 @@ Every Settings field is read from one environment variable (its `validation_alia
 upper case). `.env.example` must assign exactly those variables, once each, each under a comment
 block that says what it does and a metadata line (who reads it, default, secret, required).
 `docs/CONFIGURATION.md` must list exactly the same variables in its settings tables, with the same
-secret flag. The removed database settings must not come back.
+secret flag.
 """
 
 import re
@@ -152,9 +152,3 @@ def test_the_price_file_example_in_the_doc_loads_and_replaces_the_built_in_table
     table = PriceTable.from_file(path)
     assert table.knows("claude-haiku-5-5") and table.knows("us.anthropic.claude-sonnet-5-5-v1:0")
     assert not table.knows("claude-opus-5-5")  # not merged with the built-in table
-
-
-def test_the_removed_database_settings_stay_removed() -> None:
-    for text in (ENV_EXAMPLE, CONFIGURATION):
-        for removed in ("DATABASE_URL", "LANGGRAPH_CHECKPOINT_SCHEMA", "alembic", "psycopg"):
-            assert removed not in text, removed

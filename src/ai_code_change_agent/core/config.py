@@ -60,7 +60,6 @@ def valid_github_token(token: str) -> bool:
 JIRA_CUSTOM_FIELD_RE = re.compile(r"customfield_[0-9]{1,18}")
 _IMAGE = re.compile(r"[a-z0-9][a-z0-9._/-]{0,199}(:[A-Za-z0-9._-]{1,128})?(@sha256:[0-9a-f]{64})?")
 _EMPTY_IS_UNSET = (
-    "legacy_max_repair_attempts",
     "browser_image",
     "llm_requests_per_minute",
     "jira_base_url",
@@ -430,11 +429,6 @@ class Settings(BaseSettings):
     # 3 = the first run plus at most two repair runs. The one source of truth for the repair
     # budget; `max_repair_attempts` is derived from it.
     agent_max_repair_cycles: int = Field(default=3, ge=1, le=5)
-    # Deprecated name: it counted repair runs only. Still read so an existing .env keeps its
-    # behaviour (cycles = value + 1); setting it and a different AGENT_MAX_REPAIR_CYCLES is refused.
-    legacy_max_repair_attempts: int | None = Field(
-        default=None, ge=0, le=4, validation_alias="MAX_REPAIR_ATTEMPTS"
-    )
     # Tool calls per agent phase run (LangChain ToolCallLimitMiddleware, exit_behavior="error"):
     # a run past it ends with agent_tool_call_limit. Never disabled.
     agent_max_tool_calls_per_run: int = Field(default=200, ge=10, le=5000)
@@ -704,18 +698,6 @@ class Settings(BaseSettings):
         if self.job_heartbeat_seconds * 2 > self.job_lease_seconds:
             msg = "JOB_HEARTBEAT_SECONDS must be at most half of JOB_LEASE_SECONDS"
             raise ValueError(msg)
-        if self.legacy_max_repair_attempts is not None:
-            derived = self.legacy_max_repair_attempts + 1
-            if (
-                "agent_max_repair_cycles" in self.model_fields_set
-                and self.agent_max_repair_cycles != derived
-            ):
-                msg = (
-                    "MAX_REPAIR_ATTEMPTS is deprecated and disagrees with AGENT_MAX_REPAIR_CYCLES "
-                    "(cycles = repairs + 1); set only AGENT_MAX_REPAIR_CYCLES"
-                )
-                raise ValueError(msg)
-            self.agent_max_repair_cycles = derived
         if self.job_sweep_seconds < self.job_relay_seconds:
             msg = "JOB_SWEEP_SECONDS must be at least JOB_RELAY_SECONDS"
             raise ValueError(msg)

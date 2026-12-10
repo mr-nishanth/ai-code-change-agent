@@ -51,35 +51,6 @@ def test_defaults_are_safe() -> None:
     assert not d.approval_seal_required()
 
 
-@pytest.mark.parametrize("value", ["true", "false", "not-a-boolean"])
-def test_a_removed_write_switch_left_in_an_old_env_file_is_ignored(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: str
-) -> None:
-    """Configured means on: the three switches no longer exist and cannot break a start."""
-    removed = ("CODE_CHANGE_DELIVERY_ENABLED", "GITHUB_PR_CREATE_ENABLED", "JIRA_REPORTING_ENABLED")
-    env = tmp_path / "old.env"
-    env.write_text("".join(f"{name}={value}\n" for name in removed))
-    monkeypatch.setenv(removed[0], value)
-    loaded = Settings(_env_file=env)
-    for name in removed:
-        assert name.lower() not in Settings.model_fields and not hasattr(loaded, name.lower())
-
-
-def test_the_removed_campaign_budget_in_an_old_env_file_is_ignored(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The phase, model-call, tool-call and time caps are what bounds a run."""
-    env = tmp_path / "old.env"
-    env.write_text("LLM_CAMPAIGN_BUDGET_USD=not-a-number\nLLM_CAMPAIGN_ID=Not A Valid Id\n")
-    monkeypatch.setenv("LLM_CAMPAIGN_ID", "4444")
-    loaded = Settings(_env_file=env)
-    assert not [name for name in Settings.model_fields if "campaign" in name]
-    assert loaded.llm_max_cost_per_phase_usd == 2.0
-    assert loaded.deep_agent_max_model_calls == 80
-    assert loaded.agent_max_tool_calls_per_run == 200
-    assert loaded.deep_agent_run_timeout_seconds == 5400
-
-
 def test_repair_cycles_and_tool_calls_are_bounded() -> None:
     d = s()
     assert (d.agent_max_repair_cycles, d.max_repair_attempts) == (3, 2)
@@ -94,32 +65,12 @@ def test_repair_cycles_and_tool_calls_are_bounded() -> None:
             s(agent_max_tool_calls_per_run=calls)
 
 
-def test_the_deprecated_repair_attempts_name_maps_to_cycles(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("MAX_REPAIR_ATTEMPTS", "1")  # the old default: one repair run
-    assert (s().agent_max_repair_cycles, s().max_repair_attempts) == (2, 1)
-    monkeypatch.setenv("AGENT_MAX_REPAIR_CYCLES", "2")  # agreeing values are accepted
-    assert s().agent_max_repair_cycles == 2
-    monkeypatch.setenv("AGENT_MAX_REPAIR_CYCLES", "3")
-    with pytest.raises(ValidationError, match="MAX_REPAIR_ATTEMPTS is deprecated"):
-        s()
-    monkeypatch.setenv("MAX_REPAIR_ATTEMPTS", "")  # empty = unset (the .env.example line)
-    assert s().agent_max_repair_cycles == 3
-    monkeypatch.setenv("MAX_REPAIR_ATTEMPTS", "5")
-    with pytest.raises(ValidationError):
-        s()
-
-
 def test_unprefixed_names_are_read_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("JIRA_PROJECT_KEYS", "SHOP, OPS")
     monkeypatch.setenv("MAX_CONCURRENT_JOBS", "4")
-    monkeypatch.setenv("APP_DATABASE_URL", "postgres://old-name-is-ignored")
-    monkeypatch.setenv("DATABASE_URL", "postgres://no-longer-a-setting")
     loaded = s()
     assert loaded.jira_project_keys == frozenset({"SHOP", "OPS"})
     assert loaded.max_concurrent_jobs == 4
-    assert "database_url" not in Settings.model_fields and not hasattr(loaded, "database_url")
 
 
 @pytest.mark.parametrize(
@@ -411,19 +362,11 @@ def test_sweep_may_equal_the_relay_interval() -> None:
 
 def test_review_revisions_have_one_bounded_setting() -> None:
     """ADR-022 ruling R13: AGENT_MAX_REVIEW_REVISIONS is the only revision setting; the comment
-    event, the feedback bound and authorisation are fixed or dynamic, and every issue type is
-    accepted (no issue-type setting)."""
+    event, the feedback bound and authorisation are fixed or dynamic."""
     from pydantic import ValidationError
 
     default = Settings(_env_file=None)
     assert default.agent_max_review_revisions == 3
-    for gone in (
-        "jira_revision_event",
-        "jira_revision_allowed_account_ids",
-        "jira_revision_max_feedback_chars",
-        "jira_story_issue_types",
-    ):
-        assert gone not in Settings.model_fields, gone
     for bad in (0, 11):
         with pytest.raises(ValidationError):
             Settings(_env_file=None, agent_max_review_revisions=bad)

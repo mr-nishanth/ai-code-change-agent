@@ -25,15 +25,12 @@ _AMBIENT_AWS = (
     "ACCA_SQS_JOB_QUEUE_NAME",
     "ACCA_S3_BUCKET_NAME",
 )
-# GitHub settings Settings reads (and the retired App names): a PAT or switch exported in the
-# shell must never leak into, or change the outcome of, a test.
+# GitHub settings Settings reads: a token exported in the shell must never leak into, or change
+# the outcome of, a test.
 _AMBIENT_GITHUB = (
     "APP_GITHUB_TOKEN",
     "GIT_COMMIT_IDENTITY_NAME",
     "GIT_COMMIT_IDENTITY_EMAIL",
-    "GITHUB_APP_ID",
-    "GITHUB_APP_INSTALLATION_ID",
-    "GITHUB_APP_PRIVATE_KEY_PATH",
 )
 # Configured Jira REST means outcome comments are posted: never from the developer's shell.
 _AMBIENT_JIRA = ("JIRA_BASE_URL", "JIRA_EMAIL", "JIRA_API_TOKEN")

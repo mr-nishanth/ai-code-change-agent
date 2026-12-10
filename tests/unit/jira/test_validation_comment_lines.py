@@ -25,7 +25,7 @@ from ai_code_change_agent.validation.schemas import (
 F, B, K, P = CheckStatus.FAILED, CheckStatus.BLOCKED, CheckStatus.SKIPPED, CheckStatus.PASSED
 
 
-def cmd(cid: str, status: str, outcome: CheckStatus | None, code: str | None = None,
+def cmd(cid: str, status: str, outcome: CheckStatus, code: str | None = None,
         reason: str | None = None, tail: str = "RAW COMMAND OUTPUT") -> CommandRecord:  # fmt: skip
     return CommandRecord(
         command_id=cid, kind="test", status=status, exit_code=1, duration_ms=3,
@@ -75,11 +75,6 @@ def test_failed_blocked_and_skipped_results_have_distinct_labels() -> None:
     assert "secrets" not in text and "command ok" not in text  # passed results are not listed
     assert "RAW COMMAND OUTPUT" not in text  # never command output
     assert "PASS" not in text.replace("not a pass", "")  # never PASS wording for a skip
-
-
-def test_a_legacy_record_without_an_outcome_is_listed_as_before() -> None:
-    text = validation_detail(report([], [cmd("test", "ERROR", None, reason="command_not_found")]))
-    assert text == "Validation detail:\n- command test: ERROR (command_not_found)\n"
 
 
 def test_nothing_that_did_not_pass_means_no_detail() -> None:

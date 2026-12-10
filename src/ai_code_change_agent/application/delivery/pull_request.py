@@ -10,7 +10,6 @@ from ai_code_change_agent.application.git_providers.delivery import PullRequestS
 from ai_code_change_agent.application.jira.comment_lines import evidence_summary
 from ai_code_change_agent.application.jira.task_options import LABELS
 from ai_code_change_agent.domain.changes.models import TaskOption
-from ai_code_change_agent.validation.decision import command_outcome
 from ai_code_change_agent.validation.schemas import CheckStatus, ValidationReport
 
 _KEY = re.compile(r"[A-Z][A-Z0-9_]{1,31}-[0-9]{1,10}")
@@ -74,7 +73,7 @@ def build_pull_request(
     lines += ["", f"### {heading}", "", "| Check | Result |", "|---|---|"]
     lines += [f"| {c.kind.value} | {_result(c.status, unvalidated)} |" for c in report.checks]
     lines += [
-        f"| command {safe(c.command_id)} | {command_outcome(c).value}"
+        f"| command {safe(c.command_id)} | {c.outcome.value}"
         + (f" ({summary})" if (summary := evidence_summary(c)) else "")
         + " |"
         for c in report.commands

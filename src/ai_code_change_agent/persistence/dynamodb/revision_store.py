@@ -14,7 +14,7 @@ Items, in the Story's change aggregate (`PK = REQ#<rid>`):
   reservation is releasable: `release_slot` deletes it (still "reserved", still this revision's)
   and sets the record's `slot_released_at` in one transaction, conditional on the record having
   no `agent_started_at`, so a release and a start of the same slot never both succeed. A slot
-  written before slot states existed (no `state`) counts as consumed and is never released. The
+  without a `state` counts as consumed and is never released. The
   slots are the durable revision count (AGENT_MAX_REVIEW_REVISIONS): no comment wording resets
   them."""
 

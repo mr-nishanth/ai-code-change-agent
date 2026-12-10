@@ -110,8 +110,8 @@ async def test_the_store_round_trips_the_lifecycle(app_table: Table) -> None:
 
 
 async def test_agent_loop_counters_and_repair_evidence_round_trip(app_table: Table) -> None:
-    """The additive attempt fields survive a reload (a resumed or re-leased job reads them back);
-    an item written before they existed reads as zero counters and no evidence."""
+    """The loop counters and repair evidence survive a reload (a resumed or re-leased job reads
+    them back)."""
     svc, aid = await attempt_at_plan_approval(app_table)
     await svc.record_agent_usage(aid, 4, 7)  # the planning run
     await svc.decide(aid, ApprovalGate.PLAN, PLAN, ApprovalDecision.APPROVED, "cli:op")
@@ -133,16 +133,6 @@ async def test_agent_loop_counters_and_repair_evidence_round_trip(app_table: Tab
         await svc.transition(aid, S.IMPLEMENTING, repair=evidence)  # max_repairs=1: 2 cycles
     failed = await svc.transition(aid, S.FAILED, failure_code="validation_failed")
     assert (await svc.get_attempt(aid)) == failed and failed.repair_note == evidence.note
-
-    item = await app_table.get(keys.attempt(failed.request_id, aid), consistent=True)
-    assert item is not None
-    for name in ("model_call_count", "tool_call_count", "repair_fingerprint",
-                 "repair_changeset_sha256", "repair_note"):  # fmt: skip
-        item.pop(name)
-    await app_table.put(item)
-    older = await svc.get_attempt(aid)
-    assert older is not None and (older.model_call_count, older.tool_call_count) == (0, 0)
-    assert older.repair_fingerprint is None and older.repair_note is None
 
 
 async def test_the_live_resolved_target_round_trips_on_request_and_attempt(
@@ -276,7 +266,7 @@ async def test_a_terminal_attempt_releases_its_guard_and_the_next_one_is_number_
     assert (await svc.get_request(rid)).current_attempt_id == second.id
 
 
-async def test_a_rejection_reason_round_trips_and_an_old_item_without_one_reads_none(
+async def test_a_rejection_reason_round_trips_and_an_item_without_one_reads_none(
     app_table: Table,
 ) -> None:
     svc, aid = await attempt_at_plan_approval(app_table)
@@ -288,7 +278,7 @@ async def test_a_rejection_reason_round_trips_and_an_old_item_without_one_reads_
     rid = (await svc.get_attempt(aid)).request_id
     (item,) = await collection(app_table, rid, keys.SK_APPROVAL)
     assert item["reason"] == "wrong module"
-    # an approval written before the field existed (and every approval now) has no attribute
+    # an item without the attribute (every approval) reads as no reason
     await app_table.update(
         keys.approval(rid, aid, rejection.decided_at, rejection.id),
         update="REMOVE #r",
@@ -566,11 +556,11 @@ def test_the_pointer_cache_is_bounded() -> None:
     assert pointers.get("t", ids[2]) == ids[2]
 
 
-async def test_the_task_option_snapshot_is_recorded_once_and_old_items_read_none(
+async def test_the_task_option_snapshot_is_recorded_once_and_its_absence_reads_none(
     app_table: Table,
 ) -> None:
     """The attempt's task-option snapshot round-trips; a write that would replace or clear it is
-    refused by the store; an item written before the field existed reads as not recorded."""
+    refused by the store; an item without the field reads as not recorded."""
     from ai_code_change_agent.domain.changes.models import TaskOption
 
     svc = service(app_table)

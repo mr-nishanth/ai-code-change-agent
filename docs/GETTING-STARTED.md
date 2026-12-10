@@ -60,7 +60,7 @@ If intake cannot start, the Jira comment says `Reason: <code> (<detail>)`, `Fix:
 
 Retries (`JOB_MAX_ATTEMPTS`, default 3) re-check live but keep the stored identity (provider, owner/name, GitHub repository id, default branch). A Summary or mapping edited after intake does not change the target. The terminal codes `repository_operation_not_authorized`, `github_required_permission_missing`, `github_token_invalid`, `repository_identity_changed` and `repository_archived` can also appear later, from the baseline read or delivery; see [SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md#diagnosing-github-permission-errors).
 
-There is no repository registry (ADR-020): a mapping only names a repository and never authorises it, and `make run-issue` runs the same live check in its preflight. An attempt that has no stored target (it can only be an old local row) fails closed with `repository_target_missing`; file the issue again.
+There is no repository registry (ADR-020): a mapping only names a repository and never authorises it, and `make run-issue` runs the same live check in its preflight. An attempt that has no stored target fails closed with `repository_target_missing`; file the issue again.
 
 ### Corporate CA and TLS inspection (Netskope and similar)
 

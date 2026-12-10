@@ -3,7 +3,6 @@ classification of command results (with real pytest output captured in tmp_path)
 checks and the decision, and stored reports that always round-trip through redaction."""
 
 import dataclasses
-import json
 import os
 import subprocess
 import sys
@@ -420,7 +419,17 @@ def test_unknown_statuses_are_rejected() -> None:
             }
         )
     with pytest.raises(ValidationError):
-        ValidationReport.model_validate({**_old_report(), "decision": "MAYBE"})
+        ValidationReport.model_validate(
+            {
+                "decision": "MAYBE",
+                "base_commit_sha": "c" * 40,
+                "validation_policy": "standard",
+                "changeset_sha256": "a" * 64,
+                "changed_files": [],
+                "checks": [],
+                "commands": [],
+            }
+        )
 
 
 def test_a_long_detail_is_truncated_not_rejected() -> None:
@@ -440,73 +449,6 @@ def test_command_record_outcome_rules() -> None:
         CommandRecord(**base, outcome=B)
     with pytest.raises(ValidationError):
         CommandRecord(**base, outcome=CheckStatus.INFO, reason_code="x")
-
-
-def _old_report() -> dict[str, object]:
-    """A report as stored before outcomes, reason codes, repair eligibility and required existed."""
-    return {
-        "decision": "FAILED",
-        "base_commit_sha": "c" * 40,
-        "validation_policy": "standard",
-        "changeset_sha256": "a" * 64,
-        "changed_files": [
-            {"path": "app/x.py", "operation": "modify", "size": 3, "sha256": "b" * 64}
-        ],
-        "checks": [
-            {"kind": "changeset_present", "status": "PASSED", "detail": None, "mandatory": True},
-            {"kind": "rebuild_integrity", "status": "PASSED", "detail": None, "mandatory": True},
-            {
-                "kind": "required_tests",
-                "status": "FAILED",
-                "detail": "tests did not pass: test",
-                "mandatory": True,
-            },
-            {
-                "kind": "commands",
-                "status": "FAILED",
-                "detail": "test=FAILED (policy standard)",
-                "mandatory": True,
-            },
-            {
-                "kind": "acceptance_evidence",
-                "status": "INFO",
-                "detail": "1 criteria",
-                "mandatory": False,
-            },
-        ],
-        "commands": [
-            {
-                "command_id": "test",
-                "kind": "test",
-                "status": "FAILED",
-                "exit_code": 1,
-                "duration_ms": 5,
-                "output_tail": "1 failed",
-                "reason": None,
-            },
-        ],
-        "reasons": ["required_tests: tests did not pass: test"],
-    }
-
-
-async def test_an_old_stored_report_still_loads(tmp_path: Path) -> None:
-    artifacts = _artifacts(tmp_path)
-    scope = ArtifactScope(uuid.uuid4(), uuid.uuid4())
-    meta = await artifacts.put(
-        scope, ArtifactKind.VALIDATION_REPORT, json.dumps(_old_report()).encode()
-    )
-    loaded = await load_verified(artifacts, scope, meta.id, meta.sha256, ValidationReport)
-    assert loaded.decision is Decision.FAILED and not loaded.passed
-    command = loaded.commands[0]
-    assert (command.outcome, command.reason_code, command.repair_eligible, command.required) == (
-        None,
-        None,
-        None,
-        True,
-    )
-    assert all(c.reason_code is None for c in loaded.checks)
-    # aggregation treats a record without an outcome as before: not PASSED means FAILED
-    assert required_tests(loaded.commands).status is F
 
 
 def test_serialisation_round_trip() -> None:
@@ -542,7 +484,7 @@ def test_serialisation_round_trip() -> None:
 
 def rec(
     cid: str,
-    outcome: CheckStatus | None,
+    outcome: CheckStatus,
     code: str | None = None,
     kind: str = "test",
     status: str | None = None,
@@ -550,12 +492,12 @@ def rec(
     return CommandRecord(
         command_id=cid,
         kind=kind,
-        status=status or ("PASSED" if outcome in (P, None) else "FAILED"),
+        status=status or ("PASSED" if outcome is P else "FAILED"),
         exit_code=0,
         duration_ms=1,
         outcome=outcome,
         reason_code=code,
-        repair_eligible=None if outcome is None else outcome is F,
+        repair_eligible=outcome is F,
     )
 
 
@@ -570,8 +512,6 @@ def test_required_tests_aggregation() -> None:
         [rec("test", P), rec("it", B, "no_tests_found"), rec("x", B, "command_killed")]
     )
     assert (blocked.status, blocked.reason_code) == (B, "no_tests_found")
-    legacy = required_tests([rec("test", None, status="BLOCKED")])  # no outcome: as before
-    assert legacy.status is F
 
 
 def test_commands_check_aggregation() -> None:
@@ -588,8 +528,6 @@ def test_commands_check_aggregation() -> None:
     blocked = commands_check([rec("test", B, "command_not_found", status="ERROR")], "strict")
     assert (blocked.status, blocked.reason_code) == (B, "command_not_found")
     assert "strict" in str(blocked.detail) and "command_not_found" in str(blocked.detail)
-    legacy = commands_check([rec("lint", None, kind="lint", status="TIMED_OUT")], "standard")
-    assert legacy.status is F
 
 
 def chk(

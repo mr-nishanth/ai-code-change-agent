@@ -52,9 +52,10 @@ def report(
         ],
         commands=[
             CommandRecord(command_id="lint", kind="lint", status="PASSED", exit_code=0,
-                          duration_ms=5, output_tail="All checks passed"),
+                          duration_ms=5, output_tail="All checks passed",
+                          outcome=CheckStatus.PASSED),
             CommandRecord(command_id="test", kind="test", status="FAILED", exit_code=1,
-                          duration_ms=530, output_tail=output),
+                          duration_ms=530, output_tail=output, outcome=CheckStatus.FAILED),
         ],
     )  # fmt: skip
 
@@ -210,20 +211,6 @@ def test_a_report_with_only_blocked_results_is_not_actionable() -> None:
     )
     assert not is_actionable(blocked)
     assert is_actionable(mixed)
-
-
-def test_a_command_without_an_outcome_is_judged_as_before() -> None:
-    """A record stored before outcomes existed (or a fake): anything but PASSED is FAILED."""
-    legacy = report(checks=[]).model_copy(
-        update={
-            "commands": [
-                CommandRecord(command_id="test", kind="test", status="ERROR", exit_code=None,
-                              duration_ms=1, output_tail="boom"),
-            ]
-        }
-    )  # fmt: skip
-    assert is_actionable(legacy)
-    assert "- test (ERROR)" in repair_feedback(legacy, CYCLE)
 
 
 def _aggregated(blocked_code: str) -> ValidationReport:

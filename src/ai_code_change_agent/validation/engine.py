@@ -35,7 +35,6 @@ from ai_code_change_agent.validation.adapter import (
 )
 from ai_code_change_agent.validation.classification import ReasonCode, error_code
 from ai_code_change_agent.validation.decision import (
-    command_outcome,
     commands_check,
     decide,
     required_tests,
@@ -190,7 +189,7 @@ def _evidence_bound(
         for c in commands
         if c.kind == "test"
         and c.required
-        and command_outcome(c) is CheckStatus.PASSED
+        and c.outcome is CheckStatus.PASSED
         and (
             evidence_unverified(c)
             or evidence_unbound(c, attempt_id=data.attempt_id, changeset_sha256=digest)

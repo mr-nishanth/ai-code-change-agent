@@ -14,22 +14,12 @@ from ai_code_change_agent.validation.schemas import (
 )
 
 
-def command_outcome(command: CommandRecord) -> CheckStatus:
-    """The record's classified outcome. A record without one (stored before outcomes existed, or
-    built by a fake) is judged as before: anything but PASSED is FAILED."""
-    if command.outcome is not None:
-        return command.outcome
-    return CheckStatus.PASSED if command.status == "PASSED" else CheckStatus.FAILED
-
-
 def _aggregate(commands: Sequence[CommandRecord]) -> tuple[CheckStatus, str | None]:
     """FAILED if any required command FAILED; else BLOCKED (first blocking reason code) if any
     required command did not pass; else PASSED."""
     required = [c for c in commands if c.required]
-    failed = [c for c in required if command_outcome(c) is CheckStatus.FAILED]
-    blocked = [
-        c for c in required if command_outcome(c) not in (CheckStatus.PASSED, CheckStatus.FAILED)
-    ]
+    failed = [c for c in required if c.outcome is CheckStatus.FAILED]
+    blocked = [c for c in required if c.outcome not in (CheckStatus.PASSED, CheckStatus.FAILED)]
     if failed:
         return CheckStatus.FAILED, failed[0].reason_code
     if blocked:
@@ -38,8 +28,6 @@ def _aggregate(commands: Sequence[CommandRecord]) -> tuple[CheckStatus, str | No
 
 
 def _label(c: CommandRecord) -> str:
-    if c.outcome is None:
-        return f"{c.command_id}={c.status}"
     return f"{c.command_id}={c.status} ({c.outcome.value} {c.reason_code or '-'})"
 
 
@@ -56,11 +44,11 @@ def required_tests(commands: Sequence[CommandRecord]) -> CheckRecord:
             kind=CheckKind.REQUIRED_TESTS, status=CheckStatus.BLOCKED, detail=none, reason_code=none
         )
     status, code = _aggregate(tests)
-    failed = [c.command_id for c in tests if command_outcome(c) is CheckStatus.FAILED]
+    failed = [c.command_id for c in tests if c.outcome is CheckStatus.FAILED]
     blocked = [
         f"{c.command_id} ({c.reason_code or c.status})"
         for c in tests
-        if command_outcome(c) not in (CheckStatus.PASSED, CheckStatus.FAILED)
+        if c.outcome not in (CheckStatus.PASSED, CheckStatus.FAILED)
     ]
     parts = []
     if failed:
@@ -82,7 +70,7 @@ def commands_check(commands: Sequence[CommandRecord], policy: str) -> CheckRecor
     both treat a command that did not run as not passed, because a check that did not run proves
     nothing."""
     status, code = _aggregate(commands)
-    bad = [_label(c) for c in commands if command_outcome(c) is not CheckStatus.PASSED]
+    bad = [_label(c) for c in commands if c.outcome is not CheckStatus.PASSED]
     return CheckRecord(
         kind=CheckKind.COMMANDS,
         status=status,

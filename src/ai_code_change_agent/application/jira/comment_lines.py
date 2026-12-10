@@ -7,7 +7,6 @@ from ai_code_change_agent.agents.coding.schemas import ImplementationPlan
 from ai_code_change_agent.application.artifacts.redaction import find_secrets
 from ai_code_change_agent.application.jira.task_options import TASK_OPTION_UNRECOGNISED
 from ai_code_change_agent.application.workspaces.errors import WORKSPACE_LIMIT_HINTS
-from ai_code_change_agent.validation.decision import command_outcome
 from ai_code_change_agent.validation.schemas import CheckStatus, CommandRecord, ValidationReport
 
 WITHHELD = "[withheld: possible secret]"
@@ -275,7 +274,7 @@ def validation_detail(report: ValidationReport) -> str:
         for c in report.checks
         if c.status is CheckStatus.SKIPPED
     ]
-    outcomes = [(c, command_outcome(c)) for c in report.commands]
+    outcomes = [(c, c.outcome) for c in report.commands]
     lines += [
         f"command {c.command_id}: {c.status}" + (f" ({c.reason})" if c.reason else "")
         for c, outcome in outcomes

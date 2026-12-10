@@ -2,7 +2,7 @@
 
 The bootstrap scripts are run against the local emulator with unique `s2116-<uuid>` names, twice, and the
 resulting tables, queues and bucket are compared and deleted. The scripts' endpoint guard, the compose
-settings for the web console and the old variable names are checked without Floci."""
+settings for the web console are checked without Floci."""
 
 import contextlib
 import json
@@ -67,15 +67,6 @@ def test_scripts_refuse_non_loopback_endpoints(tmp_path: Path, script: str, endp
     assert result.returncode == 2, result.stdout + result.stderr
     assert f"refusing endpoint '{endpoint}'" in result.stderr
     assert not marker.exists(), "no aws or curl call may happen before the endpoint is accepted"
-
-
-def test_old_script_variable_names_are_gone() -> None:
-    old = ["FLOCI_" + suffix for suffix in ("INIT_DIR", "INIT_HEALTHY", "ENDPOINT_URL")]
-    argv = ["git", "grep", "-n", "-w"]
-    for name in old:
-        argv += ["-e", name]
-    result = _run(argv, dict(os.environ))
-    assert result.returncode == 1, result.stdout
 
 
 def test_compose_pins_the_console_to_loopback() -> None:

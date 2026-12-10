@@ -31,7 +31,7 @@ read-only).
 ### `.env` settings for a real run
 
 Names only; [CONFIGURATION.md](CONFIGURATION.md) describes each one. `make env-check` lists missing and
-obsolete names without printing values.
+unknown names without printing values.
 
 | Setting | For |
 |---|---|

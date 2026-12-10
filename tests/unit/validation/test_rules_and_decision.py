@@ -1,6 +1,5 @@
 """Independent validation: rules, decision and the engine's refusal paths."""
 
-import json
 import uuid
 from pathlib import Path
 from typing import Any
@@ -8,9 +7,6 @@ from typing import Any
 import pytest
 
 from ai_code_change_agent.agents.coding.schemas import PlannedChange
-from ai_code_change_agent.application.artifacts.hashing import load_verified
-from ai_code_change_agent.application.artifacts.models import ArtifactKind, ArtifactScope
-from ai_code_change_agent.application.artifacts.service import ArtifactService
 from ai_code_change_agent.application.workspaces.models import ChangeOp, FileChange
 from ai_code_change_agent.domain.repositories.profile import RepositoryProfile
 from ai_code_change_agent.execution.docker.process import ProcessResult
@@ -24,11 +20,9 @@ from ai_code_change_agent.validation.schemas import (
     CheckStatus,
     CommandRecord,
     Decision,
-    ValidationReport,
 )
 from ai_code_change_agent.validation.security_scanner import secrets
 from tests.support.changes import python_profile
-from tests.support.local_artifact_store import LocalFilesystemArtifactStore
 from tests.support.workflow import FILES, PLAN
 from tests.unit.execution.fakes import FakeRunner, ListBaseline, make_runtime, runs_tests
 
@@ -37,7 +31,10 @@ GOOD = (FileChange("app/greeting.py", ChangeOp.MODIFY, b"def greet():\n    retur
 
 
 def cmd(cid: str, kind: str, status: str) -> CommandRecord:
-    return CommandRecord(command_id=cid, kind=kind, status=status, exit_code=0, duration_ms=1)
+    outcome = CheckStatus.PASSED if status == "PASSED" else CheckStatus.FAILED
+    return CommandRecord(
+        command_id=cid, kind=kind, status=status, exit_code=0, duration_ms=1, outcome=outcome
+    )
 
 
 def test_static_rules() -> None:
@@ -276,27 +273,6 @@ async def test_each_validation_command_failing_or_not_running_fails_closed(
     expected = {"TIMED_OUT": "command_timeout", "ERROR": "command_not_found"}.get(status)
     assert reasons == {cid: (expected if cid == target else None) for cid in QUALITY_ARGV}
     assert list((tmp_path / "ws").glob("*/ws_*")) == []  # destroyed even on failure
-
-
-async def test_a_stored_report_without_command_reasons_still_loads(tmp_path: Path) -> None:
-    """Reports written before CommandRecord.reason existed stay readable (hash-verified)."""
-    runtime, runner = make_runtime(tmp_path)
-    runner.on_run = outcome_for("test", NOT_FOUND, runner)
-    report = await ValidationEngine(runtime).validate(_input(GOOD, quality_profile()))
-    doc = report.model_dump(mode="json")
-    for command in doc["commands"]:
-        del command["reason"]
-    content = json.dumps(doc).encode()
-    artifacts = ArtifactService(
-        LocalFilesystemArtifactStore(tmp_path / "artifacts", max_artifact_bytes=1_000_000),
-        max_artifact_bytes=1_000_000,
-        max_attempt_bytes=10_000_000,
-    )
-    scope = ArtifactScope(uuid.uuid4(), uuid.uuid4())
-    meta = await artifacts.put(scope, ArtifactKind.VALIDATION_REPORT, content)
-    loaded = await load_verified(artifacts, scope, meta.id, meta.sha256, ValidationReport)
-    assert [c.reason for c in loaded.commands] == [None] * len(doc["commands"])
-    assert loaded.decision is Decision.BLOCKED  # a command that could not run (exit 127)
 
 
 async def test_a_docker_crash_while_running_tests_fails_rebuild_integrity(tmp_path: Path) -> None:

@@ -84,7 +84,7 @@ _OPTIONAL_ATTEMPT_FIELDS = (
 )
 # Additive optional integers (absent = None).
 _OPTIONAL_INT_ATTEMPT_FIELDS = ("revision_number", "pr_number")
-# Additive counters: absent on items written before them, read as 0.
+# Model and tool calls spent so far, always written.
 _COUNTER_ATTEMPT_FIELDS = ("model_call_count", "tool_call_count")
 # Additive, recorded once: the Story's task options (a list of TaskOption values; absent = None).
 TASK_OPTIONS = "task_options"
@@ -205,8 +205,8 @@ def _attempt(item: Item) -> CodeChangeAttempt:
         manifest_sha256=_opt_str(item, "manifest_sha256"),
         repair_count=decode_int(item.get("repair_count"), "repair_count"),
         failure_code=_opt_str(item, "failure_code"),
-        model_call_count=decode_int(item.get("model_call_count", 0), "model_call_count"),
-        tool_call_count=decode_int(item.get("tool_call_count", 0), "tool_call_count"),
+        model_call_count=decode_int(item.get("model_call_count"), "model_call_count"),
+        tool_call_count=decode_int(item.get("tool_call_count"), "tool_call_count"),
         repair_fingerprint=_opt_str(item, "repair_fingerprint"),
         repair_changeset_sha256=_opt_str(item, "repair_changeset_sha256"),
         repair_note=_opt_str(item, "repair_note"),
@@ -244,8 +244,8 @@ def _approval(item: Item) -> Approval:
         actor_verified=verified,
         id=decode_uuid(item.get("id"), "id"),
         decided_at=decode_timestamp(item.get("decided_at"), "decided_at"),
-        reason=_opt_str(item, "reason"),  # absent on approvals and on older rejections
-        caller_identity=_opt_str(item, "caller_identity"),  # absent on rows written before it
+        reason=_opt_str(item, "reason"),  # absent on approvals
+        caller_identity=_opt_str(item, "caller_identity"),
         repository_id=_opt_uuid(item, "repository_id"),
         expires_at=(
             decode_timestamp(item["expires_at"], "expires_at") if "expires_at" in item else None

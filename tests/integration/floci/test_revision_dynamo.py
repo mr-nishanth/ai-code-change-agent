@@ -282,7 +282,7 @@ async def test_a_released_reservation_reclaimed_by_its_revision_starts(app_table
     assert not await store.release_slot(rid, rev, "x")  # started: consumed
 
 
-async def test_a_legacy_slot_without_state_is_never_released(app_table: Table) -> None:
+async def test_a_slot_without_state_is_never_released(app_table: Table) -> None:
     store, rid = DynamoRevisionStore(app_table), uuid.uuid4()
     rev = await record(app_table, rid)
     await app_table.put(

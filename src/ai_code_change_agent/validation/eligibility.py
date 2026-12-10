@@ -6,10 +6,9 @@ A stored report's PASSED decision is not trusted on its own: the report must be 
 consistent (its decision is what its checks decide, every mandatory check is present and passed,
 every command that claims PASSED really exited 0), at least one required test command must exist,
 and every required test command must carry VERIFIED platform evidence bound to this attempt and
-to this exact changeset. Reports written before platform evidence existed (evidence_version 0)
-stay readable for reporting but are never deliverable; so do reports written before the
-source-coverage check existed (the check is mandatory: they are refused as inconsistent). Kept
-out of the model validators so that historical reports always load.
+to this exact changeset. A report without platform evidence (evidence_version 0), or without
+the mandatory source-coverage check, is never deliverable. These rules
+live here, not in the model validators, so that a refused report still loads for reporting.
 
 One explicit branch delivers a NOT_VALIDATED report (the Story's "Skip validation" task option,
 docs/SECURITY.md "Unvalidated delivery"): only when the worker's ALLOW_UNVALIDATED_DELIVERY setting
@@ -29,7 +28,7 @@ from ai_code_change_agent.domain.changes.models import TaskOption
 from ai_code_change_agent.domain.repositories.command_policy import CommandKind
 from ai_code_change_agent.domain.repositories.profile import RepositoryProfile
 from ai_code_change_agent.validation.classification import ReasonCode
-from ai_code_change_agent.validation.decision import command_outcome, decide
+from ai_code_change_agent.validation.decision import decide
 from ai_code_change_agent.validation.git_inspector import changeset_sha256
 from ai_code_change_agent.validation.schemas import (
     REPORT_EVIDENCE_VERSION,
@@ -68,7 +67,7 @@ MANDATORY_KINDS = frozenset(
         CheckKind.TEST_EVIDENCE_INTEGRITY,
         CheckKind.REQUIRED_TESTS,
         CheckKind.COMMANDS,
-        # reports written before the source-coverage check existed lack it: never deliverable
+        # a report without the source-coverage check is never deliverable
         CheckKind.SOURCE_COVERAGE,
     }
 )
@@ -101,7 +100,7 @@ def _verified_contradiction(command: CommandRecord, ev: ResultEvidence) -> bool:
 
 def _record_inconsistent(c: CommandRecord) -> bool:
     """A record whose outcome claims PASSED must have run to exit 0 (optional ones included)."""
-    if command_outcome(c) is CheckStatus.PASSED:
+    if c.outcome is CheckStatus.PASSED:
         return c.status != "PASSED" or c.exit_code != 0
     return False
 
@@ -115,7 +114,7 @@ def _inconsistent(report: ValidationReport) -> bool:
     for c in report.commands:
         if _record_inconsistent(c):
             return True
-        if c.required and command_outcome(c) is not CheckStatus.PASSED:
+        if c.required and c.outcome is not CheckStatus.PASSED:
             return True
         ev = c.evidence
         verified = c.required and c.kind == "test" and ev is not None and ev.verified
@@ -165,9 +164,7 @@ def _opt_out_inconsistent(report: ValidationReport) -> bool:
         return True
     if any(c.kind in _EXECUTED_KINDS for c in mandatory if c.status is CheckStatus.PASSED):
         return True
-    return any(
-        command_outcome(c) is CheckStatus.PASSED or c.status == "PASSED" for c in report.commands
-    )
+    return any(c.outcome is CheckStatus.PASSED or c.status == "PASSED" for c in report.commands)
 
 
 def _report_options(report: ValidationReport) -> TaskOptions | None:
@@ -267,9 +264,9 @@ def delivery_refusals(
             allow_unvalidated=allow_unvalidated,
         )
     found: list[str] = []
-    legacy = report.evidence_version < REPORT_EVIDENCE_VERSION
+    no_evidence = report.evidence_version < REPORT_EVIDENCE_VERSION
     tests = [c for c in report.commands if c.kind == "test" and c.required]
-    if legacy or any(evidence_unverified(c) for c in tests):
+    if no_evidence or any(evidence_unverified(c) for c in tests):
         found.append(EVIDENCE_MISSING)
     if report.decision is not Decision.PASSED:
         found.append(VALIDATION_NOT_PASSED)
@@ -289,7 +286,7 @@ def delivery_refusals(
         mismatch = True
     if mismatch:
         found.append(EVIDENCE_MISMATCH)
-    if legacy:  # the documented code first (docs/OPERATIONS-RUNBOOK.md, in-flight attempts)
+    if no_evidence:  # the documented code first (docs/OPERATIONS-RUNBOOK.md)
         found.sort(key=lambda code: code != EVIDENCE_MISSING)
     else:
         found.sort(key=lambda code: code != VALIDATION_NOT_PASSED)

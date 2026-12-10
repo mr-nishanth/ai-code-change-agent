@@ -72,7 +72,7 @@ class CheckRecord(BaseModel):
     status: CheckStatus
     detail: str | None = Field(default=None, max_length=DETAIL_MAX)
     mandatory: bool = True
-    # Why the check is BLOCKED (required), SKIPPED or FAILED. Absent from reports stored before it.
+    # Why the check is BLOCKED (required), SKIPPED or FAILED.
     reason_code: str | None = _reason_code()
 
     @field_validator("detail", mode="before")
@@ -91,8 +91,8 @@ class CheckRecord(BaseModel):
 
 
 EVIDENCE_SCHEMA_VERSION: Literal[1] = 1
-# The report-level evidence version: 0 (absent) for reports written before platform-captured test
-# evidence existed; such a report stays readable but is never deliverable (validation/eligibility).
+# The report-level evidence version: a report without it (0) is never deliverable
+# (validation/eligibility).
 REPORT_EVIDENCE_VERSION = 1
 SAMPLE_MAX = 5
 SAMPLE_CHARS = 200
@@ -215,17 +215,16 @@ class CommandRecord(BaseModel):
     duration_ms: int
     output_tail: str = Field(default="", max_length=OUTPUT_TAIL_MAX)
     # Fixed runtime code when the command did not run to completion (container_start_failed,
-    # command_not_found, command_timeout...). Absent from reports stored before it existed.
+    # command_not_found, command_timeout...).
     reason: str | None = Field(default=None, max_length=64)
     # The validation outcome of this result (validation/classification.py) and its reason code.
-    # Absent from reports stored before them: such a record is judged by `status` alone.
-    outcome: CheckStatus | None = None
+    outcome: CheckStatus
     reason_code: str | None = _reason_code()
     # The single "actionable and repair eligible" flag: True exactly when the outcome is FAILED.
     repair_eligible: bool | None = None
     required: bool = True
-    # Platform-captured test evidence (test commands only). Absent from reports stored before it
-    # existed: such a record stays readable but is never deliverable.
+    # Platform-captured test evidence (test commands only). A test record without it is never
+    # deliverable.
     evidence: ResultEvidence | None = None
     output_truncated: bool = False
 
@@ -305,10 +304,10 @@ class ValidationReport(BaseModel):
     checks: list[CheckRecord]
     commands: list[CommandRecord]
     reasons: list[str] = Field(default_factory=list)
-    # 0 for reports written before platform-captured test evidence (never deliverable)
+    # 0 = no platform-captured test evidence: never deliverable
     evidence_version: int = Field(default=0, ge=0, le=100)
     # The attempt's task-option snapshot (TaskOption values) the report was judged with, and the
-    # attempt it was written for. Absent from reports stored before them.
+    # attempt it was written for.
     task_options: list[str] = Field(default_factory=list, max_length=8)
     attempt_id: str | None = Field(default=None, max_length=64)
 

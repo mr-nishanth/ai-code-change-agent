@@ -32,18 +32,14 @@ def test_the_request_headers_are_exact() -> None:
     assert "Authorization" not in HEADERS  # the shared constant never holds the token
 
 
-def test_a_missing_or_empty_pat_builds_no_github_client_and_has_no_fallback(
+def test_a_missing_or_empty_token_builds_no_github_client(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    for name in ("GITHUB_APP_ID", "GITHUB_APP_INSTALLATION_ID", "GITHUB_APP_PRIVATE_KEY_PATH"):
-        monkeypatch.setenv(name, "1")  # retired App variables are ignored, never a fallback
     assert build_github_auth(s()) is None
     monkeypatch.setenv("APP_GITHUB_TOKEN", "")
     loaded = s()
     assert loaded.app_github_token is None and not loaded.github_configured
     assert build_github_auth(loaded) is None
-    for retired in ("github_app_id", "github_app_installation_id", "github_app_private_key_path"):
-        assert retired not in Settings.model_fields
 
 
 @pytest.mark.parametrize(

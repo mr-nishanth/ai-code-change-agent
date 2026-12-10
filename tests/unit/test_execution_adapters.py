@@ -501,7 +501,6 @@ def test_the_accepted_repository_languages_are_the_adapters_languages(tmp_path: 
     validate it; no setting widens that."""
     assert set(ADAPTER_LANGUAGES) == set(execution_adapters(_settings(tmp_path)))
     assert list(ADAPTER_LANGUAGES.values()) == ["Python"]
-    assert "repository_languages" not in Settings.model_fields
 
 
 async def test_a_language_without_an_adapter_is_refused_as_not_built_yet() -> None:

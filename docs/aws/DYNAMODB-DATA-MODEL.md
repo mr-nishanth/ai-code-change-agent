@@ -87,7 +87,7 @@ The webhook Lambda has no access. The result of a resolution is stored once as t
 | Attempt pointer | `ATTEMPT#<aid>` | `PTR` | - | Immutable `request_id`, `number`. Cache forever in-process |
 | Agent thread index | `ATTEMPT#<aid>` | `THREAD#<thread_id>` | - | `THREAD#attempt:<aid>:planning:9f3a1c2e` |
 | Active-attempt guard | `REQ#<rid>` | `ACTIVE#<repo>` | - | Exists while a non-terminal attempt exists for that repository (at most one live attempt per request and repository) |
-| Approval | `REQ#<rid>` | `APR#<aid>#<decided_at>#<approval_id>` | - | Append-only; optional `reason` (operator rejections only; absent = none, as on older items) |
+| Approval | `REQ#<rid>` | `APR#<aid>#<decided_at>#<approval_id>` | - | Append-only; optional `reason` (operator rejections only; absent = none) |
 | Approval revocation | `APRX#<aid>` | `<approval_id>` | - | Create-only. Own partition so worker `DeleteItem` on `REQ#*` cannot remove it. A damaged seal still revokes |
 | Approval consumption | `APRU#<aid>` | `<approval_id>` | - | Create-only claim of one manifest. Same `DeleteItem` boundary as a revocation |
 | Multi-repo parent | `REQ#<rid>` | `PARENT` | - | One per request by construction; `declaration_json`, report lifecycle fields, `row_version` |

@@ -19,7 +19,6 @@ from dataclasses import dataclass
 
 from ai_code_change_agent.application.artifacts.redaction import redact_text
 from ai_code_change_agent.domain.changes.models import REASON_MAX, RepairEvidence
-from ai_code_change_agent.validation.decision import command_outcome
 from ai_code_change_agent.validation.schemas import (
     CheckKind,
     CheckRecord,
@@ -79,7 +78,7 @@ def _failed_commands(report: ValidationReport) -> list[tuple[str, str, list[str]
     return [
         (c.command_id, c.status, failing_tests(c.output_tail), c.output_tail)
         for c in report.commands
-        if command_outcome(c) is CheckStatus.FAILED
+        if c.outcome is CheckStatus.FAILED
     ]
 
 
@@ -97,7 +96,7 @@ def _check_detail(check: CheckRecord, report: ValidationReport) -> str:
     failed = [
         c.command_id
         for c in report.commands
-        if command_outcome(c) is CheckStatus.FAILED and (kinds is None or c.kind in kinds)
+        if c.outcome is CheckStatus.FAILED and (kinds is None or c.kind in kinds)
     ]
     return f"did not pass: {', '.join(failed)}" if failed else check.status.value
 

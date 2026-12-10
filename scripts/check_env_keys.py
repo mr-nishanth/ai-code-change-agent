@@ -2,7 +2,7 @@
 
     uv run python scripts/check_env_keys.py <dotenv file> [--example .env.example]
 
-Prints the keys that Settings does not read (unknown or obsolete: delete them) and the required
+Prints the keys that Settings does not read (unknown: delete them) and the required
 keys that are missing (`Required: yes` in .env.example: the local development worker refuses to
 start without them). --deployed is for a staging or production worker env file: it skips the
 conditional ones (`Required: yes (...)`, such as the development/test-only ACCA_AWS_ENDPOINT_URL)
@@ -81,7 +81,7 @@ def main(argv: list[str] | None = None) -> int:
     for number in target.unreadable_lines:
         print(f"line {number}: not a KEY=value line")
     if unknown:
-        print("unknown or obsolete keys (Settings does not read them):")
+        print("unknown keys (Settings does not read them):")
         for key in unknown:
             print(f"  {key}")
     if missing:

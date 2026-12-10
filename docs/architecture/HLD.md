@@ -6,7 +6,7 @@ Related: [../ARCHITECTURE.md](../ARCHITECTURE.md) (short architecture summary), 
 
 ## 1. Purpose
 
-The system turns a Jira issue into a draft GitHub pull request for one Python repository named in the issue and authorised by the GitHub token's repository selection (or several registered ones, for a legacy multi-repository issue). One coding agent plans and implements the change inside an offline Docker sandbox; an independent, non-AI validation engine checks the result; approval gates bind each step to the exact plan and change hashes; and the outcome is reported back to Jira as one comment.
+The system turns a Jira issue into a draft GitHub pull request for one Python repository named in the issue and authorised by the GitHub token's repository selection (or several, for a multi-repository issue). One coding agent plans and implements the change inside an offline Docker sandbox; an independent, non-AI validation engine checks the result; approval gates bind each step to the exact plan and change hashes; and the outcome is reported back to Jira as one comment.
 
 ## 2. Scope
 

@@ -10,7 +10,7 @@ Settings are defined in `src/ai_code_change_agent/core/config.py` (Pydantic Sett
 - **GitHub** is reached with one personal access token, `APP_GITHUB_TOKEN`, worker and CLI only. A fine-grained token is recommended; a classic one also works ([SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md)).
 - **Repositories** come only from the keywords at the start of the Jira Summary (`[billing] Title`), looked up in the mapping table `ACCA_DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME` ([MULTI-REPOSITORY.md](MULTI-REPOSITORY.md#choosing-repositories-summary-keywords), [ADR-023](decisions/ADR-023-summary-keyword-repository-mapping.md)). The issue description never selects one.
 - **Empty is unset** for optional strings and secrets.
-- **Configured means on.** There is no delivery or reporting switch: with GitHub credentials the worker opens draft pull requests, with Jira REST it posts the outcome comment. `CODE_CHANGE_DELIVERY_ENABLED`, `GITHUB_PR_CREATE_ENABLED` and `JIRA_REPORTING_ENABLED` were removed on 2026-12-10; an old `.env` that still has them starts normally and they are ignored (`make env-check` lists them as obsolete).
+- **Configured means on.** There is no delivery or reporting switch: with GitHub credentials the worker opens draft pull requests, with Jira REST it posts the outcome comment.
 - **Fail-fast rules:**
   - an `APP_GITHUB_TOKEN` value that is neither a fine-grained token (`github_pat_...`) nor a classic one (`ghp_...`), a `JIRA_OPTIONS_FIELD` that is not `customfield_<number>`, a malformed `GIT_COMMIT_IDENTITY_NAME` or `GIT_COMMIT_IDENTITY_EMAIL` and partial Jira REST configuration are refused (messages never contain a token);
   - the worker refuses to start without `APP_GITHUB_TOKEN`, without the repository mapping table (it must exist and be `ACTIVE`), without `GIT_COMMIT_IDENTITY_NAME` and `GIT_COMMIT_IDENTITY_EMAIL`, and without `APPROVAL_SIGNING_KEY`;
@@ -24,7 +24,7 @@ Settings are defined in `src/ai_code_change_agent/core/config.py` (Pydantic Sett
 Two scripts check a local dotenv file against this contract. Both read **key names only** and never print a value:
 
 ```bash
-make env-check                # unknown/obsolete keys, missing required keys (scripts/check_env_keys.py .env)
+make env-check                # unknown keys, missing required keys (scripts/check_env_keys.py .env)
 make env-sync                 # dry run: key names and what would happen (scripts/sync_env_comments.py .env)
 make env-sync APPLY=1         # writes .env.bak first, then rewrites .env (... --apply)
 uv run python scripts/check_env_keys.py staging.env --deployed  # staging/production worker file
@@ -88,7 +88,6 @@ The Lambda builds its webhook service from these variables plus `APP_ENV`, `LOG_
 | `JOB_RELAY_SECONDS` | `30` |  | worker | Outbox relay interval (fallback for unsent jobs; each tick is one DynamoDB GSI3 Query; 1..3600). See [DYNAMODB-DATA-MODEL.md](aws/DYNAMODB-DATA-MODEL.md) section 13. |
 | `JOB_SWEEP_SECONDS` | `300` |  | worker | Lost-message sweep interval (10..86400); at least JOB_RELAY_SECONDS. |
 | `AGENT_MAX_REPAIR_CYCLES` | `3` |  | worker, CLI | Validated implementation cycles per attempt, the first one included (1..5): `3` is the first run plus at most two repair runs. Only a `FAILED` validation with actionable feedback spends a cycle; a `BLOCKED` validation (infrastructure, workspace limits, a missing tool, runner, plugin or module, nothing collected) and provider, credential and approval failures never do. A repair that repeats the same failure with the same change stops early with `repair_no_progress`. See [Agent loop semantics](#agent-loop-semantics). |
-| `MAX_REPAIR_ATTEMPTS` | (unset) |  | worker, CLI | **Deprecated**, replaced by `AGENT_MAX_REPAIR_CYCLES`. It counted repair runs only (0..4); when set it is read as `AGENT_MAX_REPAIR_CYCLES = MAX_REPAIR_ATTEMPTS + 1` (the old default `1` equals `AGENT_MAX_REPAIR_CYCLES=2`). Setting both to disagreeing values refuses to start. |
 | `MULTI_REPO_MAX_REPOSITORIES` | `5` |  | worker, CLI | Repositories per issue (2..20). |
 | `WORKFLOW_APPROVAL_MODE` | `automatic` |  | worker | automatic: policy decides the PLAN and FINAL gates; manual: an operator approves with the CLI. staging/production with GitHub credentials configured keep a manual FINAL gate either way. Not a bypass of the production FINAL gate: `manual_final_approval_required()` forces a person there, and there is no variable to override it. Start-up logs `manual_final_approval_required` when automatic mode cannot approve FINAL. See [architecture/HLD.md](architecture/HLD.md#61-approval-gates). |
 | `APPROVAL_SIGNING_KEY` | - | **yes** | worker, CLI | Required: staging/production, and whenever GitHub credentials are configured. HMAC key (at least 32 bytes of random data) that seals and verifies approvals; never written to DynamoDB. The worker refuses to start without it in those cases. `actor_verified` is still only attribution. |

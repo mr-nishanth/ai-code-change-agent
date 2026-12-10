@@ -75,7 +75,7 @@ class Approval:
     id: uuid.UUID = field(default_factory=uuid.uuid4)
     decided_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     reason: str | None = None  # an operator's optional reason for a rejection (one line)
-    caller_identity: str | None = None  # STS Arn, or unverified:<os user>; absent on old rows
+    caller_identity: str | None = None  # STS Arn, or unverified:<os user>
     repository_id: uuid.UUID | None = None  # bound into the seal; absent on unsigned rows
     expires_at: datetime | None = None
     seal: str | None = None  # HMAC-SHA256 hex; absent when no signing key is configured
@@ -155,7 +155,7 @@ class CodeChangeAttempt:
     failure_code: str | None = None
     row_version: int = 1
     target: RepositoryTarget | None = None  # copied from the request; never changes
-    # Durable agent-loop counters (additive; absent on older items = 0 / None). Model and tool
+    # Durable agent-loop counters (0 / None until recorded). Model and tool
     # calls are summed over every agent phase run of this attempt (planning, implementation and
     # repairs, a run a crash repeated included). The repair evidence is the last repair cycle's:
     # the failure fingerprint, the changeset it judged and the why-another-cycle note.
@@ -164,7 +164,7 @@ class CodeChangeAttempt:
     repair_fingerprint: str | None = None
     repair_changeset_sha256: str | None = None
     repair_note: str | None = None
-    # Same-PR review revision (ADR-022; additive, absent on older items = None). A revision attempt
+    # Same-PR review revision (ADR-022; None on a first run). A revision attempt
     # is a new attempt linked to the attempt that delivered the pull request; its baseline
     # (base_commit_sha) is that pull request's head at the time the revision started.
     parent_attempt_id: uuid.UUID | None = None

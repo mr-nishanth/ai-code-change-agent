@@ -221,8 +221,9 @@ def _forged(report: ValidationReport, **update: Any) -> ValidationReport:
 async def test_a_forged_opted_out_report_is_refused_as_inconsistent(tmp_path: Path) -> None:
     report, d = await opted_out(tmp_path)
     claims = CommandRecord(
-        command_id="test", kind="test", status="PASSED", exit_code=0, duration_ms=1
-    )
+        command_id="test", kind="test", status="PASSED", exit_code=0, duration_ms=1,
+        outcome=CheckStatus.PASSED,
+    )  # fmt: skip
     static_skipped = [
         c.model_copy(update={"status": CheckStatus.SKIPPED, "reason_code": OPTED_OUT})
         if c.kind is CheckKind.SECRETS

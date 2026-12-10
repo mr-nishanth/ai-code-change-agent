@@ -45,11 +45,9 @@ ACCA_AWS_ENDPOINT_URL=http://127.0.0.1:4566
 TOKEN_LINE = "JIRA_API_TOKEN='SENTINEL-tok # not a comment = still the value'\n"
 LOG_LINE = 'LOG_LEVEL="SENTINEL-log  two  spaces"   # trailing comment kept\n'
 ENV_LINE = "export APP_ENV=SENTINEL-env=a=b\n"
-OBSOLETE_LINE = "GITHUB_API_BASE_URL=SENTINEL-obsolete\n"
+UNKNOWN_LINE = "GITHUB_API_BASE_URL=SENTINEL-unknown\n"
 MULTILINE = 'JIRA_BASE_URL="SENTINEL-first\nSENTINEL-second # inside"\n'
-TARGET = (
-    "# my own note SENTINEL-comment\n" + TOKEN_LINE + "\n" + OBSOLETE_LINE + LOG_LINE + ENV_LINE
-)
+TARGET = "# my own note SENTINEL-comment\n" + TOKEN_LINE + "\n" + UNKNOWN_LINE + LOG_LINE + ENV_LINE
 
 
 ENDPOINT_LINE = "ACCA_AWS_ENDPOINT_URL=http://127.0.0.1:4566\n"
@@ -284,7 +282,7 @@ def test_apply_backs_up_and_rewrites_with_the_example_comments(tmp_path: Path) -
     assert_no_values(result)
     assert (tmp_path / "local.env.bak").read_bytes() == TARGET.encode()
     text = env.read_text()
-    # every kept value copied byte for byte, the obsolete key and the own comment dropped
+    # every kept value copied byte for byte, the unknown key and the own comment dropped
     assert TOKEN_LINE in text and LOG_LINE in text and ENV_LINE in text
     assert "GITHUB_API_BASE_URL" not in text
     assert "SENTINEL-comment" not in text
