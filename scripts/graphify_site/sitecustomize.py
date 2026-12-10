@@ -8,12 +8,14 @@ not match is reported as missing. On Linux this changes nothing.
 
 import errno
 import os
+from collections.abc import Callable
+from typing import Any
 
 _ROOT = os.environ.get("GRAPHIFY_EXACT_CASE_ROOT", "")
 _names: dict[str, set[str]] = {}
 
 
-def _has_exact_case(path):
+def _has_exact_case(path: object) -> bool:
     if not isinstance(path, (str, os.PathLike)):
         return True  # a file descriptor or bytes: not something Graphify looks up by name
     full = os.path.abspath(os.fspath(path))
@@ -29,8 +31,8 @@ def _has_exact_case(path):
     return True
 
 
-def _exact(lookup):
-    def wrapper(path, *args, **kwargs):
+def _exact(lookup: Callable[..., os.stat_result]) -> Callable[..., os.stat_result]:
+    def wrapper(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
         result = lookup(path, *args, **kwargs)
         if kwargs.get("dir_fd") is None and not _has_exact_case(path):
             raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), os.fspath(path))
