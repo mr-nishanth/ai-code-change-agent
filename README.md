@@ -83,7 +83,8 @@ Last updated 2026-12-11. A ticked box means it was seen working.
 
 - [x] Issue to draft PR, end to end, on local Floci with the worker on a Floci EC2 instance and a real model (Claude Haiku): signed webhook (forwarded locally, because Jira cannot reach a laptop), API Gateway, Lambda, DynamoDB, SQS, EC2 worker, Docker sandbox, agent, validation (39 tests), draft PR, Jira comment. About 2 minutes and USD 0.014
 - [x] `make aws-local-test`: Terraform apply, smoke checks, destroy
-- [ ] Tests opt-in (no tests by default, **Add tests** checkbox): built and unit-tested, not yet run live. The end-to-end run above ran tests
+- [x] Default run without tests: verified live (draft PR and Jira comment both say tests were not run; only source files changed)
+- [ ] **Add tests** checkbox: built and unit-tested, not yet run live
 - [ ] `/revise` updates the open PR: built and unit-tested, **live test pending**. It needs a comment from a second Jira account (the reporter or assignee), because ACCA ignores comments from the account whose API token it uses; a live attempt with that account was correctly refused (`revision_comment_from_bot`)
 - [ ] `/revise` after the PR was closed: not supported (refused with `revision_pr_closed`)
 - [x] Custom branch names (`GIT_BRANCH_FORMAT`): verified live with `KAN-{key}` and `KAN-{key}-{id}`
