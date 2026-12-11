@@ -23,6 +23,7 @@ from ai_code_change_agent.domain.changes.models import (
     AUTOMATIC_ACTOR,
     ApprovalDecision,
     ApprovalGate,
+    TaskOption,
 )
 from ai_code_change_agent.domain.changes.states import AttemptStatus
 from ai_code_change_agent.domain.dependencies.policy import DependencyPolicyError, DependencyRequest
@@ -351,6 +352,8 @@ async def test_implement_with_dependency_lock_and_empty_bundle_fails_with_bundle
     )
     steps = CodeChangeSteps(rig.deps)
     await steps.prepare(rig.attempt_id)
+    # only an attempt that runs tests has a bundle to be consistent with
+    await rig.deps.changes.record_task_options(rig.attempt_id, (TaskOption.ADD_TESTS,))
     att = await rig.deps.changes.get_attempt(rig.attempt_id)
     scope = CodeChangeSteps._scope(att)
     stored_plan = await store_model(
@@ -500,19 +503,6 @@ async def test_conflicting_plan_dependency_vs_manifest_is_rejected(tmp_path: Pat
     ("files", "expected_code"),
     [
         ({"requirements.txt": b"-e ../other\n"}, "dependency_manifest_invalid"),
-        (
-            {"pyproject.toml": b'[project]\nname = "x"\nrequires-python = ">=3.13"\n'},
-            "dependency_python_unsupported",
-        ),
-        (
-            {
-                "pyproject.toml": (
-                    b'[project]\nname = "x"\n'
-                    b"[tool.uv]\nrequired-environments = [\"sys_platform == 'darwin'\"]\n"
-                )
-            },
-            "dependency_platform_unsupported",
-        ),
     ],
 )
 async def test_invalid_baseline_manifest_fails_fast_before_llm_plan(

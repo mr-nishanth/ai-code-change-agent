@@ -43,6 +43,7 @@ REDACT_ON_SECRET: frozenset[ArtifactKind] = frozenset(
         K.DELIVERY_RESULT,
         K.DELIVERY_PROGRESS,
         K.DEPENDENCY_LOCK,
+        K.DEPENDENCY_UNAVAILABLE,
         K.AUTOMATIC_DECISION,
         K.JIRA_REPORT,
         K.JIRA_ATTACHMENTS,

@@ -10,6 +10,7 @@ from ai_code_change_agent.application.git_providers.delivery import PullRequestS
 from ai_code_change_agent.application.jira.comment_lines import evidence_summary
 from ai_code_change_agent.application.jira.task_options import LABELS
 from ai_code_change_agent.domain.changes.models import TaskOption
+from ai_code_change_agent.domain.dependencies.policy import Unobtainable
 from ai_code_change_agent.validation.schemas import CheckStatus, ValidationReport
 
 _KEY = re.compile(r"[A-Z][A-Z0-9_]{1,31}-[0-9]{1,10}")
@@ -27,9 +28,14 @@ def pull_request_title(issue_key: str) -> str:
     return f"[{issue_key}] AI Code Change Agent change"
 
 
-def tests_not_run_line(issue_key: str) -> str:
+def tests_not_run_line(issue_key: str, unobtainable: Unobtainable | None = None) -> str:
     """The fixed wording of a change delivered without running tests (PR body, Jira comments)."""
-    return f"TESTS NOT RUN: Jira issue {issue_key} did not ask for tests"
+    if unobtainable is None:
+        return f"TESTS NOT RUN: Jira issue {issue_key} did not ask for tests"
+    return (
+        f"TESTS NOT RUN: Jira issue {issue_key} asked for tests, but the repository's packages "
+        f"cannot be installed: {unobtainable.text()}"
+    )
 
 
 def _option_labels(report: ValidationReport) -> str:
@@ -40,8 +46,8 @@ def _option_labels(report: ValidationReport) -> str:
 def build_pull_request(
     manifest: DeliveryManifest, report: ValidationReport, *, draft: bool = True
 ) -> PullRequestSpec:
-    """A PASSED report's draft pull request, or a NOT_VALIDATED one's (the Story did not ask for
-    tests; eligibility decided it may be delivered): that one is always a draft, headed by the
+    """A PASSED report's draft pull request, or a NOT_VALIDATED one's (no test ran; eligibility
+    decided it may be delivered): that one is always a draft, headed by the
     TESTS NOT RUN line, and never has a PASSED word anywhere in its body."""
     if not (report.passed or report.tests_not_run):
         raise DeliveryError("validation_not_passed")
@@ -56,12 +62,20 @@ def build_pull_request(
     ]
     lines = ["## AI Code Change Agent", ""]
     if untested:
+        if report.unobtainable is None:
+            ran, untouched, advice = (
+                "No test was written or run.",
+                "untouched test files, ",
+                ' Tick "Add tests" on a Jira issue to have tests written and run.',
+            )
+        else:
+            ran, untouched, advice = ("Any tests in this change have never been run.", "", "")
         lines += [
-            f"> **{tests_not_run_line(manifest.issue_key)}.** No test was written or run. The "
+            f"> **{tests_not_run_line(manifest.issue_key, report.unobtainable)}.** {ran} The "
             "changed Python files compile and the platform's static checks (scope, protected "
-            "paths, secrets, untouched test files, rebuild) passed. Nothing shows that the "
+            f"paths, secrets, {untouched}rebuild) passed. Nothing shows that the "
             "change behaves correctly or that existing behaviour still works: review and test "
-            'it yourself. Tick "Add tests" on a Jira issue to have tests written and run.',
+            f"it yourself.{advice}",
             "",
         ]
     lines += ["| Field | Value |", "|---|---|"]

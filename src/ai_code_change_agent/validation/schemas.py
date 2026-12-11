@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from ai_code_change_agent.application.artifacts.redaction import storable_text
 from ai_code_change_agent.application.workspaces.models import ChangeOp, FileChange
+from ai_code_change_agent.domain.dependencies.policy import Unobtainable
 
 
 class CheckKind(StrEnum):
@@ -311,6 +312,8 @@ class ValidationReport(BaseModel):
     # attempt it was written for.
     task_options: list[str] = Field(default_factory=list, max_length=8)
     attempt_id: str | None = Field(default=None, max_length=64)
+    # "Add tests", but the repository's packages cannot be obtained: the tests were not run
+    unobtainable: Unobtainable | None = None
 
     @property
     def passed(self) -> bool:
@@ -318,7 +321,8 @@ class ValidationReport(BaseModel):
 
     @property
     def tests_not_run(self) -> bool:
-        """No test ran because the Story did not ask for tests (never a pass)."""
+        """No test ran: the Story did not ask for tests, or its packages cannot be obtained
+        (`unobtainable`). Never a pass."""
         return self.decision is Decision.NOT_VALIDATED
 
     def feedback(self) -> str:

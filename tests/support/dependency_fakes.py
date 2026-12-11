@@ -30,6 +30,9 @@ class PublishedVerifier:
         self.published = published
         self.calls = 0
 
+    def project_status(self, name: str) -> int | None:
+        return None
+
     def verify(self, packages: Iterable[LockedPackage]) -> tuple[WheelVerification, ...]:
         from ai_code_change_agent.domain.dependencies.policy import DependencyPolicyError
 

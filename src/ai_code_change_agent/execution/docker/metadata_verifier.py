@@ -212,6 +212,16 @@ class MetadataVerifier:
         source = "pep691_json" if ctype.split(";")[0].strip() == _JSON else "pep503_html"
         return source, hashes, attested
 
+    def project_status(self, name: str) -> int | None:
+        """The HTTP status of the project's index page (same client as `verify`); None when the
+        index could not be asked."""
+        url = urljoin(self._index, f"{canonicalize_name(name)}/")
+        try:
+            return self._fetch(url)[0]
+        except (DependencyPolicyError, httpx.HTTPError, OSError, ValueError) as exc:
+            _log.warning("index_status_unavailable", package=name, error=type(exc).__name__)
+            return None
+
     def verify(self, packages: Iterable[LockedPackage]) -> tuple[WheelVerification, ...]:
         results: list[WheelVerification] = []
         pages: dict[str, tuple[str, dict[str, str], frozenset[str]]] = {}

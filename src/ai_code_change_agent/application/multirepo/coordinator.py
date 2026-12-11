@@ -487,7 +487,7 @@ class Coordinator:
 
     async def _validation_outcome(self, c: Child, issue_key: str) -> str:
         """A completed child's real validation outcome, from the report its delivery manifest
-        names: PASSED, or NOT VALIDATED for a change that skipped validation on request. Never
+        names: PASSED, or TESTS NOT RUN for a change delivered without tests. Never
         assumed: an unreadable record says so."""
         if c.attempt_id is None or self._artifacts is None:
             return "not recorded"
@@ -508,7 +508,7 @@ class Coordinator:
             _log.warning("child_outcome_unavailable", child_id=str(c.id), code=type(exc).__name__)
             return "not recorded (report unavailable)"
         if report.tests_not_run:
-            return tests_not_run_line(issue_key)
+            return tests_not_run_line(issue_key, report.unobtainable)
         return report.decision.value
 
     async def _child_detail(self, c: Child) -> list[str]:
@@ -690,8 +690,12 @@ class Coordinator:
                 str(up.attempt_id),
             ):
                 raise ArtifactIntegrityError("artifact_provenance_mismatch")
-            # an upstream without "Add tests" completed without running any test
-            tested = TaskOptions.of_snapshot(upstream.task_options).add_tests
+            # an upstream without "Add tests", or whose packages could not be obtained,
+            # completed without running any test
+            metas = await self._artifacts.list(ArtifactScope(request, up.attempt_id))
+            tested = TaskOptions.of_snapshot(upstream.task_options).add_tests and not any(
+                m.kind is ArtifactKind.DEPENDENCY_UNAVAILABLE for m in metas
+            )
             contracts.append(
                 UpstreamContract(key, up.role, up.contract_sha256, doc.contract, tested)
             )

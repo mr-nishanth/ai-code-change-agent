@@ -148,10 +148,15 @@ def _untested_inconsistent(report: ValidationReport) -> bool:
     if report.evidence_version < REPORT_EVIDENCE_VERSION:
         return True
     recorded = _report_options(report)
-    if recorded is None or recorded.add_tests:
+    # tests were asked for exactly when the report says why they could not run
+    if recorded is None or recorded.add_tests != (report.unobtainable is not None):
         return True
     mandatory = [c for c in report.checks if c.mandatory]
-    unasked = ReasonCode.TESTS_NOT_REQUESTED.value
+    unasked = (
+        ReasonCode.TESTS_NOT_REQUESTED
+        if report.unobtainable is None
+        else ReasonCode.TEST_DEPENDENCIES_UNOBTAINABLE
+    ).value
     skipped = {
         c.kind for c in mandatory if c.status is CheckStatus.SKIPPED and c.reason_code == unasked
     }
@@ -182,7 +187,7 @@ def _untested_refusals(
     task_options: TaskOptions | None,
 ) -> list[str]:
     found: list[str] = []
-    if task_options is None or task_options.add_tests:
+    if task_options is None or (task_options.add_tests and report.unobtainable is None):
         found.append(TESTS_REQUESTED_NOT_RUN)
     if _untested_inconsistent(report):
         found.append(REPORT_INCONSISTENT)
@@ -254,7 +259,11 @@ def delivery_refusals(
     if report.decision is not Decision.PASSED:
         found.append(VALIDATION_NOT_PASSED)
     # a PASSED report exists only for a Story that asked for tests
-    if _inconsistent(report) or (task_options is not None and not task_options.add_tests):
+    if (
+        _inconsistent(report)
+        or report.unobtainable is not None
+        or (task_options is not None and not task_options.add_tests)
+    ):
         found.append(REPORT_INCONSISTENT)
     expected = changeset_sha256(tuple(changes))
     mismatch = report.base_commit_sha != base_commit_sha or report.changeset_sha256 != expected

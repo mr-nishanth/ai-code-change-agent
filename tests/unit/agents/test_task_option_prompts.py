@@ -48,6 +48,18 @@ def test_add_tests_asks_for_tests_and_names_the_commands() -> None:
     assert "python -m pytest -q" in outside(planning_task(story))
 
 
+def test_by_default_no_prompt_claims_packages_are_installed() -> None:
+    plan_system = planning_system(())
+    assert "discovers and provisions" not in plan_system
+    assert "Leave `dependencies` EMPTY" in plan_system
+    system = implementation_system(())
+    assert "already importable" not in system
+    assert "are NOT installed" in system
+    with_tests = (TaskOption.ADD_TESTS,)
+    assert "discovers and provisions" in planning_system(with_tests)
+    assert "already importable (read-only, under /opt/deps)" in implementation_system(with_tests)
+
+
 def test_an_untested_upstream_contract_is_marked() -> None:
     story = replace(
         STORY,

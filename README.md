@@ -35,10 +35,10 @@ On AWS, the worker reads its secrets from Secrets Manager and sends its logs to 
 | Access check | The agent only touches repositories you allowed | The one GitHub token is checked live before any work and again before writing |
 | Asks when unclear | Avoid guessed code | No code is written; the Jira comment lists the questions |
 | Offline sandbox | Safe to run generated code | Docker with no network, no credentials, non-root, read-only system |
-| Dependencies | The code and its tests need packages | The worker prepares a hash-locked wheel bundle, mounted read-only |
+| Dependencies | The tests need packages (**Add tests** only) | The worker prepares a hash-locked wheel bundle, mounted read-only |
 | Documentation search | The agent needs current library docs | Two tools limited to trusted documentation hosts, run outside the sandbox |
 | Independent validation | Do not trust the agent's own report | A fresh container rebuilds the change and checks it (scope, protected paths, secrets, size limits, compile); it alone decides whether a PR is allowed |
-| Tests on request | Your repository has tests, or you want them | Tick **Add tests**: the agent writes tests and the repository's tests must pass. Otherwise no test file is touched and no test runs |
+| Tests on request | Your repository has tests, or you want them | Tick **Add tests**: the agent writes tests and the repository's tests must pass (if the packages cannot be installed at all, the draft PR says tests were not run). Otherwise no test file is touched and no test runs |
 | Repair cycles | A first attempt does not compile or fails its tests | The failure goes back to the agent (3 cycles by default) |
 | Approval gates | Control what gets published | Plan and final gate, automatic by default; in staging and production a person approves the final one |
 | Draft PR only | A human stays in charge | Never merges, never force-pushes, never writes the default branch |
@@ -69,13 +69,13 @@ Only **Python** repositories are supported.
 
 ## Tests are opt-in
 
-Without the checkbox, ACCA does not run tests, does not add, change or delete test files, and does not need the repository to have any. To be able to ask for tests, create the checkbox once:
+Without the checkbox, ACCA does not run tests, does not add, change or delete test files, and does not need the repository to have any. It also installs no packages, so a dependency it could not install (a source-only package such as PySpark, a private package) does not stop the run. To be able to ask for tests, create the checkbox once:
 
 1. In Jira, create a custom field of type **Checkboxes** (for example "AI options") with one option named exactly `Add tests`.
 2. Add the field to your project's create and edit screens.
 3. Look up the field id (`customfield_<number>`), set `JIRA_OPTIONS_FIELD=customfield_<number>` in `.env` and restart the worker.
 
-Tick **Add tests** when you create the issue. Only the checkbox counts: writing "add tests" in the description does nothing. With it, a repository whose tests cannot run or do not pass gets no pull request.
+Tick **Add tests** when you create the issue. Only the checkbox counts: writing "add tests" in the description does nothing. With it, a repository whose tests cannot run or do not pass gets no pull request, with one exception: when its packages cannot be installed at all (a source-only package such as PySpark, a private package that is not on the index, an unsupported Python version or platform), you still get a draft pull request with the written tests. It says **TESTS NOT RUN** and why. An index outage or expired credentials still blocks, as does a missing package that only the agent asked for, and a `/revise` that could not run its tests on a pull request whose tests passed.
 
 ## Status
 
@@ -85,6 +85,7 @@ Last updated 2026-12-11.
 
 A ticked box means it was seen working.
 
+- [x] Full test suite: 6919 passed, coverage 94.43% (2026-12-11, local Floci and Docker)
 - [x] Issue to draft PR, end to end, on local Floci with the worker on a Floci EC2 instance and a real model (Claude Haiku): signed webhook (forwarded locally, because Jira cannot reach a laptop), API Gateway, Lambda, DynamoDB, SQS, EC2 worker, Docker sandbox, agent, validation (39 tests), draft PR, Jira comment. About 2 minutes and USD 0.014
 - [x] `make aws-local-test`: Terraform apply, smoke checks, destroy
 - [x] Default run without tests, single repository: verified live on 2026-12-11 on local Floci with the worker on a Floci EC2 instance (draft PR and Jira comment both say tests were not run; only source files changed)
@@ -96,7 +97,7 @@ A ticked box means it was seen working.
 - [ ] "Add tests" checkbox, live. Needs a Checkbox field with option "Add tests" added by hand to the Jira project (team-managed projects cannot get fields through the API), then `JIRA_OPTIONS_FIELD=customfield_<number>`
 - [ ] `/revise` comment, live. Needs a second Jira user as reporter or assignee (ACCA ignores comments from the account whose API token it uses)
 - [ ] `/revise` refused on a closed PR, live
-- [ ] Full test suite on main
+- [ ] Skipping dependencies without "Add tests", and the TESTS NOT RUN fallback when packages cannot be installed, live (automated tests only; no live run or real package index)
 - [ ] Jira attachments, live
 - [ ] Browser testing, live (the approved browser image is amd64; the local Floci instance is arm64)
 - [ ] Linux sandbox acceptance workflow on GitHub (manual)

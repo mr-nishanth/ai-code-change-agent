@@ -9,7 +9,7 @@ import asyncio
 import hashlib
 import re
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -139,6 +139,8 @@ from ai_code_change_agent.domain.dependencies.policy import (
     DependencyFailureCode,
     DependencyPolicyError,
     DependencyRequest,
+    Unobtainable,
+    unobtainable,
 )
 from ai_code_change_agent.domain.repositories.branch import branch_name
 from ai_code_change_agent.domain.repositories.command_policy import CommandKind
@@ -386,6 +388,10 @@ def _discovery_summary(found: ManifestDiscoveryResult) -> dict[str, Any]:
     }
 
 
+class DependencyUnavailableDoc(BaseModel):
+    dependency: Unobtainable
+
+
 class AutomaticDecisionDoc(BaseModel):
     gate: str
     decision: str
@@ -607,6 +613,8 @@ BRANCH_CONFLICT = "branch_conflict"  # the delivery branch name is taken by othe
 SLOT_UNUSED_LINE = "No revision slot was used."
 # a revision attempt without the comment/pull request re-check wired never runs or pushes
 REVISION_CHECK_UNAVAILABLE = "revision_check_unavailable"
+# a revision whose tests cannot run, on a pull request whose body says they passed
+REVISION_TESTS_NOT_RUNNABLE = "revision_tests_not_runnable"
 IMPLEMENTATION_BLOCKED = "implementation_blocked"  # the agent reported blocked and changed nothing
 DELIVERY_UNKNOWN = "delivery_outcome_unknown"  # a dead job left the attempt in DELIVERING
 FAILURE_REPORT_UNSAVED = "failure_report_unsaved"
@@ -719,6 +727,13 @@ def dependency_preparation(profile: RepositoryProfile, toolchains: frozenset[str
     if any(c.network != "none" or c.kind is CommandKind.INSTALL for c in profile.commands):
         return "dependency_preparation_requires_network"
     return None
+
+
+def needs_packages(options: Collection[TaskOption] | None) -> bool:
+    """Whether the attempt needs the repository's packages: only to run tests. Without "Add
+    tests" the changed files are only compiled and the browser opens an already running website,
+    so no dependency is discovered, downloaded, mounted or required."""
+    return TaskOption.ADD_TESTS in (options or ())
 
 
 # A token starts at a boundary (never inside ../x, .github/x, /abs/x, a\x or ~/x, so an unsafe
@@ -1131,9 +1146,46 @@ class CodeChangeSteps:
             raise InvalidTransitionError(f"{kind.value}_missing")
         return latest
 
+    async def _unobtainable(self, a: CodeChangeAttempt) -> Unobtainable | None:
+        """Recorded once planning or implementation found the attempt's packages cannot be
+        obtained; from then on it never prepares them and runs no test."""
+        latest = await self._latest_optional(a, ArtifactKind.DEPENDENCY_UNAVAILABLE)
+        if latest is None:
+            return None
+        doc = await load_verified(
+            self._d.artifacts, self._scope(a), latest[0], latest[1], DependencyUnavailableDoc
+        )
+        return doc.dependency
+
+    async def _record_unobtainable(
+        self,
+        a: CodeChangeAttempt,
+        error: DependencyPolicyError,
+        declared: Collection[str] = (),
+    ) -> Unobtainable:
+        """Record an allow-listed failure (`unobtainable`); any other is raised again. A package
+        the index does not have is tolerated only when the repository declares it (`declared`): a
+        name only the plan asks for may be invented or injected."""
+        found = unobtainable(error)
+        if found is None or (found.absent and found.package not in declared):
+            raise error
+        _log.warning(
+            "tests_not_run_dependencies_unobtainable",
+            attempt_id=str(a.id),
+            code=found.code,
+            package=found.package,
+        )
+        await store_model(
+            self._d.artifacts,
+            self._scope(a),
+            ArtifactKind.DEPENDENCY_UNAVAILABLE,
+            DependencyUnavailableDoc(dependency=found),
+        )
+        return found
+
     async def _discovered(self, a: CodeChangeAttempt) -> ManifestDiscoveryResult:
         latest = await self._latest_optional(a, ArtifactKind.REPOSITORY_DEPENDENCIES)
-        if latest is None:
+        if latest is None or not needs_packages(a.task_options):
             return ManifestDiscoveryResult()
         doc = await load_verified(
             self._d.artifacts, self._scope(a), latest[0], latest[1], RepositoryDependenciesDoc
@@ -1175,9 +1227,21 @@ class CodeChangeSteps:
                 return await self._block(attempt_id, exc.code)
             async with self._workspace(a, writable=False) as (handle, sandbox, monitor):
                 baseline_tree = self._d.runtime.tree_path(handle, "baseline")
-                toolchain = await self._dependency_toolchain(a)
-                discovered = await toolchain.discover(baseline_tree)
-                _log.info("repository_dependencies_discovered", **_discovery_summary(discovered))
+                needed = needs_packages(story.task_options)
+                discovered = ManifestDiscoveryResult()
+                missing = await self._unobtainable(a) if needed else None
+                if needed and missing is None:
+                    toolchain = await self._dependency_toolchain(a)
+                    try:
+                        discovered = await toolchain.discover(baseline_tree)
+                    except DependencyPolicyError as exc:
+                        missing = await self._record_unobtainable(a, exc)
+                    else:
+                        _log.info(
+                            "repository_dependencies_discovered", **_discovery_summary(discovered)
+                        )
+                if missing is not None:
+                    story = replace(story, packages_unavailable=missing.text())
                 if discovered.provisioned:
                     story = replace(
                         story,
@@ -1209,12 +1273,13 @@ class CodeChangeSteps:
                     baseline = await self._d.runtime.manifest(handle, "baseline")
                     frozen = TaskOption.ADD_TESTS not in story.task_options
                     plan = complete_plan_scope(plan, baseline.paths, tests_frozen=frozen)
-            await store_model(
-                self._d.artifacts,
-                self._scope(a),
-                ArtifactKind.REPOSITORY_DEPENDENCIES,
-                RepositoryDependenciesDoc.from_result(discovered),
-            )
+            if needed:
+                await store_model(
+                    self._d.artifacts,
+                    self._scope(a),
+                    ArtifactKind.REPOSITORY_DEPENDENCIES,
+                    RepositoryDependenciesDoc.from_result(discovered),
+                )
             stored = await store_model(
                 self._d.artifacts, self._scope(a), ArtifactKind.IMPLEMENTATION_PLAN, plan
             )
@@ -1349,6 +1414,8 @@ class CodeChangeSteps:
     async def _bundle(
         self, a: CodeChangeAttempt, plan: ImplementationPlan, discovered: ManifestDiscoveryResult
     ) -> DependencyBundle | None:
+        if not needs_packages(a.task_options):
+            return None
         toolchain = await self._dependency_toolchain(a)
         return await toolchain.bundle(toolchain.merge(discovered, plan.dependencies))
 
@@ -1386,7 +1453,19 @@ class CodeChangeSteps:
             )
             discovered = await self._discovered(a)
             story = await self._story(a)
-            bundle = await self._bundle(a, plan, discovered)
+            missing = await self._unobtainable(a)
+            bundle = None
+            if missing is None:
+                try:
+                    bundle = await self._bundle(a, plan, discovered)
+                except DependencyPolicyError as exc:
+                    # never after an earlier cycle worked with a bundle
+                    if await self._latest_optional(a, ArtifactKind.DEPENDENCY_LOCK) is not None:
+                        raise
+                    declared = {r.name for r in discovered.provisioned}
+                    missing = await self._record_unobtainable(a, exc, declared)
+            if missing is not None:
+                story = replace(story, packages_unavailable=missing.text())
             if bundle is not None:
                 await store_model(
                     self._d.artifacts,
@@ -1404,7 +1483,11 @@ class CodeChangeSteps:
                         },
                     ),
                 )
-            elif await self._latest_optional(a, ArtifactKind.DEPENDENCY_LOCK) is not None:
+            elif (
+                needs_packages(a.task_options)
+                and missing is None
+                and await self._latest_optional(a, ArtifactKind.DEPENDENCY_LOCK) is not None
+            ):
                 raise DependencyPolicyError(DependencyFailureCode.BUNDLE_CHANGED)
             async with self._workspace(
                 a, writable=True, dependency_dir=bundle.site_dir if bundle else None
@@ -1489,7 +1572,9 @@ class CodeChangeSteps:
             commit = a.base_commit_sha
             options = TaskOptions.of_snapshot(a.task_options)  # never Jira again
             discovered = await self._discovered(a)
-            bundle = await self._bundle(a, plan, discovered)  # the same verified bundle (cache hit)
+            missing = await self._unobtainable(a)
+            # the same verified bundle as implementation (cache hit)
+            bundle = None if missing else await self._bundle(a, plan, discovered)
             if bundle is not None:  # validation must use exactly what the agent worked with
                 lock_ref, lock_sha = await self._latest(a, ArtifactKind.DEPENDENCY_LOCK)
                 used = await load_verified(
@@ -1497,7 +1582,11 @@ class CodeChangeSteps:
                 )
                 if used.lock_sha256 != bundle.lock_sha256:
                     raise DependencyPolicyError(DependencyFailureCode.BUNDLE_CHANGED)
-            elif await self._latest_optional(a, ArtifactKind.DEPENDENCY_LOCK) is not None:
+            elif (
+                needs_packages(a.task_options)
+                and missing is None
+                and await self._latest_optional(a, ArtifactKind.DEPENDENCY_LOCK) is not None
+            ):
                 raise DependencyPolicyError(DependencyFailureCode.BUNDLE_CHANGED)
 
             async def fresh_baseline() -> Any:
@@ -1535,6 +1624,7 @@ class CodeChangeSteps:
                     validation_policy=profile.validation_policy,
                     dependency_dir=bundle.site_dir if bundle else None,
                     task_options=options,
+                    unobtainable=missing,
                 )
             )
             stored = await store_model(
@@ -1542,6 +1632,8 @@ class CodeChangeSteps:
             )
             if not report.passed and not report.tests_not_run:
                 return await self._not_passed(a, report, cs_sha)
+            if a.is_revision and report.unobtainable and await self._pull_request_tested(a):
+                return await self._block(a.id, REVISION_TESTS_NOT_RUNNABLE)
             claim = current_claim()
             refusals = delivery_refusals(  # without tests: the explicit no-tests branch
                 report,
@@ -1568,6 +1660,27 @@ class CodeChangeSteps:
             return StepResult(a.status.value)
         except Exception as exc:
             return await self._fail_unless_transient(attempt_id, exc)
+
+    async def _pull_request_tested(self, a: CodeChangeAttempt) -> bool:
+        """Whether the attempt that opened a revision's pull request, and so wrote its body,
+        passed its tests. True when that cannot be established (fail closed)."""
+        first = a
+        while first.parent_attempt_id is not None:
+            first = await self._attempt(first.parent_attempt_id)
+        if not (first.manifest_ref and first.manifest_sha256):
+            return True
+        scope = self._scope(first)
+        manifest = await load_verified(
+            self._d.artifacts, scope, first.manifest_ref, first.manifest_sha256, DeliveryManifest
+        )
+        report = await load_verified(
+            self._d.artifacts,
+            scope,
+            manifest.validation_report_ref,
+            manifest.validation_report_sha256,
+            ValidationReport,
+        )
+        return report.passed
 
     async def _not_passed(
         self, a: CodeChangeAttempt, report: ValidationReport, changeset_sha256: str
@@ -2364,7 +2477,8 @@ def _validation_outcome(report: ValidationReport, issue_key: str, commands: str)
     TESTS NOT RUN line of a change delivered without tests (never PASSED for it)."""
     if report.tests_not_run:
         return (
-            f"{tests_not_run_line(issue_key)} (only a syntax check and static checks)",
+            f"{tests_not_run_line(issue_key, report.unobtainable)} "
+            "(only a syntax check and static checks)",
             "none (tests were not run)",
         )
     return report.decision.value, commands

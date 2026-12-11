@@ -69,6 +69,7 @@ class ReasonCode(StrEnum):
     # a Story without the "Add tests" task option: its tests are SKIPPED (never a pass), a
     # changed test file is FAILED, and so is a changed file that does not compile (repairable)
     TESTS_NOT_REQUESTED = "tests_not_requested"
+    TEST_DEPENDENCIES_UNOBTAINABLE = "test_dependencies_unobtainable"
     TASK_OPTION_VIOLATED = "task_option_violated"
     SYNTAX_ERROR = "syntax_error"
     SYNTAX_CHECK_INCOMPLETE = "syntax_check_incomplete"

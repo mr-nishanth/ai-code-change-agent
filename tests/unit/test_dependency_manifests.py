@@ -780,3 +780,36 @@ def test_setup_py_alone_is_refused_not_executed() -> None:
     with pytest.raises(DependencyPolicyError) as err:
         discover_dependencies_from_files({"setup.py": b"import os; os.system('x')\n"})
     assert err.value.detail == "unsupported_legacy_manifest:setup.py"
+
+
+@pytest.mark.parametrize(
+    ("registry", "detail"),
+    [
+        ("https://evil.invalid/simple", "unexpected_registry:pyspark"),
+        ("http://pypi.org/simple", "unsafe_registry_url:pyspark"),
+    ],
+)
+@pytest.mark.parametrize("where", ["pyproject", "lock", "sdist_only"])
+def test_an_unsafe_lock_wins_over_an_unobtainable_target(
+    registry: str, detail: str, where: str
+) -> None:
+    """An unsupported Python or a source-only package may be tolerated; an unsafe lock never."""
+    python = b'requires-python = ">=3.13"\n'
+    sdist_only = (
+        b'[[package]]\nname = "aaa"\nversion = "1"\n'
+        b'source = { registry = "https://pypi.org/simple" }\n'
+    )
+    files = {
+        "pyproject.toml": b'[project]\nname = "x"\nversion = "1"\n'
+        + (python if where == "pyproject" else b""),
+        "uv.lock": b"version = 1\n"
+        + (python if where == "lock" else b"")
+        + b'[[package]]\nname = "x"\nversion = "1"\nsource = { virtual = "." }\n'
+        + b'dependencies = [{ name = "aaa" }, { name = "pyspark" }]\n'
+        + sdist_only
+        + b'[[package]]\nname = "pyspark"\nversion = "3.5.0"\n'
+        + f'source = {{ registry = "{registry}" }}\n'.encode(),
+    }
+    with pytest.raises(DependencyPolicyError) as refused:
+        discover_dependencies_from_files(files, expected_index_url="https://pypi.org/simple")
+    assert (refused.value.code, refused.value.detail) == ("dependency_manifest_invalid", detail)

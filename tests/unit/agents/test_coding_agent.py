@@ -28,6 +28,7 @@ from ai_code_change_agent.agents.coding.prompts import (
     IMPLEMENTATION_SYSTEM,
     PLANNING_SYSTEM,
     implementation_task,
+    planning_system,
     planning_task,
 )
 from ai_code_change_agent.agents.coding.schemas import ImplementationPlan
@@ -35,6 +36,7 @@ from ai_code_change_agent.agents.coding.untrusted import frame_untrusted, one_li
 from ai_code_change_agent.application.costs.pricing import PriceTable, TokenUsage
 from ai_code_change_agent.application.costs.report import totals
 from ai_code_change_agent.application.costs.usage import BudgetGuard, UsageTracker
+from ai_code_change_agent.domain.changes.models import TaskOption
 from ai_code_change_agent.execution.docker.sandbox import DockerSandbox, SandboxLimits
 from ai_code_change_agent.orchestration.transient import transient_cause
 from tests.support.models import ScriptedChatModel, anthropic_over_fake_http, call
@@ -389,7 +391,8 @@ def test_repository_dependencies_render_only_when_present() -> None:
     )
     assert "queued for offline provisioning" in outside(with_deps)
     assert frames(with_deps)["repository manifest dependencies"] == "fastapi>=0.115, pytest>=8.3"
-    assert "uv.lock, pyproject.toml, requirements*.txt" in PLANNING_SYSTEM
+    with_tests = planning_system((TaskOption.ADD_TESTS,))
+    assert "uv.lock, pyproject.toml, requirements*.txt" in with_tests
 
 
 # ---- provider failures, tool failures and the cost guard during a run ----------------------

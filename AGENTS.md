@@ -9,7 +9,7 @@ Rules for any coding agent working in this repository. Product: **AI Code Change
   - **implementation:** writable sandbox.
 
   Two gates bind to exact hashes (plan, then manifest). By default (`WORKFLOW_APPROVAL_MODE=automatic`) deterministic policy decides them (actor `policy:automatic`); `manual` restores operator approval. Changing an artifact invalidates its approval. When `APP_ENV` is `staging` or `production` and GitHub credentials are configured, the FINAL gate stays manual: `policy:automatic` cannot publish. The PLAN gate, and development and test, are unchanged. See docs/AUTOMATED-PIPELINE.md and docs/SECURITY.md.
-- The validation engine decides PR eligibility. Tests are opt-in: without the Jira checkbox "Add tests", no test is written or run, changed Python files are only compiled, and the draft PR says TESTS NOT RUN. The agent's report is never authoritative.
+- The validation engine decides PR eligibility. Tests are opt-in: without the Jira checkbox "Add tests", no test is written or run, changed Python files are only compiled, no dependency is prepared, and the draft PR says TESTS NOT RUN. With it, packages that cannot be obtained also end in a TESTS NOT RUN draft (explicit allow-list, docs/DYNAMIC-DEPENDENCY-PROVISIONING.md). The agent's report is never authoritative.
 - Multi-repository issues: a deterministic coordinator (`application/multirepo`) runs one isolated child attempt per repository of the same workflow; no extra agents (ADR-013).
 - Cost guards are mandatory for every model: model-call cap, phase USD budget, bounded structured-output retries. Do not remove them.
 - One application, two runtimes:
@@ -30,7 +30,7 @@ Rules for any coding agent working in this repository. Product: **AI Code Change
   - no network, non-root user, read-only root filesystem, all capabilities dropped, `no-new-privileges`, default seccomp;
   - resource limits; no Docker socket, host paths or credentials.
 
-  Dependencies come only from a trusted, hash-locked wheel bundle prepared by the worker and mounted read-only (ADR-010); anything else fails closed. Never enable networking in the sandbox. The agent's only custom tools are the harness-side `search_docs` and `fetch_reference` (exact trusted hosts from `config/reference_sources.yaml`, any path on them, no implied subdomains; run in the worker; ADR-011, docs/PYTHON-EXECUTION-AND-RESEARCH.md).
+  Dependencies come only from a trusted, hash-locked wheel bundle prepared by the worker (only for "Add tests") and mounted read-only (ADR-010); anything else is never installed. Never enable networking in the sandbox. The agent's only custom tools are the harness-side `search_docs` and `fetch_reference` (exact trusted hosts from `config/reference_sources.yaml`, any path on them, no implied subdomains; run in the worker; ADR-011, docs/PYTHON-EXECUTION-AND-RESEARCH.md).
 - **Credentials:**
   - The worker holds GitHub, Jira and LLM credentials. The webhook Lambda holds only the webhook secret (and access to the application table).
   - The agent and its sandboxes hold none.

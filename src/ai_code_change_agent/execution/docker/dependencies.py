@@ -46,6 +46,7 @@ from ai_code_change_agent.domain.dependencies.policy import (
     DependencyFailureCode,
     DependencyPolicyError,
     DependencyRequest,
+    normalise,
     wheel_identity,
 )
 from ai_code_change_agent.execution.docker.process import ProcessRunner
@@ -64,6 +65,12 @@ TLS_CERTIFICATE_ERROR = "dependency_tls_certificate_error"
 DEPENDENCY_NETWORK_ERROR = "dependency_network_error"
 # "No matching distribution" only means a missing wheel when no TLS or network marker explains it.
 WHEEL_UNAVAILABLE = DependencyFailureCode.WHEEL_UNAVAILABLE
+_NO_MATCH = "no_matching_distribution"
+_NO_MATCH_NAME = re.compile(
+    rb"No matching distribution found for ([A-Za-z0-9][A-Za-z0-9._-]{0,99})(?![A-Za-z0-9._-])"
+)
+# the index's answer for the project page -> what it confirms about pip's "no distribution"
+_CONFIRMED = {200: "no_usable_wheel", 404: "not_on_index"}
 
 # A host the resolver egress proxy refused: a policy decision, not an outage.
 EGRESS_DENIED_DETAIL = "host not on the resolver allow-list; do not widen egress without review"
@@ -139,7 +146,7 @@ def classify_resolver_failure(output: bytes) -> tuple[str, str] | None:
         if marker in lowered:
             return DEPENDENCY_NETWORK_ERROR, token
     if b"No matching distribution" in output or b"Could not find a version" in output:
-        return WHEEL_UNAVAILABLE, "no_matching_distribution"
+        return WHEEL_UNAVAILABLE, _NO_MATCH
     if b"ResolutionImpossible" in output or b"conflicting dependencies" in output:
         return DependencyFailureCode.CONFLICT, "resolution_impossible"
     if b"Requires-Python" in output:
@@ -175,6 +182,8 @@ class ResolverEgressPort(Protocol):
 
 class WheelVerifierPort(Protocol):
     def verify(self, packages: Iterable[LockedPackage]) -> tuple[Any, ...]: ...
+
+    def project_status(self, name: str) -> int | None: ...
 
 
 def _sha256(path: Path) -> str:
@@ -515,12 +524,24 @@ class DockerDependencyPreparer:
             if code == DEPENDENCY_NETWORK_ERROR:
                 detail = EGRESS_DENIED_DETAIL if reason == "proxy_denied" else reason
                 raise DependencyPolicyError(code, detail=detail)
-            raise DependencyPolicyError(code)
+            if reason == _NO_MATCH and (named := _NO_MATCH_NAME.search(out)):
+                reason = f"{reason}:{normalise(named.group(1).decode('ascii'))}"
+            raise DependencyPolicyError(code, detail=reason)
         return result.stdout or b""
 
     async def _download(self, tmp: Path) -> None:
-        async with self._egress.route() as route:
-            await self._download_via(tmp, route)
+        try:
+            async with self._egress.route() as route:
+                await self._download_via(tmp, route)
+        except DependencyPolicyError as exc:
+            token, _, name = (exc.detail or "").partition(":")
+            if token != _NO_MATCH or not name:
+                raise
+            status = await asyncio.to_thread(self._verifier.project_status, name)
+            _log.warning("dependency_missing_distribution", package=name, index_status=status)
+            confirmed = _CONFIRMED.get(status) if status is not None else None
+            detail = f"{confirmed}:{name}" if confirmed else _NO_MATCH
+            raise DependencyPolicyError(exc.code, detail=detail) from None
 
     async def _default_ca_bundle(self) -> bytes:
         """The execution image's default trust store, read by a --network none container."""
