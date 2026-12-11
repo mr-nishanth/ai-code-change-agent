@@ -10,6 +10,7 @@ from ai_code_change_agent.application.workspaces.models import (
     CleanupResult,
     CommandResult,
     FileChange,
+    ResultCapture,
     TreeManifest,
     WorkspaceHandle,
     WorkspaceSpec,
@@ -44,8 +45,15 @@ class WorkspaceRuntime(Protocol):
         ...
 
     async def run_command(
-        self, handle: WorkspaceHandle, command: ApprovedCommand
-    ) -> CommandResult: ...
+        self,
+        handle: WorkspaceHandle,
+        command: ApprovedCommand,
+        *,
+        capture: ResultCapture | None = None,
+    ) -> CommandResult:
+        """Run an approved command; with `capture` a pytest test command runs through the
+        image's result launcher (platform test result capture)."""
+        ...
 
     async def destroy(self, handle: WorkspaceHandle) -> CleanupResult:
         """Always safe to call again; removes containers and files."""

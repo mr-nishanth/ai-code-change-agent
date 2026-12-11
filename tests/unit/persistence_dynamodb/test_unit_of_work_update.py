@@ -4,7 +4,7 @@ from typing import Any
 
 import pytest
 
-from ai_code_change_agent.domain.repositories.errors import ConflictError
+from ai_code_change_agent.domain.changes.errors import ChangeConflictError
 from ai_code_change_agent.persistence.dynamodb import DynamoUnitOfWork, Key, Table
 
 KEY = Key("REPO#1", "PV#000001")
@@ -24,7 +24,7 @@ def publish(uow: DynamoUnitOfWork, key: Key = KEY, **image: Any) -> dict[str, An
         expression="SET published_at = :now",
         condition="attribute_not_exists(published_at)",
         values={":now": "now"},
-        on_failed=ConflictError("publish_conflict"),
+        on_failed=ChangeConflictError("publish_conflict"),
     )
 
 

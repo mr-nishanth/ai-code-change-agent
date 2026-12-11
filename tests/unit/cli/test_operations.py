@@ -23,6 +23,7 @@ from ai_code_change_agent.application.costs.service import CostReporter
 from ai_code_change_agent.application.multirepo.coordinator import MultiRepoBlockedError
 from ai_code_change_agent.cli import main as cli_main
 from ai_code_change_agent.cli import operations
+from ai_code_change_agent.cli import operations as cli_operations
 from ai_code_change_agent.cli.stores import CliStores
 from ai_code_change_agent.core.config import Settings
 from ai_code_change_agent.core.logging import REDACTED, get_logger
@@ -31,7 +32,6 @@ from ai_code_change_agent.domain.webhooks.models import PersistenceError
 from ai_code_change_agent.execution.s3_artifacts import S3ArtifactStore
 from ai_code_change_agent.orchestration.intake import RESUME
 from ai_code_change_agent.persistence.dynamodb.job_queue import DynamoSqsJobQueue
-from ai_code_change_agent.persistence.dynamodb.registry_store import DynamoRegistryUnitOfWork
 from ai_code_change_agent.persistence.dynamodb.usage_store import DynamoUsageStore
 
 CLI_SRC = Path(operations.__file__).parent
@@ -39,7 +39,7 @@ CLI_SRC = Path(operations.__file__).parent
 
 def local(**env: object) -> Settings:
     return Settings.model_validate(
-        {"app_env": "test", "ACCA_AWS_ENDPOINT_URL": "http://127.0.0.1:4566", **env}
+        {"app_env": "test", "APP_AWS_ENDPOINT_URL": "http://127.0.0.1:4566", **env}
     )
 
 
@@ -163,7 +163,7 @@ def test_sts_failure_in_development_or_test_records_unverified_and_continues(
     stores.settings = Settings.model_validate(
         {
             "app_env": app_env,
-            "ACCA_AWS_ENDPOINT_URL": "http://127.0.0.1:4566",
+            "APP_AWS_ENDPOINT_URL": "http://127.0.0.1:4566",
             "job_max_attempts": 4,
         }
     )
@@ -180,7 +180,7 @@ def test_sts_failure_in_development_or_test_records_unverified_and_continues(
 def test_sts_failure_outside_development_and_test_refuses_the_approval(
     monkeypatch: pytest.MonkeyPatch, app_env: str
 ) -> None:
-    monkeypatch.delenv("ACCA_AWS_ENDPOINT_URL", raising=False)
+    monkeypatch.delenv("APP_AWS_ENDPOINT_URL", raising=False)
     stores = FakeStores(FakeChanges())
     stores.settings = Settings(
         _env_file=None,
@@ -295,32 +295,31 @@ def test_retry_child_goes_through_the_coordinator(monkeypatch: pytest.MonkeyPatc
     assert code == 1 and err == "error: child_not_found\n"
 
 
-def test_registry_storage_failures_exit_1_with_the_code_only() -> None:
-    class Broken:
-        async def list_repositories(self) -> list[Any]:
-            raise PersistenceError("ThrottlingException")
+def test_storage_failures_exit_1_with_the_code_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    def broken(args: Any, out: Any) -> int:
+        raise PersistenceError("ThrottlingException")
 
+    monkeypatch.setattr(cli_operations, "run", broken)
     out, err = io.StringIO(), io.StringIO()
-    code = cli_main.main(
-        ["repositories", "list"],
-        service_factory=lambda: (Broken(), None),  # type: ignore[return-value,arg-type]
-        out=out,
-        err_out=err,
-    )
+    code = cli_main.main(["worker"], out=out, err_out=err)
     assert (code, err.getvalue()) == (1, "error: storage: ThrottlingException\n")
+
+
+def test_there_is_no_repositories_command() -> None:
+    err = io.StringIO()
+    assert cli_main.main(["repositories", "list"], out=io.StringIO(), err_out=err) == 2
 
 
 def test_stores_are_dynamodb_sqs_and_s3_adapters_from_settings() -> None:
     settings = local(
-        ACCA_DYNAMODB_TABLE_NAME="s2116-cli-unit",
-        ACCA_SQS_JOB_QUEUE_NAME="s2116-cli-jobs",
-        ACCA_S3_BUCKET_NAME="s2116-cli-bucket",
+        DYNAMODB_TABLE_NAME="s2116-cli-unit",
+        SQS_JOB_QUEUE_NAME="s2116-cli-jobs",
+        S3_BUCKET_NAME="s2116-cli-bucket",
     )
     stores = CliStores(settings)  # builds clients only: no AWS call
     assert stores.table.name == "s2116-cli-unit"
     assert stores.aws.endpoint_url == "http://127.0.0.1:4566"
     assert isinstance(stores.usage, DynamoUsageStore)
-    assert isinstance(stores.registry_uow(), DynamoRegistryUnitOfWork)
     queue = stores.job_queue()
     assert isinstance(queue, DynamoSqsJobQueue)
     assert queue._queue_url == stores.aws.queue_url  # resolved by name on first send
@@ -330,23 +329,6 @@ def test_stores_are_dynamodb_sqs_and_s3_adapters_from_settings() -> None:
     coordinator = stores.coordinator()
     assert isinstance(coordinator._queue, DynamoSqsJobQueue)
     assert coordinator._store.__class__.__name__ == "DynamoMultiRepoStore"
-
-
-def test_default_registry_services_use_dynamodb(monkeypatch: pytest.MonkeyPatch) -> None:
-    from ai_code_change_agent.core.config import get_settings
-
-    monkeypatch.setenv("APP_ENV", "test")
-    monkeypatch.setenv("ACCA_DYNAMODB_TABLE_NAME", "s2116-cli-default")
-    monkeypatch.delenv("DATABASE_URL", raising=False)
-    get_settings.cache_clear()
-    try:
-        svc, resolver = cli_main._default_services()
-    finally:
-        get_settings.cache_clear()
-    uow = svc._uow()
-    assert isinstance(uow, DynamoRegistryUnitOfWork)
-    assert uow.table.name == "s2116-cli-default"
-    assert resolver is not None
 
 
 def test_the_cli_has_no_sql_database_code() -> None:
@@ -536,3 +518,61 @@ def test_a_third_signal_or_the_deadline_exits_the_process_at_once(
     assert exits == [130]
     timer.fn(*timer.args)  # the deadline fires the same way
     assert exits == [130, 130]
+
+
+def test_reports_requeue_goes_through_the_store_and_says_when_it_refuses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    asked: list[str] = []
+
+    class Reports:
+        async def requeue(self, report_id: str) -> bool:
+            asked.append(report_id)
+            return report_id == "attempt-ok"
+
+    monkeypatch.setattr(operations, "CliStores", lambda _s: SimpleNamespace(reports=Reports))
+    code, out, _ = run("reports", "requeue", "attempt-ok")
+    assert (
+        code == 0
+        and out == "report attempt-ok requeued; the worker posts it on its next relay tick\n"
+    )
+    code, out, _ = run("reports", "requeue", "attempt-posted")
+    assert code == 0 and out.startswith("report attempt-posted not requeued")
+    assert asked == ["attempt-ok", "attempt-posted"]
+
+
+def test_jobs_dlq_peeks_without_receiving_for_real_and_names_every_kind_of_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    known, unknown = uuid.uuid4(), uuid.uuid4()
+    calls: list[dict[str, Any]] = []
+
+    class Sqs:
+        def get_queue_attributes(self, **kw: Any) -> dict[str, Any]:
+            return {"Attributes": {"ApproximateNumberOfMessages": "3"}}
+
+        def receive_message(self, **kw: Any) -> dict[str, Any]:
+            calls.append(kw)
+            bodies = [json.dumps({"job_id": str(known)}), json.dumps({"job_id": str(unknown)}), "x"]
+            return {"Messages": [{"Body": b} for b in bodies]}
+
+    class Table:
+        async def get(self, key: Any) -> Any:
+            if str(known) not in key.pk:
+                return None
+            return {
+                "kind": "k.test", "status": "DEAD", "attempts": 3, "max_attempts": 3,
+                "last_error": "boom",
+            }  # fmt: skip
+
+    stores = SimpleNamespace(
+        dlq_url=lambda: "http://dlq", aws=SimpleNamespace(sqs=Sqs()), table=Table()
+    )
+    monkeypatch.setattr(operations, "CliStores", lambda _s: stores)
+    code, out, _ = run("jobs", "dlq", "--max", "3")
+    assert code == 0
+    assert "dlq messages: 3" in out
+    assert f"job {known}: kind=k.test status=DEAD attempts=3/3 last_error=boom" in out
+    assert f"job {unknown}: unknown (no job item)" in out
+    assert "message: not a job message (poison)" in out
+    assert calls[0]["VisibilityTimeout"] == 0 and calls[0]["MaxNumberOfMessages"] == 3

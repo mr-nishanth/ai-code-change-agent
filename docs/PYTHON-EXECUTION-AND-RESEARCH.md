@@ -6,14 +6,14 @@ Repository execution is **Python only**. The coding agent and the independent va
 
 | Item | Value |
 |---|---|
-| Image | `ai-code-change-agent/execution-python:0.2.0` (`WORKSPACE_IMAGE`) |
+| Image | `ai-code-change-agent/execution-python:0.3.0` (`WORKSPACE_IMAGE`) |
 | Local image id | `sha256:da4b7d657e0edad2f9f061e25e13083d8f610b1b1e552f9475a4a7f274f87aa4` (a local build id, not a registry digest) |
 | Built from | `docker/execution/Dockerfile` |
 | Base | `python:3.12-slim@sha256:191083cdf6c7bda8c76158983163ead5d5cf7b77cf3033e805bb0f5296f51b4b` |
 | Tools | Python 3.12.16, pytest 9.2.0, ruff 0.17.6, mypy 2.4.1 |
 | Packages | pinned with `--require-hashes` from `docker/execution/requirements.txt` |
 
-Build it once: `docker build -t ai-code-change-agent/execution-python:0.2.0 docker/execution`.
+Build it once: `docker build -t ai-code-change-agent/execution-python:0.3.0 docker/execution`.
 
 ## Allowed commands
 
@@ -22,17 +22,25 @@ The command policy has one toolchain family, `python`. Profile commands must be 
 - `ruff check`, `ruff format --check`;
 - `mypy`.
 
-Anything else (unknown toolchain, executable, flag or shape) fails closed. `ai-code-change repositories init-profile <key>` builds the standard Python profile with the test command `python -m pytest -q`; the CLI `--toolchain` flag accepts only `python`.
+Anything else (unknown toolchain, executable, flag or shape) fails closed. Every repository runs with the built-in standard Python profile (test command `python -m pytest -q`; `domain/repositories/templates.py`).
 
 ## Sandbox
 
 The coding sandbox and the validation container use the same hardening:
 - `--network none`, read-only root filesystem, all capabilities dropped, `no-new-privileges`, default seccomp profile, non-root user, no credentials;
-- limits: `WORKSPACE_CPU_LIMIT=1.0`, `WORKSPACE_MEMORY_LIMIT_MB=2048`, `WORKSPACE_PIDS_LIMIT=256`, `WORKSPACE_DISK_LIMIT_MB=1024`, `WORKSPACE_TIMEOUT_SECONDS=7200`, `DEEP_AGENT_EXECUTE_TIMEOUT_SECONDS=300` per agent command.
+- limits: `WORKSPACE_CPU_LIMIT=1.0`, `WORKSPACE_MEMORY_LIMIT_MB=2048`, `WORKSPACE_PIDS_LIMIT=256`, `WORKSPACE_DISK_LIMIT_MB=1024` (monitored total), `WORKSPACE_MAX_ENTRIES=100000`, `WORKSPACE_MAX_FILE_MB=256` (kernel `fsize`), `WORKSPACE_MIN_FREE_MB=1024`, `WORKSPACE_TIMEOUT_SECONDS=7200`, `DEEP_AGENT_EXECUTE_TIMEOUT_SECONDS=300` per agent command.
+
+## Pytest plugins and validation outcomes
+
+Pytest runs with `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` in the sandbox and in validation (one function, `execution/docker/pytest_env.py`), so a wheel in the bundle never registers a plugin just by being installed. A profile cannot pass `-p`. The platform adds `--color=no --tb=short` and loads an allow-list itself, in this order (`-p asyncio` for pytest-asyncio, `-p anyio`, `-p pytest_cov` for pytest-cov with `COVERAGE_FILE=/tmp/.coverage`; with pytest-asyncio also `-o asyncio_default_fixture_loop_scope=function` unless the repository sets that option), only when the repository's verified dependency bundle declares that entry point, and skips one the repository already loads by module name in its root `pytest.toml`, `.pytest.toml`, `pytest.ini`, `.pytest.ini`, `pyproject.toml`, `tox.ini`, `setup.cfg`, `conftest.py` or `tests/conftest.py`. Limits: the sandbox's environment is fixed when it starts; a module-form load anywhere else (a nested `conftest.py`, `pytest_plugins` in a test module) still registers the plugin twice and validation ends `BLOCKED` `pytest_plugin_conflict`; pytest-cov is not exercised in the real image.
+
+Validation classifies every command deterministically as `PASSED`, `FAILED` (repairable), `BLOCKED` (could not prove anything) or `SKIPPED`: for example a missing pytest is `test_runner_missing`, a missing plugin `pytest_plugin_unavailable`, a missing third-party module `missing_python_module`, nothing collected (exit 5) `no_tests_found` or `tests_present_not_collected` (but `FAILED` `changeset_tests_not_collected` when the change touched tests), every test skipped `no_tests_executed`. A `BLOCKED` report ends the attempt `BLOCKED` without a repair cycle. Full table: [LLD 7.4.2](architecture/LLD.md#742-outcomes-and-aggregation).
 
 ## Dependency preparation (ADR-010)
 
 The sandbox never gets network. The agent may only *request* Python packages in its plan: a PEP 508 name with optional version specifiers. URLs, file paths, VCS references, extras and environment markers are refused, as are duplicates after name normalisation. Trusted worker code then resolves and downloads **wheels only** from `DEPENDENCY_INDEX_URL` (default `https://pypi.org/simple`), hash-locks them and mounts the bundle read-only into the sandbox and validation. Limits: `DEPENDENCY_MAX_PACKAGES=60`, `DEPENDENCY_MAX_BYTES=314572800`, `DEPENDENCY_TIMEOUT_SECONDS=600`. Anything else fails closed. Details: [DYNAMIC-DEPENDENCY-PROVISIONING.md](DYNAMIC-DEPENDENCY-PROVISIONING.md), [ADR-010](decisions/ADR-010-dynamic-dependency-provisioning.md).
+
+Repository manifests: only the root `uv.lock`, `pyproject.toml` and requirements files are provisioned. Everything else (nested projects, other lockfiles and formats, Python version declarations, test configuration) is inventoried for the record, which is not execution support. The Python version is always the image's: an incompatible `requires-python` blocks, an incompatible `.python-version` only warns. Test configuration found by the inventory changes neither plugin loading nor the test command. Rules, limits and limitations: [ADR-010, amendment on manifest discovery](decisions/ADR-010-dynamic-dependency-provisioning.md#amendment-manifest-discovery-2026-12-04).
 
 ## Documentation research (harness side)
 
@@ -58,3 +66,12 @@ The agent is told to cite the URLs and retrieval dates it relied on in its repor
 
 Web search runs only when `LLM_PROVIDER=anthropic` and `REFERENCE_SEARCH_ENABLED=true`. On Bedrock only `fetch_reference` is available. The search provider sits behind the `ReferenceSearcher` port, so it can be replaced without changing the agent.
 See also [ADR-011](decisions/ADR-011-harness-side-reference-fetching.md).
+
+## TODO: other languages
+
+Only the Python adapter exists, so only Python repositories are accepted (the list comes from `ADAPTER_LANGUAGES` in `execution_adapters.py`; there is no setting). A repository in another language is refused with `repository_profile_unsupported`. Not built yet:
+
+- **JavaScript / TypeScript adapter:** execution image, dependency discovery and offline install, test, lint and type-check commands and their result parsing.
+- **Java adapter:** the same parts for Maven or Gradle.
+
+Each needs its own `ExecutionAdapter`, profile template and `ADAPTER_LANGUAGES` entry.

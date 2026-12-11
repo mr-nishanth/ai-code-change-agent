@@ -1,8 +1,12 @@
 """Deterministic coordination of a multi-repository Story (no model decides anything here).
 
-* start: resolve EVERY declared repository through the registry (ACTIVE, project mapping,
-  published profile) and validate the dependency graph before any child runs. One unresolved
-  repository or a bad graph blocks the whole parent: no clone, workspace or model call happens.
+* start: authorise EVERY declared repository with the live check against the Git host token
+  (application/multirepo/preflight.py, shared with the run-issue preflight) and
+  validate the dependency graph before any child exists. One invalid, inaccessible or unsupported
+  repository, or a bad graph, blocks the whole parent with that repository's code: no clone,
+  workspace or model call happens. A temporary failure (rate limit, outage) stores nothing and
+  retries the intake job. Each child stores its authorised target (canonical owner/name,
+  provider id, default branch); its attempt copies it.
 * advance: queue the children whose dependencies completed with a published contract; block the
   children whose upstream failed; finish the parent and post one aggregated Jira comment.
 * child_finished: record the child's outcome (PR, branch, contract artifact) from its attempt.
@@ -20,12 +24,17 @@ from ai_code_change_agent.application.artifacts.hashing import load_verified, st
 from ai_code_change_agent.application.artifacts.models import ArtifactKind, ArtifactScope
 from ai_code_change_agent.application.changes.service import CodeChangeService
 from ai_code_change_agent.application.delivery.manifest import DeliveryManifest
+from ai_code_change_agent.application.delivery.pull_request import tests_not_run_line
 from ai_code_change_agent.application.errors import ArtifactIntegrityError
 from ai_code_change_agent.application.jira.comment_lines import (
+    blocked_by_validation,
+    blocked_notice,
+    branch_exists_line,
     clarification_detail,
-    safe_line,
+    safe_prose,
     validation_detail,
 )
+from ai_code_change_agent.application.jira.task_options import TaskOptions
 from ai_code_change_agent.application.jobs.queue import JobQueue
 from ai_code_change_agent.application.multirepo.models import (
     Child,
@@ -36,6 +45,10 @@ from ai_code_change_agent.application.multirepo.models import (
     ParentStatus,
     ReportState,
 )
+from ai_code_change_agent.application.multirepo.preflight import (
+    named_reference,
+    preflight_repositories,
+)
 from ai_code_change_agent.core.logging import get_logger
 from ai_code_change_agent.domain.changes.models import (
     AUTOMATIC_ACTOR,
@@ -43,12 +56,10 @@ from ai_code_change_agent.domain.changes.models import (
     CodeChangeAttempt,
 )
 from ai_code_change_agent.domain.changes.multirepo import (
-    DeclarationError,
     RepositoryDeclaration,
-    dependency_order,
 )
 from ai_code_change_agent.domain.changes.states import AttemptStatus
-from ai_code_change_agent.domain.repositories.resolution import ResolutionRequest
+from ai_code_change_agent.domain.repositories.resolution import ResolutionResult
 from ai_code_change_agent.validation.schemas import ValidationReport
 
 _log = get_logger(__name__)
@@ -63,7 +74,7 @@ class ReportRetryableError(Exception):
 
 
 def parent_report_id(parent_id: uuid.UUID, report_round: int) -> str:
-    """The durable report of one aggregated round; its marker is `report_marker` (unchanged)."""
+    """The durable report of one aggregated round; its marker is `aica-report-<pid>-r<round>`."""
     return f"parent-{parent_id}-r{report_round}"
 
 
@@ -72,12 +83,6 @@ _PROJECTION = {
     "DISABLED": ReportState.DISABLED,
     "PERMANENT_FAILURE": ReportState.PERMANENT_FAILURE,
 }
-
-
-def report_marker(parent_id: uuid.UUID, report_round: int) -> str:
-    """Stable identity of one aggregated report: written into the comment, searched for
-    before any re-post, so an uncertain POST is never blindly repeated."""
-    return f"aica-report-{parent_id}-r{report_round}"
 
 
 _DONE = frozenset({ChildStatus.COMPLETED})
@@ -93,6 +98,7 @@ _INTEGRITY_FAILURES = frozenset(
         "artifact_integrity_failed",
     }
 )
+_NO_PROGRESS = "repair_no_progress"  # orchestration.repair.REPAIR_NO_PROGRESS (layering)
 _CHILD_DETAIL_CHARS = 2000  # one aggregated comment holds every child's detail
 # All children's detail together: Jira comments are cut at 8000 characters (MAX_COMMENT), and
 # the status, reason and retry lines of every child (at most ~350 characters each, up to 20
@@ -111,6 +117,8 @@ class UpstreamContract:
     role: str | None
     sha256: str
     text: str
+    # False when the upstream's run ran no test (its Story did not ask for tests)
+    validated: bool = True
 
 
 @dataclass(frozen=True)
@@ -120,9 +128,9 @@ class ChildContext:
     repository_key: str
     role: str | None
     responsibility: str | None
-    siblings: tuple[str, ...]
     downstream: tuple[str, ...]
     upstream_contracts: tuple[UpstreamContract, ...]
+    sibling_parts: tuple[tuple[str, str | None, str | None], ...] = ()
 
 
 class MultiRepoBlockedError(Exception):
@@ -132,19 +140,29 @@ class MultiRepoBlockedError(Exception):
         self.report = report
 
 
+class ResolutionRetryableError(Exception):
+    """A repository's live check failed for a temporary cause (the host's rate limit, an outage)
+    before any parent or child existed: the intake job is retried (all or nothing), or refused
+    with `result` once its attempts are used up."""
+
+    def __init__(self, reference: str, result: ResolutionResult) -> None:
+        super().__init__(result.failure_code)
+        self.code = result.failure_code
+        self.reference = reference
+        self.result = result
+
+
 def _blocked_report(issue_key: str, problems: list[str]) -> str:
     return (
         f"AI Code Change Agent could not start {issue_key} (multi-repository).\n"
-        "Nothing was cloned, changed or published. Fix the Story or the registry:\n"
+        "Nothing was cloned, changed or published: every repository is checked before any of "
+        "them starts, and one that fails stops them all. Fix the issue or the credentials:\n"
         + "\n".join(f"- {p}" for p in problems)
-        + "\nEach repository must be granted to the Git host app, registered, ACTIVE and "
-        "mapped to this Jira project by an operator; dependencies must name declared "
-        "repositories and form no cycle.\nRetryable: no, the cause must be fixed first."
+        + "\nEach repository the Summary's keywords map to must be accessible to ACCA's token "
+        "(APP_GITHUB_TOKEN: give the token access to it), be active (not archived), writable and "
+        "be a Python repository (other languages are not built yet); dependencies must name "
+        "selected repositories and form no cycle.\nRetryable: no, the cause must be fixed first."
     )
-
-
-def _short(ref: str) -> str:
-    return ref.rsplit("/", 1)[-1].lower().replace("_", "-").removesuffix(".git")
 
 
 class Coordinator:
@@ -182,73 +200,54 @@ class Coordinator:
         self,
         request_id: uuid.UUID,
         issue_key: str,
-        project_key: str,
         declarations: Sequence[RepositoryDeclaration],
+        *,
+        on_authorised: Callable[[], Awaitable[Any]] | None = None,
     ) -> Parent:
+        """`on_authorised` runs once every repository passed the preflight, before anything is
+        created: the caller stores its resolution snapshot there."""
         existing = await self._store.find_by_request(request_id)
         if existing is not None:  # a replayed intake never creates a second parent
             parent = existing[0]
             if parent.status is ParentStatus.BLOCKED:  # refused again, with the stored problems
                 stored = [str(p) for p in parent.declaration.get("problems", [])]
-                raise MultiRepoBlockedError(
-                    "multi_repository_blocked", _blocked_report(issue_key, stored)
-                )
+                code = str(parent.declaration.get("code") or "multi_repository_blocked")
+                raise MultiRepoBlockedError(code, _blocked_report(issue_key, stored))
             await self.advance(parent.id)
             return parent
         declaration_doc: dict[str, Any] = {
             "repositories": [
                 {
-                    "reference": d.reference,
+                    "reference": named_reference(d.reference, i),
                     "role": d.role,
                     "responsibility": d.responsibility,
                     "depends_on": d.depends_on,
                 }
-                for d in declarations
+                for i, d in enumerate(declarations, 1)
             ]
         }
-        problems: list[str] = []
-        if len(declarations) > self._max:
-            problems.append(f"too many repositories: {len(declarations)} (limit {self._max})")
-        resolved: list[tuple[RepositoryDeclaration, Any]] = []
-        for d in declarations[: self._max]:
-            result = await self._resolver.resolve(
-                ResolutionRequest(issue_key, project_key, (d.reference,))
-            )
-            if not result.resolved:
-                problems.append(f"{d.reference}: {result.outcome.value.lower()} ({result.detail})")
-            else:
-                resolved.append((d, result))
-        keys = [r.repository_key for _, r in resolved]
-        if len(set(keys)) != len(keys):
-            problems.append("the same repository is declared twice")
-        edges: dict[str, list[str]] = {}
-        if not problems:
-            alias: dict[str, str] = {}
-            for d, r in resolved:
-                for name in (d.reference.lower(), _short(d.reference), r.repository_key):
-                    alias.setdefault(name, r.repository_key)
-            for d, r in resolved:
-                needs = []
-                for dep in d.depends_on:
-                    key = alias.get(dep.lower()) or alias.get(_short(dep))
-                    if key is None:
-                        problems.append(f"{d.reference}: depends on unknown repository '{dep}'")
-                    elif key not in needs:  # one edge per upstream, however often it is named
-                        needs.append(key)
-                edges[r.repository_key] = needs
-            if not problems:
-                try:
-                    order = dependency_order(keys, edges)
-                except DeclarationError as exc:
-                    problems.append(f"{exc.code} ({exc.detail})")
+        checked = await preflight_repositories(self._resolver, declarations, self._max)
+        if checked.retryable is not None:  # all or nothing: no parent, no child; retried
+            raise ResolutionRetryableError(*checked.retryable)
+        problems, codes = checked.problems, checked.codes
+        resolved, edges, order = checked.resolved, checked.edges, checked.order
+        # the safe per-repository record (owner, visibility, permissions; never a secret)
+        declaration_doc["verification"] = [v.as_dict() for v in checked.verifications]
+        _log.info(
+            "repository_preflight",
+            issue_key=issue_key,
+            repositories=[v.as_dict() for v in checked.verifications],
+        )
         if problems:
+            code = codes[0] if codes else "multi_repository_blocked"
             declaration_doc["problems"] = problems
+            declaration_doc["code"] = code
             parent = Parent(uuid.uuid4(), request_id, ParentStatus.BLOCKED, declaration_doc)
             parent, _ = await self._store.create(parent, [])
             await self._store.set_request_status(request_id, "BLOCKED")
-            raise MultiRepoBlockedError(
-                "multi_repository_blocked", _blocked_report(issue_key, problems)
-            )
+            raise MultiRepoBlockedError(code, _blocked_report(issue_key, problems))
+        if on_authorised is not None:
+            await on_authorised()
         position = {key: i for i, key in enumerate(order)}
         parent = Parent(uuid.uuid4(), request_id, ParentStatus.RUNNING, declaration_doc)
         children = [
@@ -264,6 +263,7 @@ class Coordinator:
                 responsibility=d.responsibility,
                 depends_on=tuple(edges[r.repository_key]),
                 status=ChildStatus.WAITING,
+                target=r.target,
             )
             for d, r in resolved
         ]
@@ -441,7 +441,7 @@ class Coordinator:
                 lines += [
                     f"   Branch: {c.branch or '-'}",
                     f"   Draft PR: {c.pr_url or 'not recorded'}",
-                    "   Validation: PASSED",
+                    f"   Validation: {await self._validation_outcome(c, issue_key)}",
                 ]
             else:
                 retry = "yes (ai-code-change changes retry-child " + str(c.id) + ")"
@@ -454,7 +454,7 @@ class Coordinator:
                     )
                 if c.failure_code == "story_needs_clarification":
                     retry = (
-                        "after the Story is clarified (edit the Story to answer the questions "
+                        "after the issue is clarified (edit the issue to answer the questions "
                         f"below, then ai-code-change changes retry-child {c.id})"
                     )
                 lines += [f"   Reason: {c.failure_code or '-'}", f"   Retryable: {retry}"]
@@ -485,26 +485,61 @@ class Coordinator:
             lines.append(f"Report ID: {marker}")
         return "\n".join(lines)
 
+    async def _validation_outcome(self, c: Child, issue_key: str) -> str:
+        """A completed child's real validation outcome, from the report its delivery manifest
+        names: PASSED, or NOT VALIDATED for a change that skipped validation on request. Never
+        assumed: an unreadable record says so."""
+        if c.attempt_id is None or self._artifacts is None:
+            return "not recorded"
+        try:
+            attempt = await self._changes.get_attempt(c.attempt_id)
+            if not (attempt.manifest_ref and attempt.manifest_sha256):
+                return "not recorded"
+            scope = ArtifactScope(attempt.request_id, attempt.id)
+            manifest = await load_verified(
+                self._artifacts, scope, attempt.manifest_ref, attempt.manifest_sha256,
+                DeliveryManifest,
+            )  # fmt: skip
+            report = await load_verified(
+                self._artifacts, scope, manifest.validation_report_ref,
+                manifest.validation_report_sha256, ValidationReport,
+            )  # fmt: skip
+        except Exception as exc:  # the report is still posted, without the outcome
+            _log.warning("child_outcome_unavailable", child_id=str(c.id), code=type(exc).__name__)
+            return "not recorded (report unavailable)"
+        if report.tests_not_run:
+            return tests_not_run_line(issue_key)
+        return report.decision.value
+
     async def _child_detail(self, c: Child) -> list[str]:
         """Bounded, scanned detail lines of a failed child, from its attempt's latest artifact:
         the planner's summary and questions for a Story that needs clarification, or why
-        validation failed, or the reason an operator gave for rejecting it. Best effort: a missing
-        or unreadable artifact only omits the detail."""
+        validation failed, or the reason an operator gave for rejecting it, or the branch that
+        was already taken (`branch_conflict`). Best effort: a missing or unreadable artifact
+        only omits the detail."""
         code = c.failure_code or ""
         if code == "rejected" and c.attempt_id is not None:
             return await self._operator_reason(c)
         clarify = code == "story_needs_clarification"
-        if (
-            c.attempt_id is None
-            or self._artifacts is None
-            or not (clarify or code.startswith("validation"))
-        ):
+        if c.attempt_id is None or self._artifacts is None:
             return []
         kind = ArtifactKind.IMPLEMENTATION_PLAN if clarify else ArtifactKind.VALIDATION_REPORT
+        notice = ""
         try:
-            scope = ArtifactScope(
-                (await self._changes.get_attempt(c.attempt_id)).request_id, c.attempt_id
-            )
+            attempt = await self._changes.get_attempt(c.attempt_id)
+            scope = ArtifactScope(attempt.request_id, c.attempt_id)
+            if code == "branch_conflict" and attempt.manifest_ref and attempt.manifest_sha256:
+                manifest = await load_verified(
+                    self._artifacts, scope, attempt.manifest_ref, attempt.manifest_sha256,
+                    DeliveryManifest,
+                )  # fmt: skip
+                return branch_exists_line(manifest.branch).splitlines()
+            # the same detail as a single-repository comment: validation failures, a repair that
+            # made no progress, and an attempt validation BLOCKED (with the fixed BLOCKED notice)
+            if blocked_by_validation(attempt.status.value, attempt.failure_code):
+                notice = blocked_notice(attempt.failure_code)
+            elif not (clarify or code.startswith("validation") or code == _NO_PROGRESS):
+                return []
             metas = [m for m in await self._artifacts.list(scope) if m.kind is kind]
             if not metas:
                 return []
@@ -518,7 +553,7 @@ class Coordinator:
                 report = await load_verified(
                     self._artifacts, scope, latest.id, latest.sha256, ValidationReport
                 )
-                text = validation_detail(report)
+                text = notice + validation_detail(report)
         except Exception as exc:  # the report is still posted, without this child's detail
             _log.warning("child_detail_unavailable", child_id=str(c.id), code=type(exc).__name__)
             return []
@@ -541,7 +576,7 @@ class Coordinator:
         latest = max(rejected, key=lambda a: a.decided_at, default=None)
         if latest is None or latest.actor == AUTOMATIC_ACTOR or not latest.reason:
             return []  # as the single-repository comment: only an operator's own reason
-        return [f"Reason given by the operator: {safe_line(latest.reason, 300)}"]
+        return [f"Reason given by the operator: {safe_prose(latest.reason, 300)}"]
 
     # ---- child lifecycle --------------------------------------------------------------------
     async def child_finished(self, child_id: uuid.UUID, attempt: CodeChangeAttempt) -> None:
@@ -638,7 +673,8 @@ class Coordinator:
             up = by_key[key]
             if not (up.attempt_id and up.contract_ref and up.contract_sha256):
                 raise MultiRepoBlockedError("upstream_contract_missing", key)
-            request = (await self._changes.get_attempt(up.attempt_id)).request_id
+            upstream = await self._changes.get_attempt(up.attempt_id)
+            request = upstream.request_id
             doc = await load_verified(  # the hash recorded at completion must still match
                 self._artifacts,
                 ArtifactScope(request, up.attempt_id),
@@ -654,16 +690,22 @@ class Coordinator:
                 str(up.attempt_id),
             ):
                 raise ArtifactIntegrityError("artifact_provenance_mismatch")
-            contracts.append(UpstreamContract(key, up.role, up.contract_sha256, doc.contract))
+            # an upstream without "Add tests" completed without running any test
+            tested = TaskOptions.of_snapshot(upstream.task_options).add_tests
+            contracts.append(
+                UpstreamContract(key, up.role, up.contract_sha256, doc.contract, tested)
+            )
         return ChildContext(
             repository_key=child.repository_key,
             role=child.role,
             responsibility=child.responsibility,
-            siblings=tuple(c.repository_key for c in children if c.id != child.id),
             downstream=tuple(
                 c.repository_key for c in children if child.repository_key in c.depends_on
             ),
             upstream_contracts=tuple(contracts),
+            sibling_parts=tuple(
+                (c.repository_key, c.role, c.responsibility) for c in children if c.id != child.id
+            ),
         )
 
     async def is_child(self, attempt_id: uuid.UUID) -> bool:

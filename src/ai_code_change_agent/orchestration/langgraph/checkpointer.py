@@ -1,5 +1,5 @@
-"""LangGraph checkpoints. The coding agent's runs checkpoint under their own thread ids in the same
-saver as the parent workflow.
+"""LangGraph checkpoints. Only the parent workflow is checkpointed; the coding agent's runs are
+not (agents/coding/agent.py).
 
 `dynamodb_checkpointer` is the DynamoDB saver (`langgraph-checkpoint-aws`, DM 9.4): the checkpoint
 table, strongly consistent reads (a resume job may run on another worker right after the checkpoint
@@ -57,7 +57,7 @@ def dynamodb_checkpointer(clients: AwsClients, settings: Settings) -> BaseCheckp
 
     The S3 client gets an explicit endpoint only with the local override (Floci); otherwise it
     resolves real S3 for the region like every other client. Retention is
-    `ACCA_CHECKPOINT_TTL_DAYS` (default 30): the saver writes it as the items' `ttl` attribute and
+    `CHECKPOINT_TTL_DAYS` (default 30): the saver writes it as the items' `ttl` attribute and
     installs the matching S3 lifecycle rule for offloaded payloads (whole days, DM 9.4)."""
     s3_offload: dict[str, str] = {
         "bucket_name": settings.s3_bucket_name,

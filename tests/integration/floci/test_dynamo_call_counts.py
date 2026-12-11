@@ -119,7 +119,7 @@ async def test_an_attempt_transition_is_three_reads_and_one_transaction(
     assert calls.take() == ["GetItem", "GetItem", "Query", "GetItem", "TransactWriteItems"]
     await svc.pin_baseline(aid, BASE)
     assert calls.take() == ["GetItem", "Query", "GetItem", "TransactWriteItems"]
-    # The studio list: GSI2 keys (KEYS_ONLY for attempts), then one eventual BatchGetItem.
+    # The attempt list: GSI2 keys (KEYS_ONLY for attempts), then one eventual BatchGetItem.
     assert [x.attempt.id for x in await svc.recent_attempts(10)] == [aid]
     assert calls.take() == ["Query", "BatchGetItem"]
 

@@ -1,0 +1,8 @@
+# Added on top of infra/docker-compose.yml by make aws-local-test only. Paths are relative to
+# infra/, the directory of the first compose file.
+services:
+  floci:
+    environment:
+      FLOCI_SERVICES_EC2_IMAGE_CATALOG_PATH: /etc/floci/ec2-image-catalog.yaml
+    volumes:
+      - ./floci/ec2/image-catalog.yaml:/etc/floci/ec2-image-catalog.yaml:ro

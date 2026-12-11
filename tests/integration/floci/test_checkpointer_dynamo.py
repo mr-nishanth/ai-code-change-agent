@@ -76,16 +76,16 @@ class Env:
 def env(floci: str, monkeypatch: pytest.MonkeyPatch) -> Iterator[Env]:
     monkeypatch.setenv("AWS_PROFILE", "does-not-exist")
     monkeypatch.setenv("AWS_ENDPOINT_URL", "http://203.0.113.1:1")
-    bootstrap = AwsClients(Settings(_env_file=None, app_env="test", ACCA_AWS_ENDPOINT_URL=floci))
+    bootstrap = AwsClients(Settings(_env_file=None, app_env="test", APP_AWS_ENDPOINT_URL=floci))
     table = create_table(bootstrap.dynamodb, "acca-checkpoints")
     bucket = unique_name("s2116")
     bootstrap.s3.create_bucket(Bucket=bucket)
     settings = Settings(
         _env_file=None,
         app_env="test",
-        ACCA_AWS_ENDPOINT_URL=floci,
-        ACCA_DYNAMODB_CHECKPOINT_TABLE_NAME=table,
-        ACCA_S3_BUCKET_NAME=bucket,
+        APP_AWS_ENDPOINT_URL=floci,
+        DYNAMODB_CHECKPOINT_TABLE_NAME=table,
+        S3_BUCKET_NAME=bucket,
     )
     try:
         yield Env(settings, AwsClients(settings))
@@ -220,7 +220,7 @@ def test_floci_enforces_the_dynamodb_item_size_limit(env: Env) -> None:
 
 
 async def test_checkpoints_expire_after_the_configured_retention(env: Env) -> None:
-    """ACCA_CHECKPOINT_TTL_DAYS (default 30) is the items' `ttl` and the S3 lifecycle rule."""
+    """CHECKPOINT_TTL_DAYS (default 30) is the items' `ttl` and the S3 lifecycle rule."""
     assert env.settings.checkpoint_ttl_days == 30
     started = time.time()
     await _blob_graph(env.saver(), "small").ainvoke({}, _config(f"attempt:{uuid.uuid4()}"))

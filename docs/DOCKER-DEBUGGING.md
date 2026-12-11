@@ -2,31 +2,33 @@
 
 How to look inside the local stack without changing it. Everything here is read-only unless a section
 says otherwise. The tools below are **optional host installs** (for example with Homebrew); they are never
-added to `compose.yaml` or `infra/docker-compose.yml`.
+added to `infra/docker-compose.yml`.
 
 ## What runs where
 
 | Compose project | File | Containers | Network |
 |---|---|---|---|
-| `ai-code-change-agent` | `compose.yaml` | `acca-api` (webhook intake, `127.0.0.1:8000`) | external `acca-floci` |
 | `acca-floci` | `infra/docker-compose.yml` | `acca-floci` (DynamoDB, SQS, S3, Bedrock Runtime on `127.0.0.1:4566`) | `acca-floci` |
-| none (started by Floci) | - | the web console sidecar (`127.0.0.1:4500`), the ECR registry sidecar, RDS/ECS/Lambda containers of the Floci emulator tests (`tests/integration/floci/test_floci_containers.py`); all labelled `floci=true` | `acca-floci` |
+| none (started by Floci) | - | the web console sidecar (`127.0.0.1:4500`), the webhook Lambda deployed by `scripts/deploy_webhook_lambda_floci.py` (`floci-aws-<function>-<id>`, created on the first invocation, removed after 300 s idle); all labelled `floci=true` | `acca-floci` |
 | none (started by the worker) | - | sandboxes `aica-sbx-*`, validation and command containers `aica-<attempt>-*`, dependency `aica-resolver-*` / `aica-installer-*`, the allow-list proxy `aica-egress-*`; all labelled `aica.managed=true` | `none`, or the `--internal` `aica-dep-resolver` network |
 
-The worker itself is a host process (`uv run ai-code-change worker`), not a container.
+The worker itself is a host process (`uv run ai-code-change worker`; `make worker-start` runs it in the background and `make logs` follows `var/log/worker.log`), not a container. There is no application Compose project any more: the FastAPI API container (`acca-api`, `compose.yaml`) was removed in favour of the webhook Lambda (ADR-016).
 
 ## Compose: status and logs
 
+`make local-status` gives a one-screen summary (Floci resources, webhook Lambda and API, queue depth, worker; `make tunnel-status` for the optional ngrok URL). For detail:
+
 ```bash
-docker compose ps                                          # project ai-code-change-agent (acca-api)
-docker compose logs -f --tail 200 api
 docker compose -f infra/docker-compose.yml ps              # project acca-floci
 docker compose -f infra/docker-compose.yml logs -f --tail 200 floci
 docker inspect --format '{{json .State.Health}}' acca-floci
+docker ps --filter label=io.floci.service=lambda           # the webhook Lambda's runtime container, when warm
+docker logs <floci-aws-...>                                 # its stdout (structured JSON logs of the handler)
 ```
 
 Never pass `--remove-orphans` (or run `down`) on project `ai-code-change-agent` while containers that an
-older checkout left in this project must keep running: Compose counts them as orphans of this project.
+older checkout (for example its `acca-api`) left in this project must keep running: Compose counts them as orphans of this project.
+`make floci-down` (`docker compose -f infra/docker-compose.yml stop`) stops Floci and keeps its data; `make floci-up` starts it again.
 `docker compose -f infra/docker-compose.yml down -v` deletes all local DynamoDB, SQS and S3 data.
 
 ## Sandboxes and other worker containers: safe filters
@@ -58,12 +60,16 @@ attempt.
 **Orphan sandbox after a killed worker.** A worker killed with SIGKILL (or a host crash) cannot remove
 its sandbox. The container runs `sleep WORKSPACE_TIMEOUT_SECONDS` (default 7200 s) and exits on its own
 after that; it has no network. When a worker reclaims the job and resumes the attempt, crash recovery
-removes the attempt's old workspaces and containers first (`destroy_attempt_workspaces`). A job that
-never resumes (DEAD, cancelled attempt) leaves the sandbox for the full lifetime. To find one, list
-sandboxes with `docker ps --filter label=aica.role=agent-sandbox` and compare the `aica.attempt` label
-with attempts no worker is running (`changes show <attempt-id>`, job not `RUNNING`); then remove only
-that container: `docker rm -f $(docker ps -q --filter label=aica.attempt=<attempt-id>)`. Never remove
-a sandbox whose attempt is still running.
+kills the attempt's old containers, confirms they are gone and then removes its old workspaces
+(`destroy_attempt_workspaces`). For a job that never resumes, the workspace reaper (worker start-up
+and every maintenance round, docs/OPERATIONS-RUNBOOK.md) decides from the job item and the attempt:
+once the attempt is terminal or the job's lease released or expired for `WORKSPACE_REAPER_GRACE_SECONDS`,
+it kills the containers and deletes the workspace; a stopped sandbox whose workspace is gone is
+removed too (only containers labelled `aica.root` with this worker's workspace root). To inspect by
+hand, list sandboxes with `docker ps --filter label=aica.role=agent-sandbox` and compare the
+`aica.attempt` label with attempts no worker is running (`changes show <attempt-id>`, job not
+`RUNNING`); then remove only that container: `docker rm -f $(docker ps -q --filter
+label=aica.attempt=<attempt-id>)`. Never remove a sandbox whose attempt is still running.
 
 **Orphan dependency containers.** Resolver, installer and egress-proxy containers of a dead worker are removed automatically: at worker startup and before each dependency build, a worker removes those on its own host whose `aica.owner.pid` no longer exists. Containers of live workers and of other hosts are never touched.
 
@@ -75,10 +81,11 @@ Heavy Docker or Floci tests run only when `docker ps --filter label=aica.role=ag
 ## Stuck jobs, the DLQ and pending Jira reports
 
 ```bash
-uv run ai-code-change jobs dlq                    # peek: job id, kind, status, attempts, last error
-uv run ai-code-change reports list --state PENDING --limit 200  # among the newest 200
-uv run ai-code-change reports list --state FAILED_PERMANENT  # reports Jira refused or retries ran out
-uv run ai-code-change reports show attempt-<attempt-id>      # one report (never its text)
+make jobs-dlq                                       # peek: job id, kind, status, attempts, last error
+uv run ai-code-change reports list --state PENDING --limit 200  # among the newest 200 (make reports STATE=PENDING reads 20)
+make reports STATE=FAILED_PERMANENT                 # reports Jira refused or retries ran out
+make report-show ID=attempt-<attempt-id>            # one report (never its text)
+make report-requeue ID=attempt-<attempt-id>         # post a FAILED_PERMANENT report again, after fixing its cause (e.g. an expired Jira token, http_401)
 ```
 
 - `jobs dlq` never removes a message. A DLQ message of a job that is still QUEUED or RUNNING needs no
@@ -89,7 +96,7 @@ uv run ai-code-change reports show attempt-<attempt-id>      # one report (never
   (with `reason`), `job_dead_recovered` (a DEAD job found by the dispatcher, hook run now),
   `job_dead_hook_failed` / `job_dead_hook_abandoned`, `job_lease_released` and
   `job_shutdown_cancelled` (shutdown), `jira_report_retry_scheduled`, `jira_report_posted`,
-  `jira_report_failed_permanent`. Identifiers and codes only, never payloads, Story or comment text.
+  `jira_report_failed_permanent`. Identifiers and codes only, never payloads, issue or comment text.
 - `jobs dlq` adds one to each peeked message's receive count on the DLQ (harmless: the DLQ has no
   redrive policy of its own).
 - Also in the log: `job_maintenance_budget_exceeded` (a maintenance round of dead-job hooks and
@@ -126,10 +133,8 @@ Useful to watch a sandbox against its limits (`WORKSPACE_CPU_LIMIT`, `WORKSPACE_
 ## dive (image layers)
 
 ```bash
-docker compose config --images                              # the API image name (default ai-code-change-agent-api)
-dive ai-code-change-agent-api:latest                        # docker/api/Dockerfile
-dive ai-code-change-agent/execution-python:0.2.0           # docker/execution/Dockerfile (the sandbox image)
-CI=true dive ai-code-change-agent-api:latest                # non-interactive efficiency report
+dive ai-code-change-agent/execution-python:0.3.0           # docker/execution/Dockerfile (the sandbox image)
+CI=true dive ai-code-change-agent/execution-python:0.3.0   # non-interactive efficiency report
 ```
 
 Check that no `.env`, key file, `var/` workspace or cache ended up in a layer, and what each layer adds.

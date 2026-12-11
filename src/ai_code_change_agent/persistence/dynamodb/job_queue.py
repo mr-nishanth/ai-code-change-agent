@@ -4,8 +4,9 @@ DynamoDB is authoritative; SQS only says "look at job <id>". The job item (`JOB#
 carries the state machine of the former `jobs` table (`QUEUED -> RUNNING -> SUCCEEDED | QUEUED |
 DEAD`) and, through the sparse GSI3, the transactional outbox:
 
-- `GSI3PK = DISPATCH`: the job's message was never sent (a fresh job; the API's intake jobs
-  always start here, since the API never calls SQS). The relay (`dispatch_pending`) sends it.
+- `GSI3PK = DISPATCH`: the job's message was never sent (a fresh job; the webhook Lambda's
+  intake jobs always start here, since the Lambda never calls SQS). The relay (`dispatch_pending`)
+  sends it.
 - `GSI3PK = SWEEP`: the job is not terminal and its message was sent (`dispatched_at`). The sweep
   re-sends a message for such a job when it is overdue: QUEUED and due, or RUNNING with an expired
   lease, by more than the grace period, and not re-sent within it (a lost or dead-lettered message).
@@ -36,7 +37,12 @@ from typing import Any
 
 from botocore.exceptions import BotoCoreError, ClientError  # type: ignore[import-untyped]
 
-from ai_code_change_agent.application.jobs.queue import MAX_SHUTDOWN_REFUNDS, Job, JobStatus
+from ai_code_change_agent.application.jobs.queue import (
+    MAX_SHUTDOWN_REFUNDS,
+    Job,
+    JobLease,
+    JobStatus,
+)
 from ai_code_change_agent.core.logging import get_logger
 from ai_code_change_agent.persistence.dynamodb import keys
 from ai_code_change_agent.persistence.dynamodb.clock import Clock, SystemClock
@@ -664,6 +670,20 @@ class DynamoSqsJobQueue:
 
     def _now(self) -> str:
         return encode_timestamp(self._clock.now())
+
+    async def job_lease(self, job_id: uuid.UUID) -> JobLease | None:
+        """`JobLeaseReader`: the job item's status and lease, one strongly consistent GetItem on
+        the base table (never a GSI, never the item's TTL)."""
+        item = await self._table.get(keys.job(job_id), consistent=True)
+        if item is None:
+            return None
+        expires = item.get("lease_expires_at")
+        owner = item.get("lease_owner")
+        return JobLease(
+            status=decode_enum(JobStatus, item.get("status"), "status"),
+            owner=owner if isinstance(owner, str) else None,
+            expires_at=decode_timestamp(expires, "lease_expires_at") if expires else None,
+        )
 
     async def _reread(self, rows: list[Item]) -> list[tuple[uuid.UUID, Item | None]]:
         """The job items behind GSI3 hits, strongly consistent, in one `BatchGetItem` per 100

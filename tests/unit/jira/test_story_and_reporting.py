@@ -13,6 +13,7 @@ from ai_code_change_agent.integrations.jira.reporting import (
     CommentStatus,
     JiraOutcomeReporter,
     ReportOutcome,
+    _adf,
 )
 
 
@@ -24,6 +25,14 @@ def test_acceptance_criteria_are_read_from_the_marked_section() -> None:
     assert acceptance_criteria(text) == ("greet returns Goodbye", "tests pass")
     assert acceptance_criteria("no section here\n- item") == ()
     assert acceptance_criteria(None) == ()
+
+
+def test_adf_always_has_a_block_node_even_for_blank_text() -> None:
+    for blank in ("", "  \n\t\n"):
+        content = _adf(blank)["content"]
+        assert content == [
+            {"type": "paragraph", "content": [{"type": "text", "text": "(no details)"}]}
+        ]
 
 
 def test_story_of_bounds_untrusted_text() -> None:

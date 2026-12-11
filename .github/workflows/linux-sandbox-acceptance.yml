@@ -1,0 +1,115 @@
+# Linux sandbox acceptance on a native GitHub-hosted Ubuntu runner: both execution runtimes.
+#
+# Pulls the two APPROVED images by the immutable digest in release/*.json (nothing is built), then
+# runs the existing harness (scripts/linux_sandbox_acceptance.py --require-linux) once per runtime
+# and one test of the boundary between them, and keeps the evidence. The harness itself decides
+# whether the environment is a genuine Linux Docker Engine (this host is Linux, local unix socket,
+# not Docker Desktop, not rootless, engine kernel == host kernel), whether the image id matches the
+# pin, and whether every selected test passed with none skipped. Nothing here loosens that.
+#
+# The application code under test (including the browser's policy proxy, which is mounted into the
+# container) is the checked-out commit.
+#
+# Manual only. No secrets (the packages are public), no repository writes, no deployment. A green
+# run is evidence for the security review; it is not a merge or release approval.
+name: linux-sandbox-acceptance
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-sandbox-acceptance
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash # bash -e -o pipefail: a failing harness fails the step even through tee
+
+jobs:
+  acceptance:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+
+      - name: Install the project (locked)
+        run: uv sync --frozen
+
+      - name: Host and Docker facts (diagnostics only)
+        run: |
+          git rev-parse HEAD
+          uname -a
+          id
+          docker version
+          docker info
+
+      - name: Pull both approved images by digest and require the manifest's image id
+        run: |
+          pull() { # manifest, environment variable prefix
+            reference="$(jq -r '.repository + "@" + .digest' "$1")"
+            if ! [[ "$reference" =~ ^ghcr\.io/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$ ]]; then
+              echo "not an immutable digest reference: $reference" >&2
+              exit 1
+            fi
+            docker pull "$reference"
+            id="$(docker image inspect --format '{{.Id}}' "$reference")"
+            if [[ "$id" != "$(jq -r .image_id "$1")" ]]; then
+              echo "image id $id is not the one in $1" >&2
+              exit 1
+            fi
+            echo "$2_IMAGE=$reference" >> "$GITHUB_ENV"
+            echo "$2_IMAGE_ID=$id" >> "$GITHUB_ENV"
+            echo "$2: $reference ($id)"
+          }
+          pull release/execution-image.json WORKSPACE
+          pull release/browser-image.json BROWSER
+
+      - name: Existing image checks
+        run: |
+          python3 scripts/check_execution_image.py check
+          python3 scripts/check_execution_image.py check --target browser
+
+      - name: Python runtime acceptance (the existing harness)
+        env:
+          IMAGE_PIN_SOURCE: pulled-by-digest
+        run: |
+          mkdir -p var
+          uv run --frozen python scripts/linux_sandbox_acceptance.py --require-linux \
+            --profile python --evidence var/linux-sandbox-evidence.json 2>&1 | tee var/linux-sandbox-output.log
+
+      - name: Browser runtime acceptance (the existing harness)
+        env:
+          IMAGE_PIN_SOURCE: pulled-by-digest
+        run: |
+          uv run --frozen python scripts/linux_sandbox_acceptance.py --require-linux \
+            --profile browser --evidence var/linux-browser-evidence.json 2>&1 | tee var/linux-browser-output.log
+
+      - name: Boundary between the two runtimes (cannot skip)
+        env:
+          REQUIRE_DOCKER: "1"
+        run: |
+          uv run --frozen pytest tests/integration/test_cross_runtime_docker.py -v --no-cov \
+            2>&1 | tee var/cross-runtime-output.log
+
+      - name: Keep the evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-sandbox-acceptance-evidence
+          path: |
+            var/linux-sandbox-evidence.json
+            var/linux-sandbox-output.log
+            var/linux-browser-evidence.json
+            var/linux-browser-output.log
+            var/cross-runtime-output.log
+          if-no-files-found: error
+          retention-days: 90

@@ -1,0 +1,277 @@
+"""Delivery eligibility (R6): the ONE function every path to a delivery manifest, the FINAL gate
+and the publisher uses (orchestration/steps.py: validate, the automatic FINAL policy, publish;
+revisions and multi-repository children run the same steps).
+
+A stored report's PASSED decision is not trusted on its own: the report must be internally
+consistent (its decision is what its checks decide, every mandatory check is present and passed,
+every command that claims PASSED really exited 0), at least one required test command must exist,
+and every required test command must carry VERIFIED platform evidence bound to this attempt and
+to this exact changeset. A report without platform evidence (evidence_version 0), or without
+the mandatory source-coverage check, is never deliverable. These rules
+live here, not in the model validators, so that a refused report still loads for reporting.
+
+One explicit branch delivers a NOT_VALIDATED report (the default: a Story without the "Add
+tests" task option, docs/SECURITY.md "Delivery without tests"): only when the attempt's own
+task-option snapshot did not ask for tests, the report says so consistently (every static
+mandatory check PASSED, among them the syntax check and the untouched test files, exactly the
+test checks SKIPPED as not requested, no command claiming PASSED) and the report is bound to this
+attempt, base commit and changeset."""
+
+import hashlib
+import json
+import uuid
+from collections.abc import Sequence
+
+from ai_code_change_agent.application.jira.task_options import TaskOptions
+from ai_code_change_agent.application.workspaces.models import FileChange
+from ai_code_change_agent.domain.changes.models import TaskOption
+from ai_code_change_agent.domain.repositories.command_policy import CommandKind
+from ai_code_change_agent.domain.repositories.profile import RepositoryProfile
+from ai_code_change_agent.validation.classification import ReasonCode
+from ai_code_change_agent.validation.decision import decide
+from ai_code_change_agent.validation.git_inspector import changeset_sha256
+from ai_code_change_agent.validation.schemas import (
+    REPORT_EVIDENCE_VERSION,
+    CheckKind,
+    CheckStatus,
+    CommandRecord,
+    Decision,
+    ResultEvidence,
+    ValidationReport,
+)
+
+VALIDATION_NOT_PASSED = "validation_not_passed"
+REPORT_INCONSISTENT = "validation_report_inconsistent"
+EVIDENCE_MISSING = "validation_evidence_missing"
+EVIDENCE_MISMATCH = "validation_evidence_mismatch"
+REFUSAL_CODES = frozenset(
+    {VALIDATION_NOT_PASSED, REPORT_INCONSISTENT, EVIDENCE_MISSING, EVIDENCE_MISMATCH}
+)
+# The no-tests branch's own refusal: this attempt's snapshot asked for tests, or none was given.
+TESTS_REQUESTED_NOT_RUN = "tests_requested_not_run"
+MANDATORY_KINDS = frozenset(
+    {
+        CheckKind.CHANGESET_PRESENT,
+        CheckKind.PATH_SAFETY,
+        CheckKind.PROTECTED_PATHS,
+        CheckKind.TEST_HARNESS,
+        CheckKind.PLAN_SCOPE,
+        CheckKind.CHANGE_LIMITS,
+        CheckKind.SECRETS,
+        CheckKind.REBUILD_INTEGRITY,
+        CheckKind.TEST_EVIDENCE_INTEGRITY,
+        CheckKind.REQUIRED_TESTS,
+        CheckKind.COMMANDS,
+        # a report without the source-coverage check is never deliverable
+        CheckKind.SOURCE_COVERAGE,
+    }
+)
+
+
+def _verified_contradiction(command: CommandRecord, ev: ResultEvidence) -> bool:
+    """Verified evidence must describe a complete, failure-free run that executed a passing test:
+    anything else contradicts the verification itself (a worker bug or an altered artifact)."""
+    r = ev.runner
+    if r is None:
+        return True
+    counted = r.passed + r.failed + r.errors + r.skipped + r.xfailed + r.xpassed + r.not_run
+    return bool(
+        ev.reason_code is not None
+        or ev.detail is not None
+        or ev.timed_out
+        or ev.process_status != "PASSED"
+        or ev.exit_code != command.exit_code
+        or r.exitstatus != 0
+        or not r.session_complete
+        or r.interrupted
+        or r.stopped_early
+        or r.failed
+        or r.errors
+        or r.not_run
+        or r.passed <= 0
+        or counted != r.collected
+    )
+
+
+def _record_inconsistent(c: CommandRecord) -> bool:
+    """A record whose outcome claims PASSED must have run to exit 0 (optional ones included)."""
+    if c.outcome is CheckStatus.PASSED:
+        return c.status != "PASSED" or c.exit_code != 0
+    return False
+
+
+def _inconsistent(report: ValidationReport) -> bool:
+    if decide(report.checks)[0] is not report.decision:
+        return True
+    passed = {c.kind for c in report.checks if c.mandatory and c.status is CheckStatus.PASSED}
+    if not passed >= MANDATORY_KINDS:
+        return True
+    for c in report.commands:
+        if _record_inconsistent(c):
+            return True
+        if c.required and c.outcome is not CheckStatus.PASSED:
+            return True
+        ev = c.evidence
+        verified = c.required and c.kind == "test" and ev is not None and ev.verified
+        if verified and ev is not None and _verified_contradiction(c, ev):
+            return True
+    return not any(c.kind == "test" and c.required for c in report.commands)
+
+
+def _argv_sha256(argv: Sequence[str]) -> str:
+    return hashlib.sha256(json.dumps(list(argv)).encode()).hexdigest()
+
+
+def _profile_mismatch(tests: Sequence[CommandRecord], profile: RepositoryProfile) -> bool:
+    """The report's required test commands are exactly the profile's test commands, each bound to
+    the argv the profile defines (a report that omits or alters a test command is refused)."""
+    expected = {c.id: _argv_sha256(c.argv) for c in profile.commands if c.kind is CommandKind.TEST}
+    if {c.command_id for c in tests} != set(expected):
+        return True
+    return any(
+        c.evidence is not None and c.evidence.binding.argv_sha256 != expected[c.command_id]
+        for c in tests
+    )
+
+
+# Validation checks that run tests: SKIPPED (not requested) in a NOT_VALIDATED report. Every
+# other mandatory kind is static and must have PASSED, as must the no-tests checks.
+_EXECUTED_KINDS = frozenset(
+    {CheckKind.REQUIRED_TESTS, CheckKind.COMMANDS, CheckKind.SOURCE_COVERAGE}
+)
+_NO_TESTS_KINDS = frozenset({CheckKind.TASK_OPTIONS, CheckKind.SYNTAX})
+
+
+def _untested_inconsistent(report: ValidationReport) -> bool:
+    if decide(report.checks)[0] is not Decision.NOT_VALIDATED:
+        return True
+    if report.evidence_version < REPORT_EVIDENCE_VERSION:
+        return True
+    recorded = _report_options(report)
+    if recorded is None or recorded.add_tests:
+        return True
+    mandatory = [c for c in report.checks if c.mandatory]
+    unasked = ReasonCode.TESTS_NOT_REQUESTED.value
+    skipped = {
+        c.kind for c in mandatory if c.status is CheckStatus.SKIPPED and c.reason_code == unasked
+    }
+    passed = {c.kind for c in mandatory if c.status is CheckStatus.PASSED}
+    if skipped != _EXECUTED_KINDS:
+        return True
+    if not passed >= (MANDATORY_KINDS - _EXECUTED_KINDS) | _NO_TESTS_KINDS:
+        return True
+    if passed & _EXECUTED_KINDS:
+        return True
+    return any(c.outcome is CheckStatus.PASSED or c.status == "PASSED" for c in report.commands)
+
+
+def _report_options(report: ValidationReport) -> TaskOptions | None:
+    """The options the report was judged with; None when one is not a known option."""
+    try:
+        return TaskOptions.of_snapshot(TaskOption(o) for o in report.task_options)
+    except ValueError:
+        return None
+
+
+def _untested_refusals(
+    report: ValidationReport,
+    *,
+    attempt_id: uuid.UUID | str,
+    changes: Sequence[FileChange],
+    base_commit_sha: str,
+    task_options: TaskOptions | None,
+) -> list[str]:
+    found: list[str] = []
+    if task_options is None or task_options.add_tests:
+        found.append(TESTS_REQUESTED_NOT_RUN)
+    if _untested_inconsistent(report):
+        found.append(REPORT_INCONSISTENT)
+    if (
+        report.base_commit_sha != base_commit_sha
+        or report.changeset_sha256 != changeset_sha256(tuple(changes))
+        or report.attempt_id != str(attempt_id)
+        or (task_options is not None and _options_differ(report, task_options))
+    ):
+        found.append(EVIDENCE_MISMATCH)
+    return found
+
+
+def _options_differ(report: ValidationReport, options: TaskOptions) -> bool:
+    """The report was judged with other task options than the attempt's snapshot."""
+    return sorted(report.task_options) != sorted(o.value for o in options.codes)
+
+
+def evidence_unverified(command: CommandRecord) -> bool:
+    """The test command has no platform evidence, or evidence the platform did not verify."""
+    return command.evidence is None or not command.evidence.verified
+
+
+def evidence_unbound(
+    command: CommandRecord, *, attempt_id: uuid.UUID | str, changeset_sha256: str
+) -> bool:
+    """The test command's evidence is bound to another attempt, changeset or command, or claims
+    verification without an execution id (False without evidence: see `evidence_unverified`)."""
+    ev = command.evidence
+    return ev is not None and (
+        ev.binding.attempt_id != str(attempt_id)
+        or ev.binding.changeset_sha256 != changeset_sha256
+        or ev.binding.command_id != command.command_id
+        or (ev.verified and not ev.binding.execution_id)
+    )
+
+
+def delivery_refusals(
+    report: ValidationReport,
+    *,
+    attempt_id: uuid.UUID | str,
+    changes: Sequence[FileChange],
+    base_commit_sha: str,
+    profile: RepositoryProfile | None = None,
+    job_id: str | None = None,
+    task_options: TaskOptions | None = None,
+) -> list[str]:
+    """Why `report` must not be delivered for this attempt and changeset (fixed codes, in a
+    stable order); empty when it is eligible. `profile`: the attempt's published profile (the
+    report's required test commands must be exactly its test commands, bound to their argv).
+    `job_id`: the job that ran this validation, when the caller IS that job (the validate step);
+    later steps run in other jobs and only check that every test command names the same job.
+    A report from before platform evidence existed is refused first as evidence missing.
+    `task_options`: the attempt's task-option snapshot (the report must have been judged with
+    it). A NOT_VALIDATED report takes the no-tests branch alone (`_untested_refusals`)."""
+    if report.decision is Decision.NOT_VALIDATED:
+        return _untested_refusals(
+            report,
+            attempt_id=attempt_id,
+            changes=changes,
+            base_commit_sha=base_commit_sha,
+            task_options=task_options,
+        )
+    found: list[str] = []
+    no_evidence = report.evidence_version < REPORT_EVIDENCE_VERSION
+    tests = [c for c in report.commands if c.kind == "test" and c.required]
+    if no_evidence or any(evidence_unverified(c) for c in tests):
+        found.append(EVIDENCE_MISSING)
+    if report.decision is not Decision.PASSED:
+        found.append(VALIDATION_NOT_PASSED)
+    # a PASSED report exists only for a Story that asked for tests
+    if _inconsistent(report) or (task_options is not None and not task_options.add_tests):
+        found.append(REPORT_INCONSISTENT)
+    expected = changeset_sha256(tuple(changes))
+    mismatch = report.base_commit_sha != base_commit_sha or report.changeset_sha256 != expected
+    jobs = {c.evidence.binding.job_id for c in tests if c.evidence is not None}
+    if len(jobs) > 1 or (job_id is not None and jobs and jobs != {job_id}):
+        mismatch = True
+    for c in tests:
+        if evidence_unbound(c, attempt_id=attempt_id, changeset_sha256=report.changeset_sha256):
+            mismatch = True
+    if profile is not None and _profile_mismatch(tests, profile):
+        mismatch = True
+    if task_options is not None and _options_differ(report, task_options):
+        mismatch = True
+    if mismatch:
+        found.append(EVIDENCE_MISMATCH)
+    if no_evidence:  # the documented code first (docs/OPERATIONS-RUNBOOK.md)
+        found.sort(key=lambda code: code != EVIDENCE_MISSING)
+    else:
+        found.sort(key=lambda code: code != VALIDATION_NOT_PASSED)
+    return found

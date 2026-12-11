@@ -1,34 +1,22 @@
-"""Reading a published repository profile version by id, through the registry unit of work."""
+"""The repository profile an attempt runs with: the built-in default profile, by its version id.
+
+There is no other profile source. The id is derived from the built-in document's content, so an
+attempt that stored the id of an earlier default fails closed instead of silently switching."""
 
 import uuid
-from collections.abc import Callable
-from dataclasses import dataclass
 
 from ai_code_change_agent.application.errors import WorkflowPreconditionError
-from ai_code_change_agent.application.repositories.ports import RegistryUnitOfWork
 from ai_code_change_agent.domain.repositories.profile import RepositoryProfile
-from ai_code_change_agent.domain.repositories.templates import with_default_test_command
-
-
-@dataclass(frozen=True)
-class LoadedProfile:
-    version_id: uuid.UUID
-    version: int
-    sha256: str
-    profile: RepositoryProfile
+from ai_code_change_agent.domain.repositories.templates import (
+    BUILTIN_PROFILE_VERSION_ID,
+    builtin_profile,
+)
 
 
 class ProfileReader:
-    def __init__(self, uow_factory: Callable[[], RegistryUnitOfWork]) -> None:
-        self._uow = uow_factory
-
-    async def get(self, version_id: uuid.UUID) -> LoadedProfile:
-        async with self._uow() as uow:
-            row = await uow.store.get_profile_version_by_id(version_id)
-        if row is None or row.published_at is None:
-            raise WorkflowPreconditionError("profile_version_not_published")
-        try:
-            profile = with_default_test_command(RepositoryProfile.model_validate(row.content))
-        except ValueError as exc:
-            raise WorkflowPreconditionError("profile_invalid") from exc
-        return LoadedProfile(row.id, row.version, row.content_sha256, profile)
+    async def get(self, version_id: uuid.UUID) -> RepositoryProfile:
+        if version_id != BUILTIN_PROFILE_VERSION_ID:
+            # an id this build does not know: a request stored by an earlier release, or a
+            # built-in profile that changed since
+            raise WorkflowPreconditionError("profile_version_unknown_rerun_the_story")
+        return builtin_profile()

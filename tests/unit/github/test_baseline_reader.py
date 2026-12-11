@@ -24,17 +24,15 @@ from ai_code_change_agent.application.git_providers.baseline import (
 from ai_code_change_agent.application.workspaces.errors import BaselineError
 from ai_code_change_agent.application.workspaces.paths import tree_hash
 from ai_code_change_agent.integrations.github import baseline as reader_module
-from tests.support.fake_github import Fault
+from tests.support.fake_github import FAKE_PAT, Fault
 from tests.support.github_repos import FILES, IDENTITY, ReaderRig, blob_bytes, git, reader_rig
-
-READ_SCOPE = {"metadata": "read", "contents": "read"}
 
 
 async def fails(rig: ReaderRig, code: str, *, sha: str | None = None, **identity: Any) -> None:
     with pytest.raises(BaselineError) as err:
         await rig.reader.read(replace(IDENTITY, **identity), sha or rig.sha)
     assert err.value.code == code, err.value.code
-    assert "ghs_" not in str(err.value)
+    assert FAKE_PAT not in str(err.value) and "github_pat_" not in repr(err.value)
 
 
 def root_tree(rig: ReaderRig) -> str:
@@ -72,18 +70,17 @@ async def test_binary_and_prompt_injection_content_is_returned_byte_for_byte(
     assert files["README.md"] == FILES["README.md"]  # data only: never interpreted
 
 
-async def test_the_reader_uses_a_read_only_token_and_cannot_write(tmp_path: Path) -> None:
+async def test_the_reader_only_reads_with_the_exact_pat_headers(tmp_path: Path) -> None:
     rig = reader_rig(tmp_path)
     await rig.reader.read(IDENTITY, rig.sha)
-    assert [perms for perms, _ in rig.hub.token_meta.values()] == [READ_SCOPE]
-    assert all(repos == {424242} for _, repos in rig.hub.token_meta.values())
-    assert rig.hub.writes() == [("POST", "/app/installations/22/access_tokens")]
-    (token,) = rig.hub.token_meta
-    async with httpx.AsyncClient(transport=rig.hub.transport()) as c:  # the fake enforces scope
-        r = await c.post("https://api.github.com/repos/acme/shop-service/git/blobs",
-                         json={"content": "", "encoding": "base64"},
-                         headers={"Authorization": f"Bearer {token}"})  # fmt: skip
-    assert r.status_code == 403
+    assert rig.hub.writes() == []  # GET only: the reader never writes
+    assert rig.hub.requests
+    for request in rig.hub.requests:
+        assert request.method == "GET" and request.url.host == "api.github.com"
+        assert request.headers["authorization"] == f"Bearer {FAKE_PAT}"
+        assert request.headers["accept"] == "application/vnd.github+json"
+        assert request.headers["x-github-api-version"] == "2022-11-28"
+        assert FAKE_PAT not in str(request.url)  # never in a URL or query string
 
 
 async def test_the_download_never_carries_the_bearer_token(tmp_path: Path) -> None:
@@ -95,13 +92,14 @@ async def test_the_download_never_carries_the_bearer_token(tmp_path: Path) -> No
     assert rig.hub.foreign_requests == []
 
 
-async def test_every_operation_rechecks_installation_membership(tmp_path: Path) -> None:
+async def test_every_operation_rechecks_repository_access(tmp_path: Path) -> None:
     rig = reader_rig(tmp_path)
     await rig.reader.pin(IDENTITY)
     await rig.reader.read(IDENTITY, rig.sha)
-    assert rig.hub.issued == 2  # a fresh exchange per operation, never a reused token
-    rig.hub.accessible = set()  # removed from the App's selected repositories
-    await fails(rig, "installation_access_denied")
+    by_id = ("GET", "/repositories/424242")
+    assert rig.hub.calls.count(by_id) == 2  # the repository is re-read by each operation
+    rig.hub.accessible = set()  # removed from the token's selected repositories
+    await fails(rig, "repository_operation_not_authorized")
 
 
 async def test_a_truncated_listing_is_completed_by_a_bounded_walk(tmp_path: Path) -> None:
@@ -125,17 +123,16 @@ async def test_the_walk_is_bounded(tmp_path: Path, monkeypatch: pytest.MonkeyPat
 @pytest.mark.parametrize(
     ("setup", "identity", "code"),
     [
-        (lambda h: setattr(h, "accessible", set()), {}, "installation_access_denied"),
-        (lambda h: None, {"provider_repository_id": "999"}, "installation_access_denied"),
-        (lambda h: setattr(h, "installation_present", False), {}, "installation_missing"),
-        (lambda h: setattr(h, "app_id", 999), {}, "app_jwt_invalid"),
-        (lambda h: h.granted.update(contents="none"), {}, "installation_access_denied"),
+        (lambda h: setattr(h, "accessible", set()), {}, "repository_operation_not_authorized"),
+        (lambda h: None, {"provider_repository_id": "999"}, "repository_operation_not_authorized"),
+        (lambda h: setattr(h, "token_valid", False), {}, "github_token_invalid"),
+        (lambda h: setattr(h, "token", "github_pat_" + "X" * 40), {}, "github_token_invalid"),
+        (lambda h: h.granted.update(contents="none"), {}, "provider_response_unexpected"),
         (lambda h: setattr(h, "full_name", "acme/renamed"), {}, "repository_identity_changed"),
-        (lambda h: None, {"owner": "other"}, "repository_identity_changed"),
         (lambda h: setattr(h, "archived", True), {}, "repository_archived"),
     ],
 )
-async def test_identity_and_installation_problems_stop_the_read(
+async def test_identity_and_access_problems_stop_the_read(
     tmp_path: Path, setup: Callable[[Any], None], identity: dict[str, str], code: str
 ) -> None:
     rig = reader_rig(tmp_path)
@@ -169,10 +166,17 @@ async def test_pin_refuses_a_missing_branch_and_a_malformed_ref(tmp_path: Path) 
     assert err.value.code == "provider_response_invalid"
 
 
+async def test_a_branch_the_intake_accepts_passes_the_identity_check(tmp_path: Path) -> None:
+    rig = reader_rig(tmp_path)
+    with pytest.raises(BaselineError) as err:
+        await rig.reader.pin(replace(IDENTITY, default_branch="release/a;b"))
+    assert err.value.code != "target_identity_invalid"  # shared rule; fails later, not here
+
+
 @pytest.mark.parametrize(
     "identity",
     [{"git_provider": "gitlab"}, {"provider_repository_id": "abc"}, {"owner": "a/b"},
-     {"name": "x?y"}, {"default_branch": "main;rm"}, {"default_branch": "a/../b"}],
+     {"name": "x?y"}, {"default_branch": "a..b"}, {"default_branch": "a/../b"}],
 )  # fmt: skip
 async def test_an_invalid_identity_is_refused_before_any_request(
     tmp_path: Path, identity: dict[str, str]
@@ -490,19 +494,19 @@ async def test_rate_limits_fail_at_once_without_waiting(tmp_path: Path, fault: F
     assert rig.sleeps == []
 
 
-async def test_an_expired_token_is_refreshed_once(tmp_path: Path) -> None:
+async def test_an_unauthorised_answer_fails_at_once_without_a_retry(tmp_path: Path) -> None:
+    """A PAT is static: a 401 (invalid, expired or revoked token) is final, never re-sent."""
     rig = reader_rig(tmp_path)
     rig.hub.faults.append(Fault("GET", r"/repositories/", status=401))
-    assert (await rig.reader.read(IDENTITY, rig.sha)).commit_sha == rig.sha
-    assert rig.hub.issued == 2
-    rig.hub.faults.append(Fault("GET", r"/repositories/", status=401, times=2))
-    await fails(rig, "installation_auth_failed")
+    await fails(rig, "github_token_invalid")
+    assert rig.hub.calls == [("GET", "/repositories/424242")] and rig.sleeps == []
+    assert rig.hub.downloads == []
 
 
 async def test_unexpected_statuses_are_typed_failures(tmp_path: Path) -> None:
     rig = reader_rig(tmp_path)
     rig.hub.faults.append(Fault("GET", r"/repositories/", status=404))
-    await fails(rig, "repository_inaccessible")
+    await fails(rig, "repository_operation_not_authorized")
     rig.hub.faults.append(Fault("GET", r"/repositories/", status=418))
     await fails(rig, "provider_response_unexpected")  # a definite answer: never retried
     rig.hub.faults.append(Fault("GET", r"/repositories/", status=200, body={"id": 1}))
@@ -538,8 +542,18 @@ async def test_no_token_or_key_material_reaches_logs_errors_or_repr(
     rig = reader_rig(tmp_path)
     await rig.reader.read(IDENTITY, rig.sha)
     rig.hub.accessible = set()
-    await fails(rig, "installation_access_denied")
-    text = caplog.text + repr(rig.reader) + repr(rig.auth)
-    for token in rig.hub.tokens:
-        assert token not in text
-    assert "BEGIN" not in text and "PRIVATE" not in text
+    await fails(rig, "repository_operation_not_authorized")
+    rig.hub.token_valid = False
+    await fails(rig, "github_token_invalid")
+    text = caplog.text + repr(rig.reader) + repr(rig.auth) + str(vars(rig.reader))
+    assert FAKE_PAT not in text and "github_pat_" not in text
+
+
+async def test_pin_and_read_follow_a_default_branch_with_a_slash(tmp_path: Path) -> None:
+    rig = reader_rig(tmp_path)
+    git(rig.bare, "branch", "-m", "main", "release/2025")
+    rig.hub.default_branch = "release/2025"
+    identity = replace(IDENTITY, default_branch="release/2025")
+    assert await rig.reader.pin(identity) == rig.sha
+    assert rig.hub.calls[-1][1].endswith("/git/ref/heads/release/2025")  # the slash is kept
+    assert (await rig.reader.read(identity, rig.sha)).commit_sha == rig.sha

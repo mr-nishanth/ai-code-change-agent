@@ -15,9 +15,10 @@ call id or provider message id records nothing. Rows are immutable (no update or
 U2-U4 `rows`: the ledger copies of one attempt (U2, consistent query per attempt) or one session
 (U4, consistent query), or the attempts of a Story (U3: GSI1 `ISSUEKEY#<key>` -> request ids from
 the index keys alone (GSI1 projects keys only), then a consistent query of each request's `ATT#`
-items). Each row is joined to its attempt (C4: number and
-current status), request (C1: Jira issue key) and repository (R4: key) with batched, strongly
-consistent `BatchGetItem` reads, each item read at most once per call. Filters combine with AND,
+items). Each row is joined to its attempt (C4: number, current status and the repository's
+owner/name from the attempt's own `repository_target`) and request (C1:
+Jira issue key) with batched, strongly consistent `BatchGetItem` reads, each item read at most
+once per call. Filters combine with AND,
 rows come back ordered by (created_at, call id), as the SQL query did. U5 (no filter, the whole
 ledger) has no caller and is refused with `ValueError`."""
 
@@ -32,7 +33,7 @@ from ai_code_change_agent.application.costs.pricing import TokenUsage
 from ai_code_change_agent.application.costs.report import CostRow
 from ai_code_change_agent.application.costs.usage import LlmCallRecord
 from ai_code_change_agent.persistence.dynamodb import keys
-from ai_code_change_agent.persistence.dynamodb.change_store import AttemptPointers
+from ai_code_change_agent.persistence.dynamodb.change_store import AttemptPointers, decode_target
 from ai_code_change_agent.persistence.dynamodb.codec import (
     decode_decimal,
     decode_int,
@@ -148,25 +149,27 @@ class _AttemptInfo:
     number: int
     status: str
     repository_id: uuid.UUID
+    repository_key: str | None  # the attempt's stored target owner/name (None: none stored)
 
 
 class _Joins:
-    """The attempt, request and repository behind ledger rows, each read at most once per call."""
+    """The attempt and request behind ledger rows, each read at most once per call."""
 
     def __init__(self, table: Table, pointers: AttemptPointers) -> None:
         self._table = table
         self._pointers = pointers
         self.attempts: dict[uuid.UUID, _AttemptInfo | None] = {}
         self.issue_keys: dict[uuid.UUID, str | None] = {}  # request id -> Jira issue key
-        self.repositories: dict[uuid.UUID, str | None] = {}  # repository id -> key
 
     def add_attempt(self, item: Item) -> uuid.UUID:
         attempt_id = decode_uuid(item.get("id"), "id")
+        target = decode_target(item)
         self.attempts[attempt_id] = _AttemptInfo(
             request_id=decode_uuid(item.get("request_id"), "request_id"),
             number=decode_int(item.get("number"), "number"),
             status=_str(item, "status"),
             repository_id=decode_uuid(item.get("repository_id"), "repository_id"),
+            repository_key=target.full_name if target is not None else None,
         )
         return attempt_id
 
@@ -207,7 +210,7 @@ class _Joins:
         return [self.add_attempt(item) for items in attempt_lists for item in items]
 
     async def load(self, attempt_ids: Iterable[uuid.UUID]) -> None:
-        """Batched reads of what is not known yet: pointers, attempts, requests, repositories."""
+        """Batched reads of what is not known yet: pointers, attempts and requests."""
         wanted = [aid for aid in dict.fromkeys(attempt_ids) if aid not in self.attempts]
         request_of: dict[uuid.UUID, uuid.UUID] = {}
         missing_pointers: list[uuid.UUID] = []
@@ -244,15 +247,6 @@ class _Joins:
             item = found.get(key)
             if item is not None:
                 self.add_request(item)
-        repo_ids = {
-            info.repository_id
-            for info in self.attempts.values()
-            if info is not None and info.repository_id not in self.repositories
-        }
-        repos = await self._table.batch_get(keys.repository(r) for r in sorted(repo_ids))
-        for rid in repo_ids:
-            repo = repos.get(keys.repository(rid))
-            self.repositories[rid] = _str(repo, "repository_key") if repo is not None else None
 
     def row(self, record: LlmCallRecord) -> CostRow:
         info = self.attempts.get(record.attempt_id) if record.attempt_id is not None else None
@@ -263,7 +257,7 @@ class _Joins:
             self.issue_keys.get(info.request_id),
             info.number,
             info.status,
-            self.repositories.get(info.repository_id),
+            info.repository_key,
         )
 
 

@@ -11,15 +11,17 @@ Items (DYNAMODB-DATA-MODEL.md 4, one item collection per Story, `PK = REQ#<rid>`
 - `REQ#<rid>/ATT#<aid>`: an attempt (`row_version`; GSI2 `LIST#ATTEMPT`). Every update conditions on
   the version seen, on the stored attempt not being terminal and on the base commit being unset or
   unchanged (this replaces the `attempt_guard` trigger).
+  The task-option snapshot (`task_options`, a list) is written once: an update that would replace
+  or clear it is refused.
 - `ATTEMPT#<aid>/PTR`: immutable pointer to the request id, cached for the process lifetime (C4).
 - `REQ#<rid>/ACTIVE#<repo>`: exists while a non-terminal attempt exists for that repository
   (replaces the partial unique index): created with the attempt, deleted in the transaction that
   makes it terminal.
 - `REQ#<rid>/APR#<aid>#<decided_at>#<approval_id>`: append-only approvals, sorted by decision time.
-- `ATTEMPT#<aid>/THREAD#<thread_id>`: one per agent run (L3), written when the run starts, so the
-  studio finds an attempt's checkpoint threads (the checkpoint table has no thread-prefix query).
+- `ATTEMPT#<aid>/THREAD#<thread_id>`: one per agent run (L3), written when the run starts, so an
+  attempt's checkpoint threads can be found (the checkpoint table has no thread-prefix query).
 
-The studio's attempt list (S1) is GSI2 `LIST#ATTEMPT`, newest first (eventually consistent): the
+The attempt list is GSI2 `LIST#ATTEMPT`, newest first (eventually consistent): the
 index projects keys only, so the listed attempts are fetched with one eventually consistent
 `BatchGetItem` (an attempt update then never writes GSI2).
 
@@ -27,6 +29,7 @@ Attempt numbers are allocated under the request's `row_version` (`add_attempt` b
 attempts of one request never share a number. Nothing but an ACTIVE guard is ever deleted (C11)."""
 
 import uuid
+from collections.abc import Mapping
 from datetime import datetime
 from typing import Any, Self
 
@@ -43,8 +46,10 @@ from ai_code_change_agent.domain.changes.models import (
     ApprovalGate,
     CodeChangeAttempt,
     CodeChangeRequest,
+    TaskOption,
 )
 from ai_code_change_agent.domain.changes.states import TERMINAL, AttemptStatus
+from ai_code_change_agent.domain.repositories.target import RepositoryTarget
 from ai_code_change_agent.persistence.dynamodb import keys
 from ai_code_change_agent.persistence.dynamodb.clock import Clock, SystemClock
 from ai_code_change_agent.persistence.dynamodb.codec import (
@@ -67,7 +72,31 @@ _OPTIONAL_ATTEMPT_FIELDS = (
     "manifest_ref",
     "manifest_sha256",
     "failure_code",
+    "repair_fingerprint",
+    "repair_changeset_sha256",
+    "repair_note",
+    # same-PR revision link and the delivered pull request pointer (ADR-022), additive
+    "parent_attempt_id",
+    "revision_id",
+    "pr_url",
+    "pr_branch",
+    "pr_head_sha",
 )
+# Additive optional integers (absent = None).
+_OPTIONAL_INT_ATTEMPT_FIELDS = ("revision_number", "pr_number")
+# Model and tool calls spent so far, always written.
+_COUNTER_ATTEMPT_FIELDS = ("model_call_count", "tool_call_count")
+# Additive, recorded once: the Story's task options (a list of TaskOption values; absent = None).
+TASK_OPTIONS = "task_options"
+
+
+def _task_options(item: Item) -> tuple[TaskOption, ...] | None:
+    if TASK_OPTIONS not in item:
+        return None
+    value = item[TASK_OPTIONS]
+    if not isinstance(value, list):
+        raise CorruptItemError(TASK_OPTIONS)
+    return tuple(decode_enum(TaskOption, v, TASK_OPTIONS) for v in value)
 
 
 def _str(item: Item, name: str) -> str:
@@ -79,6 +108,10 @@ def _str(item: Item, name: str) -> str:
 
 def _opt_str(item: Item, name: str) -> str | None:
     return _str(item, name) if name in item else None
+
+
+def _opt_int(item: Item, name: str) -> int | None:
+    return decode_int(item[name], name) if name in item else None
 
 
 def _opt_uuid(item: Item, name: str) -> uuid.UUID | None:
@@ -93,6 +126,46 @@ def _set_optional(item: Item, name: str, value: object) -> None:
         item[name] = str(value)
 
 
+RESOLUTION = "repository_resolution"  # map attribute on REQUEST items: written once
+TARGET = "repository_target"  # map attribute on REQUEST and ATTEMPT items (never a credential)
+_TARGET_FIELDS = ("provider", "owner", "name", "provider_repository_id", "default_branch")
+
+
+def _encode_target(target: RepositoryTarget) -> dict[str, str]:
+    encoded = {name: str(getattr(target, name)) for name in _TARGET_FIELDS}
+    encoded["resolved_at"] = encode_timestamp(target.resolved_at)
+    return encoded
+
+
+def _target(item: Item) -> RepositoryTarget | None:
+    raw = item.get(TARGET)
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or not all(
+        isinstance(raw.get(name), str) for name in _TARGET_FIELDS
+    ):
+        raise CorruptItemError(TARGET)
+    try:
+        return RepositoryTarget(
+            **{name: raw[name] for name in _TARGET_FIELDS},
+            resolved_at=decode_timestamp(raw.get("resolved_at"), TARGET),
+        )
+    except ValueError:
+        raise CorruptItemError(TARGET) from None
+
+
+# Shared with the multi-repository store (each child carries its authorised target).
+encode_target = _encode_target
+decode_target = _target
+
+
+def _set_target(item: Item, target: RepositoryTarget | None) -> None:
+    if target is None:
+        item.pop(TARGET, None)
+    else:
+        item[TARGET] = _encode_target(target)
+
+
 def _request(item: Item) -> CodeChangeRequest:
     return CodeChangeRequest(
         id=decode_uuid(item.get("id"), "id"),
@@ -103,7 +176,18 @@ def _request(item: Item) -> CodeChangeRequest:
         profile_version_id=_opt_uuid(item, "profile_version_id"),
         current_attempt_id=_opt_uuid(item, "current_attempt_id"),
         status=_str(item, "status"),
+        target=_target(item),
+        resolution=_plain(item[RESOLUTION]) if RESOLUTION in item else None,
     )
+
+
+def _plain(value: Any) -> Any:
+    """A stored snapshot as plain dicts, lists and strings."""
+    if isinstance(value, Mapping):
+        return {str(k): _plain(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_plain(v) for v in value]
+    return value
 
 
 def _attempt(item: Item) -> CodeChangeAttempt:
@@ -121,7 +205,21 @@ def _attempt(item: Item) -> CodeChangeAttempt:
         manifest_sha256=_opt_str(item, "manifest_sha256"),
         repair_count=decode_int(item.get("repair_count"), "repair_count"),
         failure_code=_opt_str(item, "failure_code"),
+        model_call_count=decode_int(item.get("model_call_count"), "model_call_count"),
+        tool_call_count=decode_int(item.get("tool_call_count"), "tool_call_count"),
+        repair_fingerprint=_opt_str(item, "repair_fingerprint"),
+        repair_changeset_sha256=_opt_str(item, "repair_changeset_sha256"),
+        repair_note=_opt_str(item, "repair_note"),
+        parent_attempt_id=_opt_uuid(item, "parent_attempt_id"),
+        revision_id=_opt_uuid(item, "revision_id"),
+        revision_number=_opt_int(item, "revision_number"),
+        pr_number=_opt_int(item, "pr_number"),
+        pr_url=_opt_str(item, "pr_url"),
+        pr_branch=_opt_str(item, "pr_branch"),
+        pr_head_sha=_opt_str(item, "pr_head_sha"),
+        task_options=_task_options(item),
         row_version=decode_int(item.get(VERSION), VERSION),
+        target=_target(item),
     )
 
 
@@ -146,8 +244,8 @@ def _approval(item: Item) -> Approval:
         actor_verified=verified,
         id=decode_uuid(item.get("id"), "id"),
         decided_at=decode_timestamp(item.get("decided_at"), "decided_at"),
-        reason=_opt_str(item, "reason"),  # absent on approvals and on older rejections
-        caller_identity=_opt_str(item, "caller_identity"),  # absent on rows written before it
+        reason=_opt_str(item, "reason"),  # absent on approvals
+        caller_identity=_opt_str(item, "caller_identity"),
         repository_id=_opt_uuid(item, "repository_id"),
         expires_at=(
             decode_timestamp(item["expires_at"], "expires_at") if "expires_at" in item else None
@@ -175,6 +273,9 @@ def request_item(request: CodeChangeRequest, *, created_at: datetime) -> Item:
     _set_optional(item, "repository_id", request.repository_id)
     _set_optional(item, "profile_version_id", request.profile_version_id)
     _set_optional(item, "current_attempt_id", request.current_attempt_id)
+    _set_target(item, request.target)
+    if request.resolution is not None:
+        item[RESOLUTION] = dict(request.resolution)
     return item
 
 
@@ -182,8 +283,20 @@ def _write_attempt_fields(item: Item, attempt: CodeChangeAttempt) -> None:
     """The mutable attempt fields (identity, number, repository and profile never change)."""
     item["status"] = attempt.status.value
     item["repair_count"] = attempt.repair_count
+    for name in _COUNTER_ATTEMPT_FIELDS:
+        item[name] = getattr(attempt, name)
     for name in _OPTIONAL_ATTEMPT_FIELDS:
         _set_optional(item, name, getattr(attempt, name))
+    for name in _OPTIONAL_INT_ATTEMPT_FIELDS:
+        value = getattr(attempt, name)
+        if value is None:
+            item.pop(name, None)
+        else:
+            item[name] = value
+    if attempt.task_options is None:
+        item.pop(TASK_OPTIONS, None)
+    else:
+        item[TASK_OPTIONS] = [option.value for option in attempt.task_options]
 
 
 def _attempt_refused(seen: int) -> Failure:
@@ -242,6 +355,9 @@ class DynamoChangeStore:
         _set_optional(item, "repository_id", request.repository_id)
         _set_optional(item, "profile_version_id", request.profile_version_id)
         _set_optional(item, "current_attempt_id", request.current_attempt_id)
+        _set_target(item, request.target)
+        if request.resolution is not None:
+            item.setdefault(RESOLUTION, dict(request.resolution))
         item["status"] = request.status
         item["updated_at"] = self._now()
         self._u.replace(item)
@@ -303,6 +419,7 @@ class DynamoChangeStore:
             "updated_at": now,
         }
         _write_attempt_fields(item, attempt)
+        _set_target(item, attempt.target)  # immutable: written once, with the attempt
         self._u.create(item, on_exists=ConcurrentModificationError())
         self._u.create(
             {
@@ -343,6 +460,8 @@ class DynamoChangeStore:
             and attempt.base_commit_sha != current.base_commit_sha
         ):
             raise ChangeConflictError("baseline_immutable")
+        if current.task_options is not None and attempt.task_options != current.task_options:
+            raise ChangeConflictError("task_options_immutable")
         _write_attempt_fields(item, attempt)
         item["updated_at"] = self._now()
         values: dict[str, Any] = {f":terminal{i}": v for i, v in enumerate(_TERMINAL_VALUES)}
@@ -351,10 +470,15 @@ class DynamoChangeStore:
         else:
             baseline = "attribute_not_exists(base_commit_sha) OR base_commit_sha = :base"
             values[":base"] = attempt.base_commit_sha
+        if attempt.task_options is None:
+            snapshot = f"attribute_not_exists({TASK_OPTIONS})"
+        else:  # recorded once: unset before, or exactly this list
+            snapshot = f"attribute_not_exists({TASK_OPTIONS}) OR {TASK_OPTIONS} = :options"
+            values[":options"] = [option.value for option in attempt.task_options]
         terminal = ", ".join(f":terminal{i}" for i in range(len(_TERMINAL_VALUES)))
         self._u.replace(
             item,
-            condition=f"NOT (#status IN ({terminal})) AND ({baseline})",
+            condition=f"NOT (#status IN ({terminal})) AND ({baseline}) AND ({snapshot})",
             names={"#status": "status"},
             values=values,
             on_failed=_attempt_refused(current.row_version),
@@ -463,9 +587,9 @@ class DynamoChangeStore:
         )
         return True
 
-    # Studio: S1, S3, L3 ------------------------------------------------------------------
+    # Attempt listing and agent-run index ---------------------------------------------------
     async def list_recent_attempts(self, limit: int) -> list[AttemptListing]:
-        """S1: GSI2 `LIST#ATTEMPT`, descending by creation time (eventually consistent)."""
+        """GSI2 `LIST#ATTEMPT`, descending by creation time (eventually consistent)."""
         if limit < 1:
             return []
         index_rows = await self._u.table.query(
@@ -478,10 +602,6 @@ class DynamoChangeStore:
         )
         rows = await self._u.table.fetch(index_rows, consistent=False)
         return [_listing(row) for row in rows]
-
-    async def get_attempt_listing(self, attempt_id: uuid.UUID) -> AttemptListing | None:
-        item = await self._attempt_item(attempt_id, depend=False)
-        return _listing(item) if item is not None else None
 
     async def record_agent_thread(self, attempt_id: uuid.UUID, thread_id: str) -> None:
         """L3: `ATTEMPT#<aid>/THREAD#<thread_id>`, created once (a second call changes nothing)."""

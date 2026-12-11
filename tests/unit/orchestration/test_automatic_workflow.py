@@ -13,6 +13,11 @@ from ai_code_change_agent.agents.coding.schemas import ImplementationPlan
 from ai_code_change_agent.application.artifacts.hashing import load_verified, store_model
 from ai_code_change_agent.application.artifacts.models import ArtifactKind
 from ai_code_change_agent.application.dependencies.ports import DependencyBundle, LockedPackage
+from ai_code_change_agent.application.git_providers.delivery import (
+    DeliveryOutcome,
+    DeliveryReceipt,
+    DeliveryRequest,
+)
 from ai_code_change_agent.application.jira.reports import DurableJiraReporter, ReportState
 from ai_code_change_agent.domain.changes.models import (
     AUTOMATIC_ACTOR,
@@ -33,7 +38,9 @@ from ai_code_change_agent.orchestration.steps import (
 from tests.support import workflow
 from tests.support.changes import python_profile
 from tests.support.jira_reports import MemoryReportStore
-from tests.support.workflow import make_rig
+from tests.support.result_frames import captured, honest
+from tests.support.workflow import UNTESTED_FILES, StubReader, make_rig
+from tests.unit.execution.fakes import runs_tests
 
 S = AttemptStatus
 # what a single-repository failure comment advises: a failure reaching Jira is final for the
@@ -116,6 +123,46 @@ async def test_story_to_draft_pull_request_without_any_human_decision(tmp_path: 
     assert (await kinds(rig)).count(ArtifactKind.AUTOMATIC_DECISION) == 2
 
 
+async def test_a_configured_branch_format_names_the_delivered_branch(tmp_path: Path) -> None:
+    rig = await make_rig(tmp_path, approval_mode="automatic")
+    rig.deps.branch_format = "KAN/{key}"
+    assert await run(rig) is S.COMPLETED
+    (published,) = rig.publisher.requests
+    assert (published.branch, published.issue_key) == ("KAN/SHOP-1", "SHOP-1")
+    ((_, text),) = rig.reporter.reports
+    assert "Branch: KAN/SHOP-1\n" in text
+
+
+async def test_a_branch_that_already_exists_is_explained_in_the_jira_comment(
+    tmp_path: Path,
+) -> None:
+    class Taken(workflow.RecordingPublisher):
+        async def publish(self, request: DeliveryRequest) -> DeliveryReceipt:
+            return DeliveryReceipt(DeliveryOutcome.DELIVERY_FAILED, failure_code="branch_conflict")
+
+    rig = await make_rig(tmp_path, approval_mode="automatic")
+    rig.deps.branch_format = "KAN/{key}"
+    rig.deps.publishers.register("github", Taken())
+    assert await run(rig) is S.FAILED
+    ((_, text),) = rig.reporter.reports
+    assert "Reason: branch_conflict" in text and "No pull request was created" in text
+    assert "Branch KAN/SHOP-1 already exists in the repository" in text
+    assert "Rename or delete that branch, or add {id} to GIT_BRANCH_FORMAT" in text
+
+
+async def test_a_long_summary_in_the_outcome_comment_ends_at_a_sentence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sentence = "The greeting now says goodbye, as the Story requires."
+    summary = f"{sentence} " * 11 + "Also note " + "that nothing else changed " * 5
+    monkeypatch.setattr(workflow.FakeAgent, "plan_result", plan_with(summary=summary))
+    rig = await make_rig(tmp_path, approval_mode="automatic")
+    assert await run(rig) is S.COMPLETED
+    ((_, text),) = rig.reporter.reports
+    (line,) = [ln for ln in text.splitlines() if ln.startswith("Summary: ")]
+    assert line.endswith(f"{sentence} ...") and len(line) <= len("Summary: ") + 600
+
+
 async def test_failed_validation_never_publishes_and_is_reported_once(tmp_path: Path) -> None:
     rig = await make_rig(tmp_path, approval_mode="automatic", max_repairs=0)
     rig.agent.edits = [{"app/greeting.py": b"x = 1\n", ".github/workflows/ci.yml": b"x"}]
@@ -193,19 +240,6 @@ async def test_a_retryable_jira_comment_failure_is_kept_pending_not_settled(tmp_
     assert ArtifactKind.JIRA_REPORT not in await kinds(rig)  # pending: nothing settled
     pending = await store.get(f"attempt-{rig.attempt_id}")
     assert pending is not None and pending.state is ReportState.PENDING  # the worker retries it
-
-
-async def test_a_profile_without_a_test_command_uses_the_toolchain_default(
-    tmp_path: Path,
-) -> None:
-    """Generic onboarding: no per-repository test command is needed; the python toolchain's
-    standard command (python -m pytest -q) is applied at runtime and validation still runs."""
-    profile = python_profile()
-    profile["commands"] = [c for c in profile["commands"] if c["kind"] != "test"]
-    profile["capabilities"] = ["lint_run"]
-    rig = await make_rig(tmp_path, approval_mode="automatic", profile=profile)
-    assert await run(rig) is S.COMPLETED
-    assert len(rig.publisher.requests) == 1
 
 
 async def test_an_invalid_dependency_request_is_rejected_before_implementation(
@@ -292,7 +326,7 @@ async def test_a_dependency_failure_fails_the_attempt_without_a_pr(
     rig = await make_rig(tmp_path, approval_mode="automatic", dependencies=preparer)
     workflow.FakeAgent.plan_result = plan_with(dependencies=["flask"])
     try:
-        assert await run(rig) is S.FAILED
+        assert await run(rig) is S.BLOCKED  # a dependency policy failure is not the change's
     finally:
         workflow.FakeAgent.plan_result = None
     att = await rig.deps.changes.get_attempt(rig.attempt_id)
@@ -306,7 +340,7 @@ async def test_a_dependency_failure_fails_the_attempt_without_a_pr(
     assert code in text and "No pull request was created" in text
     transient = "timeout" in code or "unavailable" in code
     assert (TRANSIENT_ADVICE if transient else FINAL_ADVICE) in text
-    assert "Retryable: yes" not in text and "file a new Story" in text
+    assert "Retryable: yes" not in text and "file a new issue" in text
 
 
 async def test_implement_with_dependency_lock_and_empty_bundle_fails_with_bundle_changed(
@@ -338,7 +372,7 @@ async def test_implement_with_dependency_lock_and_empty_bundle_fails_with_bundle
         DependencyLockDoc(key="k1", lock_sha256="b" * 64, packages=[]),
     )
     res = await steps.implement(rig.attempt_id, None)
-    assert res.status == S.FAILED.value
+    assert res.status == S.BLOCKED.value
     assert res.failure_code == "dependency_bundle_changed"
     failed = await rig.deps.changes.get_attempt(rig.attempt_id)
     assert failed.failure_code == "dependency_bundle_changed"
@@ -353,7 +387,7 @@ async def test_validation_refuses_a_bundle_that_changed_since_implementation(
     rig = await make_rig(tmp_path, approval_mode="automatic", dependencies=preparer)
     workflow.FakeAgent.plan_result = plan_with(dependencies=["flask"])
     try:
-        assert await run(rig) is S.FAILED
+        assert await run(rig) is S.BLOCKED
     finally:
         workflow.FakeAgent.plan_result = None
     att = await rig.deps.changes.get_attempt(rig.attempt_id)
@@ -365,18 +399,12 @@ async def test_dependencies_without_a_preparer_fail_closed(tmp_path: Path) -> No
     rig = await make_rig(tmp_path, approval_mode="automatic")
     workflow.FakeAgent.plan_result = plan_with(dependencies=["flask"])
     try:
-        assert await run(rig) is S.FAILED
+        assert await run(rig) is S.BLOCKED
     finally:
         workflow.FakeAgent.plan_result = None
     att = await rig.deps.changes.get_attempt(rig.attempt_id)
     assert att.failure_code == "dependency_preparation_unavailable"
     assert rig.publisher.requests == []
-
-
-async def test_disabled_delivery_stops_before_publishing(tmp_path: Path) -> None:
-    rig = await make_rig(tmp_path, approval_mode="automatic", delivery=False)
-    assert await run(rig) is S.AWAITING_FINAL_APPROVAL  # approved, waiting for delivery config
-    assert rig.publisher.requests == [] and rig.reporter.reports == []
 
 
 async def test_manual_mode_still_waits_for_an_operator(tmp_path: Path) -> None:
@@ -500,7 +528,7 @@ async def test_invalid_baseline_manifest_fails_fast_before_llm_plan(
         return workflow.PLAN
 
     rig.agent.plan = fail_if_called  # type: ignore[method-assign]
-    assert await run(rig) is S.FAILED
+    assert await run(rig) is S.BLOCKED
     att = await rig.deps.changes.get_attempt(rig.attempt_id)
     assert att.failure_code == expected_code
     assert called == 0
@@ -511,7 +539,7 @@ async def test_invalid_baseline_manifest_fails_fast_before_llm_plan(
 async def test_discovered_manifest_without_preparer_fails_closed(tmp_path: Path) -> None:
     rig = await make_rig(tmp_path, approval_mode="automatic")
     _patch_baseline_files(rig, {"requirements.txt": b"flask==3.1.0\n"})
-    assert await run(rig) is S.FAILED
+    assert await run(rig) is S.BLOCKED
     att = await rig.deps.changes.get_attempt(rig.attempt_id)
     assert att.failure_code == "dependency_preparation_unavailable"
     assert rig.publisher.requests == []
@@ -546,9 +574,16 @@ def _quality_profile() -> dict[str, Any]:
     return profile
 
 
-def _container(target: str, result: ProcessResult | BaseException) -> Any:
+def _container(target: str, result: Any) -> Any:
+    """Every container passes (the test command with honest platform evidence) except the one
+    running `target` (the test command runs through the image's result launcher)."""
     argv = list(_QUALITY_ARGV[target])
-    return lambda cli: result if cli[-len(argv) :] == argv else _OK
+
+    def answer(cli: list[str]) -> Any:
+        hit = runs_tests(cli) if target == "test" else cli[-len(argv) :] == argv
+        return result if hit else honest
+
+    return answer
 
 
 _EXIT_1 = ProcessResult(1, b"failed", b"", False, False)
@@ -590,6 +625,8 @@ BOUNDARY: dict[str, Boundary] = {
 # executable never reach the agent as feedback: it cannot fix either inside the sandbox.
 _REPAIRED = {"validation_failed"}
 _RETRYABLE = {"validation_infrastructure_unavailable"}
+# Validation that could not prove anything ends BLOCKED (never a verdict on the change).
+_BLOCKED = {"validation_infrastructure_unavailable", "validation_command_not_found"}
 
 
 @pytest.mark.parametrize("case", list(BOUNDARY))
@@ -603,7 +640,7 @@ async def test_no_validation_failure_mode_reaches_the_publisher(tmp_path: Path, 
     if edits is not None:
         rig.agent.edits = [edits]
     status = await run(rig)
-    assert status is S.FAILED  # never COMPLETED
+    assert status is (S.BLOCKED if code in _BLOCKED else S.FAILED)  # never COMPLETED
     att = await rig.deps.changes.get_attempt(rig.attempt_id)
     assert att.failure_code == code
     assert rig.publisher.requests == []
@@ -619,6 +656,37 @@ async def test_no_validation_failure_mode_reaches_the_publisher(tmp_path: Path, 
     assert "Retryable: yes" not in text
 
 
+@pytest.mark.parametrize(
+    "result",
+    [
+        ProcessResult(5, b"\nno tests ran in 0.01s\n", b"", False, False),
+        captured(0, b"s\n1 skipped in 0.01s\n", outcomes={"passed": 0, "skipped": 1}),
+    ],
+    ids=["no_tests_collected", "every_test_skipped"],
+)
+async def test_a_blocked_validation_report_never_reaches_the_publisher(
+    tmp_path: Path, result: Any
+) -> None:
+    """A run that proves nothing (no test collected, or every test skipped) is BLOCKED, not
+    PASSED: no delivery manifest, no final approval, nothing published. (How a BLOCKED attempt
+    ends and what Jira says about it is the workflow's routing.)"""
+    rig = await make_rig(
+        tmp_path,
+        approval_mode="automatic",
+        max_repairs=1,
+        profile=_quality_profile(),
+        reader=StubReader(UNTESTED_FILES),  # no test file: pytest collects nothing (exit 5)
+    )
+    rig.deps.runtime._runner.on_run = _container("test", result)  # type: ignore[attr-defined]
+    assert await run(rig) is S.BLOCKED  # never COMPLETED
+    att = await rig.deps.changes.get_attempt(rig.attempt_id)
+    assert att.failure_code in ("no_tests_found", "no_tests_executed")
+    assert att.repair_count == 0 and len(rig.agent.feedback) == 1  # no repair run
+    assert rig.publisher.requests == [] and att.manifest_sha256 is None
+    assert ArtifactKind.DELIVERY_MANIFEST not in await kinds(rig)
+    assert [a.gate for a in await rig.deps.changes.approvals(rig.attempt_id)] == [ApprovalGate.PLAN]
+
+
 async def test_an_infrastructure_failure_wins_over_a_co_occurring_command_failure(
     tmp_path: Path,
 ) -> None:
@@ -628,17 +696,17 @@ async def test_an_infrastructure_failure_wins_over_a_co_occurring_command_failur
     rig = await make_rig(
         tmp_path, approval_mode="automatic", max_repairs=1, profile=_quality_profile()
     )
-    lint, test = list(_QUALITY_ARGV["lint"]), list(_QUALITY_ARGV["test"])
+    lint = list(_QUALITY_ARGV["lint"])
 
     def on_run(cli: list[str]) -> ProcessResult:
         if cli[-len(lint) :] == lint:
             return _EXIT_1
-        if cli[-len(test) :] == test:
+        if runs_tests(cli):
             return ProcessResult(125, b"", b"docker: error", False, False)
         return _OK
 
     rig.deps.runtime._runner.on_run = on_run  # type: ignore[attr-defined]
-    assert await run(rig) is S.FAILED
+    assert await run(rig) is S.BLOCKED
     att = await rig.deps.changes.get_attempt(rig.attempt_id)
     assert att.failure_code == "validation_infrastructure_unavailable"
     assert att.repair_count == 0 and len(rig.agent.feedback) == 1  # no repair run
@@ -840,7 +908,7 @@ def test_only_whole_change_verbs_without_a_negation_add_a_file() -> None:
             "Update app/m.py to expose the hook",  # an existing non-test file: never from tests
             "Update tests/helpers.py with a builder",  # not a test module
             "Update tests/conftest.py with a fixture",
-            "tests/test_n.py documents it",  # no change wording
+            "tests/test_n.py documents it",  # leading test path: planned even without a change verb
             "Add tests/test_new.py",
             "Do not add tests/test_never.py",
         ],
@@ -855,6 +923,7 @@ def test_only_whole_change_verbs_without_a_negation_add_a_file() -> None:
         ("app/greeting.py", "modify"),
         ("app/p.py", "modify"),
         ("app/q.py", "modify"),
+        ("tests/test_n.py", "modify"),  # a leading test-module path is planned without a verb
         ("tests/conftest.py", "modify"),
         ("tests/test_new.py", "create"),
     ]

@@ -1,6 +1,8 @@
-"""Multi-repository Stories: parsing the declarations and ordering the repositories.
+"""Multi-repository Stories: the declarations of the selected repositories and their order.
 
-A Story declares repositories with explicit markers only (free text is never read):
+The repositories come ONLY from the Summary declaration and the mapping table
+(domain/repositories/mapping.py), in declared order. The description may annotate a
+selected repository with a block (free text is never read):
 
     Repositories:
     - Repository: <owner>/backend-api
@@ -11,16 +13,27 @@ A Story declares repositories with explicit markers only (free text is never rea
       Role: frontend
       Depends on: backend-api
 
-An optional "Dependencies:" section may add edges as lines "- <a> depends on <b>[, <c>]".
-A single `Repository:` marker keeps the single-repository path unchanged. Declarations only
-NAME repositories; the registry still authorises each one (ACTIVE, project mapping, profile)."""
+and an optional "Dependencies:" section may add edges as lines "- <a> depends on <b>[, <c>]".
+An annotation block for a repository the field does not select is ignored: the description can
+never select, add or override a repository (ADR-021). Declarations only NAME repositories: the
+coordinator authorises every one with the live check against the Git host token before any child
+exists (application/multirepo/preflight.py), all or nothing."""
 
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 
+from ai_code_change_agent.domain.repositories.selection import (
+    MARKER_KEYWORD,
+    RepositorySelectionError,
+    parse_reference,
+)
+
+# The token a declaration line may carry; every value is then validated by parse_reference.
 _REF = r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,199}"
-_MARKER = re.compile(rf"^\s*(?:[-*\d.)]+\s*)?(?:repository|repo)\s*:\s*({_REF})\s*$", re.I)
+_MARKER = re.compile(
+    rf"^\s*(?:[-*\d.)]+\s*)?(?:target\s+)?{MARKER_KEYWORD}\s*:\s*({_REF})\s*$", re.I
+)
 _FIELD = re.compile(
     r"^\s*(?:[-*]\s*)?(role|responsibility|depends\s*on|depends_on|requirements?)\s*:\s*(.*)$",
     re.I,
@@ -48,7 +61,18 @@ class RepositoryDeclaration:
 
 
 def _clean_ref(value: str) -> str:
+    """A dependency NAME (`Depends on: backend-api`), trimmed of trailing punctuation."""
     return value.strip().rstrip(".,:;/-")
+
+
+def reference_key(reference: str) -> str:
+    """The case-insensitive identity of a declared repository: its validated owner/name when the
+    reference is valid (so a trailing full stop or another casing names the same repository),
+    else the lower-cased text (refused later, never authorised)."""
+    try:
+        return parse_reference(reference).key
+    except RepositorySelectionError:
+        return reference.strip().lower()
 
 
 def _split_refs(value: str) -> list[str]:
@@ -68,7 +92,7 @@ def _parse(text: str) -> tuple[list[RepositoryDeclaration], list[tuple[str, list
         if not line.strip():
             continue
         if m := _MARKER.match(line):
-            current = RepositoryDeclaration(_clean_ref(m.group(1)))
+            current = RepositoryDeclaration(m.group(1).strip())  # validated by the coordinator
             out.append(current)
             in_dependencies = False
             continue
@@ -93,7 +117,7 @@ def _parse(text: str) -> tuple[list[RepositoryDeclaration], list[tuple[str, list
             current, in_dependencies = None, False
     merged: dict[str, RepositoryDeclaration] = {}
     for d in out:
-        key = d.reference.lower()
+        key = reference_key(d.reference)
         if key in merged:
             prev = merged[key]
             prev.role = prev.role or d.role
@@ -104,15 +128,38 @@ def _parse(text: str) -> tuple[list[RepositoryDeclaration], list[tuple[str, list
     return list(merged.values()), edges
 
 
-def parse_story(text: str) -> list[RepositoryDeclaration]:
-    declarations, edges = _parse(text)
-    by_ref = {d.reference.lower(): d for d in declarations}
+def declarations_for(references: Sequence[str], text: str) -> list[RepositoryDeclaration]:
+    """One declaration per selected repository, in selection order, annotated from
+    the description (blocks and the Dependencies section). Blocks naming another repository are
+    ignored; an edge whose source is not a selected repository is `dependency_unknown_repository`
+    (a dependency on an unselected repository is reported by the coordinator's plan)."""
+    blocks, edges = _parse(text)
+    by_key = {reference_key(b.reference): b for b in blocks}
+    declarations: list[RepositoryDeclaration] = []
+    for reference in references:
+        block = by_key.get(reference_key(reference))
+        declarations.append(
+            RepositoryDeclaration(
+                reference,
+                role=block.role if block else None,
+                responsibility=block.responsibility if block else None,
+                depends_on=list(block.depends_on) if block else [],
+                requirements=block.requirements if block else None,
+            )
+        )
+    by_ref = {reference_key(d.reference): d for d in declarations}
     for source, targets in edges:
-        target = by_ref.get(source.lower()) or _match_name(source, declarations)
+        target = by_ref.get(reference_key(source)) or _match_name(source, declarations)
         if target is None:
-            raise DeclarationError("dependency_unknown_repository", source)
+            raise DeclarationError("dependency_unknown_repository", safe_detail(source))
         target.depends_on.extend(t for t in targets if t not in target.depends_on)
     return declarations
+
+
+def safe_detail(value: str) -> str:
+    """Untrusted Story text for a Jira report: letters, digits and `._-` only (no ':' or '/', so
+    never a link), at most 60 characters."""
+    return "".join(ch for ch in value if ch.isascii() and (ch.isalnum() or ch in "._-"))[:60]
 
 
 def _short(ref: str) -> str:
@@ -127,7 +174,8 @@ def _match_name(
 
 
 def dependency_order(nodes: Sequence[str], edges: Mapping[str, Sequence[str]]) -> list[str]:
-    """Topological order (Kahn); raises on an unknown node or a cycle. edges: node -> needs."""
+    """Topological order (Kahn, ties in node order); raises on an unknown node or a cycle.
+    edges: node -> needs."""
     known = set(nodes)
     for node, wanted in edges.items():
         for need in wanted:
@@ -138,7 +186,8 @@ def dependency_order(nodes: Sequence[str], edges: Mapping[str, Sequence[str]]) -
     remaining = {n: set(edges.get(n, ())) for n in nodes}
     order: list[str] = []
     while remaining:
-        ready = sorted(n for n, needs in remaining.items() if not needs)
+        # ties keep the given order (the Summary's declared order): deterministic
+        ready = [n for n in remaining if not remaining[n]]
         if not ready:
             raise DeclarationError("dependency_cycle", ", ".join(sorted(remaining)))
         for n in ready:

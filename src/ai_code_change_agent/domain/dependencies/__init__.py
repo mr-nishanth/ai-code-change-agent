@@ -1,16 +1,23 @@
 """Python dependency policy, safe manifest discovery and category separation."""
 
+from ai_code_change_agent.domain.dependencies.inventory import (
+    InventoryNotice,
+    LockfileRecord,
+    ManifestRecord,
+    PythonDeclaration,
+    RepositoryInventory,
+    TestConfigRecord,
+)
 from ai_code_change_agent.domain.dependencies.manifests import (
     CategorizedDependencies,
     ManifestDiscoveryResult,
-    discover_dependencies_from_files,
     discover_repository_dependencies,
+    inventory_repository_tree,
     merge_dependency_requests,
 )
 from ai_code_change_agent.domain.dependencies.policy import (
     MAX_MANIFEST_REQUEST_LENGTH,
     MAX_REQUEST_LENGTH,
-    DependencyError,
     DependencyFailureCode,
     DependencyPolicyError,
     DependencyRequest,
@@ -30,15 +37,20 @@ __all__ = [
     "MAX_MANIFEST_REQUEST_LENGTH",
     "MAX_REQUEST_LENGTH",
     "CategorizedDependencies",
-    "DependencyError",
     "DependencyFailureCode",
     "DependencyPolicyError",
     "DependencyRequest",
+    "InventoryNotice",
+    "LockfileRecord",
     "ManifestDiscoveryResult",
+    "ManifestRecord",
+    "PythonDeclaration",
+    "RepositoryInventory",
     "TargetEnvironment",
+    "TestConfigRecord",
     "default_target_environment",
-    "discover_dependencies_from_files",
     "discover_repository_dependencies",
+    "inventory_repository_tree",
     "merge_dependency_requests",
     "merge_two_requests",
     "normalise",

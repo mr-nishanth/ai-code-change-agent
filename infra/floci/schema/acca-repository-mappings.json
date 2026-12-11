@@ -1,0 +1,6 @@
+{
+  "AttributeDefinitions": [{ "AttributeName": "keyword", "AttributeType": "S" }],
+  "KeySchema": [{ "AttributeName": "keyword", "KeyType": "HASH" }],
+  "BillingMode": "PAY_PER_REQUEST",
+  "TableClass": "STANDARD"
+}

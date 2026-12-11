@@ -31,7 +31,6 @@ APP_TABLE = "acca-local-app"
 CHECKPOINT_TABLE = "acca-local-checkpoints"
 JOB_QUEUE = "acca-local-jobs"
 ARTIFACT_BUCKET = "acca-local-artifacts"
-SCRATCH_BUCKET = "acca-local-scratch"
 
 
 def _require_floci() -> str:
@@ -54,12 +53,12 @@ def _clients(monkeypatch: pytest.MonkeyPatch, endpoint: str) -> AwsClients:
     settings = Settings(
         _env_file=None,
         app_env="development",
-        ACCA_AWS_ENDPOINT_URL=endpoint,
-        ACCA_AWS_REGION="us-east-1",
-        ACCA_DYNAMODB_TABLE_NAME=APP_TABLE,
-        ACCA_DYNAMODB_CHECKPOINT_TABLE_NAME=CHECKPOINT_TABLE,
-        ACCA_SQS_JOB_QUEUE_NAME=JOB_QUEUE,
-        ACCA_S3_BUCKET_NAME=ARTIFACT_BUCKET,
+        APP_AWS_ENDPOINT_URL=endpoint,
+        APP_AWS_REGION="us-east-1",
+        DYNAMODB_TABLE_NAME=APP_TABLE,
+        DYNAMODB_CHECKPOINT_TABLE_NAME=CHECKPOINT_TABLE,
+        SQS_JOB_QUEUE_NAME=JOB_QUEUE,
+        S3_BUCKET_NAME=ARTIFACT_BUCKET,
     )
     aws = AwsClients(settings)
     for client in (aws.dynamodb, aws.sqs, aws.s3, aws.sts):
@@ -159,8 +158,7 @@ def test_bootstrapped_floci_stays_on_loopback_and_round_trips(
     finally:
         aws.sqs.delete_queue(QueueUrl=probe_url)
 
-    for bucket in (ARTIFACT_BUCKET, SCRATCH_BUCKET):
-        aws.s3.head_bucket(Bucket=bucket)
+    aws.s3.head_bucket(Bucket=ARTIFACT_BUCKET)
     body = token.encode()
     key = f"s2125-smoke/{token}.bin"
     aws.s3.put_object(Bucket=ARTIFACT_BUCKET, Key=key, Body=body)

@@ -5,15 +5,12 @@ description = "Jira-driven AI Code Change Agent: one LangGraph workflow, one Dee
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "fastapi>=0.115",
-    "uvicorn[standard]>=0.30",
     "pydantic>=2.8",
     "pydantic-settings>=2.4",
     "structlog>=24.4",
     "httpx>=0.28.1",
     "packaging>=24.0",
     "pyyaml>=6.0",
-    "pyjwt[crypto]>=2.10",
     "langgraph>=1.2.24",
     "deepagents>=0.7.41",
     "langchain-anthropic>=1.7",
@@ -35,8 +32,14 @@ dev = [
     "types-pyyaml>=6.0",
     "langgraph-checkpoint-conformance==0.0.2",
 ]
-studio = [
-    "langgraph-cli[inmem]>=0.4.44",
+# Exactly the runtime packages the webhook Lambda handler imports (same specifiers as above);
+# scripts/build_lambda_package.py installs this group, hash-locked, into the deployment ZIP.
+webhook-lambda = [
+    "boto3>=1.44",
+    "pydantic>=2.8",
+    "pydantic-settings>=2.4",
+    "pyyaml>=6.0",
+    "structlog>=24.4",
 ]
 
 [build-system]
@@ -49,7 +52,7 @@ packages = ["src/ai_code_change_agent"]
 [tool.ruff]
 line-length = 100
 target-version = "py312"
-src = ["src", "tests", "studio"]
+src = ["src", "tests"]
 extend-exclude = ["var"]  # workspaces, artifacts and third-party dependency bundles
 
 [tool.ruff.lint]
@@ -62,7 +65,7 @@ select = ["E", "F", "I", "N", "W", "UP", "B", "S", "ASYNC", "C4", "SIM", "RUF"]
 python_version = "3.12"
 strict = true
 plugins = ["pydantic.mypy"]
-files = ["src", "tests", "studio"]
+files = ["src", "tests", "scripts"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

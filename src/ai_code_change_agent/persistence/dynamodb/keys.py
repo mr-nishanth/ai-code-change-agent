@@ -16,26 +16,20 @@ from ai_code_change_agent.persistence.dynamodb.codec import encode_timestamp, en
 SEP = "#"
 Id = uuid.UUID | str
 
-# Sort-key prefixes inside the change aggregate (PK = REQ#<rid>) and the repository collection.
+# Sort-key prefixes inside the change aggregate (PK = REQ#<rid>) and other collections.
 SK_REQUEST = "REQUEST"
 SK_ATTEMPT = "ATT#"
 SK_ACTIVE = "ACTIVE#"
 SK_APPROVAL = "APR#"
 SK_PARENT = "PARENT"
 SK_CHILD = "CHILD#"
-SK_REPOSITORY = "REPO"
-SK_ALIAS = "ALIAS#"
-SK_PROFILE_VERSION = "PV#"
-SK_MAPPING = "MAP#"
-SK_AUDIT_EVENT = "EV#"
 SK_THREAD = "THREAD#"
 SK_GUARD = "GUARD"
 SK_POINTER = "PTR"
+SK_REVISION = "REV#"  # same-PR review revision record (ADR-022)
+SK_REVISION_SLOT = "REVSLOT#"  # one per revision number of a request (the revision budget)
 
 GSI_LIST_ATTEMPT = "LIST#ATTEMPT"
-GSI_LIST_REPOSITORY = "LIST#REPOSITORY"
-GSI_LIST_MAPPING = "LIST#MAPPING"
-GSI_LIST_AUDIT = "LIST#AUDIT"
 GSI_LIST_REPORT = "LIST#JIRAREPORT"
 GSI_DISPATCH = "DISPATCH"  # GSI3: outbox, the job's message was never sent
 GSI_SWEEP = "SWEEP"  # GSI3: non-terminal job whose message was sent; watched by the sweep
@@ -66,13 +60,6 @@ def _last(value: str) -> str:
     return value
 
 
-def _inner(value: str) -> str:
-    """A component followed by more key material: non-empty and without the separator."""
-    if SEP in _last(value):
-        raise ValueError("key component must not contain '#'")
-    return value
-
-
 def _id(value: Id) -> str:
     return encode_uuid(value)
 
@@ -94,6 +81,11 @@ def delivery(delivery_id: str) -> Key:
 
 def issue_guard(jira_issue_id: str) -> Key:
     return Key(_join("JIRAISSUE", _last(jira_issue_id)), SK_GUARD)
+
+
+def comment_guard(jira_comment_id: str) -> Key:
+    """One per Jira comment, ever (ADR-022): a redelivered or re-sent comment never runs twice."""
+    return Key(_join("JIRACOMMENT", _last(jira_comment_id)), SK_GUARD)
 
 
 # Change aggregate
@@ -170,6 +162,16 @@ def approval_use(attempt_id: Id, approval_id: Id) -> Key:
     return Key(approval_use_pk(attempt_id), _id(approval_id))
 
 
+def revision(request_id: Id, revision_id: Id) -> Key:
+    return Key(request_pk(request_id), SK_REVISION + _id(revision_id))
+
+
+def revision_slot(request_id: Id, number: int) -> Key:
+    if isinstance(number, bool) or not 1 <= number <= 9999:
+        raise ValueError("revision number must be 1..9999")
+    return Key(request_pk(request_id), SK_REVISION_SLOT + f"{number:04d}")
+
+
 def parent(request_id: Id) -> Key:
     return Key(request_pk(request_id), SK_PARENT)
 
@@ -190,84 +192,6 @@ def child_attempt_link(attempt_id: Id) -> Key:
     return Key(_join("CHILDATT", _id(attempt_id)), SK_POINTER)
 
 
-# Repository registry
-
-
-def repository_pk(repository_id: Id) -> str:
-    return _join("REPO", _id(repository_id))
-
-
-def repository(repository_id: Id) -> Key:
-    return Key(repository_pk(repository_id), SK_REPOSITORY)
-
-
-def repository_gsi2(repository_key: str) -> dict[str, str]:
-    return {"GSI2PK": GSI_LIST_REPOSITORY, "GSI2SK": _last(repository_key)}
-
-
-def alias(alias_name: str) -> Key:
-    return Key(_join("ALIAS", _last(alias_name)), "ALIAS")
-
-
-def alias_reverse(repository_id: Id, alias_name: str) -> Key:
-    return Key(repository_pk(repository_id), SK_ALIAS + _last(alias_name))
-
-
-def locator_guard(canonical_locator: str) -> Key:
-    return Key(_join("LOCATOR", _last(canonical_locator)), SK_GUARD)
-
-
-def provider_identity_guard(git_provider: str, provider_repository_id: str) -> Key:
-    pk = _join("PROVIDERREPO", _inner(git_provider), _last(provider_repository_id))
-    return Key(pk, SK_GUARD)
-
-
-def profile_version(repository_id: Id, version: int) -> Key:
-    if isinstance(version, bool) or not 1 <= version <= 999_999:
-        raise ValueError("profile version must be 1..999999")
-    return Key(repository_pk(repository_id), f"{SK_PROFILE_VERSION}{version:06d}")
-
-
-def profile_version_pointer(version_id: Id) -> Key:
-    return Key(_join("PROFILEVERSION", _id(version_id)), SK_POINTER)
-
-
-def project_pk(jira_project_key: str) -> str:
-    return _join("PROJECT", _last(jira_project_key))
-
-
-def project_mapping(jira_project_key: str, repository_id: Id) -> Key:
-    return Key(project_pk(jira_project_key), SK_MAPPING + _id(repository_id))
-
-
-def mapping_gsi1(repository_id: Id, jira_project_key: str) -> dict[str, str]:
-    return {"GSI1PK": _join("REPOMAPS", _id(repository_id)), "GSI1SK": _last(jira_project_key)}
-
-
-def repository_mappings_gsi1pk(repository_id: Id) -> str:
-    return _join("REPOMAPS", _id(repository_id))
-
-
-def mapping_gsi2(jira_project_key: str, created_at: datetime, mapping_id: Id) -> dict[str, str]:
-    sk = _join(_inner(jira_project_key), _ts(created_at), _id(mapping_id))
-    return {"GSI2PK": GSI_LIST_MAPPING, "GSI2SK": sk}
-
-
-def audit_pk(entity_type: str, entity_id: str | None) -> str:
-    return _join("AUDIT", _inner(entity_type), _last(entity_id) if entity_id is not None else "-")
-
-
-def audit_event(
-    entity_type: str, entity_id: str | None, occurred_at: datetime, event_id: Id
-) -> Key:
-    sk = SK_AUDIT_EVENT + _join(_ts(occurred_at), _id(event_id))
-    return Key(audit_pk(entity_type, entity_id), sk)
-
-
-def audit_gsi2(occurred_at: datetime, event_id: Id) -> dict[str, str]:
-    return {"GSI2PK": GSI_LIST_AUDIT, "GSI2SK": _join(_ts(occurred_at), _id(event_id))}
-
-
 # LLM usage ledger
 
 
@@ -279,32 +203,12 @@ def usage_session_pk(session_id: str) -> str:
     return _join("USAGE", "SES", _last(session_id))
 
 
-def usage_attempt_copy(attempt_id: Id, created_at: datetime, call_id: str) -> Key:
-    return Key(usage_attempt_pk(attempt_id), _join(_ts(created_at), _last(call_id)))
-
-
-def usage_session_copy(session_id: str, created_at: datetime, call_id: str) -> Key:
-    return Key(usage_session_pk(session_id), _join(_ts(created_at), _last(call_id)))
-
-
 def llm_call_guard(call_id: str) -> Key:
     return Key(_join("LLMCALL", _last(call_id)), SK_GUARD)
 
 
 def provider_message_guard(provider_message_id: str) -> Key:
     return Key(_join("LLMMSG", _last(provider_message_id)), SK_GUARD)
-
-
-def campaign_pk(campaign_id: str) -> str:
-    return _join("CAMP", _inner(campaign_id))
-
-
-def campaign_spent(campaign_id: str) -> Key:
-    return Key(campaign_pk(campaign_id), "SPENT")
-
-
-def campaign_hold(campaign_id: str, call_id: str) -> Key:
-    return Key(campaign_pk(campaign_id), "HOLD#" + _inner(call_id))
 
 
 # Jobs and the outbox

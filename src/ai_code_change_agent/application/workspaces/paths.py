@@ -50,10 +50,23 @@ def validate_relative_path(value: str) -> str:
     return path
 
 
+# The configuration files pytest 9.2 discovers by name, in its precedence order
+# (_pytest.config.findpaths.CONFIG_LOADERS_BY_NAME; a unit test keeps the two equal). The dotted
+# names are protected paths, so a change can never touch them.
+PYTEST_CONFIG_NAMES = (
+    "pytest.toml",
+    ".pytest.toml",
+    "pytest.ini",
+    ".pytest.ini",
+    "pyproject.toml",
+    "tox.ini",
+    "setup.cfg",
+)
+
 # Test-harness files a changeset may touch only when the approved plan names that exact path.
 # Not part of is_protected: a plan that lists one is allowed to change it.
 _HARNESS_CONTROL_NAMES = frozenset(
-    {"conftest.py", "pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml", "noxfile.py"}
+    {n for n in PYTEST_CONFIG_NAMES if not n.startswith(".")} | {"conftest.py", "noxfile.py"}
 )
 
 
@@ -71,6 +84,31 @@ def is_protected(path: str) -> bool:
         or name.startswith(_PROTECTED_PREFIXES)
         or name.endswith(_PROTECTED_SUFFIXES)
     )
+
+
+_TEST_ENTRY_NEGATION = re.compile(
+    r"\b(?:do not|don't|must not|should not|never|without|unchanged|untouched)\b|n't\b",
+    re.IGNORECASE,
+)
+
+
+def plan_test_path(entry: str) -> str | None:
+    """The repository-relative file a `plan.tests` entry names: its leading token when that is a
+    safe, unprotected path whose last component has an extension, followed by a colon, whitespace
+    or the end (`tests/test_x.py: known values`, `tests/test_x.py - edge cases`). A negated
+    entry, a descriptive entry without a leading path, and traversal, absolute or protected
+    paths yield None."""
+    parts = entry.strip().split(None, 1)
+    if not parts or _TEST_ENTRY_NEGATION.search(entry):
+        return None
+    token = parts[0].rstrip(":,;")
+    try:
+        path = validate_relative_path(token)
+    except UnsafePathError:
+        return None
+    if "." not in PurePosixPath(path).name.strip(".") or is_protected(path):
+        return None
+    return path
 
 
 def tree_hash(entries: Iterable[tuple[str, bool, str]]) -> str:

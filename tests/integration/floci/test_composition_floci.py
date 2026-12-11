@@ -1,4 +1,4 @@
-"""The switched composition against Floci: the API (webhook intake + readiness) and the worker.
+"""The switched composition against Floci: webhook intake (the Lambda handler) and the worker.
 
 Each test uses its own `s2116-<uuid>` tables, queue (+ DLQ) and bucket, deleted afterwards; Settings carry an
 explicit loopback endpoint and `app_table` sets `AWS_PROFILE`/`AWS_ENDPOINT_URL` to unusable values
@@ -9,25 +9,25 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from fastapi.testclient import TestClient
 
-from ai_code_change_agent.composition import worker_app
+from ai_code_change_agent.composition import require_execution_image, worker_app
 from ai_code_change_agent.core.config import Settings
 from ai_code_change_agent.core.errors import ConfigurationError
-from ai_code_change_agent.main import create_app
+from ai_code_change_agent.ingress.lambda_handler import WebhookHandler
 from ai_code_change_agent.persistence.dynamodb import Table
+from tests.support.apigw import post
 from tests.support.dynamo import JobQueues, create_table, local_clients
-from tests.support.fake_github import make_key
+from tests.support.fake_github import FAKE_PAT
 from tests.support.floci import FLOCI_ENDPOINT, unique_name
-from tests.support.jira import EVENT, ISSUE_TYPE, PROJECT, SECRET, body_bytes, headers
+from tests.support.jira import EVENT, PROJECT, SECRET, body_bytes, headers
 
 pytestmark = [pytest.mark.floci, pytest.mark.integration]
-URL = "/webhooks/jira"
+ENV_EXAMPLE = (Path(__file__).resolve().parents[3] / ".env.example").read_text()
 
 
 def _settings(floci: str, **kw: Any) -> Settings:
     return Settings.model_validate(
-        {"app_env": "test", "log_json": True, "ACCA_AWS_ENDPOINT_URL": floci} | kw
+        {"app_env": "test", "log_json": True, "APP_AWS_ENDPOINT_URL": floci} | kw
     )
 
 
@@ -48,58 +48,40 @@ def _count(items: list[dict[str, Any]], prefix: str) -> int:
 
 
 @pytest.fixture
-def api(floci: str, app_table: Table) -> Iterator[TestClient]:
+def handler(floci: str, app_table: Table) -> Iterator[WebhookHandler]:
     cfg = _settings(
         floci,
-        ACCA_DYNAMODB_TABLE_NAME=app_table.name,
+        DYNAMODB_TABLE_NAME=app_table.name,
         jira_webhook_secret=SECRET,
         jira_project_keys=PROJECT,
-        jira_story_issue_types=ISSUE_TYPE,
         jira_webhook_event=EVENT,
     )
-    with TestClient(create_app(cfg)) as client:
-        yield client
+    h = WebhookHandler.from_settings(cfg)
+    try:
+        yield h
+    finally:
+        h.close()
 
 
-def test_a_signed_webhook_is_one_dynamodb_transaction_and_the_api_is_ready(
-    api: TestClient, app_table: Table, monkeypatch: pytest.MonkeyPatch
+def test_a_signed_webhook_is_one_dynamodb_transaction(
+    handler: WebhookHandler, app_table: Table, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.delenv("DATABASE_URL", raising=False)
-    assert api.get("/health/ready").json() == {
-        "status": "ready",
-        "dependencies": {"dynamodb": True},
-    }
     body = body_bytes()
-    r = api.post(URL, content=body, headers=headers(body))
-    assert r.status_code == 200 and r.json()["status"] == "accepted"
-    assert api.post(URL, content=body, headers=headers(body)).json()["status"] == "duplicate"
+    status, content = post(handler, body, headers(body))
+    assert status == 200 and content["status"] == "accepted"
+    assert post(handler, body, headers(body))[1]["status"] == "duplicate"
     wrong = body_bytes(project="OTHER", issue_id="2", key="OTHER-2")
-    ignored = api.post(URL, content=wrong, headers=headers(wrong, delivery_id="d-2"))
-    assert ignored.json()["status"] == "ignored"
-    bad = api.post(
-        URL, content=body, headers=headers(body, delivery_id="d-3", signature="sha256=" + "0" * 64)
-    )
-    assert bad.status_code == 401
+    _, ignored = post(handler, wrong, headers(wrong, delivery_id="d-2"))
+    assert ignored["status"] == "ignored"
+    bad, _ = post(handler, body, headers(body, delivery_id="d-3", signature="sha256=" + "0" * 64))
+    assert bad == 401
     items = _items(app_table)
     assert _count(items, "REQ#") == 1
     jobs = [i for i in items if i["PK"]["S"].startswith("JOB#")]
     assert len(jobs) == 1 and jobs[0]["kind"]["S"] == "code_change.intake"
-    assert jobs[0]["GSI3PK"]["S"] == "DISPATCH"  # the API never calls SQS: the relay sends it
+    assert jobs[0]["GSI3PK"]["S"] == "DISPATCH"  # intake never calls SQS: the relay sends it
     assert _count(items, "DELIVERY#") == 2  # the rejected delivery is not stored
-
-
-def test_readiness_is_503_with_a_missing_table_and_shows_no_driver_text(
-    floci: str, capsys: pytest.CaptureFixture[str]
-) -> None:
-    missing = unique_name("s2116")
-    with TestClient(create_app(_settings(floci, ACCA_DYNAMODB_TABLE_NAME=missing))) as client:
-        r = client.get("/health/ready")
-    assert r.status_code == 503
-    assert r.json() == {"status": "not_ready", "dependencies": {"dynamodb": False}}
-    (logs,) = [line for line in capsys.readouterr().out.splitlines() if "readiness_" in line]
-    assert "readiness_dynamodb_failed" in logs and "PersistenceError" in logs
-    for leaked in (missing, "not found", "ResourceNotFound"):
-        assert leaked not in r.text and leaked not in logs
 
 
 @pytest.fixture
@@ -108,22 +90,24 @@ def worker_settings(
 ) -> Iterator[Settings]:
     aws = local_clients(floci)
     checkpoints = create_table(aws.dynamodb, "acca-checkpoints")
+    mappings = create_table(aws.dynamodb, "acca-repository-mappings")
     bucket = unique_name("s2116")
     aws.s3.create_bucket(Bucket=bucket)
-    make_key(tmp_path / "app.pem")
     try:
         yield _settings(
             floci,
-            ACCA_DYNAMODB_TABLE_NAME=app_table.name,
-            ACCA_DYNAMODB_CHECKPOINT_TABLE_NAME=checkpoints,
-            ACCA_SQS_JOB_QUEUE_NAME=job_queues.url.rstrip("/").rsplit("/", 1)[-1],
-            ACCA_S3_BUCKET_NAME=bucket,
+            DYNAMODB_TABLE_NAME=app_table.name,
+            DYNAMODB_CHECKPOINT_TABLE_NAME=checkpoints,
+            DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME=mappings,
+            SQS_JOB_QUEUE_NAME=job_queues.url.rstrip("/").rsplit("/", 1)[-1],
+            S3_BUCKET_NAME=bucket,
             jira_base_url="https://jira.invalid",
             jira_email="a@b.c",
             jira_api_token="t",
-            github_app_id=1,
-            github_app_installation_id=2,
-            github_app_private_key_path=str(tmp_path / "app.pem"),
+            app_github_token=FAKE_PAT,
+            git_commit_identity_name="Example Committer",
+            git_commit_identity_email="committer@example.invalid",
+            approval_signing_key="composition-test-signing-key-32b!",
             workspace_root=str(tmp_path / "ws"),
             artifact_root=str(tmp_path / "artifacts"),
             workspace_image="img:1",
@@ -137,6 +121,7 @@ def worker_settings(
                 aws.s3.delete_object(Bucket=bucket, Key=obj["Key"])
         aws.s3.delete_bucket(Bucket=bucket)
         aws.dynamodb.delete_table(TableName=checkpoints)
+        aws.dynamodb.delete_table(TableName=mappings)
 
 
 async def test_the_worker_app_enters_and_exits_cleanly_against_floci(
@@ -148,6 +133,43 @@ async def test_the_worker_app_enters_and_exits_cleanly_against_floci(
         assert app.costs.session_id is not None
     async with worker_app(worker_settings):  # a second process start on the same resources
         pass
+
+
+async def test_a_filled_copy_of_env_example_starts_a_worker(
+    worker_settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """.env.example is all a new user copies: filling in what it marks as needed is enough."""
+    filled = {
+        "JIRA_API_TOKEN": "jira-token",
+        "APP_GITHUB_TOKEN": FAKE_PAT,
+        "GIT_COMMIT_IDENTITY_NAME": "Example Committer",
+        "GIT_COMMIT_IDENTITY_EMAIL": "committer@example.invalid",
+        "ANTHROPIC_API_KEY": "sk-test",
+        "APPROVAL_SIGNING_KEY": "k" * 64,
+    }
+    lines = [
+        f"{key}={filled[key]}" if (key := line.split("=", 1)[0]) in filled else line
+        for line in ENV_EXAMPLE.splitlines()
+    ]
+    env = tmp_path / "copied.env"
+    env.write_text("\n".join(lines) + "\n")
+    # this test's own Floci resources and folders, never the developer's
+    for name, value in {
+        "DYNAMODB_TABLE_NAME": worker_settings.dynamodb_table_name,
+        "DYNAMODB_CHECKPOINT_TABLE_NAME": worker_settings.dynamodb_checkpoint_table_name,
+        "DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME": (
+            worker_settings.dynamodb_repository_mappings_table_name
+        ),
+        "SQS_JOB_QUEUE_NAME": worker_settings.sqs_job_queue_name,
+        "S3_BUCKET_NAME": worker_settings.s3_bucket_name,
+        "WORKSPACE_ROOT": str(tmp_path / "ws"),
+        "ARTIFACT_ROOT": str(tmp_path / "artifacts"),
+    }.items():
+        monkeypatch.setenv(name, value)
+    settings = Settings(_env_file=env)
+    require_execution_image(settings, check=lambda _image: "present")
+    async with worker_app(settings) as app:
+        assert app.worker is not None
 
 
 async def test_the_worker_refuses_to_start_on_a_missing_checkpoint_table(

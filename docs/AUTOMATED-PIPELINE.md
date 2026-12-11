@@ -1,22 +1,24 @@
 # Automated Jira-to-draft-PR pipeline
 
-An Ops user creates a Jira Story that names a repository. The platform plans, prepares dependencies, implements, validates, opens a **draft** pull request and comments on the Story. In development and test, `WORKFLOW_APPROVAL_MODE=automatic` can do that with no human step. In staging and production, when both delivery flags are on, a person must approve FINAL before any GitHub write. The only human decision after a draft exists is reviewing and merging it. Nothing is ever merged automatically.
+An Ops user creates a Jira issue that names a repository. The platform plans, prepares dependencies, implements, validates, opens a **draft** pull request and comments on the issue. In development and test, `WORKFLOW_APPROVAL_MODE=automatic` can do that with no human step. In staging and production, when GitHub credentials are configured, a person must approve FINAL before any GitHub write. The only human decision after a draft exists is reviewing and merging it. Nothing is ever merged automatically.
 
 ## Flow
 
 ```
-Jira issue_created ─► API (HMAC, dedupe) ─► intake job (DynamoDB + SQS)
-   ─► Jira GET issue ─► resolve "Repository: <name|owner/name>" ─► registry: registered, ACTIVE,
-      mapped to the project, published profile (newer profile adopted between attempts)
+Jira issue_created ─► webhook Lambda (HMAC, dedupe) ─► intake job (DynamoDB + SQS)
+   ─► Jira GET issue ─► Summary [keyword, ...] ─► mapping table ─► live GET per repository
+      with the GitHub token (APP_GITHUB_TOKEN; what it may access is the authority; all or
+      nothing; active, writable Python repo; built-in profile)
       └─ not resolvable ─► Jira comment "could not start" (no attempt)
-   ─► attempt: pin default-branch commit (fresh GitHub App token = installation access check)
+   ─► attempt: pin default-branch commit (repository re-read with the GitHub PAT = access check)
    ─► PLAN  (Deep Agent, read-only sandbox, may fetch allow-listed docs)
    ─► PLAN policy gate (automatic) ─ reject ─► REJECTED ─► Jira comment
-   ─► dependency bundle (wheels only, hash-locked, offline install, cached) ─ fail ─► FAILED
+   ─► dependency bundle (wheels only, hash-locked, offline install, cached) ─ fail ─► BLOCKED
    ─► IMPLEMENT (writable sandbox, bundle read-only at /opt/deps, --network none)
    ─► independent VALIDATION (fresh container, profile commands; tests must run and pass)
-        └─ failed ─► bounded repair (MAX_REPAIR_ATTEMPTS) ─► still failing ─► FAILED ─► Jira comment
-   ─► FINAL gate (automatic in development/test; manual in staging/production when delivery is on)
+        ├─ FAILED ─► bounded repair (AGENT_MAX_REPAIR_CYCLES) ─► still failing ─► FAILED ─► Jira comment
+        └─ BLOCKED (could not prove anything) ─► BLOCKED, no repair ─► Jira comment
+   ─► FINAL gate (automatic in development/test; manual in staging/production when GitHub is configured)
    ─► DELIVER: the FINAL check again, then create-only branch, commit, draft PR
       (unknown write outcome retries the job; never force-pushes)
    ─► REPORT: one Jira comment with repository, branch, draft PR URL, summary, checks
@@ -29,13 +31,13 @@ Gate decisions are recorded exactly like operator approvals: bound to the plan o
 | Gate | Rejects when |
 |---|---|
 | PLAN | the dependency request is invalid (URL, path, VCS, extras, markers, duplicates, over limit); a planned path is unsafe or protected (`.git`, `.github`, CI, secrets…); more files than the profile allows; **the profile defines no test command** |
-| FINAL | independent validation did not pass; no test command ran or a test command did not pass; the manifest does not match the approved plan |
+| FINAL | independent validation did not pass; no test command ran or a test command's outcome is not PASSED (a run that exited 0 without executing a test is BLOCKED); the manifest does not match the approved plan |
 
-`WORKFLOW_APPROVAL_MODE=manual` restores operator gates (`ai-code-change changes approve|reject`). In staging and production with both `CODE_CHANGE_DELIVERY_ENABLED` and `GITHUB_PR_CREATE_ENABLED`, FINAL is manual even when the mode is `automatic`. The PLAN gate still follows the mode. `deliver` refuses to publish while the latest FINAL approval is missing or is `policy:automatic`. Worker startup logs `manual_final_approval_required` in that case. Development and test are unchanged. There is no `local` value of `APP_ENV`. `changes reject --reason TEXT` (optional, one line, at most 500 characters) records why; the Jira comment shows it as "Reason given by the operator: ..." (withheld when it looks like a secret), otherwise "(no rejection reason is recorded)". The comment shows up to 500 characters of it; a multi-repository Story comment shows up to 300 per child, within that comment's detail budget.
+`WORKFLOW_APPROVAL_MODE=manual` restores operator gates (`make change-approve` / `make change-reject`, which run `ai-code-change changes approve|reject`). In staging and production with GitHub credentials configured, FINAL is manual even when the mode is `automatic`. The PLAN gate still follows the mode. `deliver` refuses to publish while the latest FINAL approval is missing or is `policy:automatic`. Worker startup logs `manual_final_approval_required` in that case. Development and test are unchanged. There is no `local` value of `APP_ENV`. `changes reject --reason TEXT` (optional, one line, at most 500 characters) records why; the Jira comment shows it as "Reason given by the operator: ..." (withheld when it looks like a secret), otherwise "(no rejection reason is recorded)". The comment shows up to 500 characters of it; a multi-repository issue comment shows up to 300 per child, within that comment's detail budget.
 
 ## What is checked independently (validation engine)
 
-Before the plan is stored and approved, the platform completes its scope deterministically: an existing file that the plan's own `findings` or `todo` say must change (no negation), or a path named in a `tests` entry (an existing file, or a new `test_*.py`/`*_test.py` module), is added to `changes` with a "added by the platform" purpose when it is missing; protected paths are never added, and the PLAN policy and validation treat the added entries like any other. Test-harness control files are not protected. A plan that names `conftest.py`, `pytest.ini`, `tox.ini`, `setup.cfg`, `pyproject.toml` or `noxfile.py` can therefore include that exact path. Validation then allows it. An unlisted touch fails with `test_harness_control_unapproved`. Nested `conftest.py` is matched by file name, and one path does not approve another. Sandbox pytest sets `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`. A profile that needs a plugin must pass `-p`. The implementation prompt forbids touching any other file (a repair cannot widen the plan). A failed validation's Jira comment lists the failed checks with their detail (for example the files outside the approved plan) and the commands that did not pass, never file content or command output.
+Before the plan is stored and approved, the platform completes its scope deterministically: an existing file that the plan's own `findings` or `todo` say must change (no negation), or a path named in a `tests` entry (an existing file, or a new `test_*.py`/`*_test.py` module), is added to `changes` with a "added by the platform" purpose when it is missing; protected paths are never added (nor any test file, unless the issue ticked "Add tests"; without it no test is written or run, [LLD 7.4.7](architecture/LLD.md#747-tests-are-opt-in)), and the PLAN policy and validation treat the added entries like any other. Test-harness control files are not protected. A plan that names `conftest.py`, `pytest.ini`, `pytest.toml`, `tox.ini`, `setup.cfg`, `pyproject.toml` or `noxfile.py` can therefore include that exact path. Validation then allows it. An unlisted touch fails with `test_harness_control_unapproved`. Nested `conftest.py` is matched by file name, and one path does not approve another. Sandbox and validation pytest set `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`; a profile cannot pass `-p` (the command policy refuses it). The platform loads pytest-asyncio, pytest-cov and anyio itself, only when the repository's verified dependency bundle declares them and the repository does not already load them by module name in its root configuration, `conftest.py` or `tests/conftest.py` ([LLD 7.4.1](architecture/LLD.md#741-pytest-plugins)); a missing plugin ends `BLOCKED` `pytest_plugin_unavailable`, a double registration `BLOCKED` `pytest_plugin_conflict`. The implementation prompt forbids touching any other file (a repair cannot widen the plan). A validation's Jira comment lists the failed checks with their detail (for example the files outside the approved plan), then blocked and skipped checks and failed, blocked and skipped commands under their own labels, never file content or command output.
 
 The rebuilt tree must equal baseline + changes. Also checked: path safety, protected paths, plan scope, change limits and secrets in the diff. Every profile command (re-checked against the command policy) must pass in a fresh, network-less container with the same dependency bundle. **A profile without a test command can never pass** (`profile_defines_no_test_command`). The agent's own report is never an input.
 
@@ -43,22 +45,23 @@ The rebuilt tree must equal baseline + changes. Also checked: path safety, prote
 
 | Situation | Behaviour |
 |---|---|
-| Duplicate webhook or duplicate Story | API dedupe on delivery id and issue id (200 `duplicate`); no second request or job |
+| Duplicate webhook or duplicate issue | API dedupe on delivery id and issue id (200 `duplicate`); no second request or job |
 | Jira read at intake fails | A permanent error (400 and other 4xx, 401, 403, 501/505, a redirect, an oversized or wrongly shaped response) makes the intake job DEAD after one attempt with the error's code (for example `jira_authentication_failed`); 404 stays `jira_issue_not_found`. A transient error (429, 408, 425, 5xx, timeout, connection, a non-JSON page such as a proxy or maintenance page, a malformed JSON body) is retried by the job queue within the job's attempts, with exponential backoff raised to the server's `Retry-After` when given. The delay is capped at 900 s, so a longer `Retry-After` retries inside the server's window and may exhaust the job's attempts |
-| Intake refused or dead | A Story intake refuses (repository not resolvable, for example `repository_unknown_repository`; invalid declarations, including a blocked multi-repository start; project changed; a permanent Jira read error) leaves the intake job DEAD with that code. An intake job the worker records DEAD any other way (a transient Jira error, a storage failure or an unexpected exception on its last attempt) is treated the same. So is a job whose worker died on its last attempt (the next claim records it DEAD, `lease_expired_attempts_exhausted`): every DEAD path runs the job kind's on_dead hook ([DYNAMODB-DATA-MODEL.md 8.5](aws/DYNAMODB-DATA-MODEL.md)). Either way no attempt will start from this intake, which is never re-run, so the request moves from RECEIVED to BLOCKED (idempotent). A refusal is reported once with its reason; an intake that died for any other reason gets one "could not start" comment with the job's code; both use the same durable report (`intake-<rid>`), so they never add up to two. An intake that died while running the workflow it started ends that attempt instead (next row) |
-| A job dies with attempts exhausted | A resume, child or intake job that ended DEAD while its attempt was not terminal ends the attempt: FAILED `job_attempts_exhausted` (the active-attempt guard is released). The Story's webhook guard stays permanent, so the same issue does not start another attempt; file a new Story. The comment says the retries were exhausted on a temporary cause. That sentence is what the code writes even when the last error was not classified as transient. Reported once per attempt; an attempt in REPORTING (its pull request exists) completes through the report step instead. An attempt in DELIVERING is reported as delivered when its delivery result says the pull request was created; otherwise it fails with `delivery_outcome_unknown` and its comment says a branch or draft pull request may exist. A multi-repository child is recorded FAILED and its parent advances, finishes and posts its aggregated comment once. A worker that lost its lease cannot overwrite any of this (its writes are conditional on its lease) |
+| Intake refused or dead | An issue intake refuses (repository not resolvable, for example `repository_unknown_repository`; invalid declarations, including a blocked multi-repository start; project changed; a permanent Jira read error) leaves the intake job DEAD with that code. An intake job the worker records DEAD any other way (a transient Jira error, a storage failure or an unexpected exception on its last attempt) is treated the same. So is a job whose worker died on its last attempt (the next claim records it DEAD, `lease_expired_attempts_exhausted`): every DEAD path runs the job kind's on_dead hook ([DYNAMODB-DATA-MODEL.md 8.5](aws/DYNAMODB-DATA-MODEL.md)). Either way no attempt will start from this intake, which is never re-run, so the request moves from RECEIVED to BLOCKED (idempotent). A refusal is reported once with its reason; an intake that died for any other reason gets one "could not start" comment with the job's code; both use the same durable report (`intake-<rid>`), so they never add up to two. An intake that died while running the workflow it started ends that attempt instead (next row) |
+| A job dies with attempts exhausted | A resume, child or intake job that ended DEAD while its attempt was not terminal ends the attempt: FAILED `job_attempts_exhausted` (the active-attempt guard is released). The issue's webhook guard stays permanent, so the same issue does not start another attempt; file a new issue. The comment says the retries were exhausted on a temporary cause. That sentence is what the code writes even when the last error was not classified as transient. Reported once per attempt; an attempt in REPORTING (its pull request exists) completes through the report step instead. An attempt in DELIVERING is reported as delivered when its delivery result says the pull request was created; otherwise it fails with `delivery_outcome_unknown` and its comment says a branch or draft pull request may exist. A multi-repository child is recorded FAILED and its parent advances, finishes and posts its aggregated comment once. A worker that lost its lease cannot overwrite any of this (its writes are conditional on its lease) |
 | Worker shutdown (SIGINT, SIGTERM) | Both stop claiming. A job claimed during the stop is given back at once with its attempt refunded; a running job gets 30 s to finish, then (or at once on a second signal) it is cancelled and its lease released with its attempt refunded (at most 3 times per job, then the attempt counts), so another worker or a restart resumes it immediately instead of after the lease. A handler that swallows the cancel is released, never recorded as succeeded. The first signal also arms a 90 s hard deadline; the third signal or the deadline exits the process at once (`worker_shutdown_hard_exit`) |
 | LLM timeouts, 429/5xx | SDK retries (`LLM_MAX_RETRIES`; Anthropic SDK backoff, botocore standard retries on Bedrock); per-phase wall-clock budget `DEEP_AGENT_RUN_TIMEOUT_SECONDS` → `agent_run_timeout` |
-| Story needs clarification | The planner may answer a vague or ambiguous Story with `needs_clarification` and up to 10 questions instead of a plan. The attempt stops before any approval, in both approval modes: FAILED `story_needs_clarification`, no implementation, no pull request, and the Jira comment lists the questions. Not retryable until the Story is updated |
-| Dependency failure | `dependency_*` code (wheel unavailable, conflict, Python unsupported, limit, corrupted bundle) → attempt FAILED, Jira comment; nothing falls back to network |
-| Validation failure | A code failure (a check or command failed, or a command exceeded the profile's per-command timeout) gets one bounded repair with the validator's feedback, then FAILED (`validation_failed`). A timeout counts as a code failure because the change itself is the usual cause (a hang, or a call blocking under `--network none`). Nothing is published |
-| Validation infrastructure failure | Docker unavailable, a container that did not start (exit 125/126), or a sandbox or workspace runtime failure, when the engine returns that code in the report: FAILED `validation_infrastructure_unavailable` with no repair run and no job retry. A transient exception raised before that report is a job retry (`JOB_MAX_ATTEMPTS`). After this failure the attempt is terminal; a later try is a new Story |
-| Validation command not found | A profile command's executable is missing from the image (exit 127): FAILED `validation_command_not_found` with no repair run (the agent cannot install tools in the network-less sandbox); not retryable until the profile or image is fixed |
+| Issue needs clarification | The planner may answer a vague or ambiguous issue with `needs_clarification` and up to 10 questions instead of a plan. The attempt stops before any approval, in both approval modes: FAILED `story_needs_clarification`, no implementation, no pull request, and the Jira comment lists the questions. Not retryable until the issue is updated |
+| Dependency failure | `dependency_*` code (wheel unavailable, conflict, Python unsupported, limit, corrupted bundle) at any phase → attempt BLOCKED (no repair cycle), Jira comment at the dependency preparation stage; a temporary cause is a job retry first; nothing falls back to network |
+| Validation failure | A code failure (a check or command failed, or a command exceeded the profile's per-command timeout) gets further implementation cycles with the validator's feedback, up to `AGENT_MAX_REPAIR_CYCLES` in total (default 3, the first included), then FAILED (`validation_failed`); a repair that repeats the same failure with the same change ends FAILED `repair_no_progress`. A timeout counts as a code failure because the change itself is the usual cause (a hang, or a call blocking under `--network none`). Nothing is published |
+| Validation could not prove anything | The report is BLOCKED (no test collected or executed, pytest, a plugin or a third-party module missing, a plugin conflict, pytest internal error or invalid configuration the change did not touch, a killed command, a policy-refused command, a Git host refusal or workspace error while rebuilding): attempt BLOCKED with the first blocking reason code, no repair run, repair count and evidence unchanged, nothing published. Exit 5 (nothing collected) is FAILED `changeset_tests_not_collected` only when the change touched tests or test configuration. Jira comment: "Validation could not be completed (BLOCKED). This is not a verdict on the generated code.", the reason code and a fixed hint. Codes: [LLD 7.4.2](architecture/LLD.md#742-outcomes-and-aggregation) |
+| Validation infrastructure failure | Docker unavailable, a container that did not start (exit 125/126), a missing execution image, or a sandbox or workspace runtime failure, when the engine returns that code in the report: BLOCKED `validation_infrastructure_unavailable` with no repair run and no job retry; it wins over a command that failed in the same run. A transient exception raised before that report is a job retry (`JOB_MAX_ATTEMPTS`). After this failure the attempt is terminal; a later try is a new issue |
+| Validation command not found | A profile command's executable is missing from the image (exit 127): BLOCKED `validation_command_not_found` with no repair run (the agent cannot install tools in the network-less sandbox); not retryable until the profile or image is fixed |
 | Known limitation: 126/127 caused by the change | Exit 126 and 127 are classified without looking at the change. A profile command that runs a repository script (`./scripts/test.sh`) which the change deleted (127) or made non-executable (126) is reported as `validation_command_not_found` or `validation_infrastructure_unavailable` and gets no repair run, although the change caused it; a retry of the 126 case fails the same way. Profile commands are usually tools from the image, so this is rare |
 | GitHub timeout or unknown outcome | The publisher re-reads remote state before every write and reconciles; create-only refs; no duplicate branch, commit or PR. An unknown write outcome (`DeliveryOutcomeUnknownError`) keeps the attempt in DELIVERING and retries the job. A definite refusal, such as `provider_response_unexpected`, fails the attempt at once |
-| Jira comment | Exactly one per attempt outcome (`attempt-<aid>`) or per intake that started nothing (`intake-<rid>`), durable: see "Jira reporting" below. Multi-repository parents: one per report round, with their own durable lifecycle and Report-ID reconciliation ([MULTI-REPOSITORY.md](MULTI-REPOSITORY.md#jira-reporting-parent-story)). A reporting failure never changes the outcome: the attempt's status and the report's state are separate fields |
+| Jira comment | Exactly one per attempt outcome (`attempt-<aid>`) or per intake that started nothing (`intake-<rid>`), durable: see "Jira reporting" below. Multi-repository parents: one per report round, with their own durable lifecycle and Report-ID reconciliation ([MULTI-REPOSITORY.md](MULTI-REPOSITORY.md#jira-reporting-parent-issue)). A reporting failure never changes the outcome: the attempt's status and the report's state are separate fields |
 | Security or policy failures | Never retried automatically |
-| Re-running a Story | A new attempt is created only by a new intake job; it adopts the newest published profile |
+| Re-running an issue | A new attempt is created only by a new intake job; it adopts the built-in default profile |
 
 ## Jira reporting
 
@@ -82,39 +85,32 @@ Every model call is recorded and priced from provider-reported usage. The worker
 
 ## Configuration (production-like)
 
+Draft pull requests and the Jira comment need no switch: they happen whenever GitHub credentials and Jira REST are configured.
+
 ```env
 WORKFLOW_APPROVAL_MODE=automatic
-CODE_CHANGE_DELIVERY_ENABLED=true
-GITHUB_PR_CREATE_ENABLED=true
-JIRA_REPORTING_ENABLED=true
 DEPENDENCY_INDEX_URL=https://pypi.org/simple
 DEPENDENCY_MAX_PACKAGES=60
 DEPENDENCY_MAX_BYTES=314572800
 DEPENDENCY_TIMEOUT_SECONDS=600
 REFERENCE_MAX_FETCHES=20
 DEEP_AGENT_RUN_TIMEOUT_SECONDS=5400
-MAX_REPAIR_ATTEMPTS=1
+AGENT_MAX_REPAIR_CYCLES=2
 ```
 
 Keep delivery and reporting **false** when evaluating a new model or repository. The pipeline then stops before publishing, with the attempt waiting at the FINAL gate.
 
-## Onboarding a repository (operator, no redeploy)
+## Onboarding a repository (no registration, no redeploy)
 
-Grant the repository to the GitHub App, then run:
+What the GitHub token may access is the authority ([ADR-019](decisions/ADR-019-live-pat-repository-resolution.md)); a keyword mapping only names the repository ([ADR-023](decisions/ADR-023-summary-keyword-repository-mapping.md)). To onboard a repository:
 
-```bash
-# one command: register (identity read from GitHub), standard profile, Jira mapping, enable
-uv run ai-code-change repositories register --from-provider <owner>/<repo> --project <JIRA KEY> --enable
-```
+1. Give the token access to it (fine-grained: add it to the selected repositories, with Metadata read, Contents read and write, Pull requests read and write).
+2. Map a keyword to it (`uv run ai-code-change mappings add <keyword> --repository <owner>/<repo> --role "<role>" --description "<what it does>"`) and start the issue's Summary with `[keyword]`.
 
-- **Key, name, access:** the key is derived from the repository name (`My_Repo` → `my-repo`), the display name defaults to the repository name and the access reference to `app-installation:<GITHUB_APP_INSTALLATION_ID>`. Override with `--key`, `--display-name`, `--access-ref`.
-- **Profile:** the standard profile for `--toolchain` (default `python`) is created and published, with its test command (`python -m pytest -q`). Use `--no-profile` to supply your own (`create-version` + `publish`), or `init-profile <key> --test-command "..."` later to replace it.
-- **Test command fallback:** a profile without a test command still gets its toolchain's standard test command at runtime, so no repository needs per-repository configuration.
+The worker reads it live (`GET /repos/{owner}/{name}` with the token), refuses an archived, read-only or non-Python repository and uses the built-in Python profile (default test command `python -m pytest -q`). There is no redeploy. `make run-issue ISSUE=KAN-123 [DRY_RUN=1]` runs the same keyword resolution and the same read-only preflight and prints the canonical `owner/repo`, the default branch and, on refusal, the fix per code (`repository_keyword_unknown`: add the mapping; `repository_not_accessible`: give the token access to this repository; `github_credential_invalid`: replace the token).
 
-Stories then name it with a line `Repository: <key>` or `Repository: <owner>/<repo>`.
+There is no repository registry (removed, ADR-020). The PLAN gate still rejects a plan when the effective profile has no test command (`profile_defines_no_test_command`).
 
-Nothing in the code is specific to a repository: repositories, profiles and project mappings are registry data, so adding a repository never needs a code change or redeploy. The PLAN gate still rejects a plan when the effective profile has no test command (`profile_defines_no_test_command`), which can only happen for a toolchain without a standard command.
+## Several repositories in one issue
 
-## Several repositories in one Story
-
-Declare each repository with its own `Repository:` line, optionally with `Role:`, `Responsibility:` and `Depends on:`. The worker runs one isolated child per repository in dependency order, hands upstream contracts to dependents and posts one aggregated Jira comment. See [MULTI-REPOSITORY.md](MULTI-REPOSITORY.md).
+Declare several keywords (`[backend, client] Title`); they create a parent. Description blocks only annotate them (`Role:`, `Responsibility:`, `Depends on:`). The worker runs one isolated child per repository in dependency order, hands upstream contracts to dependents and posts one aggregated Jira comment. See [MULTI-REPOSITORY.md](MULTI-REPOSITORY.md).

@@ -4,7 +4,8 @@ Makes REAL model calls (cost: a few cents with claude-haiku-5-5) and needs Docke
 emulator (DynamoDB, with the tables bootstrapped) and the execution image. It never writes to Jira
 or GitHub. Usage:
 
-    uv run python scripts/verify_research_agent.py <path-to-a-python-repo-checkout>
+    uv run python scripts/verify_research_agent.py <path-to-a-python-repo-checkout> \
+        [--repository-key <owner/repo label shown to the agent>]
 
 (trusted hosts come from config/reference_sources.yaml)
 
@@ -12,9 +13,9 @@ Prints the registered tools, the plan, and the session's cost-ledger rows; the w
 `agent_tool_call` show each tool invocation with its outcome, URLs and retrieval time.
 """
 
+import argparse
 import asyncio
 import json
-import sys
 import uuid
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -25,18 +26,20 @@ from ai_code_change_agent.agents.coding.configuration import CodingAgentConfig, 
 from ai_code_change_agent.application.costs.usage import UsageTracker
 from ai_code_change_agent.application.workspaces.models import WorkspaceHandle
 from ai_code_change_agent.composition import (
-    build_chat_model,
     build_price_table,
     build_reference_tools,
     build_sandbox_manager,
     build_usage_store,
+    require_worker_environment,
 )
 from ai_code_change_agent.core.config import get_settings
 from ai_code_change_agent.integrations.aws import AwsClients
+from ai_code_change_agent.providers.llm.factory import build_chat_model
 
 
-async def main(work: str) -> None:
+async def main(work: str, repository_key: str) -> None:
     s = get_settings()
+    require_worker_environment(s)  # the worker's provider rule (bedrock only when deployed)
     store = build_usage_store(s, AwsClients(s))
     attempt = uuid.uuid4()
     usage = UsageTracker(
@@ -60,7 +63,7 @@ async def main(work: str) -> None:
     )
     agent = CodingAgent(
         build_chat_model(s),
-        CodingAgentConfig(max_model_calls=30, max_phase_cost_usd=1.0, run_timeout_seconds=900),
+        CodingAgentConfig(max_model_calls=30, run_timeout_seconds=900),
         tools,
         usage.handlers,
     )
@@ -89,7 +92,7 @@ async def main(work: str) -> None:
             "Uses the currently recommended FastAPI startup/shutdown API",
             "The plan cites the official FastAPI documentation URL and its retrieval date",
         ),
-        repository_key="automate_connector",
+        repository_key=repository_key,  # a label only (from --repository-key)
         base_commit_sha="0" * 40,
     )
     thread = f"research-e2e:{uuid.uuid4().hex[:8]}"
@@ -127,4 +130,12 @@ async def main(work: str) -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(main(sys.argv[1]))
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("checkout", help="path to a local Python repository checkout (read-only)")
+    parser.add_argument(
+        "--repository-key",
+        default=None,
+        help="the repository label shown to the agent (default: the checkout's folder name)",
+    )
+    args = parser.parse_args()
+    asyncio.run(main(args.checkout, args.repository_key or Path(args.checkout).resolve().name))

@@ -1,4 +1,4 @@
-"""G01: this checkout and this process are local, and delivery is off."""
+"""G01: this checkout and this process are local, and nothing can write to GitHub or Jira."""
 
 from __future__ import annotations
 
@@ -23,10 +23,7 @@ from ai_code_change_agent.integrations.aws.clients import (
     AwsClients,
 )
 
-_FORBIDDEN = (
-    Path("/Users/nishanth/Documents/tekion/ai-code-change-agent"),
-    Path("/Users/nishanth/Documents/tekion/acca-backups"),
-)
+_BACKUPS = "acca-backups"  # the backup copies' directory name, beside the primary checkout
 Loader = Callable[[], Settings]
 CredentialCheck = Callable[[Settings], bool]
 
@@ -42,9 +39,8 @@ class Safety:
     app_env: str
     branch: str
     commit: str
-    delivery_enabled: bool
-    pr_create_enabled: bool
-    jira_reporting_enabled: bool
+    github_configured: bool
+    jira_configured: bool
     dummy_credentials: bool
 
 
@@ -91,17 +87,15 @@ def inspect_safety(
     if loaded.app_env not in ("development", "test"):
         reasons.append(f"APP_ENV={loaded.app_env} is not local")
     if loaded.aws_endpoint_url != LOCAL_ENDPOINT:
-        reasons.append("ACCA_AWS_ENDPOINT_URL is not http://127.0.0.1:4566")
+        reasons.append("APP_AWS_ENDPOINT_URL is not http://127.0.0.1:4566")
     checker = credentials or credentials_are_dummy
     dummy = checker(loaded)
     if not dummy:
         reasons.append("AWS credentials are not the local dummy key")
-    if loaded.code_change_delivery_enabled:
-        reasons.append("CODE_CHANGE_DELIVERY_ENABLED is on")
-    if loaded.github_pr_create_enabled:
-        reasons.append("GITHUB_PR_CREATE_ENABLED is on")
-    if loaded.jira_reporting_enabled:
-        reasons.append("JIRA_REPORTING_ENABLED is on")
+    if loaded.github_configured:
+        reasons.append("GitHub credentials are configured")
+    if loaded.jira_rest_configured:
+        reasons.append("Jira REST is configured")
     if loaded.llm_provider == "bedrock" and loaded.bedrock_endpoint_url is None:
         reasons.append("bedrock without a local endpoint would call AWS")
     # A dirty tree is still a local run. Delivery, endpoint, and credential failures are not.
@@ -116,9 +110,8 @@ def inspect_safety(
         app_env=loaded.app_env,
         branch=git.branch,
         commit=git.commit,
-        delivery_enabled=loaded.code_change_delivery_enabled,
-        pr_create_enabled=loaded.github_pr_create_enabled,
-        jira_reporting_enabled=loaded.jira_reporting_enabled,
+        github_configured=loaded.github_configured,
+        jira_configured=loaded.jira_rest_configured,
         dummy_credentials=dummy,
     )
 
@@ -127,11 +120,14 @@ def _place(root: Path, git: GitInfo) -> str | None:
     resolved = root.resolve()
     if resolved == git.primary_worktree.resolve():
         return "forbidden checkout: primary worktree"
-    if any(part == "acca-backups" for part in resolved.parts):
+    if any(part == _BACKUPS for part in resolved.parts):
         return "forbidden checkout: backups"
-    for banned in _FORBIDDEN:
-        if resolved == banned.resolve():
-            return f"forbidden checkout: {banned}"
+    # Derived from git, never a fixed path: the primary checkout and its sibling backups folder.
+    # (worktrees may live inside the primary checkout, so only the checkout itself is refused)
+    primary = git.primary_worktree.resolve()
+    backups = primary.parent / _BACKUPS
+    if resolved in (primary, backups) or backups in resolved.parents:
+        return "forbidden checkout: primary worktree or backups"
     return None
 
 
@@ -155,9 +151,8 @@ def _stopped(git: GitInfo, reason: str, *, suite: bool, static: bool, write: boo
         app_env="unknown",
         branch=git.branch,
         commit=git.commit,
-        delivery_enabled=True,
-        pr_create_enabled=True,
-        jira_reporting_enabled=True,
+        github_configured=True,
+        jira_configured=True,
         dummy_credentials=False,
     )
 

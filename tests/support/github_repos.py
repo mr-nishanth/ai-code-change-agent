@@ -10,12 +10,9 @@ from pathlib import Path
 from typing import Any
 
 from ai_code_change_agent.application.git_providers.baseline import ProviderRepository
-from ai_code_change_agent.integrations.github.authentication import GitHubAppAuth
+from ai_code_change_agent.integrations.github.authentication import GitHubTokenAuth
 from ai_code_change_agent.integrations.github.baseline import GitHubBaselineReader
-from ai_code_change_agent.integrations.github.credentials import (
-    GitHubAppCredentials,
-)
-from tests.support.fake_github import FakeGitHub, make_key
+from tests.support.fake_github import FakeGitHub, pat_auth
 
 REPO_ID = 424242
 IDENTITY = ProviderRepository("github", str(REPO_ID), "acme", "shop-service", "main")
@@ -96,7 +93,7 @@ def blob_bytes(bare: Path, commit_sha: str) -> dict[str, tuple[bytes, bool]]:
 @dataclass
 class ReaderRig:
     hub: FakeGitHub
-    auth: GitHubAppAuth
+    auth: GitHubTokenAuth
     reader: GitHubBaselineReader
     sha: str
     bare: Path
@@ -109,9 +106,8 @@ def reader_rig(
 ) -> ReaderRig:
     bare = tmp_path / "remote.git"
     sha = commit(bare, FILES if files is None else files, **commit_kw)
-    key = make_key(tmp_path / "app.pem")
-    hub = FakeGitHub(bare, public_key=key.public_key(), repo_id=REPO_ID)
-    auth = GitHubAppAuth(GitHubAppCredentials(hub.app_id, hub.installation_id, key))
+    hub = FakeGitHub(bare, repo_id=REPO_ID)
+    auth = pat_auth()
     sleeps: list[float] = []
 
     async def no_sleep(seconds: float) -> None:

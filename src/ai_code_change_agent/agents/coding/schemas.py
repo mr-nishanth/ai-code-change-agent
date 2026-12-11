@@ -1,5 +1,5 @@
 """Structured outputs of the coding agent. They are the agent's proposals and account, never the
-authority: the plan is approved by a human, the result is judged by the validation engine."""
+authority: the plan is approved at the PLAN gate, the result is judged by the validation engine."""
 
 import json
 import re

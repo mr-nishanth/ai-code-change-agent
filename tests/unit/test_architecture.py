@@ -44,14 +44,12 @@ def test_sdk_imports_are_confined() -> None:
     assert {p for p in where("langgraph") if not p.startswith("orchestration/")} <= {
         "agents/coding/agent.py"
     }
-    assert where("jwt") | where("cryptography") <= {
-        "integrations/github/authentication.py",
-        "integrations/github/credentials.py",
-    }
+    # GitHub authenticates with a fine-grained PAT: no App JWT, no private key, no crypto SDK.
+    assert where("jwt") | where("cryptography") == set()
 
 
 def test_nothing_imports_a_sql_driver_orm_or_migration_tool() -> None:
-    """DynamoDB is the only application database: no path to PostgreSQL in src or studio."""
+    """DynamoDB is the only application database: no path to PostgreSQL in src or scripts."""
     banned = (
         "sqlalchemy",
         "psycopg",
@@ -60,8 +58,8 @@ def test_nothing_imports_a_sql_driver_orm_or_migration_tool() -> None:
         "alembic",
         "langgraph.checkpoint.postgres",
     )
-    sources = [*files(), *sorted((ROOT / "studio").rglob("*.py")), *(ROOT / "scripts").glob("*.py")]
-    assert len(sources) > 50 and any(p.parent.name == "studio" for p in sources)
+    sources = [*files(), *(ROOT / "scripts").glob("*.py")]
+    assert len(sources) > 50 and any(p.parent.name == "scripts" for p in sources)
     for p in sources:
         for name in imports(p):
             assert not any(name == b or name.startswith(b + ".") for b in banned), (p, name)
@@ -83,7 +81,9 @@ def test_there_is_exactly_one_agent_and_it_holds_no_credentials() -> None:
             ), (p, name)
     text = (SRC / "agents" / "coding" / "agent.py").read_text()
     # only the SDK's sandbox-backed tools plus the injected harness-side factory (ADR-011)
-    assert "tools=list(self._tools(thread_id)) if self._tools else []" in text
+    # (S2138: the browser tools are added to the same agent, never a second one)
+    assert "tools=[*(self._tools(thread_id) if self._tools else ()), *browser_tools]" in text
+    assert text.count("create_deep_agent(") == 1
     for p in files("agents"):
         assert not any(i.startswith(("httpx", "socket", "requests", "urllib")) for i in imports(p))
 
@@ -110,8 +110,8 @@ def test_validation_is_independent_of_any_model() -> None:
             ), (p, name)
 
 
-def test_the_api_never_runs_agents_sandboxes_or_workflows() -> None:
-    for p in [*files("api"), SRC / "main.py"]:
+def test_webhook_intake_never_runs_agents_sandboxes_or_workflows() -> None:
+    for p in files("ingress"):
         for name in imports(p):
             assert not name.startswith(
                 (
@@ -124,28 +124,47 @@ def test_the_api_never_runs_agents_sandboxes_or_workflows() -> None:
             ), (p, name)
 
 
-def test_no_redis_no_static_allowlist_and_no_legacy_names() -> None:
+def test_no_redis_and_no_static_allowlist() -> None:
     env = (ROOT / ".env.example").read_text()
-    for banned in (
-        "REDIS",
-        "ALLOWLIST",
-        "APP_DATABASE_URL",
-        "APP_GITHUB",
-        "OUTBOX",
-        "MIGRATION_",
-        "GRAPHIFY",
-        "JIRA_FIELD_DMS",
-    ):
+    for banned in ("REDIS", "ALLOWLIST"):
         assert banned not in env, banned
     for p in files():
         text = p.read_text().lower()
         assert "redis" not in text and "allowlist" not in text, p
 
 
+def test_the_repository_registry_is_gone() -> None:
+    """ADR-020: no registry code, store or CLI; a Story's repository is checked live."""
+    for name in (
+        "RegistryUnitOfWork",
+        "registry_store",
+        "ProjectMapping",
+        "RepositoryRegistryService",
+        "RegistryBaselineProvider",
+    ):
+        for p in files():
+            assert name not in p.read_text(), (p, name)
+
+
+def test_github_adapters_use_rest_only_and_keep_the_token_out_of_urls_and_processes() -> None:
+    """No git CLI, no subprocess and no token in a URL: every GitHub call is HTTPS REST to the
+    fixed api.github.com host with the PAT in the Authorization header only."""
+    for path in files("integrations", "github"):
+        found = imports(path)
+        assert not found & {"subprocess", "asyncio.subprocess", "git", "github", "pygit2"}, path
+        text = path.read_text()
+        assert "x-access-token" not in text and "@github.com" not in text, path
+        assert "os.environ" not in text and "getenv" not in text, path  # Settings only
+
+
 def test_github_writes_never_merge_force_or_touch_other_verbs() -> None:
+    """No merge, no PUT/DELETE, never a force. The single ref update (ADR-022, a same-PR review
+    revision) is one PATCH, guarded to a platform branch ref with `force: false`."""
     text = (SRC / "integrations" / "github" / "publisher.py").read_text()
-    for banned in ('"PATCH"', '"PUT"', '"DELETE"', "/merge", '"force"'):
+    for banned in ('"PUT"', '"DELETE"', "/merge", '"force": True', "force=True", "force: true"):
         assert banned not in text, banned
+    assert text.count('"PATCH"') == 2  # the _Api guard and the one fast-forward call
+    assert '"force": False' in text and 'json["force"] is False' in text
 
 
 def test_only_two_processes_have_entry_points() -> None:

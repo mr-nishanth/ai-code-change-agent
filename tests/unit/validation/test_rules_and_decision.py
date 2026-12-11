@@ -1,6 +1,5 @@
 """Independent validation: rules, decision and the engine's refusal paths."""
 
-import json
 import uuid
 from pathlib import Path
 from typing import Any
@@ -8,9 +7,6 @@ from typing import Any
 import pytest
 
 from ai_code_change_agent.agents.coding.schemas import PlannedChange
-from ai_code_change_agent.application.artifacts.hashing import load_verified
-from ai_code_change_agent.application.artifacts.models import ArtifactKind, ArtifactScope
-from ai_code_change_agent.application.artifacts.service import ArtifactService
 from ai_code_change_agent.application.workspaces.models import ChangeOp, FileChange
 from ai_code_change_agent.domain.repositories.profile import RepositoryProfile
 from ai_code_change_agent.execution.docker.process import ProcessResult
@@ -24,20 +20,21 @@ from ai_code_change_agent.validation.schemas import (
     CheckStatus,
     CommandRecord,
     Decision,
-    ValidationReport,
 )
 from ai_code_change_agent.validation.security_scanner import secrets
-from tests.support.changes import python_profile
-from tests.support.local_artifact_store import LocalFilesystemArtifactStore
+from tests.support.changes import ADD_TESTS, python_profile
 from tests.support.workflow import FILES, PLAN
-from tests.unit.execution.fakes import ListBaseline, make_runtime
+from tests.unit.execution.fakes import FakeRunner, ListBaseline, make_runtime, runs_tests
 
 PROFILE = RepositoryProfile.model_validate(python_profile())
 GOOD = (FileChange("app/greeting.py", ChangeOp.MODIFY, b"def greet():\n    return 'Bye'\n"),)
 
 
 def cmd(cid: str, kind: str, status: str) -> CommandRecord:
-    return CommandRecord(command_id=cid, kind=kind, status=status, exit_code=0, duration_ms=1)
+    outcome = CheckStatus.PASSED if status == "PASSED" else CheckStatus.FAILED
+    return CommandRecord(
+        command_id=cid, kind=kind, status=status, exit_code=0, duration_ms=1, outcome=outcome
+    )
 
 
 def test_static_rules() -> None:
@@ -144,6 +141,7 @@ def _input(
         PLAN,
         changes,
         baseline,
+        task_options=ADD_TESTS,
     )
 
 
@@ -171,7 +169,7 @@ async def test_a_failing_test_command_fails_validation_with_its_output(tmp_path:
     runtime, runner = make_runtime(tmp_path)
     runner.on_run = lambda argv: (
         ProcessResult(1, b"1 failed: assert 'Bye'", b"", False, False)
-        if "pytest" in argv
+        if runs_tests(argv)
         else ProcessResult(0, b"ok", b"", False, False)
     )
     report = await ValidationEngine(runtime).validate(_input(GOOD))
@@ -199,6 +197,7 @@ async def test_a_change_that_cannot_be_applied_fails_rebuild_integrity(tmp_path:
             plan_ok,
             missing,
             data.baseline,
+            task_options=ADD_TESTS,
         )
     )
     rebuild = next(c for c in report.checks if c.kind is CheckKind.REBUILD_INTEGRITY)
@@ -233,11 +232,16 @@ def quality_profile() -> RepositoryProfile:
     return RepositoryProfile.model_validate(doc)
 
 
-def outcome_for(target: str, result: ProcessResult | BaseException) -> Any:
-    """Every validation container passes except the one running `target`'s argv."""
+def outcome_for(target: str, result: ProcessResult | BaseException, runner: FakeRunner) -> Any:
+    """Every validation container passes (the test command with honest platform evidence)
+    except the one running `target`'s argv (the test command runs through the launcher)."""
     argv = list(QUALITY_ARGV[target])
-    ok = ProcessResult(0, b"ok", b"", False, False)
-    return lambda cli: result if cli[-len(argv) :] == argv else ok
+
+    def answer(cli: list[str]) -> ProcessResult | BaseException:
+        hit = runs_tests(cli) if target == "test" else cli[-len(argv) :] == argv
+        return result if hit else runner.honest(cli)
+
+    return answer
 
 
 TIMED_OUT = ProcessResult(None, b"partial output", b"", False, True)
@@ -255,15 +259,17 @@ async def test_each_validation_command_failing_or_not_running_fails_closed(
     tmp_path: Path, target: str, result: ProcessResult, status: str
 ) -> None:
     runtime, runner = make_runtime(tmp_path)
-    runner.on_run = outcome_for(target, result)
+    runner.on_run = outcome_for(target, result, runner)
     report = await ValidationEngine(runtime).validate(_input(GOOD, quality_profile()))
-    assert report.decision is Decision.FAILED and not report.passed
+    # a missing executable cannot be fixed by a code change: BLOCKED (never delivered either)
+    outcome = CheckStatus.BLOCKED if status == "ERROR" else CheckStatus.FAILED
+    assert report.decision.value == outcome.value and not report.passed
     by_id = {c.command_id: c.status for c in report.commands}
     assert by_id == {cid: (status if cid == target else "PASSED") for cid in QUALITY_ARGV}
     commands = next(c for c in report.checks if c.kind is CheckKind.COMMANDS)
-    assert commands.status is CheckStatus.FAILED and f"{target}={status}" in str(commands.detail)
+    assert commands.status is outcome and f"{target}={status}" in str(commands.detail)
     tests = next(c for c in report.checks if c.kind is CheckKind.REQUIRED_TESTS)
-    assert tests.status is (CheckStatus.FAILED if target == "test" else CheckStatus.PASSED)
+    assert tests.status is (outcome if target == "test" else CheckStatus.PASSED)
     assert f"command {target} ({status})" in report.feedback()
     reasons = {c.command_id: c.reason for c in report.commands}
     expected = {"TIMED_OUT": "command_timeout", "ERROR": "command_not_found"}.get(status)
@@ -271,34 +277,14 @@ async def test_each_validation_command_failing_or_not_running_fails_closed(
     assert list((tmp_path / "ws").glob("*/ws_*")) == []  # destroyed even on failure
 
 
-async def test_a_stored_report_without_command_reasons_still_loads(tmp_path: Path) -> None:
-    """Reports written before CommandRecord.reason existed stay readable (hash-verified)."""
-    runtime, runner = make_runtime(tmp_path)
-    runner.on_run = outcome_for("test", NOT_FOUND)
-    report = await ValidationEngine(runtime).validate(_input(GOOD, quality_profile()))
-    doc = report.model_dump(mode="json")
-    for command in doc["commands"]:
-        del command["reason"]
-    content = json.dumps(doc).encode()
-    artifacts = ArtifactService(
-        LocalFilesystemArtifactStore(tmp_path / "artifacts", max_artifact_bytes=1_000_000),
-        max_artifact_bytes=1_000_000,
-        max_attempt_bytes=10_000_000,
-    )
-    scope = ArtifactScope(uuid.uuid4(), uuid.uuid4())
-    meta = await artifacts.put(scope, ArtifactKind.VALIDATION_REPORT, content)
-    loaded = await load_verified(artifacts, scope, meta.id, meta.sha256, ValidationReport)
-    assert [c.reason for c in loaded.commands] == [None] * len(doc["commands"])
-    assert loaded.decision is Decision.FAILED
-
-
 async def test_a_docker_crash_while_running_tests_fails_rebuild_integrity(tmp_path: Path) -> None:
     runtime, runner = make_runtime(tmp_path)
-    runner.on_run = outcome_for("test", OSError("docker daemon went away"))
+    runner.on_run = outcome_for("test", OSError("docker daemon went away"), runner)
     report = await ValidationEngine(runtime).validate(_input(GOOD, quality_profile()))
     assert not report.passed and report.commands == []
     rebuild = next(c for c in report.checks if c.kind is CheckKind.REBUILD_INTEGRITY)
-    assert rebuild.status is CheckStatus.FAILED and rebuild.detail == "docker_unavailable"
+    assert rebuild.status is CheckStatus.BLOCKED and rebuild.detail == "docker_unavailable"
+    assert rebuild.reason_code == "docker_unavailable" and report.decision is Decision.BLOCKED
     assert list((tmp_path / "ws").glob("*/ws_*")) == []
 
 
@@ -306,7 +292,7 @@ async def test_an_unexpected_runtime_error_propagates_and_still_destroys_the_wor
     tmp_path: Path,
 ) -> None:
     runtime, runner = make_runtime(tmp_path)
-    runner.on_run = outcome_for("test", RuntimeError("runner bug"))
+    runner.on_run = outcome_for("test", RuntimeError("runner bug"), runner)
     with pytest.raises(RuntimeError, match="runner bug"):
         await ValidationEngine(runtime).validate(_input(GOOD, quality_profile()))
     assert list((tmp_path / "ws").glob("*/ws_*")) == []
@@ -323,4 +309,28 @@ async def test_the_engine_refuses_a_profile_without_a_test_command(tmp_path: Pat
     )
     assert not report.passed and [c.command_id for c in report.commands] == ["lint"]
     tests = next(c for c in report.checks if c.kind is CheckKind.REQUIRED_TESTS)
-    assert tests.status is CheckStatus.FAILED and tests.detail == "profile_defines_no_test_command"
+    assert tests.status is CheckStatus.BLOCKED and tests.detail == "profile_defines_no_test_command"
+    assert tests.reason_code == "profile_defines_no_test_command"
+
+
+def test_the_blocking_reason_is_the_first_mandatory_blocked_or_skipped_code() -> None:
+    from ai_code_change_agent.validation.decision import blocking_reason
+    from ai_code_change_agent.validation.schemas import CheckRecord
+
+    def check(
+        kind: CheckKind, status: CheckStatus, code: str | None, mandatory: bool = True
+    ) -> Any:
+        return CheckRecord(
+            kind=kind, status=status, reason_code=code, detail="d", mandatory=mandatory
+        )
+
+    info = check(CheckKind.ACCEPTANCE_EVIDENCE, CheckStatus.BLOCKED, "info_only", mandatory=False)
+    tests = check(CheckKind.REQUIRED_TESTS, CheckStatus.BLOCKED, "no_tests_found")
+    commands = check(CheckKind.COMMANDS, CheckStatus.BLOCKED, "command_killed")
+    skipped = check(CheckKind.COMMANDS, CheckStatus.SKIPPED, "static_checks_failed")
+    assert blocking_reason([info, tests, commands]) == "no_tests_found"
+    assert blocking_reason([skipped, commands]) == "command_killed"  # BLOCKED before SKIPPED
+    assert blocking_reason([skipped]) == "static_checks_failed"
+    assert blocking_reason([]) == "no_checks_recorded"
+    no_code = check(CheckKind.COMMANDS, CheckStatus.SKIPPED, None)
+    assert blocking_reason([no_code]) == "validation_blocked"

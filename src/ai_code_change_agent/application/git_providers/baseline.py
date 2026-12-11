@@ -1,7 +1,7 @@
-"""Baseline reader port: one exact commit of a registered repository, fully verified.
+"""Baseline reader port: one exact commit of an authorised repository, fully verified.
 
-A reader receives only the registry's identity of the repository (never a Story or model value),
-resolves the registered default branch to one commit SHA exactly once (`pin`) and afterwards
+A reader receives only the attempt's stored target identity (never a Story or model value),
+resolves the stored default branch to one commit SHA exactly once (`pin`) and afterwards
 reads only that commit (`read`). It returns every regular file of the commit or raises
 `BaselineError`: a partial snapshot is never returned.
 """
@@ -21,7 +21,7 @@ MAX_SNAPSHOT_TOTAL_BYTES = 50 * 1024 * 1024
 
 @dataclass(frozen=True)
 class ProviderRepository:
-    """The registered identity of a repository, read from the registry by the platform."""
+    """The authorised identity of a repository: the target stored on the attempt."""
 
     git_provider: str
     provider_repository_id: str
@@ -51,7 +51,7 @@ class VerifiedBaseline:
 
 class RepositoryBaselineReader(Protocol):
     async def pin(self, repository: ProviderRepository) -> str:
-        """Resolve the registered default branch to one commit SHA (called once per attempt)."""
+        """Resolve the stored default branch to one commit SHA (called once per attempt)."""
         ...
 
     async def read(self, repository: ProviderRepository, commit_sha: str) -> VerifiedBaseline:
@@ -60,7 +60,7 @@ class RepositoryBaselineReader(Protocol):
 
 
 class BaselineReaders:
-    """Maps the registry's git_provider key to its reader. No fallback to another provider."""
+    """Maps the target's git_provider key to its reader. No fallback to another provider."""
 
     def __init__(self, readers: dict[str, RepositoryBaselineReader] | None = None) -> None:
         self._readers = dict(readers or {})

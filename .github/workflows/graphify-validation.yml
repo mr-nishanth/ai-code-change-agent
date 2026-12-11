@@ -1,0 +1,40 @@
+# Checks that the committed Graphify graph matches the committed source. Read-only: it never
+# commits or pushes. Off unless the repository variable GRAPHIFY_CI_ENABLED is `true`
+# (any letter case). The local pre-commit hook does not depend on it. See docs/GRAPHIFY.md.
+name: graphify-validation
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: graphify-validation-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  graphify-validation:
+    # A skipped job reports success, so a required check does not block while this is off.
+    if: vars.GRAPHIFY_CI_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The commit that was pushed, not the temporary merge commit of a pull request.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+
+      - name: Download the pinned Graphify
+        run: sh scripts/graphify.sh fetch
+
+      - name: Compare the committed graph with a fresh build
+        run: sh scripts/graphify.sh check

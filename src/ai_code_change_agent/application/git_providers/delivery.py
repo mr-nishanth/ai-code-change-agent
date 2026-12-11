@@ -17,19 +17,21 @@ from ai_code_change_agent.application.workspaces.models import FileChange
 class DeliveryOutcome(StrEnum):
     """What a publisher reports. Older values stay so a stored row still loads."""
 
-    DELIVERY_DISABLED = "DELIVERY_DISABLED"  # nothing was done
     LOCAL_BRANCH_DELIVERED = "LOCAL_BRANCH_DELIVERED"  # a branch in a local bare repository
     PR_CREATED = "PR_CREATED"  # no adapter returns it; never accepted
     FAILED = "FAILED"
     GITHUB_BRANCH_PUBLISHED = "GITHUB_BRANCH_PUBLISHED"  # progress only: branch exists, no PR yet
     PULL_REQUEST_CREATED = "PULL_REQUEST_CREATED"  # confirmed by a re-read of the pull request
+    # A same-PR review revision fast-forwarded the existing pull request's branch (ADR-022),
+    # confirmed by a re-read of the pull request.
+    PULL_REQUEST_UPDATED = "PULL_REQUEST_UPDATED"
     DELIVERY_FAILED = "DELIVERY_FAILED"
     DELIVERY_OUTCOME_UNKNOWN = "DELIVERY_OUTCOME_UNKNOWN"  # a write may or may not have happened
 
 
 @dataclass(frozen=True)
 class DeliveryTarget:
-    """The registered repository, read from the registry by the platform (never from a caller)."""
+    """The authorised repository: the target stored on the attempt (never from a caller)."""
 
     repository_id: uuid.UUID
     git_provider: str
@@ -74,6 +76,7 @@ class DeliveryRequest:
     baseline_tree_hash: str
     result_tree_hash: str
     branch: str
+    issue_key: str  # the Story's Jira key: the publisher writes no branch without it
     changes: tuple[FileChange, ...]
     commit_message: str
     commit_time: datetime
@@ -89,13 +92,17 @@ class DeliveryReceipt:
     commit_sha: str | None = None
     tree_hash: str | None = None  # platform tree hash re-computed from the commit that now exists
     created: bool = False  # False when an identical delivery already existed
-    pr_id: str | None = None
     pr_url: str | None = None
     failure_code: str | None = None
     pr_number: int | None = None
     pr_head_sha: str | None = None
     base_branch: str | None = None
     progress: tuple[DeliveryStep, ...] = ()
+    # The operation whose permission is missing ("contents" or "pull_requests") for
+    # github_required_permission_missing; a fixed word, never a response body.
+    failure_operation: str | None = None
+    # A rate limit's wait (seconds) for a retryable failure: the job is retried after it.
+    retry_after_seconds: float | None = None
 
 
 class DeliveryPublisher(Protocol):
@@ -103,7 +110,7 @@ class DeliveryPublisher(Protocol):
 
 
 class DeliveryPublishers:
-    """Maps the registry's git_provider key to its publisher. A missing key is an error: there is
+    """Maps the target's git_provider key to its publisher. A missing key is an error: there is
     never a fallback to another provider."""
 
     def __init__(self, publishers: dict[str, DeliveryPublisher] | None = None) -> None:

@@ -1,6 +1,6 @@
 """Fixtures for the local end-to-end tests: Floci (DynamoDB, SQS, S3) and Docker (sandbox, validation).
 
-Every test gets its own `s2116-<uuid>` application and checkpoint tables (created from
+Every test gets its own `s2116-<uuid>` application, checkpoint and repository mapping tables (created from
 `infra/floci/schema/*.json`, like the bootstrap), job queue + DLQ and bucket, all deleted afterwards,
 and its own WORKSPACE_ROOT / ARTIFACT_ROOT under `tmp_path`. Clients use the explicit loopback
 endpoint and the dummy `test`/`test` credentials only; `AWS_PROFILE` and `AWS_ENDPOINT_URL` are set
@@ -22,7 +22,6 @@ import pytest
 
 from tests.e2e.world import IMAGE_DEFAULT
 from tests.support.dynamo import create_job_queues, create_table, delete_job_queues, local_clients
-from tests.support.fake_github import make_key
 from tests.support.floci import floci_reachable, unique_name
 
 IMAGE = os.environ.get("WORKSPACE_IMAGE", IMAGE_DEFAULT)
@@ -79,6 +78,7 @@ class Resources:
     endpoint: str
     table: str
     checkpoint_table: str
+    mappings_table: str
     queue_url: str
     dlq_url: str
     bucket: str
@@ -106,20 +106,28 @@ def resources(
     aws = local_clients(e2e_ready)
     table = create_table(aws.dynamodb, "acca-app")
     checkpoints = create_table(aws.dynamodb, "acca-checkpoints")
+    mappings = create_table(aws.dynamodb, "acca-repository-mappings")
     queues = create_job_queues(aws.sqs, max_receive_count=options.get("max_receive_count", 20))
     bucket = unique_name("s2116")
     aws.s3.create_bucket(Bucket=bucket)
     root = tmp_path / "e2e"
     root.mkdir()
     key_path = root / "app.pem"
-    make_key(key_path)
     try:
         yield Resources(
-            e2e_ready, table, checkpoints, queues.url, queues.dlq_url, bucket, key_path, root
+            e2e_ready,
+            table,
+            checkpoints,
+            mappings,
+            queues.url,
+            queues.dlq_url,
+            bucket,
+            key_path,
+            root,
         )
     finally:
         _empty_bucket(aws.s3, bucket)
         aws.s3.delete_bucket(Bucket=bucket)
         delete_job_queues(queues)
-        for name in (table, checkpoints):
+        for name in (table, checkpoints, mappings):
             aws.dynamodb.delete_table(TableName=name)

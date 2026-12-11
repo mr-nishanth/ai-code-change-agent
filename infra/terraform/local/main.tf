@@ -8,6 +8,8 @@ locals {
 # SQS: job queue with a dead-letter queue (lease 300 s, long polling 20 s, maxReceiveCount 20).
 resource "aws_sqs_queue" "jobs_dlq" {
   name = "${local.prefix}-local-jobs-dlq"
+  # 14 days: longer than the job queue, since expiry counts from the original enqueue time.
+  message_retention_seconds = 1209600
 }
 
 resource "aws_sqs_queue" "jobs" {
@@ -20,36 +22,10 @@ resource "aws_sqs_queue" "jobs" {
   })
 }
 
-# S3: artifact and scratch buckets.
-resource "aws_s3_bucket" "local" {
-  for_each      = toset(["artifacts", "scratch"])
-  bucket        = "${local.prefix}-local-${each.key}"
+# S3: artifact bucket.
+resource "aws_s3_bucket" "artifacts" {
+  bucket        = "${local.prefix}-local-artifacts"
   force_destroy = true
-}
-
-# ECR: smoke-test repository.
-resource "aws_ecr_repository" "smoke" {
-  name         = "${local.prefix}/local-smoke"
-  force_delete = true
-}
-
-# Secrets Manager: one test-only dummy secret. Never a real credential.
-resource "aws_secretsmanager_secret" "dummy" {
-  name                    = "${local.prefix}/local/test-only-dummy"
-  description             = "Local Floci test-only dummy, not a credential"
-  recovery_window_in_days = 0
-}
-
-resource "aws_secretsmanager_secret_version" "dummy" {
-  secret_id     = aws_secretsmanager_secret.dummy.id
-  secret_string = jsonencode({ note = "test-only, not a credential" })
-}
-
-# CloudWatch Logs: worker and API log groups with 1-day retention.
-resource "aws_cloudwatch_log_group" "local" {
-  for_each          = toset(["worker", "api"])
-  name              = "/${local.prefix}/local/${each.key}"
-  retention_in_days = 1
 }
 
 # DynamoDB: the application and checkpoint tables, from the same CreateTable input the bootstrap
@@ -66,6 +42,10 @@ locals {
     checkpoints = {
       schema        = jsondecode(file("${path.module}/../../floci/schema/acca-checkpoints.json"))
       ttl_attribute = "ttl"
+    }
+    repository-mappings = {
+      schema        = jsondecode(file("${path.module}/../../floci/schema/acca-repository-mappings.json"))
+      ttl_attribute = null # mappings never expire
     }
   }
 }
@@ -97,8 +77,11 @@ resource "aws_dynamodb_table" "local" {
     }
   }
 
-  ttl {
-    enabled        = true
-    attribute_name = each.value.ttl_attribute
+  dynamic "ttl" {
+    for_each = each.value.ttl_attribute == null ? [] : [each.value.ttl_attribute]
+    content {
+      enabled        = true
+      attribute_name = ttl.value
+    }
   }
 }

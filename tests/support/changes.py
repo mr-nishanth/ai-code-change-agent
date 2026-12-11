@@ -8,12 +8,26 @@ from typing import Any, Self
 
 from ai_code_change_agent.application.changes.ports import AttemptListing
 from ai_code_change_agent.application.changes.service import CodeChangeService
+from ai_code_change_agent.application.jira.task_options import TaskOptions
 from ai_code_change_agent.domain.changes.errors import ChangeConflictError
 from ai_code_change_agent.domain.changes.models import (
     Approval,
     CodeChangeAttempt,
     CodeChangeRequest,
+    TaskOption,
 )
+from ai_code_change_agent.domain.repositories.target import RepositoryTarget
+
+
+def _default_target() -> RepositoryTarget:
+    return RepositoryTarget(
+        provider="github",
+        owner="acme",
+        name="shop-service",
+        provider_repository_id="424242",
+        default_branch="main",
+        resolved_at=datetime(2026, 1, 1, tzinfo=UTC),
+    )
 
 
 class _State:
@@ -87,17 +101,13 @@ class MemoryChangeStore:
             return True
         return current == (manifest_sha256, seal)
 
-    async def get_attempt_listing(self, attempt_id: uuid.UUID) -> AttemptListing | None:
-        attempt = self.s.attempts.get(attempt_id)
-        if attempt is None:
-            return None
-        created = self.s.created.get(attempt_id, datetime.now(UTC))
-        return AttemptListing(attempt, created, created)
-
     async def list_recent_attempts(self, limit: int) -> list[AttemptListing]:
-        listings = [await self.get_attempt_listing(a) for a in self.s.attempts]
-        found = [x for x in listings if x is not None]
-        return sorted(found, key=lambda x: x.created_at, reverse=True)[: max(limit, 0)]
+        now = datetime.now(UTC)
+        listings = []
+        for attempt_id, attempt in self.s.attempts.items():
+            created = self.s.created.get(attempt_id, now)
+            listings.append(AttemptListing(attempt, created, created))
+        return sorted(listings, key=lambda x: x.created_at, reverse=True)[: max(limit, 0)]
 
     async def record_agent_thread(self, attempt_id: uuid.UUID, thread_id: str) -> None:
         runs = self.s.threads.setdefault(attempt_id, [])
@@ -145,9 +155,12 @@ class MemoryChanges:
         profile_version_id: uuid.UUID | None = None,
         key: str = "SHOP-1",
         project: str = "SHOP",
+        target: RepositoryTarget | None = None,
     ) -> CodeChangeRequest:
+        if target is None and repository_id is not None:
+            target = _default_target()  # an assigned request always carries its live-checked target
         req = CodeChangeRequest(
-            uuid.uuid4(), "10001", key, project, repository_id, profile_version_id
+            uuid.uuid4(), "10001", key, project, repository_id, profile_version_id, target=target
         )
         self.state.requests[req.id] = req
         return req
@@ -182,3 +195,7 @@ def python_profile(key: str = "shop-service", **over: Any) -> dict[str, Any]:
     }
     doc.update(over)
     return doc
+
+
+# the "Add tests" task option: validation writes and runs tests (without it no test runs)
+ADD_TESTS = TaskOptions(frozenset({TaskOption.ADD_TESTS}))

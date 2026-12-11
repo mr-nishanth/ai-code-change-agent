@@ -4,11 +4,13 @@ validation engine (scripted docker client), scripted coding agent, recording pub
 import hashlib
 import uuid
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from langgraph.checkpoint.memory import MemorySaver
 
+from ai_code_change_agent.agents.coding.agent import AgentRunUsage
 from ai_code_change_agent.agents.coding.configuration import StoryContext
 from ai_code_change_agent.agents.coding.schemas import ImplementationPlan, ImplementationReport
 from ai_code_change_agent.application.artifacts.service import ArtifactService
@@ -23,10 +25,17 @@ from ai_code_change_agent.application.git_providers.delivery import (
     DeliveryReceipt,
     DeliveryRequest,
 )
-from ai_code_change_agent.application.jira.models import JiraIssue, JiraProject, JiraRichText
+from ai_code_change_agent.application.jira.models import (
+    JiraCustomField,
+    JiraIssue,
+    JiraProject,
+    JiraRichText,
+)
 from ai_code_change_agent.application.repositories.profile_reader import ProfileReader
 from ai_code_change_agent.application.workspaces.models import BaselineFile, WorkspaceHandle
-from ai_code_change_agent.application.workspaces.registry_baseline import RegistryBaselineProvider
+from ai_code_change_agent.application.workspaces.target_baseline import TargetBaselineProvider
+from ai_code_change_agent.domain.repositories.profile import RepositoryProfile
+from ai_code_change_agent.domain.repositories.target import RepositoryTarget
 from ai_code_change_agent.execution import fs
 from ai_code_change_agent.orchestration.langgraph.graph import build_graph
 from ai_code_change_agent.orchestration.langgraph.runner import WorkflowRunner
@@ -34,12 +43,28 @@ from ai_code_change_agent.orchestration.steps import CodeChangeSteps, StepDepend
 from ai_code_change_agent.validation.engine import ValidationEngine
 from tests.support.changes import MemoryChanges, python_profile
 from tests.support.local_artifact_store import LocalFilesystemArtifactStore
-from tests.support.registry_fixtures import new_repo
-from tests.support.registry_memory import InMemoryRegistry
 from tests.unit.execution.fakes import make_runtime
 
 BASE = "c" * 40
-FILES = {"app/greeting.py": b"def greet():\n    return 'Hello'\n", "README.md": b"# Shop\n"}
+# The Story's authorised repository (what the live check at intake stores on the request).
+TARGET = RepositoryTarget(
+    provider="github",
+    owner="acme",
+    name="shop-service",
+    provider_repository_id="424242",
+    default_branch="main",
+    resolved_at=datetime(2026, 1, 1, tzinfo=UTC),
+)
+STORY_TEXT = "Repository: acme/shop-service\nAcceptance criteria:\n- greet returns Goodbye"
+FILES = {
+    "app/greeting.py": b"def greet():\n    return 'Hello'\n",
+    # the passing test the scripted launcher reports (result_frames.OTHER_TEST_FILE): it imports
+    # the module the fake agent changes, as the source-coverage check requires
+    "tests/test_existing.py": b"from app.greeting import greet\n\n\ndef test_existing():\n    assert greet()\n",
+    "README.md": b"# Shop\n",
+}
+# the same repository without any test file (what pytest's "no tests ran" means)
+UNTESTED_FILES = {p: c for p, c in FILES.items() if not p.startswith("tests/")}
 PLAN = ImplementationPlan.model_validate(
     {
         "summary": "Return Goodbye",
@@ -52,16 +77,20 @@ GOOD = b"def greet():\n    return 'Goodbye'\n"
 
 
 class StubReader:
-    def __init__(self) -> None:
+    def __init__(self, files: dict[str, bytes] | None = None) -> None:
+        self.files = dict(FILES if files is None else files)
         self.pins = 0
+        self.repositories: list[ProviderRepository] = []  # every repository pinned or read
 
     async def pin(self, repository: ProviderRepository) -> str:
         self.pins += 1
+        self.repositories.append(repository)
         return BASE
 
     async def read(self, repository: ProviderRepository, commit_sha: str) -> VerifiedBaseline:
+        self.repositories.append(repository)
         return VerifiedBaseline(
-            commit_sha, tuple(BaselineFile(p, c) for p, c in sorted(FILES.items()))
+            commit_sha, tuple(BaselineFile(p, c) for p, c in sorted(self.files.items()))
         )
 
 
@@ -100,12 +129,27 @@ class FakeAgent:
         self.edits: list[dict[str, bytes]] = [{"app/greeting.py": GOOD}]
         self.feedback: list[str | None] = []
         self.threads: list[str] = []
+        self.stories: list[StoryContext] = []  # the story each run received
+        self.browsers: list[Any] = []  # the browser port each run received (None: no browser)
+        # What each phase run reports as spent (CodingAgent.run_usage); None: nothing counted.
+        self.usage_per_run: AgentRunUsage | None = None
+
+    def run_usage(self, thread_id: str) -> AgentRunUsage | None:
+        return self.usage_per_run
 
     async def plan(
-        self, story: StoryContext, sandbox: Any, *, thread_id: str, checkpointer: Any = None
+        self,
+        story: StoryContext,
+        sandbox: Any,
+        *,
+        thread_id: str,
+        checkpointer: Any = None,
+        browser: Any = None,
     ) -> ImplementationPlan:
         assert not sandbox.writable and story.base_commit_sha == BASE
         self.threads.append(thread_id)
+        self.stories.append(story)
+        self.browsers.append(browser)
         return self.plan_result or PLAN
 
     async def implement(
@@ -117,9 +161,12 @@ class FakeAgent:
         thread_id: str,
         feedback: str | None = None,
         checkpointer: Any = None,
+        browser: Any = None,
     ) -> ImplementationReport:
         assert sandbox.writable
         self.threads.append(thread_id)
+        self.stories.append(story)
+        self.browsers.append(browser)
         self.feedback.append(feedback)
         edits = self.edits.pop(0) if len(self.edits) > 1 else self.edits[0]
         for path, data in edits.items():
@@ -131,13 +178,26 @@ class FakeAgent:
         )
 
 
+def add_tests_fields() -> dict[str, JiraCustomField]:
+    """The task-options field with "Add tests" ticked: the workflow writes and runs tests."""
+    return {
+        "task_options": JiraCustomField(
+            field_id="customfield_10050",
+            kind="options",
+            values=("Add tests",),
+            select_options=True,
+        )
+    }
+
+
 class FakeJira:
     async def get_issue(self, issue_ref: str) -> JiraIssue:
         return JiraIssue(
+            custom_fields=add_tests_fields(),
             id="10001",
             key="SHOP-1",
             summary="Say goodbye",
-            description=JiraRichText(text="Acceptance criteria:\n- greet returns Goodbye"),
+            description=JiraRichText(text=STORY_TEXT),
             project=JiraProject(key="SHOP"),
         )
 
@@ -145,14 +205,40 @@ class FakeJira:
         raise NotImplementedError
 
 
+class NoRepositoryJira(FakeJira):
+    """A Story whose Summary declares no repository (`repository_declaration_missing`); its
+    description's 'Repository:' line is never a selection."""
+
+    async def get_issue(self, issue_ref: str) -> JiraIssue:
+        issue = await super().get_issue(issue_ref)
+        text = "Repository: acme/shop-service\nAcceptance criteria:\n- greet returns Goodbye"
+        return issue.model_copy(update={"description": JiraRichText(text=text)})
+
+
 class UnregisteredRepositoryJira(FakeJira):
-    """A Story naming a repository the registry does not hold (`repository_unknown_repository`)."""
+    """A Story whose Summary names a keyword no mapping has (`repository_keyword_unknown`)."""
 
     async def get_issue(self, issue_ref: str) -> JiraIssue:
         issue = await super().get_issue(issue_ref)
         return issue.model_copy(
-            update={"description": JiraRichText(text="Repository: not-registered\nSay goodbye")}
+            update={
+                "summary": "[not-registered] Say goodbye",
+                "description": JiraRichText(text="Say goodbye"),
+            }
         )
+
+
+class StaticProfiles(ProfileReader):
+    """The rig's profile, by its version id (a test may pass its own)."""
+
+    def __init__(self, version_id: uuid.UUID, document: dict[str, Any]) -> None:
+        self._version_id = version_id
+        self._profile = RepositoryProfile.model_validate(document)
+
+    async def get(self, version_id: uuid.UUID) -> RepositoryProfile:
+        if version_id != self._version_id:
+            raise AssertionError("unexpected profile version")
+        return self._profile
 
 
 class RecordingPublisher:
@@ -192,32 +278,27 @@ class Rig:
     artifacts: ArtifactService
     deps: StepDependencies
     commands: list[list[str]] = field(default_factory=list)
+    reader: Any = None  # the baseline reader (a StubReader unless the test passed its own)
 
 
 async def make_rig(
     tmp_path: Path,
     *,
     profile: dict[str, Any] | None = None,
-    delivery: bool = True,
     max_repairs: int = 1,
     approval_mode: str = "manual",
     manual_final_approval: bool = False,
     dependencies: Any = None,
+    reader: Any = None,
 ) -> Rig:
-    registry = InMemoryRegistry()
-    svc = registry.service()
-    await svc.register_repository(
-        new_repo("shop-service", pid="424242", owner="acme", name="shop-service"), actor="cli:t"
-    )
-    await svc.create_version("shop-service", profile or python_profile(), actor="cli:t")
-    await svc.publish_version("shop-service", 1, actor="cli:t")
-    await svc.map_project("SHOP", "shop-service", actor="cli:t")
-    await svc.enable("shop-service", actor="cli:t")
-    async with registry.uow() as uow:
-        (repo,) = await uow.store.list_repositories()
-        (version,) = await uow.store.list_profile_versions(repo.id)
+    # The attempt carries the authorised target (as a live-resolved intake stores it) and every
+    # step must work from it.
+    reader = reader or StubReader()
+    version_id = uuid.uuid5(TARGET.repository_id, "profile")
     changes = MemoryChanges()
-    request = changes.add_request(repository_id=repo.id, profile_version_id=version.id)
+    request = changes.add_request(
+        repository_id=TARGET.repository_id, profile_version_id=version_id, target=TARGET
+    )
     attempt = await changes.service(max_repairs=max_repairs).start_attempt(request.id)
     runtime, runner = make_runtime(tmp_path, dependency_root=tmp_path / "deps")
     artifacts = ArtifactService(
@@ -233,9 +314,8 @@ async def make_rig(
     )
     deps = StepDependencies(
         changes=changes.service(max_repairs=max_repairs),
-        registry_uow=registry.uow,
-        profiles=ProfileReader(registry.uow),
-        baselines=RegistryBaselineProvider(registry.uow, BaselineReaders({"github": StubReader()})),
+        profiles=StaticProfiles(version_id, profile or python_profile()),
+        baselines=TargetBaselineProvider(BaselineReaders({"github": reader})),
         runtime=runtime,
         sandboxes=sandboxes,
         agent=agent,
@@ -244,8 +324,6 @@ async def make_rig(
         jira=FakeJira(),
         publishers=DeliveryPublishers({"github": publisher}),
         reporter=reporter,
-        delivery_enabled=delivery,
-        pr_create_enabled=delivery,
         max_repairs=max_repairs,
         approval_mode=approval_mode,
         manual_final_approval=manual_final_approval,
@@ -263,6 +341,7 @@ async def make_rig(
         artifacts,
         deps,
         runner.calls,
+        reader,
     )
 
 

@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "profile": "python",
+  "repository": "ghcr.io/mr-nishanth/acca-execution-python",
+  "digest": "sha256:18e6ff5ebe24542fff416e691f025c292043017a5d5ad833ee1489bd57d3f766",
+  "platform": "linux/amd64",
+  "image_id": "sha256:5c27118da05e56b011a3338289e2863971665ad45199bfe74c734daa466fd35d",
+  "source_commit": "6daf08c5d83dd4c9701aadd7bc79b13a37793aff",
+  "build_run": "https://github.com/mr-nishanth/ai-code-change-agent/actions/runs/48285797080"
+}

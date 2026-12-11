@@ -1,8 +1,9 @@
 """S2116 Task 18: the whole pipeline, locally and deterministically, on Floci and Docker.
 
-Signed synthetic Jira webhook -> FastAPI app (in-process ASGI) -> DynamoDB (delivery, request, job +
-outbox) -> dispatcher relay -> SQS -> worker claim -> intake with fake Jira REST -> resolver on a
-registry seeded in DynamoDB -> workflow with a scripted tool-calling model (planning in a read-only
+Signed synthetic Jira webhook -> Lambda handler (API Gateway HTTP API v2 events) -> DynamoDB (delivery, request, job +
+outbox) -> dispatcher relay -> SQS -> worker claim -> intake with fake Jira REST -> the Summary's
+'[acme-shop-service]' keyword looked up in the mapping table, authorised live against the fake GitHub
+and stored on the request and attempt -> workflow with a scripted tool-calling model (planning in a read-only
 Docker sandbox) -> plan gate interrupt -> CLI approve -> resume job -> implementation in a writable
 Docker sandbox on a real (local, bare) Git repository -> independent validation (pytest in the
 execution image) -> final gate -> CLI approve -> delivery to the real GitHub publisher over FakeGitHub.
@@ -14,7 +15,12 @@ deleted out of band and the sweep re-sends it; the planning run's checkpoint is 
 offloaded to S3 and read back intact by a fresh saver. A second test sends poison messages to the DLQ.
 A third runs a two-repository Story in manual approval mode: both children pause at their plan gates,
 are approved through the CLI, finish through their RESUME jobs, and the parent completes with one
-aggregated Jira comment (two repositories behind one fake App installation, `MultiHub`).
+aggregated Jira comment (two repositories behind one fake PAT, `MultiHub`, each authorised by the
+same live check).
+Repository authorisation (simplified PAT resolution): a Story without a repository declaration and one
+naming a repository the token cannot read are refused at intake with no attempt and no workspace; a grant
+revoked between the final approval and publishing stops the attempt before any write; the fake PAT
+never appears in a DynamoDB item, an S3 object, an SQS message or the captured logs.
 A fourth (S2119) kills the intake job's only attempt and dead-letters its message: the sweep and the
 claim record it DEAD, its on_dead hook blocks the request, and the durable Jira report survives
 three 503s and a worker restart to be posted exactly once; a redriven DLQ message changes nothing.
@@ -38,12 +44,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import httpx
 import pytest
 
-from ai_code_change_agent import composition
-from ai_code_change_agent.agents.coding.agent import CodingAgent
-from ai_code_change_agent.agents.coding.configuration import AgentPhase
 from ai_code_change_agent.application.jobs.queue import JobStatus
 from ai_code_change_agent.application.multirepo.models import ChildStatus, ParentStatus
 from ai_code_change_agent.cli.main import main as cli_main
@@ -55,24 +57,19 @@ from ai_code_change_agent.composition import (
 )
 from ai_code_change_agent.core.config import Settings, get_settings
 from ai_code_change_agent.domain.changes.states import AttemptStatus
-from ai_code_change_agent.execution.docker.sandbox import DockerSandbox, SandboxLimits
+from ai_code_change_agent.ingress.lambda_handler import WebhookHandler
 from ai_code_change_agent.integrations.aws import AwsClients
-from ai_code_change_agent.integrations.jira.reporting import JiraOutcomeReporter
-from ai_code_change_agent.main import create_app
 from ai_code_change_agent.orchestration.langgraph.checkpointer import (
     CHECKPOINT_S3_PREFIX,
-    dynamodb_checkpointer,
 )
 from ai_code_change_agent.persistence.dynamodb.multirepo_store import DynamoMultiRepoStore
 from ai_code_change_agent.persistence.dynamodb.usage_store import DynamoUsageStore
 from tests.e2e import capacity
 from tests.e2e.conftest import Resources, docker
 from tests.e2e.world import (
-    BIG,
     CHANGED,
     ISSUE_KEY,
     LEDGER_PROVIDER,
-    PROFILE,
     PROJECT,
     REPO_FILES,
     REPO_ID,
@@ -85,23 +82,20 @@ from tests.e2e.world import (
     install,
     make_settings,
     planning_script,
-    public_key,
+    seed_mappings,
     settings_document,
     tool_turn,
 )
 from tests.e2e.world import PLAN as PLAN_DOC
 from tests.e2e.world import REPORT as REPORT_DOC
-from tests.support import jira_rest
-from tests.support.fake_github import FakeGitHub
+from tests.support.apigw import post
+from tests.support.fake_github import FAKE_PAT, FakeGitHub, Fault
 from tests.support.github_repos import commit
 from tests.support.jira import body_bytes, headers
 from tests.support.models import ScriptedChatModel
-from tests.support.registry_factory import build_registry_service
-from tests.support.registry_fixtures import new_repo
 
 pytestmark = [pytest.mark.floci, pytest.mark.docker, pytest.mark.integration]
 REPO = Path(__file__).resolve().parents[2]
-WEBHOOK = "/webhooks/jira"
 OFFLOAD_THRESHOLD = 358_400  # DynamoDBSaver's per-payload limit (DM 9.2)
 
 
@@ -115,6 +109,18 @@ async def until[T](fn: Callable[[], Awaitable[T]], what: str, limit: float = 120
         if time.monotonic() > deadline:
             raise AssertionError(f"timed out after {limit:.0f}s waiting for {what}")
         await asyncio.sleep(0.25)
+
+
+async def deliver_twice(settings: Settings, body: bytes) -> tuple[tuple[int, Any], ...]:
+    """The signed webhook, delivered twice through a Lambda handler built from `settings`. The
+    handler runs each invocation on its own event loop, so it is called off this one."""
+    handler = WebhookHandler.from_settings(settings)
+    try:
+        first = await asyncio.to_thread(post, handler, body, headers(body))
+        again = await asyncio.to_thread(post, handler, body, headers(body))
+    finally:
+        handler.close()
+    return first, again
 
 
 def scan(aws: AwsClients, table: str) -> list[dict[str, Any]]:
@@ -176,6 +182,7 @@ def rig(resources: Resources, monkeypatch: pytest.MonkeyPatch) -> Iterator[Rig]:
         endpoint=resources.endpoint,
         table=resources.table,
         checkpoint_table=resources.checkpoint_table,
+        mappings_table=resources.mappings_table,
         queue_name=resources.queue_name,
         bucket=resources.bucket,
         root=resources.root,
@@ -190,18 +197,24 @@ def rig(resources: Resources, monkeypatch: pytest.MonkeyPatch) -> Iterator[Rig]:
     )
     install(world, monkeypatch.setattr)
     inspect = AwsClients(settings)
+    asyncio.run(seed_mappings(settings, inspect, *MULTI_REPOSITORIES))
     tally = capacity.Tally(
-        roles={resources.table: "app", resources.checkpoint_table: "checkpoints"}
+        roles={
+            resources.table: "app",
+            resources.checkpoint_table: "checkpoints",
+            resources.mappings_table: "mappings",
+        }
     )
     capacity.install(monkeypatch, tally)
     # the operator CLI reads its Settings from the environment, like a shell would
     for name, value in {
         "APP_ENV": "test",
-        "ACCA_AWS_ENDPOINT_URL": resources.endpoint,
-        "ACCA_DYNAMODB_TABLE_NAME": resources.table,
-        "ACCA_DYNAMODB_CHECKPOINT_TABLE_NAME": resources.checkpoint_table,
-        "ACCA_SQS_JOB_QUEUE_NAME": resources.queue_name,
-        "ACCA_S3_BUCKET_NAME": resources.bucket,
+        "APP_AWS_ENDPOINT_URL": resources.endpoint,
+        "DYNAMODB_TABLE_NAME": resources.table,
+        "DYNAMODB_CHECKPOINT_TABLE_NAME": resources.checkpoint_table,
+        "DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME": resources.mappings_table,
+        "SQS_JOB_QUEUE_NAME": resources.queue_name,
+        "S3_BUCKET_NAME": resources.bucket,
         "APPROVAL_SIGNING_KEY": "e2e-approval-signing-key-32-bytes!",
     }.items():
         monkeypatch.setenv(name, value)
@@ -219,20 +232,6 @@ def rig(resources: Resources, monkeypatch: pytest.MonkeyPatch) -> Iterator[Rig]:
 def _fresh_cli_settings() -> Iterator[None]:
     yield
     get_settings.cache_clear()
-
-
-async def seed_registry(rig: Rig) -> None:
-    svc = build_registry_service(rig.settings, rig.inspect)
-    actor = "cli:e2e"
-    await svc.register_repository(
-        new_repo("shop-service", pid=str(REPO_ID), owner="acme", name="shop-service",
-                 ref="app-installation:22"),
-        actor=actor,
-    )  # fmt: skip
-    await svc.create_version("shop-service", PROFILE, actor=actor)
-    await svc.publish_version("shop-service", 1, actor=actor)
-    await svc.map_project(PROJECT, "shop-service", actor=actor)
-    await svc.enable("shop-service", actor=actor)
 
 
 async def cli(*argv: str) -> str:
@@ -266,29 +265,62 @@ def sandboxes_of(attempt_id: uuid.UUID) -> list[str]:
 
 
 # ---- the pipeline -------------------------------------------------------------------------------
+def all_s3_objects(rig: Rig) -> list[bytes]:
+    s3 = rig.inspect.s3
+    pages = s3.get_paginator("list_objects_v2").paginate(Bucket=rig.res.bucket)
+    return [
+        s3.get_object(Bucket=rig.res.bucket, Key=o["Key"])["Body"].read()
+        for p in pages
+        for o in p.get("Contents", [])
+    ]
+
+
+def assert_token_never_stored(rig: Rig, *texts: str) -> None:
+    """The PAT is in no DynamoDB item (application and checkpoint tables), no S3 object (artifacts,
+    offloaded checkpoints) and none of the given texts (SQS bodies, captured logs)."""
+    for table in (rig.res.table, rig.res.checkpoint_table):
+        for item in scan(rig.inspect, table):
+            assert FAKE_PAT not in json.dumps(item, default=str), table
+    for blob in all_s3_objects(rig):
+        assert FAKE_PAT.encode() not in blob
+    for text in texts:
+        assert FAKE_PAT not in text
+
+
+TARGET_ITEM = {
+    "provider": "github",
+    "owner": "acme",
+    "name": "shop-service",
+    "provider_repository_id": str(REPO_ID),
+    "default_branch": "main",
+}
+
+
+def stored_target(item: dict[str, Any]) -> dict[str, str]:
+    """The authorised target map on a REQUEST or ATTEMPT item (without resolved_at)."""
+    found = item["repository_target"]["M"]
+    return {k: v["S"] for k, v in found.items() if k != "resolved_at"}
+
+
+def change_items(rig: Rig, request_id: uuid.UUID) -> list[dict[str, Any]]:
+    return [i for i in scan(rig.inspect, rig.res.table) if i["PK"]["S"] == f"REQ#{request_id}"]
+
+
 async def test_the_whole_pipeline_survives_a_crash_a_lost_message_and_a_large_checkpoint(
-    rig: Rig,
+    rig: Rig, capfd: pytest.CaptureFixture[str]
 ) -> None:
     started = time.monotonic()
     settings = rig.settings
     changes = build_change_service(settings, rig.inspect)
-    await seed_registry(rig)
+    sqs_bodies: list[str] = []
 
-    # 1. Webhook -> API -> one DynamoDB transaction (delivery, request, job + outbox entry).
-    app = create_app(settings)
+    # 1. Webhook -> Lambda handler -> one DynamoDB transaction (delivery, request, job + outbox entry).
     body = body_bytes(key=ISSUE_KEY, project=PROJECT, issue_id="10001", summary="Say goodbye")
-    async with (
-        app.router.lifespan_context(app),
-        httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://acca.test"
-        ) as api,
-    ):
-        first = await api.post(WEBHOOK, content=body, headers=headers(body))
-        again = await api.post(WEBHOOK, content=body, headers=headers(body))
-    assert first.status_code == 200 and first.json()["status"] == "accepted"
-    assert again.status_code == 200 and again.json()["status"] == "duplicate"
+    first, again = await deliver_twice(settings, body)
+    assert first == (200, {"status": "accepted", "deliveryId": "delivery-0001"})
+    assert again == (200, {"status": "duplicate", "deliveryId": "delivery-0001"})
     intake = rig.job("code_change.intake")
-    assert len(rig.jobs()) == 1 and intake["GSI3PK"]["S"] == "DISPATCH"  # the API never calls SQS
+    assert len(rig.jobs()) == 1 and intake["GSI3PK"]["S"] == "DISPATCH"  # intake never calls SQS
     request_id = uuid.UUID(json.loads(intake["payload_json"]["S"])["code_change_request_id"])
     # a duplicate SQS message for the same job, before the relay sends the real one
     rig.inspect.sqs.send_message(
@@ -318,6 +350,33 @@ async def test_the_whole_pipeline_survives_a_crash_a_lost_message_and_a_large_ch
     assert intake_item["attempts"]["N"] == "1"  # the duplicate message never started a second run
     assert len(rig.world.model.script) == 2  # planning consumed exactly its two turns
     assert attempt.plan_sha256 and attempt.base_commit_sha
+
+    # the Story's repository was authorised live (one GET with the PAT) and its canonical target
+    # stored on the request and the attempt before the workflow ran; the workspace baseline is
+    # that repository's default branch head, read by its numeric id and archive
+    hub = rig.world.hub
+    assert hub.calls[0] == ("GET", "/repos/acme/shop-service")
+    assert hub.calls.count(("GET", "/repos/acme/shop-service")) == 1
+    request_item, attempt_item = (
+        next(i for i in change_items(rig, request_id) if i["SK"]["S"] == sk)
+        for sk in ("REQUEST", f"ATT#{attempt.id}")
+    )
+    assert stored_target(request_item) == stored_target(attempt_item) == TARGET_ITEM
+    snapshot = (await changes.get_request(request_id)).resolution
+    assert snapshot is not None and snapshot["keywords"] == ["acme-shop-service"]
+    assert [r["repository"] for r in snapshot["repositories"]] == ["acme/shop-service"]
+    assert attempt.target is not None and attempt.target.full_name == "acme/shop-service"
+    assert attempt.repository_id == attempt.target.repository_id
+    assert attempt.base_commit_sha == hub.ref("main")
+    assert ("GET", f"/repositories/{REPO_ID}") in hub.calls
+    assert hub.downloads and all(
+        "/acme/shop-service/" in d.url.path and attempt.base_commit_sha in d.url.path
+        for d in hub.downloads
+    )
+    assert all(
+        p.startswith(("/repos/acme/shop-service", f"/repositories/{REPO_ID}")) for _, p in hub.calls
+    )  # no other repository was ever touched
+    by_id_before_crash = hub.calls.count(("GET", f"/repositories/{REPO_ID}"))
 
     # 3. CLI approve PLAN -> resume job (the CLI writes the job and sends it to SQS itself).
     shown = json.loads(await cli("changes", "show", str(attempt.id)))
@@ -357,6 +416,10 @@ async def test_the_whole_pipeline_survives_a_crash_a_lost_message_and_a_large_ch
         await until(resumed, "the reclaimed resume job")
     done = rig.job_by_id(resume_plan["id"]["S"])
     assert (done["status"]["S"], done["attempts"]["N"]) == ("SUCCEEDED", "2")
+    # the retried job kept the stored identity and re-authorised live (fresh GETs by id)
+    assert attempt.target is not None and attempt.target.provider_repository_id == str(REPO_ID)
+    assert hub.calls.count(("GET", f"/repositories/{REPO_ID}")) > by_id_before_crash
+    assert hub.calls.count(("GET", "/repos/acme/shop-service")) == 1  # intake never re-ran
     assert sandboxes_of(attempt.id) == []  # crash recovery removed the orphan with its workspace
     assert rig.world.model.script == []
     assert attempt.manifest_sha256
@@ -376,6 +439,7 @@ async def test_the_whole_pipeline_survives_a_crash_a_lost_message_and_a_large_ch
         QueueUrl=rig.res.queue_url, MaxNumberOfMessages=1, WaitTimeSeconds=5
     )["Messages"]
     assert json.loads(got[0]["Body"]) == {"job_id": resume_final["id"]["S"]}
+    sqs_bodies.extend(m["Body"] for m in got)
     rig.inspect.sqs.delete_message(
         QueueUrl=rig.res.queue_url, ReceiptHandle=got[0]["ReceiptHandle"]
     )
@@ -404,7 +468,6 @@ async def test_the_whole_pipeline_survives_a_crash_a_lost_message_and_a_large_ch
     assert [a.attempt.id for a in await changes.recent_attempts(10)] == [attempt.id]
 
     # delivery: exactly one draft PR whose commit holds the validated change
-    hub = rig.world.hub
     assert len(hub.pulls) == 1
     (pr,) = hub.pulls.values()
     assert pr["draft"] is True and pr["base"]["ref"] == "main"
@@ -412,9 +475,12 @@ async def test_the_whole_pipeline_survives_a_crash_a_lost_message_and_a_large_ch
     assert (
         head is not None and hub.git("show", f"{head}:app/greeting.py").encode() + b"\n" == CHANGED
     )
+    issue_path = f"/rest/api/3/issue/{ISSUE_KEY}"
     assert hub.foreign_requests == [] and set(rig.world.jira.calls) == {
-        f"/rest/api/3/issue/{ISSUE_KEY}"
+        issue_path,
+        f"{issue_path}/comment",
     }
+    assert len(rig.world.jira.comments) == 1  # Jira configured: the one outcome comment
 
     # artifacts in S3: every blob re-hashes to its metadata, and the attempt's hashes are among them
     s3 = rig.inspect.s3
@@ -435,30 +501,17 @@ async def test_the_whole_pipeline_survives_a_crash_a_lost_message_and_a_large_ch
     hashes = {m["sha256"] for m in metas}
     assert attempt.plan_sha256 in hashes and attempt.manifest_sha256 in hashes
 
-    # checkpoints: the parent workflow and every agent run are in the checkpoint table
+    # checkpoints: only the parent workflow is persisted. Agent runs are built without a
+    # checkpointer (screenshots must not persist), so no agent-thread checkpoint row exists.
     threads = await changes.agent_threads(attempt.id)
     planning = [t for t in threads if ":planning:" in t]
     implementation = [t for t in threads if ":implementation:" in t]
     assert len(planning) == 1 and len(implementation) == 2  # the crashed run and its re-run
     pks = {i["PK"]["S"] for i in scan(rig.inspect, rig.res.checkpoint_table)}
     assert f"CHECKPOINT_attempt:{attempt.id}" in pks
-    assert {f"CHECKPOINT_{t}" for t in [planning[0], implementation[1]]} <= pks
-    # the planning checkpoint (> 400 KB) was offloaded to S3 and a fresh saver reads it back intact
+    assert not any(t in pk for t in threads for pk in pks)
     offloaded = [o for p in s3.get_paginator("list_objects_v2").paginate(Bucket=rig.res.bucket, Prefix=CHECKPOINT_S3_PREFIX) for o in p.get("Contents", [])]  # fmt: skip
-    assert any(o["Size"] > OFFLOAD_THRESHOLD and planning[0] in o["Key"] for o in offloaded)
-    # The agent's history is rebuilt from the checkpoint table plus the offloaded payload: a fresh
-    # saver (another process's view) hands the planning graph its state back, big message included.
-    fresh = dynamodb_checkpointer(AwsClients(settings), settings)
-    graph = CodingAgent(ScriptedChatModel(script=[])).build(
-        AgentPhase.PLANNING,
-        DockerSandbox(name="aica-sbx-00000000-000000000000", work=rig.res.root, writable=False,
-                      limits=SandboxLimits(), uid=1, gid=1),
-        fresh,
-        planning[0],
-    )  # fmt: skip
-    state = await graph.aget_state({"configurable": {"thread_id": planning[0]}})
-    contents = [m.content for m in state.values["messages"]]
-    assert BIG in contents and state.values["structured_response"].summary == "Return Goodbye"
+    assert not any(t in o["Key"] for t in threads for o in offloaded)
 
     # usage ledger: one row per answered model call, provider "fake" (the killed call never answered)
     rows = await DynamoUsageStore(app_table(settings, rig.inspect)).rows(issue_keys=[ISSUE_KEY])
@@ -473,6 +526,154 @@ async def test_the_whole_pipeline_survives_a_crash_a_lost_message_and_a_large_ch
     print(rig.tally.table())
     assert summary["wru"] > 0 and summary["rru"] > 0
     assert elapsed < 600
+
+    # the token never left the worker's memory: not stored, not queued, not logged
+    logs = capfd.readouterr()
+    assert "attempt_" in logs.out + logs.err or "job_" in logs.out + logs.err  # logs were captured
+    assert_token_never_stored(rig, *sqs_bodies, logs.out, logs.err, crashed.stdout, crashed.stderr)
+
+
+# ---- repository authorisation at intake: refusals ---------------------------------------------
+async def refused_at_intake(rig: Rig, jira: FakeJira, code: str) -> uuid.UUID:
+    """Webhook -> intake; the intake job ends DEAD with `code`, the request BLOCKED, and nothing
+    else ran: no attempt, no workspace, no model call."""
+    rig.world.jira.description = jira.description
+    rig.world.jira.repositories = jira.repositories
+    settings = rig.settings
+    changes = build_change_service(settings, rig.inspect)
+    body = body_bytes(key=ISSUE_KEY, project=PROJECT, issue_id="10001", summary="Say goodbye")
+    first, _ = await deliver_twice(settings, body)
+    assert first[1]["status"] == "accepted"
+    intake = rig.job("code_change.intake")
+    request_id = uuid.UUID(json.loads(intake["payload_json"]["S"])["code_change_request_id"])
+    async with running_worker(settings):
+
+        async def dead() -> bool:
+            return bool(rig.job_by_id(intake["id"]["S"])["status"]["S"] == "DEAD")
+
+        await until(dead, f"the intake job DEAD with {code}", 60)
+    item = rig.job_by_id(intake["id"]["S"])
+    assert (item["last_error"]["S"], item["attempts"]["N"]) == (code, "1")  # terminal, no retry
+    request = await changes.get_request(request_id)
+    assert request.status == "BLOCKED" and request.current_attempt_id is None
+    assert request.target is None and request.repository_id is None
+    assert await changes.recent_attempts(10) == []
+    assert rig.world.hub.downloads == [] and rig.world.hub.writes() == []
+    assert len(rig.world.model.script) == 4  # the model was never called
+    assert not any("repository_target" in i for i in change_items(rig, request_id))
+    assert_token_never_stored(rig)
+    return request_id
+
+
+async def test_a_story_without_a_declaration_is_refused_without_a_workspace(rig: Rig) -> None:
+    no_line = FakeJira(
+        description=("Change the greeting.", "Repository: acme/shop-service"), repositories=()
+    )  # the description line is never a selection
+    await refused_at_intake(rig, no_line, "repository_declaration_missing")
+    assert rig.world.hub.calls == []  # nothing was looked up, nothing guessed
+
+
+async def test_a_repository_the_token_cannot_read_is_refused_with_no_fallback(rig: Rig) -> None:
+    rig.world.hub.accessible = set()  # not in the token's selected repositories: GitHub says 404
+    await refused_at_intake(rig, FakeJira(), "repository_not_accessible")
+    assert rig.world.hub.calls == [("GET", "/repos/acme/shop-service")]  # one check, no other repo
+
+
+# ---- repository authorisation: a grant revoked before publishing ------------------------------
+async def test_a_grant_revoked_before_publishing_stops_without_any_write(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Authorised at intake, planned, implemented and validated against the repository; the token's
+    grant is then removed. The FINAL approval resumes delivery: the live re-check by id refuses,
+    the attempt ends FAILED repository_operation_not_authorized and no write reaches GitHub."""
+    settings = rig.settings
+    changes = build_change_service(settings, rig.inspect)
+    model = ScriptedChatModel(script=small_planning_script(1) + child_implementation_script(1))
+    model.profile = {"max_input_tokens": settings.llm_context_tokens}
+    hub = rig.world.hub
+    install(World(settings, hub, rig.world.jira, model), monkeypatch.setattr)
+    body = body_bytes(key=ISSUE_KEY, project=PROJECT, issue_id="10001", summary="Say goodbye")
+    first, _ = await deliver_twice(settings, body)
+    assert first[1]["status"] == "accepted"
+
+    async def attempt_in(status: AttemptStatus) -> Any:
+        listed = await changes.recent_attempts(10)
+        return listed[0].attempt if listed and listed[0].attempt.status is status else None
+
+    async with running_worker(settings):
+        attempt = await until(lambda: attempt_in(AttemptStatus.AWAITING_PLAN_APPROVAL), "plan")
+        rig.attempts.append(attempt.id)
+        await cli("changes", "approve", str(attempt.id), "--gate", "PLAN",
+                  "--sha256", attempt.plan_sha256)  # fmt: skip
+        attempt = await until(
+            lambda: attempt_in(AttemptStatus.AWAITING_FINAL_APPROVAL), "the final gate", 240
+        )
+        assert attempt.target is not None and attempt.target.full_name == "acme/shop-service"
+        hub.accessible = set()  # the grant is removed between validation and publishing
+        await cli("changes", "approve", str(attempt.id), "--gate", "FINAL",
+                  "--sha256", attempt.manifest_sha256)  # fmt: skip
+        attempt = await until(lambda: attempt_in(AttemptStatus.FAILED), "the refusal", 120)
+    assert attempt.failure_code == "repository_operation_not_authorized"
+    assert hub.writes() == [] and hub.pulls == {}  # no blob, tree, commit, branch or PR
+    assert hub.calls.count(("GET", "/repos/acme/shop-service")) == 1  # only the intake check
+    assert all(p.startswith(("/repos/acme/shop-service", f"/repositories/{REPO_ID}"))
+               for _, p in hub.calls)  # fmt: skip
+    assert_token_never_stored(rig)
+
+
+# ---- GitHub rate limit at intake: rescheduled, then resolved once ------------------------------
+async def test_a_rate_limited_repository_check_reschedules_the_intake_and_succeeds_once(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GitHub answers the intake's live check with 429 Retry-After. The wait is over the inline
+    cap (0 here), so the worker frees its slot: the intake job is rescheduled through the queue's
+    retry path (JobRetryableError github_rate_limited, delay >= the hint) and nothing is stored.
+    The next delivery resolves the repository, and there is still one request, one attempt and one
+    intake job (no duplicate processing)."""
+    settings = rig.settings.model_copy(update={"github_rate_limit_inline_wait_seconds": 0})
+    changes = build_change_service(settings, rig.inspect)
+    model = ScriptedChatModel(script=small_planning_script(1))
+    model.profile = {"max_input_tokens": settings.llm_context_tokens}
+    hub = rig.world.hub
+    install(World(settings, hub, rig.world.jira, model), monkeypatch.setattr)
+    hub.faults.append(
+        Fault("GET", r"^/repos/acme/shop-service$", status=429, headers={"retry-after": "2"},
+              body={"message": "API rate limit exceeded"})
+    )  # fmt: skip
+    body = body_bytes(key=ISSUE_KEY, project=PROJECT, issue_id="10001", summary="Say goodbye")
+    first, _ = await deliver_twice(settings, body)
+    assert first[1]["status"] == "accepted"
+    intake = rig.job("code_change.intake")
+    request_id = uuid.UUID(json.loads(intake["payload_json"]["S"])["code_change_request_id"])
+
+    async with running_worker(settings):
+
+        async def rescheduled() -> bool:
+            item = rig.job_by_id(intake["id"]["S"])
+            return bool(item.get("last_error", {}).get("S") == "github_rate_limited")
+
+        await until(rescheduled, "the intake rescheduled on the rate limit", 60)
+        between = await changes.get_request(request_id)
+        assert between.target is None and between.current_attempt_id is None  # nothing stored
+        assert await changes.recent_attempts(10) == []
+
+        async def planned() -> Any:
+            listed = await changes.recent_attempts(10)
+            ok = listed and listed[0].attempt.status is AttemptStatus.AWAITING_PLAN_APPROVAL
+            return listed[0].attempt if ok else None
+
+        attempt = await until(planned, "the retried intake resolved and planned", 180)
+        rig.attempts.append(attempt.id)
+    item = rig.job_by_id(intake["id"]["S"])
+    assert (item["status"]["S"], item["attempts"]["N"]) == ("SUCCEEDED", "2")
+    assert [j["id"]["S"] for j in rig.jobs() if j["kind"]["S"] == "code_change.intake"] == [
+        intake["id"]["S"]
+    ]
+    assert len(await changes.recent_attempts(10)) == 1  # one attempt, no duplicate
+    assert attempt.target is not None and attempt.target.full_name == "acme/shop-service"
+    assert hub.calls.count(("GET", "/repos/acme/shop-service")) == 2  # limited, then resolved
+    assert hub.writes() == []
+    assert_token_never_stored(rig)
 
 
 # ---- poison messages ----------------------------------------------------------------------------
@@ -496,11 +697,12 @@ async def test_poison_messages_go_to_the_dlq_and_the_worker_keeps_running(rig: R
 WEB_REPO_ID = 424243
 MULTI_STORY = (
     "Change the greeting in both services.",
-    "Repository: acme/shop-service",
-    "Repository: acme/web-app",
+    "Repository: evil/decoy-repo",  # never read: the Summary selects the repositories
     "Acceptance criteria:",
     "- greet returns Goodbye",
 )
+# Two owners, one token.
+MULTI_REPOSITORIES = ("acme/shop-service", "globex/web-app")
 
 
 def small_planning_script(child: int) -> list[Any]:
@@ -524,41 +726,23 @@ def child_implementation_script(child: int) -> list[Any]:
     ]
 
 
-async def seed_web_app(rig: Rig) -> None:
-    svc = build_registry_service(rig.settings, rig.inspect)
-    actor = "cli:e2e"
-    await svc.register_repository(
-        new_repo("web-app", pid=str(WEB_REPO_ID), owner="acme", name="web-app",
-                 ref="app-installation:22"),
-        actor=actor,
-    )  # fmt: skip
-    await svc.create_version("web-app", {**PROFILE, "repository_key": "web-app"}, actor=actor)
-    await svc.publish_version("web-app", 1, actor=actor)
-    await svc.map_project(PROJECT, "web-app", actor=actor)
-    await svc.enable("web-app", actor=actor)
-
-
+@pytest.mark.parametrize("revoke_second", [False, True], ids=["both-owners", "owner-b-revoked"])
 async def test_a_multi_repository_story_in_manual_mode_completes_its_parent_once(
-    rig: Rig, monkeypatch: pytest.MonkeyPatch
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, revoke_second: bool
 ) -> None:
-    """Two child repositories, each paused at its plan gate, approved through the CLI (plan, then
-    final); the children finish through their RESUME jobs and the parent completes with one
-    aggregated Jira comment (S2117 fix 1: no parent left RUNNING)."""
+    """A cross-owner Story (acme and globex): two children, each paused at its plan gate,
+    approved through the CLI (plan, then final); both read and publish with the one token; the
+    parent completes with one aggregated Jira comment (S2117 fix 1). With the token's access to
+    B revoked after A's PR: B fails, publishes nothing, and the parent never reports success."""
     started = time.monotonic()
     settings = rig.settings
     changes = build_change_service(settings, rig.inspect)
-    # two repositories behind one App installation; Jira reporting on, through the fake transport
+    # two repositories of two owners
     web_bare = rig.res.root / "web.git"
     commit(web_bare, REPO_FILES)
-    assert settings.github_app_private_key_path is not None
-    web = FakeGitHub(
-        web_bare,
-        public_key=public_key(Path(settings.github_app_private_key_path)),
-        name="web-app",
-        repo_id=WEB_REPO_ID,
-    )
+    web = FakeGitHub(web_bare, owner="globex", name="web-app", repo_id=WEB_REPO_ID)
     shop = rig.world.hub
-    jira = FakeJira(description=MULTI_STORY)
+    jira = FakeJira(description=MULTI_STORY, repositories=MULTI_REPOSITORIES)
     model = ScriptedChatModel(
         script=small_planning_script(1)
         + small_planning_script(2)
@@ -569,30 +753,10 @@ async def test_a_multi_repository_story_in_manual_mode_completes_its_parent_once
     world = World(settings, shop, jira, model, github=MultiHub(shop, web))
     install(world, monkeypatch.setattr)
 
-    def reporter(s: Settings) -> JiraOutcomeReporter:
-        return JiraOutcomeReporter(
-            enabled=True,
-            base_url=jira_rest.BASE_URL,
-            authenticator=composition._jira_authenticator(s),
-            transport=httpx.MockTransport(jira.handle),
-        )
-
-    monkeypatch.setattr(composition, "build_jira_reporter", reporter)
-    await seed_registry(rig)
-    await seed_web_app(rig)
-
     # webhook (signed) -> one accepted delivery, the replay is a duplicate
-    app = create_app(settings)
     body = body_bytes(key=ISSUE_KEY, project=PROJECT, issue_id="10001", summary="Say goodbye")
-    async with (
-        app.router.lifespan_context(app),
-        httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://acca.test"
-        ) as api,
-    ):
-        first = await api.post(WEBHOOK, content=body, headers=headers(body))
-        again = await api.post(WEBHOOK, content=body, headers=headers(body))
-    assert first.json()["status"] == "accepted" and again.json()["status"] == "duplicate"
+    first, again = await deliver_twice(settings, body)
+    assert first[1]["status"] == "accepted" and again[1]["status"] == "duplicate"
     intake = rig.job("code_change.intake")
     request_id = uuid.UUID(json.loads(intake["payload_json"]["S"])["code_change_request_id"])
     store = DynamoMultiRepoStore(app_table(settings, rig.inspect))
@@ -633,6 +797,26 @@ async def test_a_multi_repository_story_in_manual_mode_completes_its_parent_once
             assert child.attempt_id is not None
             attempt = await changes.get_attempt(child.attempt_id)
             assert attempt.plan_sha256
+            if n == 1 and revoke_second:
+                assert len(shop.pulls) == 1  # A's PR exists, opened with acme's token
+                web.token_valid = False  # owner B's token revoked after the preflight
+                writes_before = len(web.writes())
+                await cli("changes", "approve", str(attempt.id), "--gate", "PLAN",
+                          "--sha256", attempt.plan_sha256)  # fmt: skip
+
+                async def b_ended(aid: uuid.UUID = attempt.id) -> AttemptStatus | None:
+                    status = await status_of(aid)
+                    if status is AttemptStatus.AWAITING_FINAL_APPROVAL:
+                        final = await changes.get_attempt(aid)
+                        assert final.manifest_sha256
+                        await cli("changes", "approve", str(aid), "--gate", "FINAL",
+                                  "--sha256", final.manifest_sha256)  # fmt: skip
+                        return None
+                    return status if status is AttemptStatus.FAILED else None
+
+                await until(b_ended, "child B FAILED after the token lost access to B", 240)
+                assert len(web.writes()) == writes_before and web.pulls == {}
+                continue
             await cli("changes", "approve", str(attempt.id), "--gate", "PLAN",
                       "--sha256", attempt.plan_sha256)  # fmt: skip
 
@@ -655,12 +839,24 @@ async def test_a_multi_repository_story_in_manual_mode_completes_its_parent_once
             if n == 0:  # the other child still waits at its gate: the parent keeps running
                 assert parent.status is ParentStatus.RUNNING and jira.comments == []
 
+        expected = ParentStatus.PARTIALLY_COMPLETED if revoke_second else ParentStatus.COMPLETED
+
         async def parent_reported() -> Any:
             found = await tree()
-            done = found[0].status is ParentStatus.COMPLETED and found[0].jira_report == "SUCCEEDED"
+            done = found[0].status is expected and found[0].jira_report == "SUCCEEDED"
             return found if done else None
 
-        parent, children = await until(parent_reported, "the parent COMPLETED and reported")
+        parent, children = await until(parent_reported, f"the parent {expected} and reported")
+        if revoke_second:
+            (comment,) = jira.comments
+            text = json.dumps(comment)
+            assert "Execution: COMPLETED" not in text and "web-app" in text
+            assert len(shop.pulls) == 1 and web.pulls == {}
+            by_key = {c.repository_key: c for c in children}
+            assert by_key["acme/shop-service"].status is ChildStatus.COMPLETED
+            assert by_key["globex/web-app"].status is ChildStatus.FAILED
+            assert by_key["globex/web-app"].pr_url is None
+            return
 
         async def settled() -> bool:
             jobs = rig.jobs()
@@ -680,6 +876,9 @@ async def test_a_multi_repository_story_in_manual_mode_completes_its_parent_once
         *["code_change.resume"] * 4,
     ]  # no parent_report retry job: the single report POST succeeded
     assert len(shop.pulls) == 1 and len(web.pulls) == 1  # one draft PR per repository
+    # both owners' repositories saw the one token
+    for hub in (shop, web):
+        assert {r.headers["Authorization"] for r in hub.requests} == {f"Bearer {FAKE_PAT}"}
     for hub in (shop, web):
         (pr,) = hub.pulls.values()
         head = hub.ref(pr["head"]["ref"])
@@ -712,37 +911,18 @@ async def test_a_crashed_last_attempt_ends_dead_terminal_and_reported_once_despi
     from ai_code_change_agent.application.jira import reports as durable_reports
     from ai_code_change_agent.persistence.dynamodb.job_queue import EXHAUSTED, DynamoSqsJobQueue
 
-    settings = rig.settings.model_copy(
-        update={"job_max_attempts": 1, "jira_reporting_enabled": True}
-    )
+    settings = rig.settings.model_copy(update={"job_max_attempts": 1})
     jira = rig.world.jira
     jira.post_failures = [503, 503, 503]  # one whole delivery round fails
 
-    def reporter(s: Settings) -> JiraOutcomeReporter:
-        return JiraOutcomeReporter(
-            enabled=True,
-            base_url=jira_rest.BASE_URL,
-            authenticator=composition._jira_authenticator(s),
-            transport=httpx.MockTransport(jira.handle),
-        )
-
-    monkeypatch.setattr(composition, "build_jira_reporter", reporter)
     monkeypatch.setattr(durable_reports, "RETRY_BASE_SECONDS", 4.0)  # the next round in ~3-5 s
     changes = build_change_service(settings, rig.inspect)
     table = app_table(settings, rig.inspect)
 
     # 1. webhook -> request + intake job (outbox); a duplicate delivery is recognised
-    app = create_app(settings)
     body = body_bytes(key=ISSUE_KEY, project=PROJECT, issue_id="10001", summary="Say goodbye")
-    async with (
-        app.router.lifespan_context(app),
-        httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://acca.test"
-        ) as api,
-    ):
-        first = await api.post(WEBHOOK, content=body, headers=headers(body))
-        again = await api.post(WEBHOOK, content=body, headers=headers(body))
-    assert first.json()["status"] == "accepted" and again.json()["status"] == "duplicate"
+    first, again = await deliver_twice(settings, body)
+    assert first[1]["status"] == "accepted" and again[1]["status"] == "duplicate"
     intake = rig.job("code_change.intake")
     job_id = intake["id"]["S"]
     assert intake["max_attempts"]["N"] == "1" and intake["GSI3PK"]["S"] == "DISPATCH"

@@ -7,6 +7,7 @@ with `golden/usage_reports.txt`, built from the same fixture (`tests/support/cos
 import asyncio
 import dataclasses
 import uuid
+from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 
@@ -15,14 +16,14 @@ import pytest
 from ai_code_change_agent.application.costs.pricing import TokenUsage
 from ai_code_change_agent.application.costs.usage import LlmCallRecord
 from ai_code_change_agent.domain.changes.models import CodeChangeAttempt, CodeChangeRequest
-from ai_code_change_agent.domain.repositories.models import NewRepository
+from ai_code_change_agent.domain.repositories.target import RepositoryTarget
 from ai_code_change_agent.persistence.dynamodb import Table, keys
 from ai_code_change_agent.persistence.dynamodb.change_store import (
     AttemptPointers,
     DynamoChangeUnitOfWork,
     request_item,
 )
-from ai_code_change_agent.persistence.dynamodb.registry_store import DynamoRegistryUnitOfWork
+from ai_code_change_agent.persistence.dynamodb.codec import encode_timestamp
 from ai_code_change_agent.persistence.dynamodb.usage_store import DynamoUsageStore
 from tests.support import cost_ledger as fx
 
@@ -30,26 +31,23 @@ pytestmark = [pytest.mark.floci, pytest.mark.integration]
 GOLDEN = Path(__file__).parent / "golden" / "usage_reports.txt"
 
 
+def usage_attempt_copy(attempt_id: uuid.UUID, created_at: datetime, call_id: str) -> keys.Key:
+    return keys.Key(keys.usage_attempt_pk(attempt_id), f"{encode_timestamp(created_at)}#{call_id}")
+
+
+def usage_session_copy(session_id: str, created_at: datetime, call_id: str) -> keys.Key:
+    return keys.Key(keys.usage_session_pk(session_id), f"{encode_timestamp(created_at)}#{call_id}")
+
+
+def target(key: str) -> RepositoryTarget:
+    """The authorised target an attempt of the fixture stored at intake (no registry item)."""
+    number = str(1 + [spec.key for spec in fx.REPOS].index(key))
+    return RepositoryTarget("github", "acme", key, number, "main", fx.T0)
+
+
 async def seed(table: Table) -> None:
-    """The fixture's repositories, Stories and attempts, written by the real adapters."""
-    repo_ids: dict[str, uuid.UUID] = {}
-    for spec in fx.REPOS:
-        async with DynamoRegistryUnitOfWork(table) as uow:
-            repo = await uow.store.add_repository(
-                NewRepository(
-                    repository_key=spec.key,
-                    display_name=spec.key,
-                    git_provider="github",
-                    provider_repository_id=spec.key,
-                    owner="acme",
-                    name=spec.key,
-                    default_branch="main",
-                    access_reference="ref",
-                ),
-                created_by="test",
-            )
-            await uow.commit()
-        repo_ids[spec.key] = repo.id
+    """The fixture's Stories and attempts, written by the real adapters. Each attempt carries its
+    own authorised repository target; the cost report reads the repository from there."""
     for req in fx.REQUESTS:
         request = CodeChangeRequest(req.id, req.jira_issue_id, req.issue_key, req.project_key)
         await table.put(request_item(request, created_at=fx.T0))
@@ -60,10 +58,11 @@ async def seed(table: Table) -> None:
                     id=a.id,
                     request_id=a.request.id,
                     number=a.number,
-                    repository_id=repo_ids[a.repository],
+                    repository_id=target(a.repository).repository_id,
                     profile_version_id=uuid.uuid4(),
                     status=a.status,
                     failure_code=a.failure_code,
+                    target=target(a.repository),
                 )
             )
             await uow.commit()
@@ -161,25 +160,25 @@ async def test_one_transaction_writes_exact_decimal_strings(app_table: Table) ->
     assert writes == ["TransactWriteItems"]
     created = "2026-11-20T10:01:40.123456Z"
     copy = await app_table.get(
-        keys.usage_attempt_copy(fx.A12.id, record.created_at, str(record.call_id))
+        usage_attempt_copy(fx.A12.id, record.created_at, str(record.call_id))
     )
     assert copy is not None and copy["SK"] == f"{created}#{record.call_id}"
     assert copy["cost_usd"] == "0.0000000002"  # 1.5e-10 rounded half-up to ten places
     assert copy["input_tokens"] == Decimal(1500) and copy["cache_read_tokens"] == Decimal(1000)
     session_copy = await app_table.get(
-        keys.usage_session_copy(str(fx.SESSION_NOW), record.created_at, str(record.call_id))
+        usage_session_copy(str(fx.SESSION_NOW), record.created_at, str(record.call_id))
     )
     assert session_copy == copy | {"PK": keys.usage_session_pk(str(fx.SESSION_NOW))}
     big = next(r for r in fx.RECORDS if r.provider_message_id == "msg_a12_3")
     assert await store.add(big)
     stored = await app_table.get(
-        keys.usage_session_copy(str(fx.SESSION_NOW), big.created_at, str(big.call_id))
+        usage_session_copy(str(fx.SESSION_NOW), big.created_at, str(big.call_id))
     )
     assert stored is not None and stored["cost_usd"] == "1.2345678901"
     unpriced = next(r for r in fx.RECORDS if r.model == "mystery-model-1")
     assert await store.add(unpriced)
     raw = await app_table.get(
-        keys.usage_session_copy(str(fx.SESSION_NOW), unpriced.created_at, str(unpriced.call_id))
+        usage_session_copy(str(fx.SESSION_NOW), unpriced.created_at, str(unpriced.call_id))
     )
     assert raw is not None and "cost_usd" not in raw and raw["input_tokens"] == Decimal(2000)
     assert await app_table.get(keys.llm_call_guard(str(record.call_id))) is not None
@@ -194,10 +193,10 @@ async def test_joins_are_batched_and_read_once_per_call(app_table: Table) -> Non
         attempt_ids=[fx.A11.id, fx.A12.id, fx.A21.id, fx.A22.id, fx.A31.id]
     )
     assert len(rows) == 13 and gets == []
-    assert len(batches) == 3  # pointers; attempts + requests; repositories
+    assert len(batches) == 2  # pointers; attempts + requests (the repository is on the attempt)
     batches.clear()
     await store.rows(issue_keys=["SHOP-1", "SHOP-2"])  # attempts and requests come from U3
-    assert len(batches) == 1 and gets == []  # repositories only
+    assert batches == [] and gets == []  # the repository is on each attempt: no extra read
 
 
 async def test_a_row_whose_attempt_is_unknown_has_no_join_data(app_table: Table) -> None:

@@ -6,8 +6,9 @@ import sys
 from pathlib import Path
 
 import pytest
+from tests.support.fake_github import FAKE_PAT
 
-from ai_code_change_agent.acceptance.catalog import CATALOG
+from ai_code_change_agent.acceptance.catalog import CATALOG, TERRAFORM_ROOTS
 from ai_code_change_agent.acceptance.model import AcceptanceCommandError
 from ai_code_change_agent.acceptance.runner import SubprocessRunner, guard_argv
 
@@ -37,20 +38,32 @@ def test_apply_push_and_vendor_hosts_are_refused(tmp_path: Path) -> None:
             runner.run(argv, cwd=tmp_path, timeout=5)
 
 
-def test_child_processes_keep_vendor_writes_off(tmp_path: Path) -> None:
+def test_child_processes_see_no_vendor_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real-looking credentials in the environment and in .env reach no child process."""
+    configured = {
+        "APP_GITHUB_TOKEN": FAKE_PAT,
+        "JIRA_BASE_URL": "https://tenant.atlassian.net",
+        "JIRA_EMAIL": "bot@example.invalid",
+        "JIRA_API_TOKEN": "jira-token",
+    }
+    for name, value in configured.items():
+        monkeypatch.setenv(name, value)
+    (tmp_path / ".env").write_text("".join(f"{n}={v}\n" for n, v in configured.items()))
+    monkeypatch.setenv("APP_AWS_ENDPOINT_URL", "http://127.0.0.1:4566")
     result = SubprocessRunner().run(
         [
             sys.executable,
             "-c",
-            "import os; print(os.environ['CODE_CHANGE_DELIVERY_ENABLED']);"
-            "print(os.environ['GITHUB_PR_CREATE_ENABLED']);"
-            "print(os.environ['JIRA_REPORTING_ENABLED'])",
+            "from ai_code_change_agent.core.config import Settings; s = Settings();"
+            "print(s.github_configured, s.jira_rest_configured)",
         ],
         cwd=tmp_path,
-        timeout=30,
+        timeout=60,
     )
-    assert result.exit_code == 0
-    assert result.stdout.splitlines() == ["false", "false", "false"]
+    assert result.exit_code == 0, result.stderr
+    assert result.stdout.split() == ["False", "False"]
     result = SubprocessRunner().run([sys.executable, "-c", "print('ok')"], cwd=tmp_path, timeout=30)
     assert result.exit_code == 0
     assert "ok" in result.stdout
@@ -74,3 +87,21 @@ def test_selectors_point_at_files_that_exist() -> None:
                 assert path.is_dir(), selector
             else:
                 assert path.is_file(), selector
+
+
+def test_terraform_gate_initialises_each_root_without_a_backend_before_validate() -> None:
+    """A fresh checkout has no .terraform/: init (no backend, committed lock only) precedes
+    validate, and fmt -check and validate stay as they were."""
+    (g23,) = [spec for spec in CATALOG if spec.gate_id == "G23"]
+    root_dir = Path(__file__).resolve().parents[3]
+    expected: list[tuple[str, ...]] = []
+    for root in TERRAFORM_ROOTS:
+        assert (root_dir / root / ".terraform.lock.hcl").is_file(), root
+        chdir = f"-chdir={root}"
+        expected += [
+            ("terraform", chdir, "fmt", "-check"),
+            ("terraform", chdir, "init", "-backend=false", "-input=false", "-lockfile=readonly"),
+            ("terraform", chdir, "validate"),
+        ]
+    assert list(g23.commands) == expected
+    assert not any("apply" in command or "plan" in command for command in g23.commands)

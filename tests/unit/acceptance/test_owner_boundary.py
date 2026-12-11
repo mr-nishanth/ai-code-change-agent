@@ -6,6 +6,7 @@ import inspect
 from pathlib import Path
 
 import pytest
+from tests.support.fake_github import FAKE_PAT
 from tests.unit.acceptance.test_decide import _filled
 from tests.unit.acceptance.test_pipeline import FakeRunner, git_info, settings
 
@@ -84,21 +85,17 @@ def test_a_marked_checkbox_is_still_not_granted_by_the_pipeline(tmp_path: Path) 
 
 
 def test_production_delivery_still_requires_a_person(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("ACCA_AWS_ENDPOINT_URL", raising=False)
-    monkeypatch.delenv("ACCA_BEDROCK_ENDPOINT_URL", raising=False)
+    monkeypatch.delenv("APP_AWS_ENDPOINT_URL", raising=False)
+    monkeypatch.delenv("BEDROCK_ENDPOINT_URL", raising=False)
     loaded = Settings(
         _env_file=None,
         app_env="production",
         llm_provider="bedrock",
         jira_webhook_secret="x",
         jira_project_keys="SHOP",
-        code_change_delivery_enabled=True,
-        github_pr_create_enabled=True,
-        github_app_id=1,
-        github_app_installation_id=2,
-        github_app_private_key_path="/opt/github-app.pem",
+        app_github_token=FAKE_PAT,
     )
     assert loaded.manual_final_approval_required() is True
     assert decide(_filled(), catalog=CATALOG, local_only=True) == "APPROVED"
     assert loaded.manual_final_approval_required() is True
-    assert loaded.code_change_delivery_enabled is True
+    assert loaded.github_configured is True

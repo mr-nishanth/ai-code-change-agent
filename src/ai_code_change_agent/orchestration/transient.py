@@ -17,30 +17,53 @@ other exception, including an unknown one, stays terminal: the step fails the at
 * Jira: `JiraIntegrationError.retryable` (429, 500/502/503/504, timeouts);
 * model provider: `is_transient_model_error` on the cause of the agent's `AgentRunError`
   (timeouts, connection failures, rate limiting, overloaded or 5xx);
-* GitHub reads: `BaselineError` or `DeliveryError` with a provider code below (5xx, rate limit,
-  timeouts; a write whose outcome is unknown has its own code and error)."""
+* GitHub reads: `BaselineError` or `DeliveryError` with a provider code
+  below (5xx, rate limit, timeouts; a write whose outcome is unknown has its own code and error),
+  and the live repository check's `RepositoryAccessError` when it is `retryable`
+  (`github_rate_limited`, `github_unavailable`).
+
+Every other GitHub code is terminal: no token configured (`github_not_configured`),
+an invalid token (`github_token_invalid`, `github_credential_invalid`), refused or revoked access
+(`github_access_denied`, `repository_not_accessible`, `repository_operation_not_authorized`), a
+missing token permission (`github_required_permission_missing`,
+`github_push_permission_missing`) and an unsupported repository
+(`repository_profile_unsupported`). Retrying cannot fix any of them."""
 
 from ai_code_change_agent.application.artifacts.errors import ArtifactStorageError
 from ai_code_change_agent.application.delivery.errors import DeliveryError
+from ai_code_change_agent.application.git_providers.ports import RepositoryAccessError
 from ai_code_change_agent.application.jira.errors import JiraIntegrationError
-from ai_code_change_agent.application.workspaces.errors import BaselineError
+from ai_code_change_agent.application.workspaces.errors import BaselineError, WorkspaceLimitError
 from ai_code_change_agent.domain.webhooks.models import PersistenceError
 from ai_code_change_agent.providers.llm.factory import is_transient_model_error
 
 # Fixed codes the GitHub adapters give a read that failed for a temporary cause.
 GITHUB_TRANSIENT_CODES = frozenset(
-    {"provider_unavailable", "provider_timeout", "provider_rate_limited"}
+    {
+        "provider_unavailable",
+        "provider_timeout",
+        "provider_rate_limited",
+        "github_rate_limited",  # the live repository check (integrations/github/repositories.py)
+        "github_unavailable",
+    }
 )
 _MAX_CAUSES = 5  # how far down a `raise ... from` chain to look
 
 
 def _transient(exc: BaseException) -> bool:
+    if isinstance(exc, WorkspaceLimitError):
+        # workspace_limit_exceeded, workspace_file_count_exceeded, workspace_disk_space_low:
+        # permanent; a retry of the same change hits the same limit (and a full host disk needs
+        # an operator), so the attempt fails with the code and its report hint.
+        return False
     if isinstance(exc, PersistenceError | ArtifactStorageError):
         return exc.transient
     if isinstance(exc, JiraIntegrationError):
         return exc.retryable
     if isinstance(exc, BaselineError | DeliveryError):
         return exc.code in GITHUB_TRANSIENT_CODES
+    if isinstance(exc, RepositoryAccessError):
+        return exc.retryable and exc.code in GITHUB_TRANSIENT_CODES
     return is_transient_model_error(exc)
 
 

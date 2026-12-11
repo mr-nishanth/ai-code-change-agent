@@ -15,7 +15,6 @@ from ai_code_change_agent.orchestration.langgraph.ports import GateState, StepRe
 from ai_code_change_agent.orchestration.langgraph.runner import WorkflowRunner
 from ai_code_change_agent.orchestration.steps import dependency_preparation
 from tests.support.changes import python_profile
-from tests.support.registry_fixtures import unfamiliar_framework
 from tests.support.workflow import make_rig
 
 S = AttemptStatus
@@ -127,7 +126,7 @@ async def test_an_operator_rejection_reason_is_shown_in_jira(
 
 
 async def test_an_operator_rejection_at_the_final_gate_names_that_gate(tmp_path: Any) -> None:
-    rig = await make_rig(tmp_path, delivery=False)
+    rig = await make_rig(tmp_path)
     await rig.runner.start(rig.attempt_id)
     await approve(rig, ApprovalGate.PLAN)
     await rig.runner.resume(rig.attempt_id)
@@ -144,9 +143,16 @@ async def test_an_operator_rejection_at_the_final_gate_names_that_gate(tmp_path:
 
 
 async def test_a_profile_without_the_python_toolchain_blocks_the_attempt(tmp_path: Any) -> None:
-    rig = await make_rig(
-        tmp_path, profile=unfamiliar_framework() | {"repository_key": "shop-service"}
+    # a stack with no execution toolchain: valid, but declares no commands
+    unfamiliar = python_profile(
+        languages=["Zig"],
+        frameworks=["Zigweb"],
+        toolchains=[],
+        capabilities=[],
+        commands=[],
+        validation_policy="strict",
     )
+    rig = await make_rig(tmp_path, profile=unfamiliar)
     await rig.runner.start(rig.attempt_id)
     att = await rig.deps.changes.get_attempt(rig.attempt_id)
     assert att.status is S.BLOCKED and att.failure_code == "no_execution_image_for_toolchain"
@@ -172,16 +178,6 @@ def test_dependencies_that_need_network_are_reported_not_enabled() -> None:
     assert dependency_preparation(RepositoryProfile.model_validate(networked), PY) == (
         "dependency_preparation_requires_network"
     )
-
-
-async def test_disabled_delivery_keeps_the_approved_attempt_waiting(tmp_path: Any) -> None:
-    rig = await make_rig(tmp_path, delivery=False)
-    await rig.runner.start(rig.attempt_id)
-    await approve(rig, ApprovalGate.PLAN)
-    await rig.runner.resume(rig.attempt_id)
-    await approve(rig, ApprovalGate.FINAL)
-    await rig.runner.resume(rig.attempt_id)
-    assert await status(rig) is S.AWAITING_FINAL_APPROVAL and rig.publisher.requests == []
 
 
 class ScriptedSteps:

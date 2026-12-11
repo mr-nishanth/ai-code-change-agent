@@ -6,15 +6,16 @@ requests are seeded with `request_item`, as intake will write them."""
 
 import asyncio
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from ai_code_change_agent.application.changes.service import CodeChangeService
 from ai_code_change_agent.application.jobs.queue import Job, JobFailedError
-from ai_code_change_agent.application.repositories.resolver import RepositoryResolver
 from ai_code_change_agent.domain.changes.errors import (
     ChangeConflictError,
+    ChangeNotFoundError,
     ConcurrentModificationError,
     ImmutableAssignmentError,
     InvalidTransitionError,
@@ -25,6 +26,7 @@ from ai_code_change_agent.domain.changes.models import (
     ApprovalGate,
     CodeChangeAttempt,
     CodeChangeRequest,
+    RepairEvidence,
 )
 from ai_code_change_agent.domain.changes.states import AttemptStatus as S
 from ai_code_change_agent.orchestration.intake import IntakeHandler
@@ -34,7 +36,9 @@ from ai_code_change_agent.persistence.dynamodb.change_store import (
     DynamoChangeUnitOfWork,
     request_item,
 )
-from tests.support.registry_memory import InMemoryRegistry
+from tests.support.changes import _default_target
+from tests.support.live_repos import live_resolver
+from tests.support.mappings import FakeMappings
 from tests.support.workflow import UnregisteredRepositoryJira
 
 pytestmark = [pytest.mark.floci, pytest.mark.integration]
@@ -52,7 +56,10 @@ def service(table: Table) -> CodeChangeService:
 
 async def seed_request(table: Table, *, repository_id: uuid.UUID | None = None) -> uuid.UUID:
     version = uuid.uuid4() if repository_id is not None else None
-    request = CodeChangeRequest(uuid.uuid4(), "10001", "SHOP-1", "SHOP", repository_id, version)
+    target = _default_target() if repository_id is not None else None
+    request = CodeChangeRequest(
+        uuid.uuid4(), "10001", "SHOP-1", "SHOP", repository_id, version, target=target
+    )
     await table.put(request_item(request, created_at=datetime.now(UTC)))
     return request.id
 
@@ -102,17 +109,115 @@ async def test_the_store_round_trips_the_lifecycle(app_table: Table) -> None:
     assert guard["attempt_id"] == str(aid)
 
 
+async def test_agent_loop_counters_and_repair_evidence_round_trip(app_table: Table) -> None:
+    """The loop counters and repair evidence survive a reload (a resumed or re-leased job reads
+    them back)."""
+    svc, aid = await attempt_at_plan_approval(app_table)
+    await svc.record_agent_usage(aid, 4, 7)  # the planning run
+    await svc.decide(aid, ApprovalGate.PLAN, PLAN, ApprovalDecision.APPROVED, "cli:op")
+    await svc.transition(aid, S.IMPLEMENTING)
+    await svc.record_agent_usage(aid, 9, 30)
+    await svc.transition(aid, S.VALIDATING)
+    evidence = RepairEvidence("f" * 64, "e" * 64, "cycle 2/2; failed checks: plan_scope")
+    repaired = await svc.transition(aid, S.IMPLEMENTING, repair=evidence)
+    stored = await svc.get_attempt(aid)
+    assert stored == repaired and stored is not None
+    assert (stored.repair_count, stored.model_call_count, stored.tool_call_count) == (1, 13, 37)
+    assert (stored.repair_fingerprint, stored.repair_changeset_sha256, stored.repair_note) == (
+        "f" * 64,
+        "e" * 64,
+        evidence.note,
+    )
+    await svc.transition(aid, S.VALIDATING)
+    with pytest.raises(InvalidTransitionError, match="repair_budget_exhausted"):
+        await svc.transition(aid, S.IMPLEMENTING, repair=evidence)  # max_repairs=1: 2 cycles
+    failed = await svc.transition(aid, S.FAILED, failure_code="validation_failed")
+    assert (await svc.get_attempt(aid)) == failed and failed.repair_note == evidence.note
+
+
+async def test_the_live_resolved_target_round_trips_on_request_and_attempt(
+    app_table: Table,
+) -> None:
+    """The canonical identity is stored before the first attempt (request item) and copied to the
+    attempt item; never a credential. A second assignment never replaces it."""
+    from ai_code_change_agent.domain.repositories.target import RepositoryTarget
+    from ai_code_change_agent.domain.repositories.templates import BUILTIN_PROFILE_VERSION_ID
+
+    svc = service(app_table)
+    rid = await seed_request(app_table)
+    target = RepositoryTarget(
+        "github", "Acme", "Shop-Service", "424242", "main", datetime(2026, 12, 2, tzinfo=UTC)
+    )
+    await svc.assign_repository(
+        rid, target.repository_id, BUILTIN_PROFILE_VERSION_ID, target=target
+    )
+    later = RepositoryTarget("github", "acme", "shop-service", "424242", "dev", datetime.now(UTC))
+    await svc.assign_repository(rid, later.repository_id, BUILTIN_PROFILE_VERSION_ID, target=later)
+    attempt = await svc.start_attempt(rid)
+    assert (await svc.get_request(rid)).target == target
+    assert (await svc.get_attempt(attempt.id)).target == target
+    item = await app_table.get(keys.request(rid), consistent=True)
+    assert item is not None and item["repository_target"] == {
+        "provider": "github",
+        "owner": "Acme",
+        "name": "Shop-Service",
+        "provider_repository_id": "424242",
+        "default_branch": "main",
+        "resolved_at": "2026-12-02T00:00:00.000000Z",
+    }
+    assert "github_pat_" not in repr(item)
+
+
 async def test_assignment_of_another_repository_is_refused(app_table: Table) -> None:
     svc = service(app_table)
     rid = await seed_request(app_table)
-    repo, version = uuid.uuid4(), uuid.uuid4()
-    assigned = await svc.assign_repository(rid, repo, version)
+    target = _default_target()
+    repo, version = target.repository_id, uuid.uuid4()
+    assigned = await svc.assign_repository(rid, repo, version, target=target)
     assert assigned.repository_id == repo and assigned.profile_version_id == version
-    assert await svc.assign_repository(rid, repo, version) == assigned
+    assert await svc.assign_repository(rid, repo, version, target=target) == assigned
     with pytest.raises(ImmutableAssignmentError, match=r"^repository_already_assigned$"):
         await svc.assign_repository(rid, uuid.uuid4(), version)
     attempt = await svc.start_attempt(rid)
     assert (attempt.repository_id, attempt.profile_version_id) == (repo, version)
+
+
+async def test_the_resolution_snapshot_round_trips_and_is_never_overwritten(
+    app_table: Table,
+) -> None:
+    svc = service(app_table)
+    rid = await seed_request(app_table)
+    assert (await svc.get_request(rid)).resolution is None
+    snapshot = {
+        "status": "RESOLVED",
+        "summary": "[shop, store] Say goodbye",
+        "keywords": ["shop", "store"],
+        "repositories": [
+            {
+                "repository": "acme/shop-service",
+                "keywords": ["shop", "store"],
+                "description": "The shop",
+                "role": "backend",
+            }
+        ],
+        "resolved_at": "2026-12-10T00:00:00Z",
+    }
+    other = snapshot | {"summary": "[other] Edited", "keywords": ["other"]}
+    await svc.record_resolution(rid, snapshot)
+    assert (await svc.get_request(rid)).resolution == snapshot
+    assert (await svc.record_resolution(rid, other)).resolution == snapshot
+    target = _default_target()
+    await svc.assign_repository(
+        rid, target.repository_id, uuid.uuid4(), target=target, resolution=other
+    )
+    # not even a store write carrying another snapshot replaces it
+    async with uow(app_table) as unit:
+        request = await unit.store.lock_request(rid)
+        assert request is not None
+        await unit.store.update_request(replace(request, resolution=other))
+        await unit.commit()
+    await svc.start_attempt(rid)
+    assert (await svc.get_request(rid)).resolution == snapshot
 
 
 async def test_eight_concurrent_starts_create_one_attempt(app_table: Table) -> None:
@@ -161,7 +266,7 @@ async def test_a_terminal_attempt_releases_its_guard_and_the_next_one_is_number_
     assert (await svc.get_request(rid)).current_attempt_id == second.id
 
 
-async def test_a_rejection_reason_round_trips_and_an_old_item_without_one_reads_none(
+async def test_a_rejection_reason_round_trips_and_an_item_without_one_reads_none(
     app_table: Table,
 ) -> None:
     svc, aid = await attempt_at_plan_approval(app_table)
@@ -173,7 +278,7 @@ async def test_a_rejection_reason_round_trips_and_an_old_item_without_one_reads_
     rid = (await svc.get_attempt(aid)).request_id
     (item,) = await collection(app_table, rid, keys.SK_APPROVAL)
     assert item["reason"] == "wrong module"
-    # an approval written before the field existed (and every approval now) has no attribute
+    # an item without the attribute (every approval) reads as no reason
     await app_table.update(
         keys.approval(rid, aid, rejection.decided_at, rejection.id),
         update="REMOVE #r",
@@ -190,8 +295,8 @@ async def test_a_rejection_reason_round_trips_and_an_old_item_without_one_reads_
 
 
 async def test_a_refused_intake_leaves_the_request_item_blocked(app_table: Table) -> None:
-    """Intake of a Story whose repository is not registered: the job is DEAD with
-    `repository_unknown_repository` and the request item is terminal, not RECEIVED forever."""
+    """Intake of a Story whose Summary names an unmapped keyword: the job is DEAD with
+    `repository_keyword_unknown` and the request item is terminal, not RECEIVED forever."""
     svc = service(app_table)
     rid = await seed_request(app_table)
 
@@ -201,13 +306,13 @@ async def test_a_refused_intake_leaves_the_request_item_blocked(app_table: Table
     handler = IntakeHandler(
         changes=svc,
         jira=UnregisteredRepositoryJira(),
-        resolver=RepositoryResolver(InMemoryRegistry().uow),
+        mappings=FakeMappings(),
+        resolver=live_resolver(),
         start=never,
-        repository_field_configured=False,
     )
     intake = Job(uuid.uuid4(), "code_change.intake", {"code_change_request_id": str(rid)}, 1, 3)
     for _ in range(2):  # the second run is a redelivery: same outcome, no further write
-        with pytest.raises(JobFailedError, match=r"^repository_unknown_repository$"):
+        with pytest.raises(JobFailedError, match=r"^repository_keyword_unknown$"):
             await handler(intake)
         item = await app_table.get(keys.request(rid), consistent=True)
         assert item is not None
@@ -374,6 +479,50 @@ async def test_approvals_are_append_only_and_ordered_by_decided_at(app_table: Ta
     assert await svc.approvals(uuid.uuid4()) == []
 
 
+class StepClock:
+    """Each call is one second later, so creation order is the listing order."""
+
+    def __init__(self) -> None:
+        self._at = datetime(2026, 11, 27, 9, 0, tzinfo=UTC)
+
+    def now(self) -> datetime:
+        self._at += timedelta(seconds=1)
+        return self._at
+
+
+async def test_recent_attempts_come_newest_first_from_gsi2(app_table: Table) -> None:
+    clock, pointers = StepClock(), AttemptPointers()
+    svc = CodeChangeService(lambda: DynamoChangeUnitOfWork(app_table, clock, pointers=pointers))
+    first = (await svc.start_attempt(await seed_request(app_table, repository_id=uuid.uuid4()))).id
+    second = (await svc.start_attempt(await seed_request(app_table, repository_id=uuid.uuid4()))).id
+    await svc.transition(first, S.PREPARING)
+    listed = await svc.recent_attempts(10)
+    assert [x.attempt.id for x in listed] == [second, first]
+    assert listed[1].attempt.status is S.PREPARING and listed[1].updated_at > listed[1].created_at
+    assert [x.attempt.id for x in await svc.recent_attempts(1)] == [second]
+    assert await svc.recent_attempts(0) == []
+
+
+async def test_agent_threads_are_indexed_once_in_run_order(app_table: Table) -> None:
+    clock = StepClock()
+    svc = CodeChangeService(lambda: DynamoChangeUnitOfWork(app_table, clock))
+    aid = (await svc.start_attempt(await seed_request(app_table, repository_id=uuid.uuid4()))).id
+    planning = f"attempt:{aid}:planning:0000000f"
+    implementation = f"attempt:{aid}:implementation:0:00000001"
+    await svc.record_agent_thread(aid, planning)
+    await svc.record_agent_thread(aid, implementation)
+    await svc.record_agent_thread(aid, planning)  # a repeat changes nothing
+    assert await svc.agent_threads(aid) == [planning, implementation]
+    item = await app_table.get(keys.agent_thread(aid, planning))
+    assert item is not None and item["PK"] == f"ATTEMPT#{aid}" and item["entity"] == "agent_thread"
+    with pytest.raises(ValueError, match="does not belong"):
+        await svc.record_agent_thread(aid, f"attempt:{uuid.uuid4()}:planning:00000000")
+    other = uuid.uuid4()
+    with pytest.raises(ChangeNotFoundError):
+        await svc.record_agent_thread(other, f"attempt:{other}:planning:00000000")
+    assert await svc.agent_threads(uuid.uuid4()) == []
+
+
 async def test_the_attempt_pointer_is_cached_after_commit_only(app_table: Table) -> None:
     pointers = AttemptPointers()
     svc = CodeChangeService(lambda: uow(app_table, pointers))
@@ -405,3 +554,40 @@ def test_the_pointer_cache_is_bounded() -> None:
         pointers.put("t", aid, aid)
     assert pointers.get("t", ids[0]) is None
     assert pointers.get("t", ids[2]) == ids[2]
+
+
+async def test_the_task_option_snapshot_is_recorded_once_and_its_absence_reads_none(
+    app_table: Table,
+) -> None:
+    """The attempt's task-option snapshot round-trips; a write that would replace or clear it is
+    refused by the store; an item without the field reads as not recorded."""
+    from ai_code_change_agent.domain.changes.models import TaskOption
+
+    svc = service(app_table)
+    rid = await seed_request(app_table, repository_id=uuid.uuid4())
+    aid = (await svc.start_attempt(rid)).id
+    assert (await svc.get_attempt(aid)).task_options is None
+    recorded = await svc.record_task_options(aid, [TaskOption.ADD_TESTS])
+    assert (await svc.get_attempt(aid)) == recorded
+    assert recorded.task_options == (TaskOption.ADD_TESTS,)
+
+    current = await svc.get_attempt(aid)
+    for forged in ((), None):
+        async with uow(app_table) as u:
+            with pytest.raises(ChangeConflictError, match="task_options_immutable"):
+                await u.store.update_attempt(
+                    replace(current, task_options=forged, row_version=current.row_version + 1),
+                    expected_version=current.row_version,
+                )
+    assert (await svc.get_attempt(aid)).task_options == (TaskOption.ADD_TESTS,)
+
+    empty_rid = await seed_request(app_table, repository_id=uuid.uuid4())
+    empty = await svc.start_attempt(empty_rid)
+    assert (await svc.record_task_options(empty.id, ())).task_options == ()
+    assert (await svc.get_attempt(empty.id)).task_options == ()
+
+    item = await app_table.get(keys.attempt(rid, aid), consistent=True)
+    assert item is not None
+    item.pop("task_options")
+    await app_table.put(item)
+    assert (await svc.get_attempt(aid)).task_options is None

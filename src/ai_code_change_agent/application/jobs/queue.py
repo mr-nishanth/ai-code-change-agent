@@ -1,8 +1,12 @@
 """Durable job queue port. Adapter: `DynamoSqsJobQueue` (DynamoDB state, SQS delivery, outbox
 relayed by the worker's dispatcher role)."""
 
+import contextlib
 import uuid
+from collections.abc import Iterator
+from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
 from typing import Any, Protocol
 
@@ -26,6 +30,48 @@ class Job:
     last_error: str | None = None  # the code a DEAD job ended with (on_dead hooks only)
 
 
+@dataclass(frozen=True)
+class JobClaim:
+    """The job a handler runs for and the worker's lease owner token (`Worker.owner`)."""
+
+    job_id: uuid.UUID
+    owner: str
+
+
+_CLAIM: ContextVar[JobClaim | None] = ContextVar("acca_job_claim", default=None)
+
+
+def current_claim() -> JobClaim | None:
+    """The claim of the job the current task runs for (None outside a worker handler)."""
+    return _CLAIM.get()
+
+
+@contextlib.contextmanager
+def claimed(claim: JobClaim) -> Iterator[None]:
+    """Set the current claim for the code inside (the worker wraps each handler run)."""
+    token = _CLAIM.set(claim)
+    try:
+        yield
+    finally:
+        _CLAIM.reset(token)
+
+
+@dataclass(frozen=True)
+class JobLease:
+    """The authoritative lease of one job, read strongly consistent from the job item."""
+
+    status: JobStatus
+    owner: str | None
+    expires_at: datetime | None
+
+
+class JobLeaseReader(Protocol):
+    async def job_lease(self, job_id: uuid.UUID) -> JobLease | None:
+        """The job's status and lease (None when the job item does not exist). Never decided by
+        the item's TTL: the caller compares `expires_at` itself."""
+        ...
+
+
 class JobRetryableError(Exception):
     """A temporary failure: the job is retried with backoff while attempts remain.
 
@@ -33,8 +79,9 @@ class JobRetryableError(Exception):
     attribute (for example `JiraRateLimitError`) makes the worker wait at least that long, up
     to its 900 s maximum backoff."""
 
-    def __init__(self, code: str) -> None:
+    def __init__(self, code: str, *, retry_after_seconds: float | None = None) -> None:
         self.code = code
+        self.retry_after_seconds = retry_after_seconds
         super().__init__(code)
 
 

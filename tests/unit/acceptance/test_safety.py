@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 
 import pytest
+from tests.support.fake_github import FAKE_PAT
 
 from ai_code_change_agent.acceptance.model import GitInfo
 from ai_code_change_agent.acceptance.safety import (
@@ -24,10 +25,7 @@ def _git(root: Path, *, dirty: str = "", primary: Path | None = None) -> GitInfo
 def _settings(**overrides: object) -> Settings:
     values: dict[str, object] = {
         "app_env": "development",
-        "ACCA_AWS_ENDPOINT_URL": "http://127.0.0.1:4566",
-        "code_change_delivery_enabled": False,
-        "github_pr_create_enabled": False,
-        "jira_reporting_enabled": False,
+        "APP_AWS_ENDPOINT_URL": "http://127.0.0.1:4566",
     }
     values.update(overrides)
     return Settings(_env_file=None, **values)  # type: ignore[arg-type]
@@ -74,26 +72,73 @@ def test_backups_are_forbidden(tmp_path: Path) -> None:
     assert "backups" in safety.reason
 
 
-def test_the_named_main_checkout_is_forbidden() -> None:
-    root = Path("/Users/nishanth/Documents/tekion/ai-code-change-agent")
-    safety = inspect_safety(root, _git(root, primary=Path("/somewhere-else")), settings=_settings())
-    assert safety.may_run_suite is False
-    assert safety.reason is not None
+def test_a_worktree_inside_the_primary_checkout_may_run(tmp_path: Path) -> None:
+    """No fixed path: the primary checkout comes from git, wherever it lives; a worktree nested
+    in it is not the checkout itself."""
+    primary = tmp_path / "main-checkout"
+    root = primary / ".worktrees" / "feature"
+    root.mkdir(parents=True)
+    safety = inspect_safety(
+        root, _git(root, primary=primary), settings=_settings(), credentials=lambda _s: True
+    )
+    assert safety.may_run_suite is True and safety.reason is None
+
+
+def test_the_backups_beside_the_primary_checkout_are_forbidden(tmp_path: Path) -> None:
+    primary = tmp_path / "main-checkout"
+    root = tmp_path / "acca-backups"  # the folder itself (a copy inside it is refused by name)
+    root.mkdir(parents=True)
+    safety = inspect_safety(root, _git(root, primary=primary), settings=_settings())
+    assert safety.may_run_suite is False and safety.reason is not None
     assert "forbidden checkout" in safety.reason
+
+
+def test_no_fixed_checkout_path_is_compiled_in() -> None:
+    source = Path(inspect_safety.__code__.co_filename).read_text()
+    assert "/Users/" not in source and "/home/" not in source
+
+
+@pytest.mark.parametrize(
+    ("configured", "reason"),
+    [
+        (
+            {"app_github_token": FAKE_PAT},
+            "GitHub credentials are configured",
+        ),
+        (
+            {
+                "jira_base_url": "https://tenant.atlassian.net",
+                "jira_email": "bot@example.invalid",
+                "jira_api_token": "t",
+            },
+            "Jira REST is configured",
+        ),
+    ],
+)
+def test_settings_that_could_write_do_not_start_the_suite(
+    tmp_path: Path, configured: dict[str, object], reason: str
+) -> None:
+    safety = inspect_safety(
+        tmp_path, _git(tmp_path), settings=_settings(**configured), credentials=lambda _s: True
+    )
+    assert safety.may_run_suite is False and safety.local_only is False
+    assert safety.reason == reason
 
 
 def test_delivery_and_bad_credentials_do_not_start_the_suite(tmp_path: Path) -> None:
     safety = inspect_safety(
         tmp_path,
         _git(tmp_path),
-        settings=_settings(code_change_delivery_enabled=True),
+        settings=_settings(
+            app_github_token=FAKE_PAT,
+        ),
         credentials=lambda _settings: False,
     )
     assert safety.may_run_suite is False
     assert safety.local_only is False
     assert safety.may_run_static is True
     assert safety.reason is not None
-    assert "CODE_CHANGE_DELIVERY_ENABLED" in safety.reason
+    assert "GitHub credentials" in safety.reason
     assert "dummy" in safety.reason
 
 

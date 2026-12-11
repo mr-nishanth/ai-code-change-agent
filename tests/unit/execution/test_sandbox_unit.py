@@ -39,6 +39,7 @@ async def test_the_container_argv_is_fixed_and_hardened(tmp_path: Path) -> None:
         for flag in (
             "--network none",
             "--read-only",
+            "--init",
             "--cap-drop ALL",
             "--security-opt no-new-privileges",
             "--pull never",
@@ -48,6 +49,8 @@ async def test_the_container_argv_is_fixed_and_hardened(tmp_path: Path) -> None:
         for banned in ("--privileged", "docker.sock", "unconfined", "--cap-add", "-v ", "host"):
             assert banned not in text
         assert text.endswith("img:1 sleep 7200")
+        disk = SandboxLimits().disk_bytes  # bounds one file a single command can write
+        assert f"--ulimit fsize={disk}:{disk}" in text
         assert ("readonly" in text) is (not writable)
         assert not [a for a in argv if a.startswith("--env") and "TOKEN" in a]
 
@@ -123,6 +126,11 @@ async def test_the_manager_cleans_up_a_failed_start(tmp_path: Path) -> None:
         await manager.start(handle, tmp_path, writable=True)
     assert runner.removals()
     runner.on_run = lambda argv: ProcessResult(0, b"id", b"", False, False)
+    with pytest.raises(WorkspaceRuntimeError, match="sandbox_start_failed"):
+        await manager.start(handle, tmp_path, writable=False)  # no keeper pid: refused, removed
+    runner.on_run = lambda argv: ProcessResult(
+        0, b"7\n" if argv[1] == "exec" else b"id", b"", False, False
+    )
     sb = await manager.start(handle, tmp_path, writable=False)
     await manager.stop(sb)
     assert runner.removals()[-1][-1] == sb.id

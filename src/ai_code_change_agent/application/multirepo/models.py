@@ -8,6 +8,8 @@ from typing import Any, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from ai_code_change_agent.domain.repositories.target import RepositoryTarget
+
 
 class ParentStatus(StrEnum):
     RUNNING = "RUNNING"
@@ -41,7 +43,7 @@ class ReportState(StrEnum):
     SUCCEEDED = "SUCCEEDED"  # Jira confirmed the comment; its id is stored
     RETRYABLE_FAILURE = "RETRYABLE_FAILURE"  # 429/5xx/timeout: reconcile, then retry
     PERMANENT_FAILURE = "PERMANENT_FAILURE"  # 401/403/404/invalid key or retries exhausted
-    DISABLED = "DISABLED"  # JIRA_REPORTING_ENABLED=false
+    DISABLED = "DISABLED"  # Jira REST is not configured
 
 
 @dataclass(frozen=True)
@@ -85,6 +87,10 @@ class Child:
     pr_url: str | None = None
     branch: str | None = None
     failure_code: str | None = None
+    # The repository as the live check authorised it at start (canonical owner/name, provider id,
+    # default branch; never a credential). The child's attempt stores it, and every baseline read
+    # and the publisher use it with their own live re-checks.
+    target: RepositoryTarget | None = None
 
     @property
     def terminal(self) -> bool:

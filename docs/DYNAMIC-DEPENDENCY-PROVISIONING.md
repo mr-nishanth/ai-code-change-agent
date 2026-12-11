@@ -22,7 +22,7 @@ Sandbox network is `--network none` in code. The removed name `WORKSPACE_NETWORK
 
 ## Workspace cleanup is a different mechanism
 
-`destroy_attempt_workspaces` removes workspaces and sandbox containers that belong to the attempt currently opening a workspace. `DockerWorkspaceRuntime.sweep` has been removed. Nothing scans the workspace root by age. A workspace left by a different attempt is not reaped by dependency `reap_orphans` and is not reaped by `destroy_attempt_workspaces`. That orphan gap is open. See [architecture/HLD.md](architecture/HLD.md#10-known-limitations).
+`destroy_attempt_workspaces` removes workspaces and sandbox containers that belong to the attempt currently opening a workspace. Workspaces of other attempts are handled by the workspace reaper (`DockerWorkspaceRuntime.reap_stale_workspaces`, worker start-up and every maintenance round), which decides from the job item's lease and the attempt's status, never from age alone. Dependency `reap_orphans` covers only resolver, installer and egress-proxy containers. See [OPERATIONS-RUNBOOK.md](OPERATIONS-RUNBOOK.md#6-workspace-limits-and-the-workspace-reaper).
 
 ## Failure codes
 
@@ -36,7 +36,8 @@ Sandbox network is `--network none` in code. The removed name `WORKSPACE_NETWORK
 | `dependency_wheel_unavailable` | No binary wheel |
 | `dependency_python_unsupported` | Wheel does not match the image Python |
 | `dependency_platform_unsupported` | Wheel platform does not match |
-| `dependency_manifest_invalid` | Repository manifest could not be read as data |
+| `dependency_manifest_invalid` | Repository manifest could not be read as data, or only formats the platform cannot provision from |
+| `dependency_manifest_conflict` | `uv.lock` and `poetry.lock` with `[tool.poetry]`: no safe choice of lockfile |
 | `dependency_preparation_timeout` | Preparation exceeded `DEPENDENCY_TIMEOUT_SECONDS` |
 | `dependency_preparation_failed` | Host error during preparation |
 | `dependency_preparation_unavailable` | Preparer could not run |
@@ -50,6 +51,6 @@ Sandbox network is `--network none` in code. The removed name `WORKSPACE_NETWORK
 
 ## Supply chain
 
-Manifests (`uv.lock`, then `pyproject.toml`, then requirements files) are parsed as data. They are not executed. The resolver has no application credentials. The sandbox never receives the index URL as a network route. Bundles are content-addressed and re-hashed on reuse.
+Manifests (`uv.lock`, then `pyproject.toml`, then requirements files; a `pyproject.toml` with missing or empty `[project].dependencies` leaves runtime dependencies to a runtime requirements file, never to dev-only ones, even past a `uv.lock` that locks none) are parsed as data. They are not executed. Exact rules, the repository inventory and its limits: [ADR-010, amendment on manifest discovery](decisions/ADR-010-dynamic-dependency-provisioning.md#amendment-manifest-discovery-2026-12-04). The resolver has no application credentials. The sandbox never receives the index URL as a network route. Bundles are content-addressed and re-hashed on reuse.
 
 What this repository does not do: a per-attempt image digest pin beyond the cache key's image id, and an offline vulnerability audit. Those are not implemented. Do not describe them as running.

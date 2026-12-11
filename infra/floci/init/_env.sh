@@ -6,13 +6,13 @@
 # endpoint aborts before a single AWS call is made. The developer's AWS profile,
 # config and credentials files are never read.
 #
-# Input: ACCA_FLOCI_ENDPOINT_URL (default http://127.0.0.1:4566). Only plain http
+# Input: FLOCI_ENDPOINT_URL (default http://127.0.0.1:4566). Only plain http
 # on 127.0.0.1, localhost or [::1] with a numeric port is accepted, so a second
 # Floci on another loopback port (for example 4577) can be targeted. Any
 # AWS_ENDPOINT_URL from the caller is ignored and replaced; it is exported only
 # for the AWS CLI inside these scripts.
 
-_acca_endpoint="${ACCA_FLOCI_ENDPOINT_URL:-http://127.0.0.1:4566}"
+_acca_endpoint="${FLOCI_ENDPOINT_URL:-http://127.0.0.1:4566}"
 _acca_endpoint="${_acca_endpoint%/}"
 case "$_acca_endpoint" in
   http://127.0.0.1:*) _acca_port="${_acca_endpoint#http://127.0.0.1:}" ;;
@@ -50,7 +50,7 @@ log() {
 }
 
 # Wait up to 60 s for Floci to report healthy.
-if [ -z "${ACCA_FLOCI_HEALTHY:-}" ]; then
+if [ -z "${FLOCI_HEALTHY:-}" ]; then
   _floci_waited=0
   until curl -fsS -m 2 -o /dev/null "$AWS_ENDPOINT_URL/_floci/health"; do
     if [ "$_floci_waited" -ge 60 ]; then
@@ -61,6 +61,6 @@ if [ -z "${ACCA_FLOCI_HEALTHY:-}" ]; then
     _floci_waited=$((_floci_waited + 2))
   done
   unset _floci_waited
-  ACCA_FLOCI_HEALTHY=1
-  export ACCA_FLOCI_HEALTHY
+  FLOCI_HEALTHY=1
+  export FLOCI_HEALTHY
 fi

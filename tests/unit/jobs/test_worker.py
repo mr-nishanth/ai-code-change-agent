@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import json
 import uuid
 from typing import Any
 
@@ -16,6 +17,12 @@ from ai_code_change_agent.application.jobs.queue import (
     JobStatus,
 )
 from ai_code_change_agent.application.jobs.worker import Worker, backoff_seconds
+from ai_code_change_agent.core.logging import (
+    REDACTED,
+    bind_log_context,
+    configure_logging,
+    get_logger,
+)
 from ai_code_change_agent.domain.webhooks.models import PersistenceError
 
 
@@ -105,6 +112,36 @@ async def test_success_completes_the_job() -> None:
     assert await worker(q, {"k.one": ok}).run_once() is not None
     assert len(seen) == 1 and len(q.completed) == 1 and q.failed == []
     assert await worker(q, {"k.one": ok}).run_once() is None  # nothing left
+
+
+async def test_each_job_runs_inside_its_own_job_context() -> None:
+    """The composition root uses this for the per-job GitHub request budget: every handler run
+    gets a fresh context, entered and exited around it, even when the handler fails."""
+    entered: list[uuid.UUID] = []
+    exited: list[uuid.UUID] = []
+    inside: list[bool] = []
+
+    @contextlib.contextmanager
+    def per_job(j: Job) -> Any:
+        entered.append(j.id)
+        try:
+            yield
+        finally:
+            exited.append(j.id)
+
+    async def handler(j: Job) -> None:
+        inside.append(entered[-1] == j.id and j.id not in exited)
+        if j.kind == "k.bad":
+            raise JobRetryableError("transient")
+
+    first, second = job(), job("k.bad")
+    q = MemoryQueue([first, second])
+    w = Worker(q, {"k.one": handler, "k.bad": handler}, lease_seconds=60,
+               heartbeat_seconds=30, poll_seconds=0.01, job_context=per_job)  # fmt: skip
+    await w.run_once()
+    await w.run_once()
+    assert entered == exited == [first.id, second.id] and inside == [True, True]
+    assert q.completed == [first.id] and [f[1] for f in q.failed] == ["transient"]
 
 
 async def test_a_claimed_job_is_logged_with_its_attempt_and_never_its_payload() -> None:
@@ -830,3 +867,40 @@ async def test_a_dead_hook_cut_off_by_the_maintenance_budget_counts_as_a_failure
     stop.set()
     await asyncio.wait_for(task, 2)
     assert q.settled == [(dead.id, True)]  # toward DEAD_HOOK_MAX_FAILURES, then abandoned
+
+
+async def test_every_log_line_of_a_job_carries_its_correlation_ids_and_no_secret(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    configure_logging("INFO", json_output=True)
+    rid, aid = str(uuid.uuid4()), str(uuid.uuid4())
+    payload = {
+        "code_change_request_id": rid, "jira_issue_key": "SHOP-1", "attempt_id": aid,
+        "api_token": "s3cret-value", "story": "private story text",
+    }  # fmt: skip
+
+    async def handler(j: Job) -> None:
+        bind_log_context(attempt_id="bound-by-the-step")
+        get_logger("handler").info("inside_handler", api_token="s3cret-value")
+
+    claimed = Job(uuid.uuid4(), "k.one", payload, 1, 3)
+    other = Job(uuid.uuid4(), "k.one", {}, 1, 3)
+    q = MemoryQueue([claimed, other])
+    w = Worker(q, {"k.one": handler}, lease_seconds=60, heartbeat_seconds=30, poll_seconds=0.01)
+    await w.run_once()
+    await w.run_once()
+    text = capsys.readouterr().out
+    lines = [json.loads(x) for x in text.splitlines() if x.startswith("{")]
+    first = [x for x in lines if x.get("job_id") == str(claimed.id)]
+    assert [x["event"] for x in first] == ["job_claimed", "inside_handler", "job_succeeded"]
+    for line in first:
+        assert (line["code_change_request_id"], line["issue_key"]) == (rid, "SHOP-1")
+        assert line["job_kind"] == "k.one"
+    assert [x["attempt_id"] for x in first] == [aid, "bound-by-the-step", aid]
+    assert first[1]["api_token"] == REDACTED
+    assert "s3cret-value" not in text and "private story text" not in text
+    # the next job starts clean: nothing of the first one leaks into its lines
+    for line in (x for x in lines if x.get("job_id") == str(other.id)):
+        assert not {"issue_key", "code_change_request_id"} & set(line)
+        assert line.get("attempt_id") in (None, "bound-by-the-step")
+    assert get_logger("after").info("outside") is None

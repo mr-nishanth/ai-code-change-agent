@@ -25,7 +25,11 @@ from typing import Any, TextIO
 from ai_code_change_agent.application.artifacts.redaction import find_secrets
 from ai_code_change_agent.application.jira.reports import ReportRecord, ReportState
 from ai_code_change_agent.cli.stores import CliStores
-from ai_code_change_agent.composition import build_cost_reporter, worker_app
+from ai_code_change_agent.composition import (
+    build_cost_reporter,
+    require_execution_image,
+    worker_app,
+)
 from ai_code_change_agent.core.config import Settings, get_settings
 from ai_code_change_agent.core.logging import configure_logging, get_logger
 from ai_code_change_agent.domain.changes.models import (
@@ -56,6 +60,10 @@ def add_parsers(top: argparse._SubParsersAction) -> None:  # type: ignore[type-a
     rlist.add_argument("--limit", type=int, default=20, help="newest reports read (max 200)")
     rshow = rsub.add_parser("show", help="one report (never its comment text)")
     rshow.add_argument("report_id")
+    rrequeue = rsub.add_parser(
+        "requeue", help="post a permanently failed report again (after fixing the cause)"
+    )
+    rrequeue.add_argument("report_id")
     jobs = top.add_parser("jobs", help="inspect the job queue")
     jsub = jobs.add_subparsers(dest="command", required=True)
     dlq = jsub.add_parser(
@@ -72,7 +80,7 @@ def add_parsers(top: argparse._SubParsersAction) -> None:  # type: ignore[type-a
     sub = changes.add_subparsers(dest="command", required=True)
     retry = sub.add_parser(
         "retry-child",
-        help="re-run one failed child of a multi-repository Story (and those it blocked)",
+        help="re-run one failed child of a multi-repository issue (and those it blocked)",
     )
     retry.add_argument("child", type=uuid.UUID)
     show = sub.add_parser("show", help="show an attempt and its approvals")
@@ -129,8 +137,9 @@ def _approver(settings: Settings, sts: Any) -> tuple[str, str, bool]:
 
 async def _worker(once: bool) -> None:
     settings = get_settings()
-    # the API configures this in main.py; the worker is its own process and must do it too
+    # the Lambda handler configures this on its cold start; the worker must do it too
     configure_logging(settings.log_level, json_output=settings.log_json)  # redacts secret keys
+    await asyncio.to_thread(require_execution_image, settings)  # no job is taken without it
     async with worker_app(settings) as app:
         summarised = False
 
@@ -275,6 +284,15 @@ async def _changes(args: argparse.Namespace, out: TextIO) -> None:
 async def _reports(args: argparse.Namespace, out: TextIO) -> None:
     """Delivery state of app-posted Jira comments (DurableJiraReporter); never the text."""
     store = CliStores(get_settings()).reports()
+    if args.command == "requeue":
+        done = await store.requeue(args.report_id)
+        out.write(
+            f"report {args.report_id} requeued; the worker posts it on its next relay tick\n"
+            if done
+            else f"report {args.report_id} not requeued (it must exist, be FAILED_PERMANENT and "
+            "not cancelled or missing its text)\n"
+        )
+        return
     if args.command == "show":
         record = await store.get(args.report_id)
         if record is None:

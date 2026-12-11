@@ -32,15 +32,6 @@ class CommandKind(StrEnum):
     INSTALL = "install"
 
 
-KIND_CAPABILITY: Mapping[CommandKind, str] = {
-    CommandKind.TEST: "test_run",
-    CommandKind.BUILD: "build_run",
-    CommandKind.LINT: "lint_run",
-    CommandKind.FORMAT_CHECK: "format_check",
-    CommandKind.INSTALL: "dependency_install",
-}
-
-
 @dataclass(frozen=True)
 class CommandRule:
     """One permitted command shape: exact prefix, then only listed flags and bounded positionals."""
@@ -102,6 +93,17 @@ DEFAULT_TOOLCHAINS: tuple[ToolchainPolicy, ...] = (
                 max_positional=5,
             ),
             _rule(K.FORMAT_CHECK, "ruff", "format", "--check", positional=_PATH, max_positional=5),
+            # The platform's syntax check of changed files. -I: the repository is not on
+            # sys.path, so no file in it can stand in for py_compile.
+            _rule(
+                K.BUILD,
+                "python",
+                "-I",
+                "-m",
+                "py_compile",
+                positional=_PATH,
+                max_positional=50,
+            ),
             _rule(
                 K.LINT,
                 "mypy",
@@ -125,16 +127,6 @@ class CommandPolicy:
         self.policy_id = policy_id
         self.version = version
         self._toolchains = {t.family: t for t in toolchains}
-
-    @property
-    def families(self) -> tuple[str, ...]:
-        return tuple(sorted(self._toolchains))
-
-    def describe(self) -> dict[str, tuple[str, ...]]:
-        return {f: tuple(sorted(t.executables)) for f, t in sorted(self._toolchains.items())}
-
-    def has_family(self, family: str) -> bool:
-        return family in self._toolchains
 
     def check(
         self,

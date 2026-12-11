@@ -5,8 +5,10 @@ a diff). Patterns are deliberately conservative: a false positive blocks or mask
 leaks, so unclear cases are treated as secrets.
 """
 
+import json
 import re
 from dataclasses import dataclass
+from typing import Literal
 
 REDACTION_VERSION = "1"
 MARKER = "[REDACTED:{kind}]"
@@ -21,7 +23,12 @@ _PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("aws_access_key", re.compile(r"\b(?:AKIA|ASIA|AIDA|AROA)[0-9A-Z]{16}\b")),
     (
         "github_token",
-        re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})\b"),
+        # classic, OAuth, user/server-to-server (ghs_: GitHub App installation, including the
+        # newer ghs_<app id>_<jwt> form) and fine-grained (github_pat_) tokens
+        # (github_pat_ from 20 characters, as Settings accepts 20..250)
+        re.compile(
+            r"(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9_.-]{30,}|github_pat_[A-Za-z0-9_]{20,})"
+        ),
     ),
     ("anthropic_key", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}")),
     ("api_key", re.compile(r"\bsk-[A-Za-z0-9]{24,}\b")),
@@ -81,3 +88,35 @@ def redact_text(text: str) -> tuple[str, int]:
         last = f.end
     out.append(text[last:])
     return "".join(out), len(findings)
+
+
+_STORABLE_ROUNDS = 6
+WITHHELD = MARKER.format(kind="output_withheld")
+
+
+def storable_text(text: str, limit: int, *, keep: Literal["head", "tail"] = "tail") -> str:
+    """`text` made safe for a string field of a stored JSON artifact: secrets redacted, then cut to
+    `limit` characters (the head or the tail), so the artifact layer's redaction of the serialised
+    JSON finds nothing left to change. Without this, that later redaction can swallow the backslash
+    of an escaped quote (invalid JSON) or grow a field past its limit (schema invalid), and the
+    stored report would no longer load.
+
+    Each round redacts, cuts and then checks the JSON-escaped form too (escaping can turn a short,
+    harmless value into a match). Text that does not settle is withheld rather than stored."""
+    if limit <= 0:
+        return ""
+    out = text
+    for _ in range(_STORABLE_ROUNDS):
+        out, _ = redact_text(out)
+        out = out[-limit:] if keep == "tail" else out[:limit]
+        encoded = json.dumps(out)  # ASCII, as canonical_json writes it
+        if not find_secrets(out) and not find_secrets(encoded):
+            return out
+        cleaned, _ = redact_text(encoded)
+        try:
+            decoded = json.loads(cleaned)
+        except ValueError:
+            decoded = None
+        # a match that ended inside an escaped quote breaks the JSON: quotes become apostrophes
+        out = decoded if isinstance(decoded, str) else out.replace('"', "'")
+    return WITHHELD[:limit]

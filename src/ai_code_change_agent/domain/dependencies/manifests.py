@@ -7,6 +7,7 @@ stay confined inside ``repo_root`` with symlink, FIFO and size protections.
 
 from __future__ import annotations
 
+import heapq
 import os
 import re
 import shlex
@@ -21,6 +22,30 @@ from urllib.parse import urlsplit
 from packaging.markers import InvalidMarker, Marker
 from packaging.utils import canonicalize_name
 
+from ai_code_change_agent.domain.dependencies.inventory import (
+    DirEntry,
+    EntryKind,
+    InventoryReader,
+    ManifestType,
+    RepositoryInventory,
+    failed_inventory,
+    load_ini,
+    scan_repository,
+    setup_cfg_declares_dependencies,
+    storable_path,
+)
+from ai_code_change_agent.domain.dependencies.paths import (
+    MAX_MANIFEST_BYTES as MAX_MANIFEST_BYTES,
+)
+from ai_code_change_agent.domain.dependencies.paths import (
+    REQUIREMENTS_DEV_FILES,
+    REQUIREMENTS_DIR_RUNTIME_FILES,
+    REQUIREMENTS_RUNTIME_FILES,
+    toml_keys_too_deep,
+)
+from ai_code_change_agent.domain.dependencies.paths import (
+    validate_manifest_relpath as validate_manifest_relpath,
+)
 from ai_code_change_agent.domain.dependencies.policy import (
     DependencyFailureCode,
     DependencyPolicyError,
@@ -35,19 +60,15 @@ from ai_code_change_agent.domain.dependencies.policy import (
     wheel_identity,
 )
 
-MAX_MANIFEST_BYTES = 1_048_576
 MAX_TOTAL_MANIFEST_BYTES = 5_242_880
 MAX_INCLUDE_DEPTH = 5
 MAX_INCLUDE_FILES = 20
-_MAX_RELPATH_LENGTH = 300
 
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _DIR_FLAGS = os.O_RDONLY | _NOFOLLOW | _DIRECTORY
 
-_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
-_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _SHA256_PREFIX_RE = re.compile(r"^sha256:([0-9a-f]{64})$")
 _WHEEL_TAGS_RE = re.compile(
     r"^[A-Za-z0-9](?:[A-Za-z0-9._]*[A-Za-z0-9])?-[A-Za-z0-9.!+_]+"
@@ -56,30 +77,6 @@ _WHEEL_TAGS_RE = re.compile(
 
 _TEST_DEV_GROUP_NAMES = frozenset(
     {"dev", "test", "tests", "testing", "lint", "typing", "typecheck", "check", "qa", "ci"}
-)
-_REQUIREMENTS_RUNTIME_FILES = ("requirements.txt",)
-# older layouts: a requirements/ directory (used only when there is no root requirements.txt)
-_REQUIREMENTS_DIR_RUNTIME_FILES = (
-    "requirements/base.txt",
-    "requirements/common.txt",
-    "requirements/prod.txt",
-    "requirements/production.txt",
-    "requirements/requirements.txt",
-)
-_REQUIREMENTS_DEV_FILES = (
-    "requirements-test.txt",
-    "requirements-tests.txt",
-    "requirements-testing.txt",
-    "requirements-dev.txt",
-    "requirements_dev.txt",
-    "requirements_test.txt",
-    "test-requirements.txt",
-    "dev-requirements.txt",
-    "requirements/test.txt",
-    "requirements/tests.txt",
-    "requirements/testing.txt",
-    "requirements/dev.txt",
-    "requirements/development.txt",
 )
 # `-e .` / `.` install the repository itself; tests already run from its source tree
 _SELF_INSTALL_LINES = frozenset({"-e .", "-e ./", "--editable .", "--editable=.", ".", "./"})
@@ -100,6 +97,25 @@ _SAFE_BUILD_BACKENDS = frozenset(
         "pdm.backend",
         "uv_build",
     }
+)
+_POETRY_DEPENDENCY_KEYS = ("source", "dependencies", "dev-dependencies", "group")
+# a root manifest of one of these types that was not a source of the selection is reported
+_NOT_SELECTED_WARNINGS: Mapping[ManifestType, str] = {
+    "requirements": "requirements_files_not_selected",
+    "setup_py": "unread_setup_py",
+    "setup_cfg": "unread_setup_cfg",
+    "pipfile": "unread_pipfile",
+    "pipfile_lock": "unread_pipfile_lock",
+    "poetry_lock": "unread_poetry_lock",
+    "uv_lock": "uv_lock_not_selected",
+    "pdm_lock": "unread_pdm_lock",
+    "environment_yml": "unread_environment_yml",
+}
+# `DependencyPolicyError.detail` is partly repository text: only fixed codes (two or more words
+# joined by "_", which no normalised package name is) and, for these codes, the path are logged
+_DETAIL_CODE_RE = re.compile(r"[a-z0-9]+(?:_[a-z0-9]+)+")
+_PATH_DETAIL_CODES = frozenset(
+    {"missing_include", "manifest_too_large", "invalid_utf8", "unsupported_legacy_manifest"}
 )
 _FORBIDDEN_PIP_FLAGS = frozenset(
     {
@@ -182,50 +198,36 @@ class ManifestDiscoveryResult:
     categories: CategorizedDependencies = field(default_factory=CategorizedDependencies)
     build_system: tuple[str, ...] = ()
     provisioned: tuple[DependencyRequest, ...] = ()
+    # what the repository contains (informational): never an input of selection or provisioning
+    inventory: RepositoryInventory = field(default_factory=RepositoryInventory)
+    # fixed codes: what was not read, or read differently than a reader might assume
+    warnings: tuple[str, ...] = ()
 
 
-class _RepoReader(Protocol):
-    def exists_regular(self, relpath: str) -> bool: ...
+class _RepoReader(InventoryReader, Protocol):
     def read_text(self, relpath: str) -> str: ...
 
 
-def validate_manifest_relpath(raw: str, *, base_dir: str = "") -> str:
-    """Validate and normalise a repository-relative manifest path, preventing escapes."""
-    text = raw.strip()
-    if (
-        not text
-        or len(text) > _MAX_RELPATH_LENGTH
-        or "://" in text
-        or "\\" in text
-        or _CONTROL_RE.search(text)
-        or text.startswith(("/", "~"))
-        or _WINDOWS_DRIVE_RE.match(text)
-    ):
-        raise DependencyPolicyError(
-            DependencyFailureCode.MANIFEST_INVALID, detail="unsafe_manifest_path"
-        )
-    combined = f"{base_dir}/{text}" if base_dir else text
-    stack: list[str] = []
-    for part in combined.split("/"):
-        if part in {"", "."}:
-            continue
-        if part == "..":
-            if not stack:
-                raise DependencyPolicyError(
-                    DependencyFailureCode.MANIFEST_INVALID, detail="manifest_path_escape"
-                )
-            stack.pop()
-            continue
-        if part == ".git" or part.startswith(".env"):
-            raise DependencyPolicyError(
-                DependencyFailureCode.MANIFEST_INVALID, detail="unsafe_manifest_path"
-            )
-        stack.append(part)
-    if not stack:
-        raise DependencyPolicyError(
-            DependencyFailureCode.MANIFEST_INVALID, detail="empty_manifest_path"
-        )
-    return "/".join(stack)
+def _dir_entry(item: os.DirEntry[str]) -> DirEntry:
+    kind: EntryKind = "other"
+    size = 0
+    try:
+        if item.is_symlink():
+            kind = "symlink"
+        elif item.is_dir(follow_symlinks=False):
+            kind = "directory"
+        elif item.is_file(follow_symlinks=False):
+            kind, size = "file", item.stat(follow_symlinks=False).st_size
+    except OSError:
+        kind = "other"
+    return DirEntry(item.name, kind, size)
+
+
+def _is_regular_file(name: str, dir_fd: int) -> bool:
+    try:
+        return stat.S_ISREG(os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode)
+    except OSError:
+        return False
 
 
 class _SafeRepoReader:
@@ -264,6 +266,8 @@ class _SafeRepoReader:
                 except FileNotFoundError:
                     raise
                 except OSError:
+                    if _is_regular_file(part, fd):  # nothing can exist below a plain file
+                        raise FileNotFoundError(clean) from None
                     raise DependencyPolicyError(
                         DependencyFailureCode.MANIFEST_INVALID, detail="unsafe_manifest_path"
                     ) from None
@@ -295,7 +299,26 @@ class _SafeRepoReader:
             )
         return True
 
-    def read_text(self, relpath: str) -> str:
+    def list_dir(self, relpath: str, limit: int) -> tuple[list[DirEntry], bool]:
+        """Up to ``limit`` entries of a directory (``""``: the root) in name order, and whether
+        there are more. No symlink is followed, neither on the way nor in the listing."""
+        if relpath:
+            parent_fd, leaf = self._open_parent(relpath)
+            try:
+                dir_fd = os.open(leaf, _DIR_FLAGS, dir_fd=parent_fd)
+            finally:
+                os.close(parent_fd)
+        else:
+            dir_fd = os.open(self._root, _DIR_FLAGS)
+        try:
+            with os.scandir(dir_fd) as found:
+                picked = heapq.nsmallest(limit + 1, found, key=lambda item: item.name)
+            return [_dir_entry(item) for item in picked[:limit]], len(picked) > limit
+        finally:
+            os.close(dir_fd)
+
+    def _read_raw(self, relpath: str) -> bytes:
+        """At most ``MAX_MANIFEST_BYTES + 1`` bytes of a regular file."""
         try:
             dir_fd, leaf = self._open_parent(relpath)
         except FileNotFoundError:
@@ -323,13 +346,21 @@ class _SafeRepoReader:
                 os.close(fd)
                 raise
             with os.fdopen(fd, "rb") as handle:
-                data = handle.read(MAX_MANIFEST_BYTES + 1)
+                return handle.read(MAX_MANIFEST_BYTES + 1)
         finally:
             os.close(dir_fd)
+
+    def read_bytes(self, relpath: str) -> bytes:
+        """One size-limited file, outside the selector's total byte budget."""
+        data = self._read_raw(relpath)
         if len(data) > MAX_MANIFEST_BYTES:
             raise DependencyPolicyError(
                 DependencyFailureCode.LIMIT_EXCEEDED, detail=f"manifest_too_large:{relpath}"
             )
+        return data
+
+    def read_text(self, relpath: str) -> str:
+        data = self.read_bytes(relpath)
         self._total_bytes += len(data)
         if self._total_bytes > MAX_TOTAL_MANIFEST_BYTES:
             raise DependencyPolicyError(
@@ -340,47 +371,6 @@ class _SafeRepoReader:
         except UnicodeDecodeError:
             raise DependencyPolicyError(
                 DependencyFailureCode.MANIFEST_INVALID, detail=f"invalid_utf8:{relpath}"
-            ) from None
-
-
-class _MappingRepoReader:
-    """In-memory ``_RepoReader`` over verified baseline file bytes."""
-
-    def __init__(self, files: Mapping[str, bytes]) -> None:
-        self._files: dict[str, bytes] = {}
-        for raw_path, content in files.items():
-            # Keep normal repo files accessible; unsafe paths simply won't match valid names.
-            norm = raw_path
-            while norm.startswith("./"):
-                norm = norm[2:]
-            self._files[norm] = content
-        self._total_bytes = 0
-
-    def exists_regular(self, relpath: str) -> bool:
-        clean = validate_manifest_relpath(relpath)
-        return clean in self._files
-
-    def read_text(self, relpath: str) -> str:
-        clean = validate_manifest_relpath(relpath)
-        data = self._files.get(clean)
-        if data is None:
-            raise DependencyPolicyError(
-                DependencyFailureCode.MANIFEST_INVALID, detail=f"missing_include:{clean}"
-            )
-        if len(data) > MAX_MANIFEST_BYTES:
-            raise DependencyPolicyError(
-                DependencyFailureCode.LIMIT_EXCEEDED, detail=f"manifest_too_large:{clean}"
-            )
-        self._total_bytes += len(data)
-        if self._total_bytes > MAX_TOTAL_MANIFEST_BYTES:
-            raise DependencyPolicyError(
-                DependencyFailureCode.LIMIT_EXCEEDED, detail="total_manifest_bytes_exceeded"
-            )
-        try:
-            return data.decode("utf-8")
-        except UnicodeDecodeError:
-            raise DependencyPolicyError(
-                DependencyFailureCode.MANIFEST_INVALID, detail=f"invalid_utf8:{clean}"
             ) from None
 
 
@@ -407,6 +397,65 @@ def _is_manifest_pyproject(data: dict[str, Any]) -> bool:
         return True
     tool = data.get("tool")
     return isinstance(tool, dict) and any(k in tool for k in ("poetry", "uv"))
+
+
+def _read_toml(reader: _RepoReader, relpath: str, detail: str) -> dict[str, Any]:
+    text = reader.read_text(relpath)
+    try:
+        if not toml_keys_too_deep(text):
+            return tomllib.loads(text)
+    except (ValueError, RecursionError):  # TOMLDecodeError is a ValueError
+        pass
+    raise DependencyPolicyError(DependencyFailureCode.MANIFEST_INVALID, detail=detail)
+
+
+def _has_runtime_requirements(reader: _RepoReader) -> bool:
+    """Whether requirements files can supply a pyproject's runtime dependencies. A symlinked
+    runtime file is refused (they would be missing); dev-only files never supply the runtime, and
+    a symlinked requirements/ directory is not entered (the inventory warns about both)."""
+    if any(reader.exists_regular(name) for name in REQUIREMENTS_RUNTIME_FILES):
+        return True
+    try:
+        return any(reader.exists_regular(name) for name in REQUIREMENTS_DIR_RUNTIME_FILES)
+    except DependencyPolicyError as exc:
+        if exc.detail == "unsafe_manifest_path":  # requirements/ itself is not a real directory
+            return False
+        raise
+
+
+def _lock_describes_project(locked: ManifestDiscoveryResult, pyproject: dict[str, Any]) -> bool:
+    """Whether a uv.lock locks runtime dependencies of this project. A workspace root's lock
+    always counts: its dependencies belong to the members."""
+    uv_cfg = _table(_table(pyproject.get("tool")).get("uv"))
+    return bool(locked.categories.runtime) or "workspace" in uv_cfg
+
+
+def _unprovisioned_tables(pyproject: dict[str, Any]) -> tuple[str, ...]:
+    """Warnings for what a pyproject.toml declares that the platform does not provision."""
+    project = _table(pyproject.get("project"))
+    tool = _table(pyproject.get("tool"))
+    dynamic = project.get("dynamic")
+    found: list[str] = []
+    if isinstance(dynamic, list) and "dependencies" in dynamic:
+        found.append("pyproject_dynamic_dependencies_unread")
+    if "dev-dependencies" in _table(tool.get("uv")) or "dev-dependencies" in _table(
+        tool.get("pdm")
+    ):
+        found.append("tool_dev_dependencies_unread")
+    return tuple(found)
+
+
+def _table(value: object) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _setup_cfg_blocks(reader: _RepoReader) -> bool:
+    """A setup.cfg that describes a distribution, or cannot be read to show it does not."""
+    try:
+        parser = load_ini(reader.read_bytes("setup.cfg").decode("utf-8"))
+    except (DependencyPolicyError, OSError, UnicodeDecodeError):
+        return True
+    return parser is None or setup_cfg_declares_dependencies(parser)
 
 
 def _validate_uv_tool_section(tool: dict[str, Any], env: TargetEnvironment) -> None:
@@ -510,14 +559,16 @@ def _parse_pyproject_data(
         raise DependencyPolicyError(DependencyFailureCode.MANIFEST_INVALID, detail="invalid_tool")
     if isinstance(tool, dict):
         if "poetry" in tool:
-            if "project" not in data:
+            poetry_cfg = tool["poetry"]
+            native = not isinstance(poetry_cfg, dict) or any(
+                k in poetry_cfg for k in _POETRY_DEPENDENCY_KEYS
+            )
+            # never fall back to another manager's manifest from Poetry-native dependencies
+            if "project" not in data and (native or "extras" in poetry_cfg):
                 raise DependencyPolicyError(
                     DependencyFailureCode.MANIFEST_INVALID, detail="poetry_without_pep621"
                 )
-            poetry_cfg = tool["poetry"]
-            if not isinstance(poetry_cfg, dict) or any(
-                k in poetry_cfg for k in ("source", "dependencies", "dev-dependencies", "group")
-            ):
+            if native:
                 raise DependencyPolicyError(
                     DependencyFailureCode.MANIFEST_INVALID,
                     detail="unsupported_poetry_manifest_config",
@@ -747,12 +798,7 @@ def _parse_uv_lock(
     pyproject_result: ManifestDiscoveryResult | None,
     pyproject_name: str | None,
 ) -> ManifestDiscoveryResult:
-    try:
-        data = tomllib.loads(reader.read_text("uv.lock"))
-    except tomllib.TOMLDecodeError:
-        raise DependencyPolicyError(
-            DependencyFailureCode.MANIFEST_INVALID, detail="invalid_uv_lock_toml"
-        ) from None
+    data = _read_toml(reader, "uv.lock", "invalid_uv_lock_toml")
 
     version = data.get("version")
     if isinstance(version, bool) or version != 1:
@@ -1381,24 +1427,91 @@ def _discover(
     target_env: TargetEnvironment | None,
     expected_index_url: str | None,
 ) -> ManifestDiscoveryResult:
+    """Select the dependency source, then attach what else the repository contains."""
     env = target_env or default_target_environment()
+    try:
+        selected = _select(
+            reader, env=env, max_packages=max_packages, expected_index_url=expected_index_url
+        )
+    except RecursionError:  # nesting deeper than any real manifest (include groups, markers)
+        raise DependencyPolicyError(
+            DependencyFailureCode.MANIFEST_INVALID, detail="manifest_nesting_too_deep"
+        ) from None
+    inventory = _agreeing(scan_repository(reader, env), selected)
+    return replace(selected, inventory=inventory, warnings=_warnings(selected, inventory))
+
+
+def _agreeing(
+    inventory: RepositoryInventory, selected: ManifestDiscoveryResult
+) -> RepositoryInventory:
+    """The inventory as the selection read the repository: a file it provisioned from (an included
+    requirements file, too) is supported, and a repository with a selected source has a manifest."""
+    if selected.source_kind == "none":
+        return inventory
+    manifests = tuple(
+        replace(
+            m,
+            execution_support="supported",
+            warnings=tuple(w for w in m.warnings if w != "requirements_file_not_selected"),
+        )
+        if m.path in selected.sources and m.execution_support != "not_a_dependency_source"
+        else m
+        for m in inventory.manifests
+    )
+    conflicts = tuple(c for c in inventory.conflicts if c.code != "no_dependency_manifest")
+    return replace(inventory, manifests=manifests, conflicts=conflicts)
+
+
+def _warnings(selected: ManifestDiscoveryResult, inventory: RepositoryInventory) -> tuple[str, ...]:
+    """The selector's own warnings, plus what the inventory shows it did not read."""
+    found = set(selected.warnings)
+    for manifest in inventory.manifests:
+        code = _NOT_SELECTED_WARNINGS.get(manifest.type)
+        tool_config = (  # a setup.cfg's tests_require is a declaration nothing reads
+            manifest.type == "setup_cfg"
+            and manifest.execution_support == "not_a_dependency_source"
+            and not manifest.declares_optional_or_dev
+        )
+        unread = manifest.project_root == "." and manifest.path not in selected.sources
+        if code and unread and not tool_config:
+            found.add(code)
+    if any(n.code == "requirements_file_not_regular" for n in inventory.warnings):
+        found.add("requirements_file_not_regular")  # a symlink: never followed, never read
+    if any(
+        d.source == ".python-version" and d.status == "unsupported"
+        for d in inventory.python_declarations
+    ):
+        found.add("python_version_file_unsupported")  # a warning only: nothing is substituted
+    return tuple(sorted(found))
+
+
+def _select(
+    reader: _RepoReader,
+    *,
+    env: TargetEnvironment,
+    max_packages: int,
+    expected_index_url: str | None,
+) -> ManifestDiscoveryResult:
+    pyproject: dict[str, Any] = {}
+    if reader.exists_regular("pyproject.toml"):
+        pyproject = _read_toml(reader, "pyproject.toml", "invalid_pyproject_toml")
+    has_uv_lock = reader.exists_regular("uv.lock")
+    tool = pyproject.get("tool")
+    uses_poetry = isinstance(tool, dict) and "poetry" in tool
+    if uses_poetry and has_uv_lock and reader.exists_regular("poetry.lock"):
+        raise DependencyPolicyError(
+            DependencyFailureCode.MANIFEST_CONFLICT, detail="uv_lock_and_poetry_lock"
+        )
 
     pyproject_result: ManifestDiscoveryResult | None = None
     pyproject_name: str | None = None
-    if reader.exists_regular("pyproject.toml"):
-        try:
-            pyproject_data = tomllib.loads(reader.read_text("pyproject.toml"))
-        except tomllib.TOMLDecodeError:
-            raise DependencyPolicyError(
-                DependencyFailureCode.MANIFEST_INVALID, detail="invalid_pyproject_toml"
-            ) from None
-        if _is_manifest_pyproject(pyproject_data):
-            pyproject_result, pyproject_name = _parse_pyproject_data(
-                pyproject_data, env, max_packages=max_packages
-            )
-
-    if reader.exists_regular("uv.lock"):
-        return _parse_uv_lock(
+    if _is_manifest_pyproject(pyproject):
+        pyproject_result, pyproject_name = _parse_pyproject_data(
+            pyproject, env, max_packages=max_packages
+        )
+    locked: ManifestDiscoveryResult | None = None
+    if has_uv_lock:
+        locked = _parse_uv_lock(
             reader,
             env,
             max_packages=max_packages,
@@ -1407,8 +1520,25 @@ def _discover(
             pyproject_name=pyproject_name,
         )
 
-    if pyproject_result is not None:
-        return pyproject_result
+    # a pyproject.toml with missing or empty [project].dependencies (`uv init` writes `[]`) leaves
+    # the runtime dependencies to requirements files when the repository has them (its test/dev
+    # groups are still merged in), unless a uv.lock really describes the project
+    defer_to_requirements = (
+        pyproject_result is not None
+        and not pyproject.get("project", {}).get("dependencies")
+        and not (locked and _lock_describes_project(locked, pyproject))
+        and _has_runtime_requirements(reader)
+    )
+    if uses_poetry and "project" not in pyproject and not defer_to_requirements:
+        raise DependencyPolicyError(
+            DependencyFailureCode.MANIFEST_INVALID, detail="poetry_without_pep621"
+        )
+    if locked is not None and not defer_to_requirements:
+        return locked
+
+    unprovisioned = _unprovisioned_tables(pyproject)
+    if pyproject_result is not None and not defer_to_requirements:
+        return replace(pyproject_result, warnings=unprovisioned)
 
     seen_files: list[str] = []
     parsed_cache: dict[str, list[DependencyRequest]] = {}
@@ -1416,11 +1546,13 @@ def _discover(
     runtime_list: list[DependencyRequest] = []
     test_dev_list: list[DependencyRequest] = []
     constraints: list[DependencyRequest] = []
-    index_url = expected_index_url or "https://pypi.org/simple"
+    # the configured index (DEPENDENCY_INDEX_URL, passed by the caller); without one, any
+    # requirements-file index option is refused rather than assumed
+    index_url = expected_index_url
 
-    runtime_files: tuple[str, ...] = _REQUIREMENTS_RUNTIME_FILES
+    runtime_files: tuple[str, ...] = REQUIREMENTS_RUNTIME_FILES
     if not any(reader.exists_regular(f) for f in runtime_files):
-        runtime_files = _REQUIREMENTS_DIR_RUNTIME_FILES
+        runtime_files = REQUIREMENTS_DIR_RUNTIME_FILES
     for filename in runtime_files:
         if reader.exists_regular(filename):
             runtime_list.extend(
@@ -1437,7 +1569,9 @@ def _discover(
                     index_url=index_url,
                 )
             )
-    for filename in _REQUIREMENTS_DEV_FILES:
+    if locked is not None and not runtime_list:  # nothing to prefer over the lock
+        return locked
+    for filename in REQUIREMENTS_DEV_FILES:
         if reader.exists_regular(filename):
             test_dev_list.extend(
                 _parse_requirements_file(
@@ -1455,22 +1589,37 @@ def _discover(
             )
 
     if seen_files:
+        deferred = pyproject_result or ManifestDiscoveryResult()
+        groups = deferred.categories
+        merged_groups = bool(groups.test_dev or groups.optional)
+        warning: tuple[str, ...] = ()
+        if pyproject_result is not None:
+            warning = (
+                "pyproject_groups_merged_with_requirements"
+                if merged_groups
+                else "pyproject_declares_no_dependencies",
+                # the requirements files supply the runtime: dynamic dependencies are not missed
+                *(w for w in unprovisioned if w != "pyproject_dynamic_dependencies_unread"),
+            )
         runtime = _apply_constraints(_merge_list(runtime_list), constraints)
-        test_dev = _apply_constraints(_merge_list(test_dev_list), constraints)
+        test_dev = _apply_constraints(_merge_list([*test_dev_list, *groups.test_dev]), constraints)
         provisioned = _merge_list([*runtime, *test_dev])
         if len(provisioned) > max_packages:
             raise DependencyPolicyError(DependencyFailureCode.LIMIT_EXCEEDED)
         return ManifestDiscoveryResult(
             source_kind="requirements.txt",
-            sources=tuple(seen_files),
-            requires_python=None,
-            categories=CategorizedDependencies(runtime=runtime, test_dev=test_dev),
-            build_system=(),
+            sources=(*seen_files, *(deferred.sources if merged_groups else ())),
+            requires_python=deferred.requires_python,
+            categories=CategorizedDependencies(
+                runtime=runtime, test_dev=test_dev, optional=groups.optional
+            ),
+            build_system=deferred.build_system,
             provisioned=provisioned,
+            warnings=warning,
         )
 
     for legacy in _LEGACY_UNSUPPORTED_FILES:
-        if reader.exists_regular(legacy):
+        if reader.exists_regular(legacy) and (legacy != "setup.cfg" or _setup_cfg_blocks(reader)):
             raise DependencyPolicyError(
                 DependencyFailureCode.MANIFEST_INVALID,
                 detail=f"unsupported_legacy_manifest:{legacy}",
@@ -1495,20 +1644,26 @@ def discover_repository_dependencies(
     )
 
 
-def discover_dependencies_from_files(
-    files: Mapping[str, bytes],
-    *,
-    max_packages: int = 60,
-    target_env: TargetEnvironment | None = None,
-    expected_index_url: str | None = None,
-) -> ManifestDiscoveryResult:
-    """Safely discover and parse dependency manifests from an in-memory file map."""
-    return _discover(
-        _MappingRepoReader(files),
-        max_packages=max_packages,
-        target_env=target_env,
-        expected_index_url=expected_index_url,
-    )
+def inventory_repository_tree(
+    repo_root: Path, *, target_env: TargetEnvironment | None = None
+) -> RepositoryInventory:
+    """The inventory of ``repo_root`` alone, also when selection refuses it. Never raises."""
+    try:
+        reader = _SafeRepoReader(repo_root)
+    except DependencyPolicyError:
+        return failed_inventory()
+    return scan_repository(reader, target_env or default_target_environment())
+
+
+def safe_policy_detail(error: DependencyPolicyError) -> str | None:
+    """The part of a refusal's detail that may be logged: its fixed code and, where the code
+    names a file, the repository path. Never a value read from a manifest."""
+    code, _, rest = (error.detail or "").partition(":")
+    if not _DETAIL_CODE_RE.fullmatch(code):
+        return None
+    if rest and code in _PATH_DETAIL_CODES and storable_path(rest):
+        return f"{code}:{rest}"
+    return code
 
 
 def merge_dependency_requests(

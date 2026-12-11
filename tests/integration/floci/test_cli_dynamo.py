@@ -1,7 +1,7 @@
 """The operator CLI on DynamoDB, SQS and S3 against Floci (default composition, no injection).
 
 Each test points the CLI's Settings at its own
-`s2116-<uuid>` table and job queue (+ DLQ) through `ACCA_*` variables with an explicit loopback
+`s2116-<uuid>` table and job queue (+ DLQ) through the settings variables with an explicit loopback
 endpoint; `AWS_PROFILE` and `AWS_ENDPOINT_URL` are set to unusable values (by `app_table`) to prove the
 CLI never reads them."""
 
@@ -34,7 +34,7 @@ def test_floci_sts_get_caller_identity(floci: str) -> None:
     settings = Settings(
         _env_file=None,
         app_env="test",
-        ACCA_AWS_ENDPOINT_URL=floci,
+        APP_AWS_ENDPOINT_URL=floci,
     )
     try:
         arn = caller_arn(AwsClients(settings).sts)
@@ -45,9 +45,9 @@ def test_floci_sts_get_caller_identity(floci: str) -> None:
 
 def _env(monkeypatch: pytest.MonkeyPatch, floci: str, table: str, queue: str) -> None:
     monkeypatch.setenv("APP_ENV", "test")
-    monkeypatch.setenv("ACCA_AWS_ENDPOINT_URL", floci)
-    monkeypatch.setenv("ACCA_DYNAMODB_TABLE_NAME", table)
-    monkeypatch.setenv("ACCA_SQS_JOB_QUEUE_NAME", queue)
+    monkeypatch.setenv("APP_AWS_ENDPOINT_URL", floci)
+    monkeypatch.setenv("DYNAMODB_TABLE_NAME", table)
+    monkeypatch.setenv("SQS_JOB_QUEUE_NAME", queue)
     monkeypatch.delenv("DATABASE_URL", raising=False)
     get_settings.cache_clear()
 
@@ -72,38 +72,6 @@ def cli(*argv: str) -> tuple[int, str, str]:
 async def acli(*argv: str) -> tuple[int, str, str]:
     """The CLI calls asyncio.run, which cannot nest inside the test's loop: run it in a thread."""
     return await asyncio.to_thread(cli, *argv)
-
-
-@pytest.mark.usefixtures("cli_env")
-def test_an_empty_table_lists_no_repositories() -> None:
-    assert cli("repositories", "list") == (0, "no repositories\n", "")
-
-
-@pytest.mark.usefixtures("cli_env")
-def test_register_map_enable_show_and_resolve(capsys: pytest.CaptureFixture[str]) -> None:
-    code, out, err = cli(
-        "repositories", "register", "--key", "shop-api", "--display-name", "Shop API",
-        "--provider", "github", "--provider-id", "4242", "--owner", "acme", "--name", "shop-api",
-        "--branch", "main", "--access-ref", "app-installation:1", "--project", "shop", "--enable",
-    )  # fmt: skip
-    assert code == 0 and err == "", err
-    assert "registered shop-api" in out and "mapped to SHOP" in out and "ACTIVE" in out
-    assert cli("repositories", "map-project", "OPS", "shop-api")[1] == (
-        "project OPS -> shop-api: ACTIVE\n"
-    )
-    code, out, _ = cli("repositories", "show", "shop-api")
-    assert code == 0
-    assert "shop-api: ACTIVE" in out and "version 1: published (ACTIVE)" in out
-    assert "project SHOP: ACTIVE" in out and "project OPS: ACTIVE" in out
-    code, out, _ = cli("--json", "repositories", "mappings", "--repository", "shop-api")
-    assert code == 0 and sorted(m["jira_project_key"] for m in json.loads(out)) == ["OPS", "SHOP"]
-    code, out, _ = cli("repositories", "resolve", "--project", "SHOP")
-    assert code == 0 and out.startswith("RESOLVED") and "shop-api v1" in out
-    code, out, _ = cli("repositories", "audit", "--repository", "shop-api")
-    assert "repository.registered" in out and "cli:" in out
-    code, _, err = cli("repositories", "show", "missing-repo")
-    assert code == 1 and "not_found" in err
-    assert capsys.readouterr().out == ""  # nothing leaks to the real stdout
 
 
 async def _job(table: Table, job_id: str) -> dict[str, object]:
@@ -184,7 +152,7 @@ async def test_costs_by_attempt_and_issue_from_the_dynamodb_ledger(app_table: Ta
     code, out, err = await acli("costs", "--issue", "SHOP-2")
     assert code == 0 and err == ""
     assert out.index(f"({fx.A21.id})") < out.index(f"({fx.A22.id})")  # oldest attempt first
-    assert "shop-web       : $0.0301 USD" in out
+    assert "acme/shop-web  : $0.0301 USD" in out  # from the attempt's stored target
     code, out, err = await acli("costs", "--session", str(fx.SESSION_NOW))
     assert code == 0 and err == ""
     assert "Session LLM Cost : at least $1.3639 (INCOMPLETE: 1 call(s) without usage) USD" in out

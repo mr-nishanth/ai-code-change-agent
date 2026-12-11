@@ -1,11 +1,12 @@
-"""GitHub App baseline reader: one exact commit of a registered repository, fully verified.
+"""GitHub baseline reader: one exact commit of an authorised repository, fully verified.
 
-Flow (all GET except the token exchange; nothing is ever written):
+Flow (GET only; nothing is ever written). Every request carries the configured token; a 401 means
+it is invalid, expired or revoked and fails at once.
 
-1. A fresh read-only installation token for exactly the registered numeric repository id. GitHub
-   refuses the exchange when the repository is not (or no longer) selected in the installation.
-2. `GET /repositories/{id}`: the id, owner/name (registered identity), archived and disabled state
-   and, when pinning, the registered default branch must all match.
+1. The repository is re-read by its stored numeric id at the start of every operation: GitHub
+   answers 404 when the token was not (or no longer) granted that repository.
+2. `GET /repositories/{id}`: the id, owner/name (stored identity), archived and disabled state
+   and, when pinning, the stored default branch must all match.
 3. Pin: `GET git/ref/heads/{default_branch}` gives one commit SHA (once per attempt).
 4. Read: `GET git/commits/{sha}` (the SHA must match) and `GET git/trees/{tree}?recursive=1`; a
    truncated listing is completed with a bounded walk of non-recursive sub-tree requests. Every
@@ -42,26 +43,33 @@ from ai_code_change_agent.application.git_providers.baseline import (
 from ai_code_change_agent.application.workspaces.errors import BaselineError, UnsafePathError
 from ai_code_change_agent.application.workspaces.models import BaselineFile
 from ai_code_change_agent.application.workspaces.paths import validate_relative_path
+from ai_code_change_agent.domain.repositories.target import valid_default_branch
 from ai_code_change_agent.integrations.github.authentication import (
+    API_BASE,
     HEADERS,
+    INVALID_TOKEN,
     UNEXPECTED_RESPONSE,
-    GitHubAppAuth,
-    GitHubAuthError,
-    rate_limited,
+    GitHubTokenAuth,
 )
 from ai_code_change_agent.integrations.github.gitobj import blob_sha, tree_sha
+from ai_code_change_agent.integrations.github.http import (
+    GITHUB_REQUEST_BUDGET_EXCEEDED,
+    GitHubRateLimitedError,
+    GitHubRequestBudgetError,
+    GitHubRequestPolicy,
+    response_message,
+)
 
 PROVIDER_KEY = "github"
-API_BASE = "https://api.github.com"  # fixed: never from a Story, a model or the registry
 DOWNLOAD_HOST = "codeload.github.com"  # the only redirect target ever followed
 MAX_ARCHIVE_BYTES = 50 * 1024 * 1024  # compressed
 MAX_UNPACKED_BYTES = MAX_SNAPSHOT_TOTAL_BYTES + 16 * 1024 * 1024  # content plus tar headers
 MAX_ARCHIVE_MEMBERS = 2 * MAX_SNAPSHOT_FILES + 16  # files, directories, the top-level folder
 MAX_TREE_REQUESTS = 200
-RETRIES = (0.5, 1.0)  # bounded retries of idempotent reads on timeout or 5xx
+RETRIES = (0.5, 1.0)  # bounded retries of idempotent reads on timeout, transport error or 5xx
+REPOSITORY_EMPTY = "repository_empty"  # GitHub: "Git Repository is empty" (409) when pinning
 _SHA1 = re.compile(r"[0-9a-f]{40}")
 _OWNER_NAME = re.compile(r"[A-Za-z0-9_.-]{1,100}")
-_BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,99}")
 _MODES = {"100644": False, "100755": True}
 Sleep = Callable[[float], Awaitable[None]]
 
@@ -82,84 +90,70 @@ def _json(response: httpx.Response) -> Any:
 
 
 class _Session:
-    """One client and one read-only token for one repository and one operation."""
+    """One client for one repository and one operation. Every GET goes through the shared
+    request policy (integrations/github/http.py): bounded, jittered retries of 5xx, timeouts and
+    transport failures; a rate limit is waited out inline only when short, else it becomes the
+    retryable `provider_rate_limited` with GitHub's wait (the job is rescheduled)."""
 
     def __init__(
-        self, client: httpx.AsyncClient, auth: GitHubAppAuth, repository_id: int, sleep: Sleep
+        self, client: httpx.AsyncClient, auth: GitHubTokenAuth, policy: GitHubRequestPolicy
     ) -> None:
         self.client = client
         self._auth = auth
-        self._id = repository_id
-        self._sleep = sleep
-        self._fresh = True  # every operation starts with a new installation-membership check
-
-    async def _token(self) -> str:
-        try:
-            token = await self._auth.token(self.client, self._id, scope="read", fresh=self._fresh)
-        except GitHubAuthError as exc:
-            raise BaselineError(exc.code) from None
-        self._fresh = False
-        return token
+        self._policy = policy
 
     async def get(self, path: str, *, params: dict[str, str] | None = None) -> httpx.Response:
-        refreshed = False
-        attempt = 0
-        while True:
-            token = await self._token()
-            try:
-                response = await self.client.get(
-                    path, params=params, headers={**HEADERS, "Authorization": f"Bearer {token}"}
-                )
-            except (httpx.TimeoutException, httpx.TransportError) as exc:
-                if attempt < len(RETRIES):
-                    await self._sleep(RETRIES[attempt])
-                    attempt += 1
-                    continue
-                code = (
-                    "provider_timeout"
-                    if isinstance(exc, httpx.TimeoutException)
-                    else ("provider_unavailable")
-                )
-                raise BaselineError(code) from None
-            if response.status_code == 401 and not refreshed:
-                self._auth.invalidate(self._id, "read")
-                refreshed = True
-                continue
-            if response.status_code == 401:
-                raise BaselineError("installation_auth_failed")
-            if rate_limited(response):
-                raise BaselineError("provider_rate_limited")  # never waited out here
-            if response.status_code >= 500:
-                if attempt < len(RETRIES):
-                    await self._sleep(RETRIES[attempt])
-                    attempt += 1
-                    continue
-                raise BaselineError("provider_unavailable")
-            return response
+        try:
+            response = await self._policy.send(
+                self.client, "GET", path, headers=self._auth.headers(), params=params
+            )
+        except GitHubRateLimitedError as exc:
+            raise BaselineError(
+                "provider_rate_limited",
+                retry_after_seconds=exc.retry_after_seconds,
+                reset_at=exc.reset_at,
+            ) from None
+        except GitHubRequestBudgetError:
+            raise BaselineError(GITHUB_REQUEST_BUDGET_EXCEEDED) from None
+        except httpx.TimeoutException:
+            raise BaselineError("provider_timeout") from None
+        except httpx.HTTPError:  # DNS, TLS, connection failures (after the bounded retries)
+            raise BaselineError("provider_unavailable") from None
+        if response.status_code == 401:
+            raise BaselineError(INVALID_TOKEN)  # a static token: retrying cannot help
+        if response.status_code >= 500:
+            raise BaselineError("provider_unavailable")
+        return response
 
 
 class GitHubBaselineReader:
     def __init__(
         self,
         *,
-        auth: GitHubAppAuth,
+        auth: GitHubTokenAuth,
         transport: httpx.AsyncBaseTransport | None = None,
         timeout_seconds: float = 30.0,
         sleep: Sleep = asyncio.sleep,
+        policy: GitHubRequestPolicy | None = None,
     ) -> None:
         self._auth = auth
         self._transport = transport
         self._timeout = httpx.Timeout(timeout_seconds, connect=5.0)
-        self._sleep = sleep
+        # without a shared policy (tests): fixed RETRIES delays, no jitter
+        self._policy = policy or GitHubRequestPolicy(
+            sleep=sleep, read_retry_delays=RETRIES, rand=lambda: 0.5
+        )
 
     # ----- port ----------------------------------------------------------------------------
     async def pin(self, repository: ProviderRepository) -> str:
         self._check(repository)
         async with self._client() as client:
-            s = _Session(client, self._auth, int(repository.provider_repository_id), self._sleep)
+            s = _Session(client, self._auth, self._policy)
             await self._verify_repository(s, repository, pinning=True)
             branch = quote(repository.default_branch, safe="/")
             response = await s.get(f"{self._repo(repository)}/git/ref/heads/{branch}")
+            if response.status_code == 409:  # "Git Repository is empty": no commit to pin
+                raise BaselineError(REPOSITORY_EMPTY)
             if response.status_code == 404:
                 raise BaselineError("default_branch_missing")
             if response.status_code != 200:
@@ -182,7 +176,7 @@ class GitHubBaselineReader:
         if not _SHA1.fullmatch(commit_sha):
             raise BaselineError("baseline_request_invalid")
         async with self._client() as client:
-            s = _Session(client, self._auth, int(repository.provider_repository_id), self._sleep)
+            s = _Session(client, self._auth, self._policy)
             await self._verify_repository(s, repository, pinning=False)
             root = await self._commit_tree(s, repository, commit_sha)
             entries = await self._listing(s, repository, root)
@@ -197,8 +191,7 @@ class GitHubBaselineReader:
             or not repository.provider_repository_id.isdigit()
             or not _OWNER_NAME.fullmatch(repository.owner)
             or not _OWNER_NAME.fullmatch(repository.name)
-            or not _BRANCH.fullmatch(repository.default_branch)
-            or ".." in repository.default_branch
+            or not valid_default_branch(repository.default_branch)
         ):
             raise BaselineError("target_identity_invalid")
 
@@ -219,8 +212,12 @@ class GitHubBaselineReader:
         s: _Session, repository: ProviderRepository, *, pinning: bool
     ) -> None:
         response = await s.get(f"/repositories/{repository.provider_repository_id}")
-        if response.status_code in (403, 404):
-            raise BaselineError("repository_inaccessible")
+        if response.status_code == 403:
+            raise BaselineError(_forbidden_code(response))
+        if response.status_code in (404, 410, 451):
+            raise BaselineError("repository_operation_not_authorized")  # the grant was removed
+        if response.status_code in (301, 302, 307, 308):
+            raise BaselineError("repository_identity_changed")  # never followed
         if response.status_code != 200:
             raise BaselineError(UNEXPECTED_RESPONSE)
         body = _json(response)
@@ -390,6 +387,17 @@ class GitHubBaselineReader:
         except httpx.HTTPError:
             raise BaselineError("archive_unavailable") from None
         return _verify_archive(bytes(packed), sha, entries)
+
+
+def _forbidden_code(response: httpx.Response) -> str:
+    """A 403 that is not a rate limit: organisation SSO or token approval
+    (`github_access_denied`), a missing token permission, or a revoked grant."""
+    message = response_message(response)
+    if response.headers.get("x-github-sso") or "saml" in message or "approv" in message:
+        return "github_access_denied"
+    if "resource not accessible by personal access token" in message:
+        return "github_required_permission_missing"
+    return "repository_operation_not_authorized"
 
 
 def _gunzip(packed: bytes) -> bytes:

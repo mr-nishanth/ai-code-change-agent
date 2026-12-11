@@ -1,0 +1,142 @@
+# Publish the browser runtime image and verify the exact published artifact on genuine Linux.
+#
+# Lifecycle: reviewed source commit -> build once -> push -> resolve the registry digest -> (new job,
+# new machine) pull BY DIGEST -> existing image check -> Linux sandbox acceptance on that pulled
+# artifact -> candidate release manifest + evidence. The image that is tested is the image that was
+# published: nothing is rebuilt between the two jobs.
+#
+# This never approves anything. The candidate manifest is an artifact; the approved identity is
+# release/browser-image.json, which changes only through a reviewed commit. No deployment, no
+# repository writes, no secrets other than the run's own short-lived GITHUB_TOKEN (never printed,
+# never in an artifact, removed from the Docker config before any test runs).
+name: browser-image-release
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: browser-image-release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write # the only job that can publish
+    env:
+      BUILDX_NO_DEFAULT_ATTESTATIONS: "1" # a single-platform manifest, not an index with attestations
+    outputs:
+      reference: ${{ steps.publish.outputs.reference }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the browser image (docker/browser, base digest and wheel hashes pinned)
+        run: |
+          python3 scripts/check_execution_image.py build --target browser
+          python3 scripts/check_execution_image.py check --target browser
+
+      - name: Publish and resolve the registry digest
+        id: publish
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          repository="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/acca-browser"
+          local_tag=ai-code-change-agent/browser:0.2.0
+          printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT # the credential goes even when a later command fails
+          # tag by the id that was just built and checked: what is pushed is exactly that image
+          built_id="$(docker image inspect --format '{{.Id}}' "$local_tag")"
+          docker tag "$built_id" "$repository:sha-$GITHUB_SHA" # a readable name only, never the identity
+          docker push "$repository:sha-$GITHUB_SHA" | tee push.log
+          pushed="$(sed -n 's/^.*digest: \(sha256:[0-9a-f]\{64\}\) size:.*$/\1/p' push.log | tail -n 1)"
+          refs="$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$local_tag" \
+            | grep -E "^$repository@sha256:[0-9a-f]{64}$" || true)"
+          if [ "$(printf '%s\n' "$refs" | grep -c .)" != 1 ]; then
+            echo "expected exactly one published digest for $repository, got: $refs" >&2
+            exit 1
+          fi
+          if [ "$refs" != "$repository@$pushed" ]; then
+            echo "the registry digest reported by the push ($pushed) is not the local one ($refs)" >&2
+            exit 1
+          fi
+          echo "reference=$refs" >> "$GITHUB_OUTPUT"
+          echo "published: $refs"
+
+  verify:
+    needs: publish
+    runs-on: ubuntu-24.04 # a fresh machine: the only copy of the image is the one pulled below
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: read
+    env:
+      REFERENCE: ${{ needs.publish.outputs.reference }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+
+      - name: Install the project (locked)
+        run: uv sync --frozen
+
+      - name: Pull the published artifact by digest
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ! [[ "$REFERENCE" =~ ^ghcr\.io/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$ ]]; then
+            echo "not an immutable digest reference" >&2
+            exit 1
+          fi
+          printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          docker pull "$REFERENCE"
+          docker logout ghcr.io # no registry credential remains while the tests run
+          id="$(docker image inspect --format '{{.Id}}' "$REFERENCE")"
+          if ! [[ "$id" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "unexpected image id: $id" >&2
+            exit 1
+          fi
+          echo "BROWSER_IMAGE=$REFERENCE" >> "$GITHUB_ENV"
+          echo "BROWSER_IMAGE_ID=$id" >> "$GITHUB_ENV"
+
+      - name: Candidate manifest (verified by the worker's own check)
+        run: |
+          mkdir -p var
+          uv run --frozen python scripts/execution_release_candidate.py \
+            --profile browser --reference "$REFERENCE" --output var/browser-image.candidate.json
+
+      - name: Existing image check on the pulled artifact
+        run: python3 scripts/check_execution_image.py check --target browser
+
+      - name: Linux browser acceptance on the pulled artifact (the existing harness)
+        env:
+          IMAGE_PIN_SOURCE: pulled-by-digest
+        run: |
+          uv run --frozen python scripts/linux_sandbox_acceptance.py --require-linux \
+            --profile browser --evidence var/linux-browser-evidence.json 2>&1 | tee var/linux-browser-output.log
+
+      - name: Keep the release evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: browser-image-release-evidence
+          path: |
+            var/browser-image.candidate.json
+            var/linux-browser-evidence.json
+            var/linux-browser-output.log
+          if-no-files-found: error
+          retention-days: 90

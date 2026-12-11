@@ -1,53 +1,147 @@
-"""The documented environment contract covers every ACCA_ setting.
+"""The environment contract: Settings, `.env.example` and `docs/CONFIGURATION.md` agree.
 
-`core/config.py` reads the AWS settings under `ACCA_` aliases; each must be listed in `.env.example`
-(as an assignment) and in `docs/CONFIGURATION.md` (as a table row), and the removed database settings
-must not come back.
+Every Settings field is read from one environment variable (its `validation_alias`, or its name in
+upper case). `.env.example` is short: it holds what a person must set or realistically changes,
+each key under a plain-language comment, including every required one. `docs/CONFIGURATION.md`
+lists every variable once, with its secret and required flags.
 """
 
 import re
 from pathlib import Path
 
+from pydantic import SecretStr
+
+from ai_code_change_agent.application.costs.pricing import PriceTable
 from ai_code_change_agent.core.config import Settings
 
 ROOT = Path(__file__).resolve().parents[2]
 ENV_EXAMPLE = (ROOT / ".env.example").read_text()
 CONFIGURATION = (ROOT / "docs" / "CONFIGURATION.md").read_text()
+SETTINGS_TABLE_HEADER = "| Variable | Default | Secret | Read by | Purpose |"
+_ASSIGNMENT = re.compile(r"^([A-Z][A-Z0-9_]*)=", flags=re.MULTILINE)
+_REQUIRED = "Required: yes"
+OPTIONAL = {
+    "CORPORATE_CA_FILE",
+    "DEPENDENCY_INDEX_URL",
+    "BROWSER_CREDENTIALS_FILE",
+    "BROWSER_DENY_CIDRS",
+    "GIT_BRANCH_FORMAT",
+    "JIRA_OPTIONS_FIELD",
+}
 
 
-def acca_settings() -> set[str]:
+def env_name(name: str) -> str:
+    alias = Settings.model_fields[name].validation_alias
+    return alias if isinstance(alias, str) else name.upper()
+
+
+def setting_names() -> set[str]:
+    return {env_name(name) for name in Settings.model_fields}
+
+
+def secret_names() -> set[str]:
     return {
-        alias
-        for field in Settings.model_fields.values()
-        if isinstance(alias := field.validation_alias, str) and alias.startswith("ACCA_")
+        env_name(name)
+        for name, field in Settings.model_fields.items()
+        if field.annotation in (SecretStr, SecretStr | None)
     }
 
 
-def test_the_acca_settings_are_found() -> None:
-    names = acca_settings()
-    assert {"ACCA_AWS_REGION", "ACCA_AWS_ENDPOINT_URL", "ACCA_BEDROCK_ENDPOINT_URL"} <= names
-    assert len(names) >= 9, sorted(names)
+def example_blocks() -> dict[str, list[str]]:
+    """Each assigned key of .env.example with the comment lines directly above it."""
+    blocks: dict[str, list[str]] = {}
+    pending: list[str] = []
+    for line in ENV_EXAMPLE.splitlines():
+        if line.startswith("#"):
+            pending.append(line)
+        elif match := _ASSIGNMENT.match(line):
+            blocks[match.group(1)] = pending
+            pending = []
+        else:
+            pending = []
+    return blocks
 
 
-def test_every_acca_setting_is_in_env_example() -> None:
-    missing = [
-        name
-        for name in sorted(acca_settings())
-        if not re.search(rf"^{name}=", ENV_EXAMPLE, flags=re.MULTILINE)
-    ]
-    assert not missing, missing
+def configuration_rows() -> list[list[str]]:
+    """The rows of every settings table (header SETTINGS_TABLE_HEADER) of CONFIGURATION.md."""
+    rows: list[list[str]] = []
+    in_table = False
+    for line in CONFIGURATION.splitlines():
+        if line == SETTINGS_TABLE_HEADER:
+            in_table = True
+        elif in_table and line.startswith("|"):
+            cells = [cell.strip() for cell in line.strip("|").split("|")]
+            if not set(cells[0]) <= {"-"}:
+                rows.append(cells)
+        else:
+            in_table = False
+    return rows
 
 
-def test_every_acca_setting_is_in_the_configuration_doc() -> None:
-    missing = [
-        name
-        for name in sorted(acca_settings())
-        if not re.search(rf"^\|[^\n]*\b{name}\b[^\n]*\|", CONFIGURATION, flags=re.MULTILINE)
-    ]
-    assert not missing, missing
+def documented_names() -> list[str]:
+    return [cells[0].strip("`") for cells in configuration_rows()]
 
 
-def test_the_removed_database_settings_stay_removed() -> None:
-    for text in (ENV_EXAMPLE, CONFIGURATION):
-        for removed in ("DATABASE_URL", "LANGGRAPH_CHECKPOINT_SCHEMA", "alembic", "psycopg"):
-            assert removed not in text, removed
+def test_the_contract_is_found() -> None:
+    names = setting_names()
+    assert {"APP_AWS_REGION", "APP_AWS_ENDPOINT_URL", "APP_ENV", "JIRA_WEBHOOK_SECRET"} <= names
+    assert len(names) == len(Settings.model_fields) >= 90
+    assert {"JIRA_API_TOKEN", "JIRA_WEBHOOK_SECRET", "APPROVAL_SIGNING_KEY"} <= secret_names()
+
+
+def test_env_example_assigns_a_short_list_of_settings_once_each() -> None:
+    assigned = _ASSIGNMENT.findall(ENV_EXAMPLE)
+    duplicates = sorted({name for name in assigned if assigned.count(name) > 1})
+    assert not duplicates, duplicates
+    assert not set(assigned) - setting_names(), sorted(set(assigned) - setting_names())
+    assert len(assigned) <= 30, "the example is for what a person sets; the rest is advanced"
+
+
+def test_env_example_offers_the_optional_settings_commented_out() -> None:
+    offered = set(re.findall(r"^# ([A-Z][A-Z0-9_]*)=", ENV_EXAMPLE, flags=re.MULTILINE))
+    assert offered == OPTIONAL and offered <= setting_names()
+
+
+def test_every_env_example_key_has_a_short_comment() -> None:
+    for name, block in example_blocks().items():
+        comment = [line for line in block if not line.startswith("# ----")]
+        assert 1 <= len(comment) <= 2, name
+
+
+def test_the_configuration_doc_lists_exactly_the_settings_once_each() -> None:
+    names = documented_names()
+    duplicates = sorted({name for name in names if names.count(name) > 1})
+    assert not duplicates, duplicates
+    assert set(names) == setting_names(), (
+        sorted(set(names) - setting_names()),
+        sorted(setting_names() - set(names)),
+    )
+
+
+def test_the_configuration_doc_marks_exactly_the_secret_settings_as_secret() -> None:
+    marked = {cells[0].strip("`") for cells in configuration_rows() if cells[2] == "**yes**"}
+    assert marked == secret_names()
+
+
+def test_every_required_setting_is_in_env_example_and_marked_the_same_in_the_doc() -> None:
+    doc_required = {
+        cells[0].strip("`")
+        for cells in configuration_rows()
+        if "**Required" in cells[4] or "**required" in cells[4]
+    }
+    example_required = {
+        name for name, block in example_blocks().items() if _REQUIRED in "\n".join(block)
+    }
+    assert example_required, "no required key marked in .env.example"
+    assert doc_required == example_required, (doc_required, example_required)
+
+
+def test_the_price_file_example_in_the_doc_loads_and_replaces_the_built_in_table(
+    tmp_path: Path,
+) -> None:
+    section = CONFIGURATION.split("### Price file (`LLM_PRICING_FILE`)", 1)[1]
+    path = tmp_path / "prices.json"
+    path.write_text(section.split("```json\n", 1)[1].split("```", 1)[0])
+    table = PriceTable.from_file(path)
+    assert table.knows("claude-haiku-5-5") and table.knows("us.anthropic.claude-sonnet-5-5-v1:0")
+    assert not table.knows("claude-opus-5-5")  # not merged with the built-in table

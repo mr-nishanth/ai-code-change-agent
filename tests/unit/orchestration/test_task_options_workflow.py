@@ -1,0 +1,235 @@
+"""The Story's Jira task options through the workflow: snapshotted once before the first agent
+run, carried to every prompt and to validation, never re-read from Jira. By default no test is
+written or run and the draft pull request and Jira comment say so; "Add tests" runs them."""
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from ai_code_change_agent.agents.coding.schemas import ImplementationPlan
+from ai_code_change_agent.application.artifacts.hashing import load_verified
+from ai_code_change_agent.application.artifacts.models import ArtifactKind
+from ai_code_change_agent.application.jira.models import JiraCustomField, JiraIssue
+from ai_code_change_agent.domain.changes.models import (
+    ApprovalDecision,
+    ApprovalGate,
+    TaskOption,
+)
+from ai_code_change_agent.domain.changes.revisions import RevisionStatus
+from ai_code_change_agent.domain.changes.states import AttemptStatus as S
+from ai_code_change_agent.execution.docker.process import ProcessResult
+from ai_code_change_agent.orchestration.steps import CodeChangeSteps
+from ai_code_change_agent.validation.schemas import Decision, ValidationReport
+from tests.support import workflow
+from tests.support.workflow import UNTESTED_FILES, FakeJira, Rig, StubReader, make_rig
+from tests.unit.execution.fakes import runs_tests
+from tests.unit.orchestration.test_revision_flow import delivered
+
+FIELD_ID = "customfield_10099"
+
+
+class OptionsJira(FakeJira):
+    """The Story with the task-options checkbox field (no label: nothing ticked)."""
+
+    def __init__(self, *labels: str, kind: str = "options") -> None:
+        self.labels = labels
+        self.kind = kind
+
+    async def get_issue(self, issue_ref: str) -> JiraIssue:
+        issue = await super().get_issue(issue_ref)
+        fields: dict[str, Any] = {}
+        if self.labels:
+            fields["task_options"] = JiraCustomField(
+                field_id=FIELD_ID,
+                kind=self.kind,
+                values=self.labels,
+                select_options=self.kind == "options",
+            )
+        return issue.model_copy(update={"custom_fields": fields, "issue_type": "Story"})
+
+
+async def rig_with(tmp_path: Path, *labels: str, **kw: Any) -> Rig:
+    rig = await make_rig(tmp_path, **({"approval_mode": "automatic"} | kw))
+    rig.deps.jira = OptionsJira(*labels)
+    return rig
+
+
+async def run(rig: Rig) -> Any:
+    await rig.runner.start(rig.attempt_id)
+    return await rig.deps.changes.get_attempt(rig.attempt_id)
+
+
+async def latest_report(rig: Rig) -> ValidationReport:
+    a = await rig.deps.changes.get_attempt(rig.attempt_id)
+    scope = CodeChangeSteps._scope(a)
+    metas = [m for m in await rig.artifacts.list(scope) if m.kind is ArtifactKind.VALIDATION_REPORT]
+    latest = max(metas, key=lambda m: (m.created_at, m.id))
+    return await load_verified(rig.artifacts, scope, latest.id, latest.sha256, ValidationReport)
+
+
+def ran_tests(rig: Rig) -> bool:
+    return any(runs_tests(c) for c in rig.commands)
+
+
+# ----- the default: no tests ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("reader", [None, StubReader(UNTESTED_FILES)], ids=["tested", "untested"])
+async def test_by_default_a_draft_is_delivered_without_running_tests(
+    tmp_path: Path, reader: StubReader | None
+) -> None:
+    rig = await rig_with(tmp_path, reader=reader)
+    a = await run(rig)
+    assert a.status is S.COMPLETED, a.failure_code
+    assert a.task_options == () and not ran_tests(rig)
+    assert any("py_compile" in c for c in rig.commands)
+    report = await latest_report(rig)
+    assert report.decision is Decision.NOT_VALIDATED and not report.passed
+    (published,) = rig.publisher.requests
+    pr = published.pull_request
+    assert pr is not None and pr.draft
+    assert "TESTS NOT RUN: Jira issue SHOP-1 did not ask for tests" in pr.body
+    assert "PASSED" not in pr.body
+    assert "Tests: not run" in published.commit_message
+    ((_, text),) = rig.reporter.reports
+    assert "TESTS NOT RUN" in text and "PASSED" not in text
+    approvals = await rig.deps.changes.approvals(rig.attempt_id)
+    assert [(p.gate, p.decision) for p in approvals] == [
+        (ApprovalGate.PLAN, ApprovalDecision.APPROVED),
+        (ApprovalGate.FINAL, ApprovalDecision.APPROVED),
+    ]
+
+
+async def test_a_file_that_does_not_compile_is_repaired(tmp_path: Path) -> None:
+    rig = await rig_with(tmp_path)
+    runner = rig.deps.runtime._runner  # type: ignore[attr-defined]
+    compiles = [
+        ProcessResult(1, b"", b"SyntaxError: invalid syntax", False, False),
+        ProcessResult(0, b"", b"", False, False),
+    ]
+    runner.on_run = lambda argv: compiles.pop(0) if "py_compile" in argv else runner.honest(argv)
+    a = await run(rig)
+    assert a.status is S.COMPLETED, a.failure_code
+    assert a.repair_count == 1 and not compiles
+    assert "SyntaxError: invalid syntax" in (rig.agent.feedback[1] or "")
+
+
+async def test_a_change_to_a_test_file_is_a_failed_repairable_change(tmp_path: Path) -> None:
+    rig = await rig_with(tmp_path)
+    rig.agent.edits = [
+        {"app/greeting.py": workflow.GOOD, "tests/test_greeting.py": b"# a new test file\n"}
+    ]
+    a = await run(rig)
+    assert a.status is S.FAILED and rig.publisher.requests == []
+    assert "tests/test_greeting.py (test_file_changed: create)" in (rig.agent.feedback[1] or "")
+
+
+async def test_a_plan_that_changes_a_test_file_is_refused_by_the_plan_policy(
+    tmp_path: Path,
+) -> None:
+    rig = await rig_with(tmp_path)
+    rig.agent.plan_result = ImplementationPlan.model_validate(
+        workflow.PLAN.model_dump()
+        | {
+            "changes": [
+                {"path": "app/greeting.py", "operation": "modify", "purpose": "p"},
+                {"path": "tests/test_existing.py", "operation": "modify", "purpose": "p"},
+            ]
+        }
+    )
+    a = await run(rig)
+    assert a.status is S.REJECTED
+    assert len(rig.agent.stories) == 1  # never implemented
+    ((_, text),) = rig.reporter.reports
+    assert "plan_violates_task_option:tests/test_existing.py" in text
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "tests/test_existing.py: cover the new greeting",
+        "tests/test_new.py: add coverage",
+        "tests/test_existing.py",
+    ],
+)
+async def test_tests_listed_in_the_plan_are_never_added_to_its_changes(
+    tmp_path: Path, entry: str
+) -> None:
+    rig = await rig_with(tmp_path)
+    rig.agent.plan_result = ImplementationPlan.model_validate(
+        workflow.PLAN.model_dump() | {"tests": [entry]}
+    )
+    a = await run(rig)
+    assert a.status is S.COMPLETED, a.failure_code
+
+
+async def test_a_static_failure_is_still_not_delivered(tmp_path: Path) -> None:
+    rig = await rig_with(tmp_path)
+    rig.agent.edits = [{"app/greeting.py": workflow.GOOD, "app/unplanned.py": b"x = 1\n"}]
+    a = await run(rig)
+    assert a.status is S.FAILED and rig.publisher.requests == []
+    assert (await latest_report(rig)).decision is Decision.FAILED
+
+
+# ----- Add tests -----------------------------------------------------------------------------
+
+
+async def test_add_tests_runs_the_tests_and_reports_passed(tmp_path: Path) -> None:
+    rig = await rig_with(tmp_path, "Add tests")
+    a = await run(rig)
+    assert a.status is S.COMPLETED, a.failure_code
+    assert a.task_options == (TaskOption.ADD_TESTS,) and ran_tests(rig)
+    assert (await latest_report(rig)).decision is Decision.PASSED
+    (published,) = rig.publisher.requests
+    assert "TESTS NOT RUN" not in published.pull_request.body  # type: ignore[union-attr]
+    assert "Tests: not run" not in published.commit_message
+
+
+# ----- parsing and the snapshot ------------------------------------------------------------
+
+
+async def test_an_unrecognised_option_blocks_before_any_agent_run(tmp_path: Path) -> None:
+    for labels, kind in ((("Skip validation",), "options"), (("Add tests",), "text")):
+        (tmp_path / kind).mkdir()
+        rig = await rig_with(tmp_path / kind, *labels)
+        rig.deps.jira.kind = kind  # type: ignore[attr-defined]
+        a = await run(rig)
+        assert a.status is S.BLOCKED and a.failure_code == "task_option_unrecognised"
+        assert rig.agent.stories == [] and a.task_options is None
+        ((_, text),) = rig.reporter.reports
+        assert "task_option_unrecognised" in text and "planning stage" in text
+        assert "Validation could not be completed" not in text
+
+
+async def test_the_snapshot_survives_a_jira_edit(tmp_path: Path) -> None:
+    rig = await rig_with(tmp_path, "Add tests", approval_mode="manual")
+    await rig.runner.start(rig.attempt_id)
+    a = await rig.deps.changes.get_attempt(rig.attempt_id)
+    assert a.status is S.AWAITING_PLAN_APPROVAL and a.plan_sha256
+    rig.deps.jira.labels = ("Bogus",)  # type: ignore[attr-defined]
+    await rig.deps.changes.decide(
+        a.id, ApprovalGate.PLAN, a.plan_sha256, ApprovalDecision.APPROVED, "cli:operator"
+    )
+    await rig.runner.resume(rig.attempt_id)
+    a = await rig.deps.changes.get_attempt(rig.attempt_id)
+    assert a.status is S.AWAITING_FINAL_APPROVAL, a.failure_code
+    assert [s.task_options for s in rig.agent.stories] == [(TaskOption.ADD_TESTS,)] * 2
+    assert (await latest_report(rig)).passed
+
+
+# ----- revisions -------------------------------------------------------------------------------
+
+
+async def test_a_revision_follows_the_default_and_snapshots_its_own_options(
+    tmp_path: Path,
+) -> None:
+    ctx = await delivered(tmp_path)  # the first attempt asked for tests
+    ctx.rig.deps.jira = OptionsJira()
+    revision = await ctx.revise()
+    first, second = await ctx.attempts()
+    assert revision.status is RevisionStatus.REVISION_DELIVERED, second.failure_code
+    assert first.task_options == (TaskOption.ADD_TESTS,) and second.task_options == ()
+    ((update, _),) = ctx.publisher.updates
+    assert "Tests: not run" in update.commit_message
+    assert "TESTS NOT RUN" in ctx.reporter.reports[-1][1]

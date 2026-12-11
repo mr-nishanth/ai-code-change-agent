@@ -16,9 +16,11 @@ from ai_code_change_agent.application.git_providers.delivery import (
 )
 from ai_code_change_agent.application.workspaces.models import ChangeOp, FileChange
 from ai_code_change_agent.application.workspaces.paths import tree_hash
-from ai_code_change_agent.integrations.github.publisher import GitHubAppPublisher
-from tests.support.fake_github import FakeGitHub
+from ai_code_change_agent.integrations.github.publisher import CommitIdentity, GitHubPublisher
+from tests.support.fake_github import FakeGitHub, later_policy
 from tests.support.github_repos import blob_bytes, reader_rig
+
+IDENTITY = CommitIdentity("Example Committer", "committer@example.invalid")
 
 CHANGES = (
     FileChange("src/app.py", ChangeOp.MODIFY, b"def greet():\n    return 'Goodbye'\n"),
@@ -30,7 +32,7 @@ CHANGES = (
 @dataclass
 class PublishRig:
     hub: FakeGitHub
-    publisher: GitHubAppPublisher
+    publisher: GitHubPublisher
     request: DeliveryRequest
     base: str
 
@@ -58,6 +60,7 @@ def publish_rig(tmp_path: Path, changes: tuple[FileChange, ...] = CHANGES) -> Pu
         baseline_tree_hash=baseline_hash,
         result_tree_hash=tree_hash((p, x, h) for p, (x, h) in platform.items()),
         branch="aica/shop-1-a1-0123456789ab",
+        issue_key="SHOP-1",
         changes=changes,
         commit_message="AI Code Change: SHOP-1 (attempt 1)\n",
         commit_time=datetime(2026, 1, 1, tzinfo=UTC),
@@ -67,5 +70,10 @@ def publish_rig(tmp_path: Path, changes: tuple[FileChange, ...] = CHANGES) -> Pu
         ),
         pull_request=PullRequestSpec("[SHOP-1] AI Code Change Agent change", "body"),
     )
-    publisher = GitHubAppPublisher(auth=rig.auth, transport=rig.hub.transport())
+    publisher = GitHubPublisher(
+        auth=rig.auth,
+        identity=IDENTITY,
+        transport=rig.hub.transport(),
+        policy=later_policy(),
+    )
     return PublishRig(rig.hub, publisher, request, rig.sha)

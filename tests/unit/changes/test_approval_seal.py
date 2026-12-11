@@ -21,6 +21,7 @@ from ai_code_change_agent.domain.changes.models import (
 )
 from ai_code_change_agent.domain.changes.states import AttemptStatus
 from tests.support.changes import MemoryChanges
+from tests.support.fake_github import FAKE_PAT
 
 S = AttemptStatus
 KEY = b"k" * 32
@@ -165,7 +166,7 @@ async def test_without_an_authority_the_existing_hash_bound_path_still_delivers(
 def test_staging_and_delivery_refuse_to_start_without_a_signing_key(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv("ACCA_AWS_ENDPOINT_URL", raising=False)
+    monkeypatch.delenv("APP_AWS_ENDPOINT_URL", raising=False)
     staging = Settings(
         _env_file=None,
         app_env="staging",
@@ -178,12 +179,8 @@ def test_staging_and_delivery_refuse_to_start_without_a_signing_key(
     local = Settings(
         _env_file=None,
         app_env="test",
-        ACCA_AWS_ENDPOINT_URL="http://127.0.0.1:4566",
-        code_change_delivery_enabled=True,
-        github_pr_create_enabled=True,
-        github_app_id=1,
-        github_app_installation_id=2,
-        github_app_private_key_path="/opt/github-app.pem",
+        APP_AWS_ENDPOINT_URL="http://127.0.0.1:4566",
+        app_github_token=FAKE_PAT,
     )
     with pytest.raises(ConfigurationError, match="APPROVAL_SIGNING_KEY"):
         open_change_service(local, lambda: None)  # type: ignore[arg-type, return-value]
@@ -199,18 +196,14 @@ def test_staging_and_delivery_refuse_to_start_without_a_signing_key(
     development = Settings(
         _env_file=None,
         app_env="development",
-        ACCA_AWS_ENDPOINT_URL="http://127.0.0.1:4566",
+        APP_AWS_ENDPOINT_URL="http://127.0.0.1:4566",
     )
     open_change_service(development, lambda: None)  # type: ignore[arg-type, return-value]
     short = Settings(
         _env_file=None,
         app_env="development",
-        ACCA_AWS_ENDPOINT_URL="http://127.0.0.1:4566",
-        code_change_delivery_enabled=True,
-        github_pr_create_enabled=True,
-        github_app_id=1,
-        github_app_installation_id=2,
-        github_app_private_key_path="/opt/github-app.pem",
+        APP_AWS_ENDPOINT_URL="http://127.0.0.1:4566",
+        app_github_token=FAKE_PAT,
         approval_signing_key="short-key",
     )
     with pytest.raises(ConfigurationError, match="at least 32 bytes"):
@@ -218,7 +211,7 @@ def test_staging_and_delivery_refuse_to_start_without_a_signing_key(
     blank = Settings(
         _env_file=None,
         app_env="development",
-        ACCA_AWS_ENDPOINT_URL="http://127.0.0.1:4566",
+        APP_AWS_ENDPOINT_URL="http://127.0.0.1:4566",
         approval_signing_key="   ",
     )
     assert blank.approval_signing_key is None

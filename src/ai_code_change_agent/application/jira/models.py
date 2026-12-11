@@ -52,6 +52,21 @@ class JiraCustomField(_Model):
     text: str | None = None
     values: tuple[str, ...] = ()
     rich_text: JiraRichText | None = None
+    # True when the value was Jira select option object(s) ({"value": ..., "id": ...}): a select
+    # or multi-select field. False for labels, users, versions, components and plain strings.
+    select_options: bool = False
+
+
+class JiraAttachment(_Model):
+    """Metadata of one Story attachment. The content is always fetched by `id` through the
+    platform-built REST path; Jira's `content` URL is never stored or followed."""
+
+    id: str
+    filename: str
+    mime_type: str
+    size: int
+    created_at: datetime | None = None
+    author_account_id: str | None = None
 
 
 class JiraIssue(_Model):
@@ -59,6 +74,7 @@ class JiraIssue(_Model):
     key: str
     summary: str | None = None
     description: JiraRichText | None = None
+    environment: JiraRichText | None = None
     issue_type: str | None = None
     project: JiraProject | None = None
     status: str | None = None
@@ -70,6 +86,7 @@ class JiraIssue(_Model):
     created_at: datetime | None = None
     updated_at: datetime | None = None
     custom_fields: dict[str, JiraCustomField] = Field(default_factory=dict)
+    attachments: tuple[JiraAttachment, ...] = ()
     warnings: tuple[str, ...] = ()
 
 
@@ -79,6 +96,9 @@ class JiraComment(_Model):
     body: JiraRichText | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
+    # True when Jira restricts the comment to a role or group (its `visibility`): such a comment
+    # never triggers a revision (its text must not reach a public pull request or report).
+    restricted: bool = False
 
 
 class JiraCommentList(_Model):

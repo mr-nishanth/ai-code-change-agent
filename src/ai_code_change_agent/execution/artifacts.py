@@ -31,21 +31,56 @@ from ai_code_change_agent.application.artifacts.models import (
 _DIR_MODE = 0o700
 
 
-def ensure_private_root(root: Path) -> Path:
-    """Create (if absent) and validate a private storage root. Shared with the workspace runtime."""
+_REMEDIES = {
+    "storage_root_not_absolute": (
+        "the path must be absolute and free of '..' (the settings resolve ./var/... against the"
+        " repository checkout)"
+    ),
+    "storage_root_has_symlink": (
+        "a component of the path is a symbolic link, which is refused; use the real directory path"
+    ),
+    "storage_root_parent_missing": (
+        "its parent directory {parent} does not exist and is not created recursively. Create"
+        " it (mkdir -m 700), or, if this is a machine-specific path copied from another laptop,"
+        " use a repository-relative value such as ./var/workspaces or ./var/artifacts"
+    ),
+    "storage_root_not_owned_directory": (
+        "it must be a directory owned by the user running the worker"
+    ),
+    "storage_root_permissions_too_open": ("only its owner may access it: chmod 700 the directory"),
+}
+
+
+def storage_root_diagnostic(code: str, root: Path, setting: str | None = None) -> str:
+    """Operator guidance for a storage-root refusal: the setting, the resolved path and the fix.
+    Paths only (never file content or secrets); it is a note on the exception, while the message
+    itself stays the fixed code that callers record."""
+    remedy = _REMEDIES.get(code, "see docs/CONFIGURATION.md").format(parent=root.parent)
+    return f"{code}: {setting or 'the storage root'} resolves to {root}; {remedy}"
+
+
+def _refuse(code: str, root: Path, setting: str | None) -> ArtifactStorageError:
+    error = ArtifactStorageError(code)
+    error.add_note(storage_root_diagnostic(code, root, setting))
+    return error
+
+
+def ensure_private_root(root: Path, *, setting: str | None = None) -> Path:
+    """Create (if absent) and validate a private storage root. Shared with the workspace runtime.
+    `setting` (for example "WORKSPACE_ROOT") only names the variable in the diagnostic note."""
     if not root.is_absolute() or ".." in root.parts:
-        raise ArtifactStorageError("storage_root_not_absolute")
+        raise _refuse("storage_root_not_absolute", root, setting)
     if Path(os.path.realpath(root)) != Path(os.path.abspath(root)):
-        raise ArtifactStorageError("storage_root_has_symlink")
+        raise _refuse("storage_root_has_symlink", root, setting)
     if not root.exists():
         if not root.parent.is_dir():
-            raise ArtifactStorageError("storage_root_parent_missing")
+            raise _refuse("storage_root_parent_missing", root, setting)
         root.mkdir(mode=_DIR_MODE)
     st = os.lstat(root)
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
-        raise ArtifactStorageError("storage_root_not_owned_directory")
+        raise _refuse("storage_root_not_owned_directory", root, setting)
     if st.st_mode & 0o077:
-        raise ArtifactStorageError("storage_root_permissions_too_open")
+        raise _refuse("storage_root_permissions_too_open", root, setting)
     return root
 
 

@@ -1,4 +1,4 @@
-"""Artifact storage port. Adapters: `integrations/artifacts` (local filesystem today, S3 later)."""
+"""Artifact storage port. Adapter: `execution/s3_artifacts.py`."""
 
 from typing import Protocol
 

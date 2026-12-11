@@ -37,12 +37,14 @@ from typing import Any
 
 from ai_code_change_agent.application.jobs.queue import (
     Job,
+    JobClaim,
     JobFailedError,
     JobQueue,
     JobRetryableError,
     JobStatus,
+    claimed,
 )
-from ai_code_change_agent.core.logging import get_logger
+from ai_code_change_agent.core.logging import bound_log_context, get_logger
 
 Handler = Callable[[Job], Coroutine[Any, Any, None]]
 Periodic = tuple[str, Callable[[], Coroutine[Any, Any, int]]]
@@ -99,8 +101,12 @@ class Worker:
         periodic: Sequence[Periodic] = (),
         shutdown_grace_seconds: float = 30.0,
         maintenance_budget_seconds: float = 60.0,
+        job_context: Callable[[Job], contextlib.AbstractContextManager[Any]] | None = None,
     ) -> None:
         self._queue = queue
+        # entered around each handler run (inside its task): per-job limits such as a request
+        # budget for an external API, set by the composition root
+        self._job_context = job_context
         self._handlers = dict(handlers)
         # per kind, run once for every job that ends DEAD (a refusal, the last attempt, or a
         # crashed worker's last attempt found by a claim), to end what the job leaves behind
@@ -211,6 +217,10 @@ class Worker:
         return len(jobs)
 
     async def process(self, job: Job, stop: asyncio.Event | None = None) -> None:
+        with bound_log_context(**_correlation_ids(job)):
+            await self._process(job, stop)
+
+    async def _process(self, job: Job, stop: asyncio.Event | None) -> None:
         # identifiers only: the payload can hold Story text and is never logged
         _log.info(
             "job_claimed",
@@ -271,8 +281,18 @@ class Worker:
             work.cancel()
             raise _ShutdownCancelled
 
+    async def _within(self, handler: Handler, job: Job) -> None:
+        # the claim is visible to the handler's code (a workspace records which job and lease
+        # owner created it, so the workspace reaper can ask the job item who holds it)
+        with claimed(JobClaim(job.id, self.owner)):
+            if self._job_context is None:
+                await handler(job)
+                return
+            with self._job_context(job):
+                await handler(job)
+
     async def _run(self, job: Job, handler: Handler, stop: asyncio.Event | None = None) -> None:
-        work = asyncio.create_task(handler(job))
+        work = asyncio.create_task(self._within(handler, job))
         beat = asyncio.create_task(self._heartbeat(job, work))
         watch = asyncio.create_task(self._shutdown(stop, job, work)) if stop is not None else None
         try:
@@ -402,6 +422,23 @@ class Worker:
             if not renewed:
                 work.cancel()
                 raise _LeaseLost
+
+
+# payload key -> log field: identifiers only (a payload can hold Story text)
+_PAYLOAD_IDS = {
+    "code_change_request_id": "code_change_request_id",
+    "jira_issue_key": "issue_key",
+    "attempt_id": "attempt_id",
+}
+
+
+def _correlation_ids(job: Job) -> dict[str, str]:
+    ids = {"job_id": str(job.id), "job_kind": job.kind}
+    for key, field in _PAYLOAD_IDS.items():
+        value = job.payload.get(key)
+        if isinstance(value, str) and 0 < len(value) <= 64:
+            ids[field] = value
+    return ids
 
 
 def _lost(beat: asyncio.Task[None]) -> bool:

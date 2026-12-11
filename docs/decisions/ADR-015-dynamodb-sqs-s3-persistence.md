@@ -1,5 +1,7 @@
 # ADR-015: DynamoDB, SQS and S3 as the application's persistence
 
+> 2026-12-10: the `ACCA_` prefix was dropped from every environment variable; the AWS region and endpoint are `APP_AWS_REGION` and `APP_AWS_ENDPOINT_URL`.
+
 Status: accepted (2026-11-27, owner-approved). Defines decisions C1 and C8 of
 [ARCHITECTURE-DECISIONS.md](../ARCHITECTURE-DECISIONS.md). **Extends**
 [ADR-014](ADR-014-floci-local-aws-emulator.md): Floci is the local AWS endpoint of the API and the worker in
@@ -20,13 +22,13 @@ owner chose AWS-native persistence for the AWS deployment, built and tested loca
 - **Fresh start.** DynamoDB starts empty; there is no backend flag and no second database.
 - **DynamoDB is the only application database.** Two on-demand tables, `STANDARD` class:
   - the application table (`ACCA_DYNAMODB_TABLE_NAME`): every entity the application owns (requests,
-    attempts, approvals, multi-repository parents and children, the registry and its audit events, the
-    usage ledger, Jira delivery records, jobs, uniqueness guards and the outbox) in item collections with
+    attempts, approvals, multi-repository parents and children, the usage ledger, Jira delivery records, jobs, uniqueness guards and the outbox) in item collections with
     key prefixes; invariants are condition expressions and `TransactWriteItems`; three sparse GSIs with minimal projections;
   - the checkpoint table (`ACCA_DYNAMODB_CHECKPOINT_TABLE_NAME`), whose schema belongs to the checkpoint
     library.
 
   Schemas live in `infra/floci/schema/*.json` and are created by `sh infra/floci/init/bootstrap.sh`
+  (`make floci-bootstrap`)
   (idempotent; it refuses an index that drifted from the schema). There are no migrations.
 - **Job model.** DynamoDB holds the authoritative job state; an SQS **standard** queue with a DLQ
   (`maxReceiveCount` 20) only delivers `{"job_id"}`. The job item is the transactional outbox row: it is

@@ -14,8 +14,8 @@ from ai_code_change_agent.application.references.ports import (
 )
 from ai_code_change_agent.integrations.web.fetcher import (
     HttpReferenceFetcher,
+    _Text,
     address_is_public,
-    html_to_text,
 )
 
 PUBLIC = ["104.16.0.1"]
@@ -152,6 +152,14 @@ async def test_unresolvable_hosts_are_refused() -> None:
     with pytest.raises(ReferenceRefusedError, match="reference_unresolvable"):
         await f.fetch("https://docs.python.org/")
     assert "python.org" in repr(f)
+
+
+def html_to_text(html: str) -> str:
+    """The fetcher's extractor over a whole document."""
+    parser = _Text()
+    parser.feed(html)
+    lines = (" ".join(line.split()) for line in "".join(parser.parts).splitlines())
+    return "\n".join(line for line in lines if line)
 
 
 def test_html_is_reduced_to_text_without_scripts() -> None:

@@ -17,6 +17,7 @@ class Story:
     summary: str
     description: str | None
     acceptance_criteria: tuple[str, ...]
+    environment: str | None = None
 
 
 def acceptance_criteria(text: str | None) -> tuple[str, ...]:
@@ -44,9 +45,11 @@ def story_of(issue: JiraIssue) -> Story:
     description = issue.description.text if issue.description else None
     if description is not None:
         description = description[:MAX_TEXT]
+    environment = issue.environment.text[:MAX_TEXT] if issue.environment else None
     return Story(
         issue_key=issue.key,
         summary=(issue.summary or "")[:500],
         description=description,
         acceptance_criteria=acceptance_criteria(description),
+        environment=environment,
     )

@@ -21,7 +21,7 @@ from ai_code_change_agent.application.workspaces.models import (
 )
 from ai_code_change_agent.domain.repositories.command_policy import CommandKind
 from ai_code_change_agent.execution import fs
-from ai_code_change_agent.execution.docker.process import ProcessResult
+from ai_code_change_agent.execution.docker.process import ProcessResult, SubprocessRunner
 from ai_code_change_agent.execution.docker.runtime import (
     ContainerLimits,
     DockerWorkspaceRuntime,
@@ -210,6 +210,8 @@ async def test_the_docker_command_line_is_fully_hardened(tmp_path: Path) -> None
     )
     assert pairs["--tmpfs"].startswith("/tmp:rw,noexec,nosuid")  # noqa: S108 - container path
     assert pairs["--workdir"] == "/workspace"
+    quota = 50 * 1024 * 1024  # one command cannot write a single file larger than the quota
+    assert f"fsize={quota}:{quota}" in [cli[i + 1] for i, a in enumerate(cli) if a == "--ulimit"]
     # the only mount is this attempt's work tree
     mounts = [cli[i + 1] for i, a in enumerate(cli) if a in {"--mount", "-v", "--volume"}]
     assert mounts == [
@@ -256,6 +258,27 @@ async def test_only_fixed_and_policy_allowed_environment_reaches_the_container(
     assert autoload.endswith("=1")
     assert "do-not-leak" not in " ".join(cli)
     assert cli[cli.index("--workdir") + 1] == "/workspace/src"
+
+
+async def test_the_github_token_never_reaches_a_sandbox_container_or_the_docker_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The worker holds APP_GITHUB_TOKEN; neither the container (argv --env) nor the docker client
+    process (its environment) ever receives it, whatever the command asks for."""
+    pat = "github_pat_" + "S" * 60
+    monkeypatch.setenv("APP_GITHUB_TOKEN", pat)
+    runtime, fake, h = await created(tmp_path)
+    cmd = ApprovedCommand(
+        "tests", "python", CommandKind.TEST, ("pytest", "-q", "tests"), "src", 30, {"TZ": "UTC"}
+    )
+    await runtime.run_command(h, cmd)
+    for cli in fake.runs():
+        assert pat not in " ".join(cli) and "APP_GITHUB_TOKEN" not in " ".join(cli)
+    # A real child process (not a fake): proves SubprocessRunner's environment filtering end to
+    # end, since the docker client inherits exactly what /usr/bin/env prints here.
+    result = await SubprocessRunner().run(["/usr/bin/env"], deadline=10, max_output=65_536)
+    assert result.exit_code == 0
+    assert b"APP_GITHUB_TOKEN" not in result.stdout and pat.encode() not in result.stdout
 
 
 async def test_pytest_plugin_autoload_is_disabled_only_for_pytest(tmp_path: Path) -> None:
@@ -366,12 +389,12 @@ async def test_cancellation_removes_the_container_and_propagates(tmp_path: Path)
     started = asyncio.Event()
 
     class Hanging(FakeRunner):
-        async def run(self, argv, *, deadline, max_output):  # type: ignore[no-untyped-def]
+        async def run(self, argv, *, deadline, max_output, **kw):  # type: ignore[no-untyped-def]
             if len(argv) > 1 and argv[1] == "run":
                 self.calls.append(list(argv))
                 started.set()
                 await asyncio.Event().wait()  # a container that never finishes
-            return await super().run(argv, deadline=deadline, max_output=max_output)
+            return await super().run(argv, deadline=deadline, max_output=max_output, **kw)
 
     runner = Hanging()
     runtime, _ = make_runtime(tmp_path, runner)
@@ -426,7 +449,7 @@ async def test_a_command_that_fills_the_disk_is_reported(tmp_path: Path) -> None
 
     fake.on_run = fill
     result = await runtime.run_command(h, PYTEST)
-    assert (result.status, result.reason) == (CommandStatus.ERROR, "workspace_size_exceeded")
+    assert (result.status, result.reason) == (CommandStatus.ERROR, "workspace_limit_exceeded")
 
 
 # ---- cleanup
@@ -446,16 +469,41 @@ async def test_destroy_removes_containers_and_files_and_is_idempotent(tmp_path: 
         await runtime.manifest(h)
 
 
-async def test_destroy_still_removes_files_when_docker_is_gone(tmp_path: Path) -> None:
+async def test_destroy_never_deletes_while_docker_cannot_confirm_the_containers_gone(
+    tmp_path: Path,
+) -> None:
+    """A sandbox may still write into the tree: nothing is deleted or unlocked, the result is
+    not clean, and a later destroy (Docker back) finishes the job."""
     runtime, fake, h = await created(tmp_path)
-    fake.on_run = lambda argv: FileNotFoundError("docker")
+    base = tmp_path / "ws" / str(h.attempt_id) / h.id
+    real_run = fake.run
 
-    async def broken(argv, *, deadline, max_output):  # type: ignore[no-untyped-def]
+    async def broken(argv, *, deadline, max_output, **kw):  # type: ignore[no-untyped-def]
         raise FileNotFoundError
 
     fake.run = broken  # type: ignore[method-assign]
     result = await runtime.destroy(h)
-    assert result.directory_removed and not result.runtime_available and not result.clean
+    assert not result.directory_removed and not result.runtime_available and not result.clean
+    assert base.is_dir() and not result.quarantined
+    fake.run = real_run  # type: ignore[method-assign]
+    assert (await runtime.destroy(h)).clean and not base.exists()
+
+
+async def test_destroy_never_deletes_when_a_container_survives_rm(tmp_path: Path) -> None:
+    runtime, fake, h = await created(tmp_path)
+    base = tmp_path / "ws" / str(h.attempt_id) / h.id
+    real_run = fake.run
+
+    async def stubborn(argv, *, deadline, max_output, **kw):  # type: ignore[no-untyped-def]
+        if argv[1] == "rm":
+            fake.calls.append(list(argv))
+            return ProcessResult(1, b"", b"device busy", False, False)  # rm -f did not take
+        return await real_run(argv, deadline=deadline, max_output=max_output, **kw)
+
+    fake.containers = ["abcdef123456"]
+    fake.run = stubborn  # type: ignore[method-assign]
+    result = await runtime.destroy(h)
+    assert not result.clean and not result.directory_removed and base.is_dir()
 
 
 async def test_a_symlink_in_place_of_the_workspace_directory_is_unlinked_not_followed(
@@ -472,13 +520,6 @@ async def test_a_symlink_in_place_of_the_workspace_directory_is_unlinked_not_fol
     ws.symlink_to(victim)
     await runtime.destroy(h)
     assert (victim / "keep.txt").read_text() == "keep" and not ws.exists()
-
-
-async def test_check_ready_reports_docker_and_images(tmp_path: Path) -> None:
-    runtime, fake, _ = await created(tmp_path)
-    assert await runtime.check_ready() == {"docker": True, "image:python": True}
-    fake.run = FakeRunner().run  # type: ignore[method-assign]
-    assert "image:python" in await runtime.check_ready()
 
 
 # ---- construction

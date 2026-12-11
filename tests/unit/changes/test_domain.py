@@ -17,6 +17,7 @@ from ai_code_change_agent.domain.changes.models import (
     ApprovalDecision,
     ApprovalGate,
     CodeChangeAttempt,
+    RepairEvidence,
 )
 from ai_code_change_agent.domain.changes.states import TERMINAL, TRANSITIONS, AttemptStatus
 
@@ -127,6 +128,31 @@ def test_repairs_are_bounded() -> None:
         replace(once, status=S.VALIDATING).transition(S.IMPLEMENTING, max_repairs=1)
 
 
+def test_a_repair_records_its_evidence_and_later_transitions_keep_it() -> None:
+    evidence = RepairEvidence("f" * 64, "e" * 64, "cycle 2/3; failed checks: plan_scope")
+    a = attempt(status=S.VALIDATING).transition(S.IMPLEMENTING, max_repairs=2, repair=evidence)
+    assert (a.repair_count, a.repair_fingerprint, a.repair_changeset_sha256) == (
+        1,
+        "f" * 64,
+        "e" * 64,
+    )
+    assert a.repair_note == evidence.note
+    kept = a.transition(S.VALIDATING).transition(S.FAILED, failure_code="validation_failed")
+    assert (kept.repair_fingerprint, kept.repair_note) == ("f" * 64, evidence.note)
+    # evidence is only recorded by a repair transition
+    other = attempt(status=S.IMPLEMENTING).transition(S.VALIDATING, repair=evidence)
+    assert other.repair_fingerprint is None
+
+
+def test_agent_usage_adds_up_and_stops_at_a_terminal_attempt() -> None:
+    a = attempt(status=S.PLANNING).record_usage(4, 7).record_usage(1, 0)
+    assert (a.model_call_count, a.tool_call_count, a.row_version) == (5, 7, 3)
+    with pytest.raises(ChangeValidationError, match="usage_invalid"):
+        a.record_usage(-1, 0)
+    with pytest.raises(InvalidTransitionError, match="attempt_immutable"):
+        attempt(status=S.FAILED, failure_code="x").record_usage(1, 1)
+
+
 def test_failure_and_blocked_need_a_code_and_artifacts_need_their_stage() -> None:
     with pytest.raises(ChangeValidationError):
         attempt(status=S.PREPARING).transition(S.BLOCKED)
@@ -142,6 +168,39 @@ def test_failure_and_blocked_need_a_code_and_artifacts_need_their_stage() -> Non
         attempt(status=S.VALIDATING).record_manifest("r", "nothex")
     with pytest.raises(ChangeValidationError):
         Approval(uuid.uuid4(), ApprovalGate.PLAN, "x", ApprovalDecision.APPROVED, OP)
+
+
+@pytest.mark.parametrize("source", [S.PREPARING, S.PLANNING, S.IMPLEMENTING, S.VALIDATING])
+def test_a_working_attempt_may_end_blocked_and_blocked_is_terminal(source: AttemptStatus) -> None:
+    """BLOCKED: the attempt could not be prepared or validated (environment, dependencies,
+    nothing provable); never a verdict on the change. It keeps the repair evidence untouched."""
+    evidence = RepairEvidence("f" * 64, "e" * 64, "cycle 2/3")
+    a = attempt(
+        status=source,
+        repair_count=1,
+        repair_fingerprint=evidence.fingerprint,
+        repair_changeset_sha256=evidence.changeset_sha256,
+        repair_note=evidence.note,
+    )
+    blocked = a.transition(S.BLOCKED, failure_code="no_tests_found")
+    assert blocked.status is S.BLOCKED and blocked.failure_code == "no_tests_found"
+    assert (blocked.repair_count, blocked.repair_fingerprint, blocked.repair_note) == (
+        1,
+        evidence.fingerprint,
+        evidence.note,
+    )
+    assert blocked.terminal and TRANSITIONS[S.BLOCKED] == frozenset()
+    for target in S:
+        with pytest.raises(InvalidTransitionError):
+            blocked.transition(target, failure_code="x")
+
+
+@pytest.mark.parametrize(
+    "source", [S.PENDING, S.AWAITING_PLAN_APPROVAL, S.AWAITING_FINAL_APPROVAL, S.DELIVERING]
+)
+def test_only_working_states_may_end_blocked(source: AttemptStatus) -> None:
+    with pytest.raises(InvalidTransitionError):
+        attempt(status=source).transition(S.BLOCKED, failure_code="no_tests_found")
 
 
 def test_a_rejection_may_carry_a_bounded_single_line_reason() -> None:

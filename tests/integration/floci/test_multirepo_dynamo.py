@@ -22,12 +22,13 @@ from ai_code_change_agent.application.multirepo.models import (
     ReportState,
 )
 from ai_code_change_agent.domain.changes.models import CodeChangeAttempt, CodeChangeRequest
-from ai_code_change_agent.domain.changes.multirepo import parse_story
 from ai_code_change_agent.domain.changes.states import AttemptStatus
+from ai_code_change_agent.domain.repositories.target import RepositoryTarget
 from ai_code_change_agent.orchestration.intake import ResumeHandler
 from ai_code_change_agent.persistence.dynamodb import PersistenceError, Table, keys
 from ai_code_change_agent.persistence.dynamodb.change_store import request_item
 from ai_code_change_agent.persistence.dynamodb.multirepo_store import DynamoMultiRepoStore
+from tests.support.live_repos import declare
 
 pytestmark = [pytest.mark.floci, pytest.mark.integration]
 T0 = datetime(2026, 11, 27, 9, 0, tzinfo=UTC)
@@ -137,6 +138,26 @@ async def test_unknown_ids_and_duplicate_children(app_table: Table) -> None:
     twins = [child(pid, 0, "a"), child(pid, 0, "b")]
     with pytest.raises(ValueError, match="distinct"):
         await store.create(Parent(pid, uuid.uuid4(), ParentStatus.RUNNING, {}), twins)
+
+
+async def test_each_child_persists_its_authorised_target_without_a_token(app_table: Table) -> None:
+    """The child item stores the live check's target (provider id, canonical owner/name, default
+    branch); a reload gives the same target, and a child without one stays without one."""
+    store = DynamoMultiRepoStore(app_table)
+    request_id = await seed_request(app_table)
+    parent = Parent(uuid.uuid4(), request_id, ParentStatus.RUNNING, {"repositories": []})
+    target = RepositoryTarget("github", "Acme", "Backend-API", "4242", "main", T0)
+    with_target = replace(
+        child(parent.id, 0, target.full_name), repository_id=target.repository_id, target=target
+    )
+    await store.create(parent, [with_target, child(parent.id, 1, "acme/web-app")])
+    loaded = await store.child(with_target.id)
+    assert loaded is not None and loaded.target == target
+    assert loaded.repository_id == target.repository_id
+    _, kids = await store.load(parent.id)
+    assert [k.target for k in sorted(kids, key=lambda k: k.position)] == [target, None]
+    for item in await all_items(app_table):
+        assert "token" not in str(item).lower() and "github_pat_" not in str(item)
 
 
 # M6-M7 ------------------------------------------------------------------------------------------
@@ -400,7 +421,7 @@ async def test_children_resumed_after_their_gates_finish_the_parent_once(
         reporter=durable(reporter), max_repositories=5, max_job_attempts=3,
     )  # fmt: skip
     request_id = await seed_request(app_table)
-    parent = await coordinator.start(request_id, "SHOP-9", "SHOP", parse_story(TWO))
+    parent = await coordinator.start(request_id, "SHOP-9", declare(TWO))
     _, children = await store.load(parent.id)
     attempts: dict[str, CodeChangeAttempt] = {}
     for c in children:  # each CHILD job ran up to its plan gate and SUCCEEDED
@@ -442,3 +463,30 @@ async def test_children_resumed_after_their_gates_finish_the_parent_once(
     loaded, _ = await store.load(parent.id)
     assert loaded.jira_report == ReportState.SUCCEEDED.value
     assert len(reporter.texts) == 1 and "Reason: checkpoint_expired" in reporter.texts[0][1]
+
+
+async def test_the_owner_preflight_record_is_stored_without_any_token(app_table: Table) -> None:
+    """A cross-owner start through the real live check (mocked GitHub):
+    the parent item keeps the per-repository verification record and no token-shaped text."""
+    from ai_code_change_agent.domain.changes.multirepo import declarations_for
+    from tests.support.github_owners import TOKEN
+    from tests.unit.multirepo.test_multirepo import Queue, Reporter, durable
+    from tests.unit.multirepo.test_preflight import CROSS, hub, resolver
+
+    h = hub(*CROSS)
+    store = DynamoMultiRepoStore(app_table)
+    coordinator = Coordinator(
+        store=store, changes=None, queue=Queue(), artifacts=None,  # type: ignore[arg-type]
+        resolver=resolver(h), reporter=durable(Reporter()),
+        max_repositories=5, max_job_attempts=3,
+    )  # fmt: skip
+    request_id = await seed_request(app_table)
+    parent = await coordinator.start(request_id, "SHOP-9", declarations_for(CROSS, ""))
+    loaded, children = await store.load(parent.id)
+    record = loaded.declaration["verification"]
+    assert [(v["repository"], v["owner"], v["owner_access"]) for v in record] == [
+        (n, n.split("/")[0], "configured") for n in CROSS
+    ]
+    raw = str(await all_items(app_table))
+    assert "github_pat_" not in raw and TOKEN not in raw
+    assert len(children) == 3

@@ -8,8 +8,9 @@ jitter; DYNAMODB-DATA-MODEL.md 5.1); genuine conflicts are not retried.
 
 import asyncio
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import replace
+from typing import Any
 
 from ai_code_change_agent.application.changes.ports import AttemptListing, ChangeUnitOfWork
 from ai_code_change_agent.application.retry import Sleep, retry_concurrent
@@ -27,8 +28,12 @@ from ai_code_change_agent.domain.changes.models import (
     ApprovalGate,
     CodeChangeAttempt,
     CodeChangeRequest,
+    RepairEvidence,
+    TaskOption,
 )
+from ai_code_change_agent.domain.changes.revisions import RevisionLink, newest_delivered
 from ai_code_change_agent.domain.changes.states import AttemptStatus
+from ai_code_change_agent.domain.repositories.target import RepositoryTarget
 
 UowFactory = Callable[[], ChangeUnitOfWork]
 S = AttemptStatus
@@ -62,6 +67,11 @@ class CodeChangeService:
             raise ChangeNotFoundError("attempt_not_found")
         return att
 
+    async def list_attempts(self, request_id: uuid.UUID) -> list[CodeChangeAttempt]:
+        """Every attempt of the request, by number (a consistent read)."""
+        async with self._uow() as uow:
+            return await uow.store.list_attempts(request_id)
+
     async def approvals(self, attempt_id: uuid.UUID) -> list[Approval]:
         async with self._uow() as uow:
             attempt = await uow.store.get_attempt(attempt_id)
@@ -70,16 +80,9 @@ class CodeChangeService:
             return await self._accepted(uow, attempt)
 
     async def recent_attempts(self, limit: int) -> list[AttemptListing]:
-        """Newest first, at most `limit` (studio listing, eventually consistent)."""
+        """Newest first, at most `limit` (attempt listing, eventually consistent)."""
         async with self._uow() as uow:
             return await uow.store.list_recent_attempts(limit)
-
-    async def attempt_listing(self, attempt_id: uuid.UUID) -> AttemptListing:
-        async with self._uow() as uow:
-            listing = await uow.store.get_attempt_listing(attempt_id)
-        if listing is None:
-            raise ChangeNotFoundError("attempt_not_found")
-        return listing
 
     @retry_concurrent
     async def record_agent_thread(self, attempt_id: uuid.UUID, thread_id: str) -> None:
@@ -96,10 +99,20 @@ class CodeChangeService:
 
     @retry_concurrent
     async def assign_repository(
-        self, request_id: uuid.UUID, repository_id: uuid.UUID, profile_version_id: uuid.UUID
+        self,
+        request_id: uuid.UUID,
+        repository_id: uuid.UUID,
+        profile_version_id: uuid.UUID,
+        *,
+        target: RepositoryTarget | None = None,
+        resolution: Mapping[str, Any] | None = None,
     ) -> CodeChangeRequest:
         """Set from the resolver's result. Another repository is always refused; a different
-        profile version of the same repository only when no attempt is active."""
+        profile version of the same repository only when no attempt is active. A live-resolved
+        `target` (its `repository_id` must match) is stored with it, once: a stored target is
+        never replaced, so retries keep the identity resolved first."""
+        if target is not None and target.repository_id != repository_id:
+            raise ChangeValidationError("repository_target_mismatch")
         async with self._uow() as uow:
             req = await uow.store.lock_request(request_id)
             if req is None:
@@ -108,28 +121,42 @@ class CodeChangeService:
                 if req.repository_id != repository_id:
                     raise ImmutableAssignmentError("repository_already_assigned")
                 if req.profile_version_id == profile_version_id:
-                    return req
-                # A newer published profile of the same repository may replace a stale one, but
-                # only between attempts: a running attempt keeps the profile it was pinned to.
-                if any(not a.terminal for a in await uow.store.list_attempts(request_id)):
+                    if req.target is not None or target is None:
+                        return req  # idempotent; a stored target is never replaced
+                elif any(not a.terminal for a in await uow.store.list_attempts(request_id)):
+                    # A newer profile version of the same repository may replace a stale one,
+                    # but only between attempts: a running attempt keeps its pinned profile.
                     raise ImmutableAssignmentError("repository_already_assigned")
-            req = CodeChangeRequest(
-                req.id,
-                req.jira_issue_id,
-                req.jira_issue_key,
-                req.jira_project_key,
-                repository_id,
-                profile_version_id,
-                req.current_attempt_id,
-                req.status,
+            req = replace(
+                req,
+                repository_id=repository_id,
+                profile_version_id=profile_version_id,
+                target=req.target or target,
+                resolution=req.resolution or resolution,
             )
             await uow.store.update_request(req)
             await uow.commit()
             return req
 
     @retry_concurrent
+    async def record_resolution(
+        self, request_id: uuid.UUID, resolution: Mapping[str, Any]
+    ) -> CodeChangeRequest:
+        """Store the resolution snapshot once; a stored one is never replaced."""
+        async with self._uow() as uow:
+            req = await uow.store.lock_request(request_id)
+            if req is None:
+                raise ChangeNotFoundError("request_not_found")
+            if req.resolution is not None:
+                return req
+            req = replace(req, resolution=resolution)
+            await uow.store.update_request(req)
+            await uow.commit()
+            return req
+
+    @retry_concurrent
     async def refuse_request(self, request_id: uuid.UUID) -> bool:
-        """Intake refused the request (for example its repository is not registered): no attempt
+        """Intake refused the request (for example its repository failed the live check): no attempt
         will start from this intake (it is never re-run), so the status projection becomes the
         terminal BLOCKED instead of staying RECEIVED. Only a request that never had an attempt
         changes, and only once: a redelivered intake job writes nothing. True when it changed."""
@@ -144,17 +171,33 @@ class CodeChangeService:
             return True
 
     @retry_concurrent
-    async def start_attempt(self, request_id: uuid.UUID) -> CodeChangeAttempt:
-        """A new attempt, or the active one (idempotent: a re-delivered intake never adds one)."""
+    async def start_attempt(
+        self, request_id: uuid.UUID, *, revision: RevisionLink | None = None
+    ) -> CodeChangeAttempt:
+        """A new attempt, or the active one (idempotent: a re-delivered intake never adds one).
+
+        With `revision` (ADR-022) the new attempt is a same-PR revision linked to the attempt that
+        delivered the pull request: it starts from the pull request's head (`head_sha`, pinned as
+        its baseline) and carries the pull request it may update. Re-running the same revision
+        returns its attempt; an active attempt of anything else refuses it
+        (`revision_already_running`), never returns that other attempt."""
         async with self._uow() as uow:
             req = await uow.store.lock_request(request_id)
             if req is None:
                 raise ChangeNotFoundError("request_not_found")
             if req.repository_id is None or req.profile_version_id is None:
                 raise ActiveAttemptError("repository_not_assigned")
+            if req.target is None:
+                raise ChangeValidationError("repository_target_missing")
             attempts = await uow.store.list_attempts(request_id)
+            if revision is not None:
+                mine = [a for a in attempts if a.revision_id == revision.revision_id]
+                if mine:
+                    return mine[0]  # the same revision re-run (a crash, a lost lease)
             active = [a for a in attempts if not a.terminal]
             if active:
+                if revision is not None:
+                    raise ActiveAttemptError("revision_already_running")
                 return active[0]
             attempt = CodeChangeAttempt(
                 id=uuid.uuid4(),
@@ -162,7 +205,31 @@ class CodeChangeService:
                 number=len(attempts) + 1,
                 repository_id=req.repository_id,
                 profile_version_id=req.profile_version_id,
+                target=req.target,
             )
+            if revision is not None:
+                parent = next((a for a in attempts if a.id == revision.parent_attempt_id), None)
+                if parent is None or parent.pr_number != revision.pr_number:
+                    raise ChangeValidationError("revision_parent_invalid")
+                newest = newest_delivered(attempts)
+                if (
+                    newest is None
+                    or newest.id != parent.id
+                    or newest.pr_head_sha != revision.head_sha
+                ):
+                    # another revision was delivered since this one was checked: never start a
+                    # model run from a head that is no longer the pull request's (ADR-022)
+                    raise ChangeValidationError("revision_parent_stale")
+                attempt = replace(
+                    attempt,
+                    base_commit_sha=revision.head_sha,
+                    parent_attempt_id=revision.parent_attempt_id,
+                    revision_id=revision.revision_id,
+                    revision_number=revision.revision_number,
+                    pr_number=revision.pr_number,
+                    pr_url=revision.pr_url,
+                    pr_branch=revision.pr_branch,
+                )
             await uow.store.add_attempt(attempt)
             await self._project(uow, req, attempt)
             await uow.commit()
@@ -170,10 +237,18 @@ class CodeChangeService:
 
     @retry_concurrent
     async def start_repository_attempt(
-        self, request_id: uuid.UUID, repository_id: uuid.UUID, profile_version_id: uuid.UUID
+        self,
+        request_id: uuid.UUID,
+        repository_id: uuid.UUID,
+        profile_version_id: uuid.UUID,
+        *,
+        target: RepositoryTarget | None = None,
     ) -> CodeChangeAttempt:
         """A multi-repository child's attempt: a new one, or the active one for this repository
-        of the request (idempotent: a re-run job never adds a second)."""
+        of the request (idempotent: a re-run job never adds a second). `target` (the child's
+        authorised repository; its `repository_id` must match) is stored on a new attempt."""
+        if target is not None and target.repository_id != repository_id:
+            raise ChangeValidationError("repository_target_mismatch")
         async with self._uow() as uow:
             req = await uow.store.lock_request(request_id)
             if req is None:
@@ -190,6 +265,7 @@ class CodeChangeService:
                 number=max((a.number for a in attempts), default=0) + 1,
                 repository_id=repository_id,
                 profile_version_id=profile_version_id,
+                target=target,
             )
             await uow.store.add_attempt(attempt)
             await uow.commit()
@@ -221,25 +297,46 @@ class CodeChangeService:
         if req.repository_id is None:  # multi-repository: the parent execution owns the status
             return
         await uow.store.update_request(
-            CodeChangeRequest(
-                req.id,
-                req.jira_issue_id,
-                req.jira_issue_key,
-                req.jira_project_key,
-                req.repository_id,
-                req.profile_version_id,
-                att.id,
-                att.status.value,
-            )
+            replace(req, current_attempt_id=att.id, status=att.status.value)
         )
 
     async def transition(
-        self, attempt_id: uuid.UUID, target: AttemptStatus, *, failure_code: str | None = None
+        self,
+        attempt_id: uuid.UUID,
+        target: AttemptStatus,
+        *,
+        failure_code: str | None = None,
+        repair: RepairEvidence | None = None,
     ) -> CodeChangeAttempt:
         return await self._mutate(
             attempt_id,
             lambda a, ap: a.transition(
-                target, ap, max_repairs=self._max_repairs, failure_code=failure_code
+                target, ap, max_repairs=self._max_repairs, failure_code=failure_code, repair=repair
+            ),
+        )
+
+    async def record_agent_usage(
+        self, attempt_id: uuid.UUID, model_calls: int, tool_calls: int
+    ) -> CodeChangeAttempt:
+        """Add one agent phase run's calls to the attempt's durable counters."""
+        return await self._mutate(attempt_id, lambda a, _: a.record_usage(model_calls, tool_calls))
+
+    async def record_task_options(
+        self, attempt_id: uuid.UUID, options: Iterable[TaskOption]
+    ) -> CodeChangeAttempt:
+        """Snapshot the Story's task options on the attempt, once (see
+        CodeChangeAttempt.record_task_options); later jobs read `attempt.task_options`."""
+        chosen = tuple(options)
+        return await self._mutate(attempt_id, lambda a, _: a.record_task_options(chosen))
+
+    async def record_delivery(
+        self, attempt_id: uuid.UUID, *, pr_number: int, pr_url: str, branch: str, head_sha: str
+    ) -> CodeChangeAttempt:
+        """Persist the delivered pull request pointer (ADR-022) on the attempt."""
+        return await self._mutate(
+            attempt_id,
+            lambda a, _: a.record_delivery(
+                pr_number=pr_number, pr_url=pr_url, branch=branch, head_sha=head_sha
             ),
         )
 

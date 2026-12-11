@@ -22,7 +22,7 @@ from ai_code_change_agent.acceptance.model import (
 )
 from ai_code_change_agent.acceptance.owner import checkbox_state, document_hashes
 from ai_code_change_agent.acceptance.report import AcceptanceReport, build_report, write_reports
-from ai_code_change_agent.acceptance.runner import SubprocessRunner
+from ai_code_change_agent.acceptance.runner import VENDOR_CREDENTIALS, SubprocessRunner
 from ai_code_change_agent.acceptance.safety import Safety, inspect_safety, read_git
 from ai_code_change_agent.acceptance.score import (
     Case,
@@ -131,9 +131,8 @@ def run_local(
         checkboxes=checkbox_state(root),
         documents_unchanged=unchanged,
         vendor_writes_forced_off=vendor_writes_forced_off,
-        operator_delivery_enabled=operator["code_change_delivery_enabled"],
-        operator_pr_create_enabled=operator["github_pr_create_enabled"],
-        operator_jira_reporting_enabled=operator["jira_reporting_enabled"],
+        operator_github_configured=operator["github_configured"],
+        operator_jira_configured=operator["jira_rest_configured"],
     )
     if safety.may_write_report:
         write_reports(root, report)
@@ -145,36 +144,24 @@ def run_local(
 def _settings_for_run(
     settings: Settings | None,
 ) -> tuple[Settings, dict[str, bool], bool]:
-    """Use the caller's settings, or load them with vendor writes forced off.
+    """Use the caller's settings, or load them without GitHub and Jira credentials.
 
-    The forced path does not edit ``.env``. Init values override the file. The child
-    process also receives the same three variables as false.
+    Returns (settings, what the operator has configured, whether credentials were removed).
+    Init values override the environment and ``.env``, so no publisher or reporter can be built.
+    The child processes get the same variables empty. ``.env`` is not edited.
     """
     if settings is not None:
-        return (
-            settings,
-            {
-                "code_change_delivery_enabled": settings.code_change_delivery_enabled,
-                "github_pr_create_enabled": settings.github_pr_create_enabled,
-                "jira_reporting_enabled": settings.jira_reporting_enabled,
-            },
-            False,
-        )
-    raw = Settings()
-    forced = Settings(
-        code_change_delivery_enabled=False,
-        github_pr_create_enabled=False,
-        jira_reporting_enabled=False,
-    )
-    return (
-        forced,
-        {
-            "code_change_delivery_enabled": raw.code_change_delivery_enabled,
-            "github_pr_create_enabled": raw.github_pr_create_enabled,
-            "jira_reporting_enabled": raw.jira_reporting_enabled,
-        },
-        True,
-    )
+        return settings, _configured(settings), False
+    operators = Settings()
+    forced = Settings(**dict.fromkeys(VENDOR_CREDENTIALS))
+    return forced, _configured(operators), True
+
+
+def _configured(settings: Settings) -> dict[str, bool]:
+    return {
+        "github_configured": settings.github_configured,
+        "jira_rest_configured": settings.jira_rest_configured,
+    }
 
 
 def _safety_gate(safety: Safety) -> GateResult:

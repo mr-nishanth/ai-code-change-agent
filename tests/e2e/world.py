@@ -5,8 +5,11 @@ and Docker, replaced by deterministic fakes (no network, no real model).
 job queue, coordinator, steps, graph, handlers, worker) runs unchanged:
 
 - `build_jira_reader`: the real `JiraCloudIssueReader` over a mock transport serving one synthetic Story;
-- `build_baseline_provider` / `build_delivery_publishers`: the real GitHub reader and publisher over
-  `FakeGitHub` (a real bare Git repository on disk);
+- `build_baseline_provider` / `build_delivery_publishers` / `build_live_repository_resolver`: the
+  real GitHub reader, publisher and live repository check over `FakeGitHub` (a real bare Git
+  repository on disk);
+- the repository mapping table is real (Floci): the Story's Summary declares keywords that
+  `seed_mappings` put there;
 - `build_chat_model`: a scripted tool-calling model; its ledger rows carry provider `fake`
   (`UsageTracker`), so they can never be mistaken for spend;
 - `build_job_queue`: the real `DynamoSqsJobQueue`, with a 1 s long poll and a 2 s sweep grace so the
@@ -23,26 +26,30 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
 from langchain_core.messages import AIMessage
 
 from ai_code_change_agent import composition
 from ai_code_change_agent.application.costs.usage import UsageTracker
 from ai_code_change_agent.application.git_providers.baseline import BaselineReaders
 from ai_code_change_agent.application.git_providers.delivery import DeliveryPublishers
-from ai_code_change_agent.application.workspaces.registry_baseline import RegistryBaselineProvider
+from ai_code_change_agent.application.repositories.live_resolver import LiveRepositoryResolver
+from ai_code_change_agent.application.workspaces.target_baseline import TargetBaselineProvider
 from ai_code_change_agent.core.config import Settings
+from ai_code_change_agent.domain.repositories.mapping import RepositoryMapping
+from ai_code_change_agent.integrations.aws import AwsClients
 from ai_code_change_agent.integrations.github.baseline import GitHubBaselineReader
-from ai_code_change_agent.integrations.github.publisher import GitHubAppPublisher
+from ai_code_change_agent.integrations.github.publisher import GitHubPublisher
+from ai_code_change_agent.integrations.github.repositories import GitHubRepositoryClient
 from ai_code_change_agent.integrations.jira.issues import JiraCloudIssueReader
+from ai_code_change_agent.integrations.jira.reporting import JiraOutcomeReporter
 from ai_code_change_agent.persistence.dynamodb.job_queue import DynamoSqsJobQueue
 from tests.support import jira_rest
-from tests.support.fake_github import DOWNLOAD_HOST, FakeGitHub
+from tests.support.fake_github import DOWNLOAD_HOST, FAKE_PAT, FakeGitHub
 from tests.support.jira import EVENT, SECRET
+from tests.support.mappings import keyword_for, summary_for
 from tests.support.models import ScriptedChatModel
 
-IMAGE_DEFAULT = "ai-code-change-agent/execution-python:0.2.0"
+IMAGE_DEFAULT = "ai-code-change-agent/execution-python:0.3.0"
 ISSUE_KEY = "SHOP-1"
 PROJECT = "SHOP"
 REPO_ID = 424242
@@ -57,19 +64,6 @@ REPO_FILES: dict[str, bytes] = {
     ),
 }
 CHANGED = b"def greet():\n    return 'Goodbye'\n"
-PROFILE: dict[str, Any] = {
-    "schema_version": 1,
-    "repository_key": "shop-service",
-    "languages": ["Python"],
-    "toolchains": ["python"],
-    "capabilities": ["test_run"],
-    "command_policy": "default-v1",
-    "validation_policy": "standard",
-    "commands": [
-        {"id": "test", "kind": "test", "toolchain": "python", "network": "none",
-         "argv": ["python", "-m", "pytest", "-q"], "timeout_seconds": 120},
-    ],
-}  # fmt: skip
 PLAN: dict[str, Any] = {
     "summary": "Return Goodbye",
     "acceptance_criteria": ["greet returns Goodbye"],
@@ -98,11 +92,15 @@ FAST: dict[str, Any] = {
 }
 
 
+OPTIONS_FIELD = "customfield_10050"
+
+
 def settings_document(
     *,
     endpoint: str,
     table: str,
     checkpoint_table: str,
+    mappings_table: str,
     queue_name: str,
     bucket: str,
     root: Path,
@@ -113,23 +111,21 @@ def settings_document(
     return {
         "app_env": "test",
         "log_json": True,
-        "ACCA_AWS_ENDPOINT_URL": endpoint,
-        "ACCA_DYNAMODB_TABLE_NAME": table,
-        "ACCA_DYNAMODB_CHECKPOINT_TABLE_NAME": checkpoint_table,
-        "ACCA_SQS_JOB_QUEUE_NAME": queue_name,
-        "ACCA_S3_BUCKET_NAME": bucket,
+        "APP_AWS_ENDPOINT_URL": endpoint,
+        "DYNAMODB_TABLE_NAME": table,
+        "DYNAMODB_CHECKPOINT_TABLE_NAME": checkpoint_table,
+        "DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME": mappings_table,
+        "SQS_JOB_QUEUE_NAME": queue_name,
+        "S3_BUCKET_NAME": bucket,
         "jira_webhook_secret": SECRET,
         "jira_webhook_event": EVENT,
         "jira_project_keys": PROJECT,
-        "jira_story_issue_types": "Story",
         "jira_base_url": jira_rest.BASE_URL,
         "jira_email": jira_rest.EMAIL,
         "jira_api_token": jira_rest.TOKEN,
-        "github_app_id": 11,
-        "github_app_installation_id": 22,
-        "github_app_private_key_path": str(key_path),
-        "github_pr_create_enabled": True,
-        "code_change_delivery_enabled": True,
+        "app_github_token": FAKE_PAT,
+        "git_commit_identity_name": "Example Committer",
+        "git_commit_identity_email": "committer@example.invalid",
         "approval_signing_key": "e2e-approval-signing-key-32-bytes!",
         "workspace_root": str(root / "workspaces"),
         "artifact_root": str(root / "artifacts"),
@@ -137,11 +133,8 @@ def settings_document(
         "workflow_approval_mode": "manual",
         "llm_provider": "anthropic",
         "llm_model": MODEL,
-        # The scripted model is unpriced and the context window is inflated so a checkpoint
-        # offloads to S3. The worst-case reservation would exceed the 1.00 USD campaign default.
-        "llm_campaign_budget_usd": "1000",
-        "llm_campaign_id": "e2e-synthetic",
         "anthropic_api_key": "sk-test-never-used",
+        # inflated so a checkpoint offloads to S3
         "llm_context_tokens": 2_000_000,
         "reference_search_enabled": False,
         "max_concurrent_jobs": 1,
@@ -149,7 +142,8 @@ def settings_document(
 
 
 def make_settings(document: dict[str, Any], fast: dict[str, Any] | None = None) -> Settings:
-    settings = Settings.model_validate(document)
+    # never the checkout's .env: the crash subprocess runs from the repository root
+    settings = Settings(_env_file=None, **document)
     return settings.model_copy(update=FAST if fast is None else fast)
 
 
@@ -192,7 +186,15 @@ def implementation_script() -> list[AIMessage]:
     ]
 
 
-DESCRIPTION = ("Change the greeting.", "Acceptance criteria:", "- greet returns Goodbye")
+# The Story's Summary declares acme/shop-service through its mapped keyword (FakeJira.repositories);
+# the description's decoy line is never read. The intake authorises the mapped repository live
+# (GET /repos/acme/shop-service on the fake GitHub with acme's token) and stores the target.
+DESCRIPTION = (
+    "Change the greeting.",
+    "Repository: evil/decoy-repo",
+    "Acceptance criteria:",
+    "- greet returns Goodbye",
+)
 
 
 REPORTER_ACCOUNT = "acc-reporting-bot"  # the reporting account (/myself)
@@ -201,10 +203,13 @@ REPORTER_ACCOUNT = "acc-reporting-bot"  # the reporting account (/myself)
 @dataclass
 class FakeJira:
     """Serves one synthetic Story through the real Jira client (mock transport) and records the
-    comments posted to it (only reached when a test turns Jira reporting on)."""
+    comments posted to it."""
 
     calls: list[str] = field(default_factory=list)
     description: tuple[str, ...] = DESCRIPTION
+    # what the Summary declares: set explicitly, never derived from the description (the worker
+    # never reads the description for a repository)
+    repositories: tuple[str, ...] = ("acme/shop-service",)
     comments: list[dict[str, Any]] = field(default_factory=list)
     post_failures: list[int] = field(default_factory=list)  # statuses for the next POSTs
     posts: int = 0
@@ -234,18 +239,19 @@ class FakeJira:
                 jira_rest.issue_payload(
                     ISSUE_KEY,
                     "10001",
-                    summary="Say goodbye",
+                    summary=summary_for(*self.repositories),
                     description=jira_rest.adf(*self.description),
                     project={"id": "100", "key": PROJECT, "name": "Shop"},
+                    # "Add tests": the pipeline writes and runs tests
+                    **{OPTIONS_FIELD: [{"value": "Add tests", "id": "1"}]},
                 )
             )
         return jira_rest.json_response({"errorMessages": ["not found"]}, status=404)
 
 
 class MultiHub:
-    """Several `FakeGitHub` repositories behind one App installation and one transport: each
-    request goes to the repository it names (path, repository id, or the token it asks for), so
-    an installation token issued for one repository is refused by the others."""
+    """Several `FakeGitHub` repositories (each with its own owner and token) over one transport:
+    each request goes to the repository it names (path or repository id)."""
 
     def __init__(self, *hubs: FakeGitHub) -> None:
         self.hubs = hubs
@@ -266,14 +272,6 @@ class MultiHub:
             return names.get(hit.group(1), self.hubs[0])
         if hit := re.fullmatch(r"/repositories/(\d+)", path):
             return ids.get(int(hit.group(1)), self.hubs[0])
-        if path.endswith("/access_tokens"):
-            wanted = json.loads(request.read() or b"{}")
-            for repo_id in wanted.get("repository_ids") or []:
-                if repo_id in ids:
-                    return ids[repo_id]
-            for name in wanted.get("repositories") or []:
-                if name in names:
-                    return names[name]
         return self.hubs[0]
 
 
@@ -286,16 +284,8 @@ class World:
     github: MultiHub | None = None  # several repositories; else `hub` serves the only one
 
 
-def public_key(key_path: Path) -> rsa.RSAPublicKey:
-    key = serialization.load_pem_private_key(key_path.read_bytes(), password=None)
-    assert isinstance(key, rsa.RSAPrivateKey)
-    return key.public_key()
-
-
 def build_world(settings: Settings, bare: Path, model: ScriptedChatModel) -> World:
-    assert settings.github_app_private_key_path is not None
-    key = public_key(Path(settings.github_app_private_key_path))
-    hub = FakeGitHub(bare, public_key=key, repo_id=REPO_ID)
+    hub = FakeGitHub(bare, repo_id=REPO_ID)
     model.profile = {"max_input_tokens": settings.llm_context_tokens}
     return World(settings, hub, FakeJira(), model)
 
@@ -308,20 +298,30 @@ def install(world: World, setattr_: Callable[[Any, str, Any], None]) -> None:
     def jira_reader(settings: Settings) -> JiraCloudIssueReader:
         return JiraCloudIssueReader(
             jira_rest.make_client(world.jira.handle),
-            field_map={},
+            field_map={"task_options": OPTIONS_FIELD},
             comment_page_size=settings.jira_comment_page_size,
             max_comments=settings.jira_max_comments,
         )
 
-    def baselines(registry: Any, auth: Any) -> RegistryBaselineProvider:
-        reader = GitHubBaselineReader(auth=auth, transport=hub.transport())
-        return RegistryBaselineProvider(registry, BaselineReaders({"github": reader}))
+    def baselines(auth: Any, policy: Any = None) -> TargetBaselineProvider:
+        reader = GitHubBaselineReader(auth=auth, transport=hub.transport(), policy=policy)
+        return TargetBaselineProvider(BaselineReaders({"github": reader}))
 
-    def publishers(settings: Settings, auth: Any) -> DeliveryPublishers:
-        assert settings.github_pr_create_enabled and auth is not None
-        return DeliveryPublishers(
-            {"github": GitHubAppPublisher(auth=auth, transport=hub.transport())}
+    def live_resolver(auth: Any, policy: Any = None) -> LiveRepositoryResolver:
+        # the intake's live repository check reaches the fake GitHub, never api.github.com; the
+        # worker's one shared request policy (rate limits, retries, budget) still applies
+        client = GitHubRepositoryClient(auth=auth, transport=hub.transport(), policy=policy)
+        return LiveRepositoryResolver(client)
+
+    def publishers(settings: Settings, auth: Any, policy: Any = None) -> DeliveryPublishers:
+        assert auth is not None
+        publisher = GitHubPublisher(
+            auth=auth,
+            identity=composition.commit_identity(settings),
+            transport=hub.transport(),
+            policy=policy,
         )
+        return DeliveryPublishers({"github": publisher})
 
     def job_queue(settings: Settings, aws: Any) -> DynamoSqsJobQueue:
         return DynamoSqsJobQueue(
@@ -335,12 +335,33 @@ def install(world: World, setattr_: Callable[[Any, str, Any], None]) -> None:
     def usage_tracker(*args: Any, **kwargs: Any) -> UsageTracker:
         return UsageTracker(*args, **{**kwargs, "provider": LEDGER_PROVIDER})
 
+    def jira_reporter(settings: Settings) -> JiraOutcomeReporter:
+        # comments reach the fake Jira, never the network
+        return JiraOutcomeReporter(
+            enabled=True,
+            base_url=jira_rest.BASE_URL,
+            authenticator=composition._jira_authenticator(settings),
+            transport=httpx.MockTransport(world.jira.handle),
+        )
+
     setattr_(composition, "build_jira_reader", jira_reader)
+    setattr_(composition, "build_jira_reporter", jira_reporter)
     setattr_(composition, "build_baseline_provider", baselines)
     setattr_(composition, "build_delivery_publishers", publishers)
+    setattr_(composition, "build_live_repository_resolver", live_resolver)
     setattr_(composition, "build_chat_model", lambda _settings: world.model)
     setattr_(composition, "build_job_queue", job_queue)
     setattr_(composition, "UsageTracker", usage_tracker)
+
+
+async def seed_mappings(settings: Settings, aws: AwsClients, *repositories: str) -> None:
+    """The operator's mapping table: one keyword per repository."""
+    store = composition.build_repository_mappings(settings, aws)
+    for repository in repositories:
+        keyword = keyword_for(repository)
+        await store.create(
+            RepositoryMapping(keyword, repository, f"The {keyword} code", "Service", True)
+        )
 
 
 def dump(document: dict[str, Any], bare: Path, path: Path) -> Path:

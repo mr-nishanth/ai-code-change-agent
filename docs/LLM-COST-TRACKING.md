@@ -11,7 +11,7 @@ Every model call made by the coding agent is captured and priced. The worker pri
 
 On Haiku 5.5, adaptive thinking is on by default and effort defaults to `medium`. The factory sends no `thinking`, `temperature` or `top_p` parameters. Deep Agents adds Anthropic prompt caching on its own, so cache writes and cache reads appear in the usage.
 
-**Escalation to Sonnet is not implemented.** There is no `LLM_FALLBACK_*` setting. Haiku completed the compatibility test and KAN-7 without one. The pricing table already knows `claude-sonnet-5-5`. A switch would therefore show up in the per-stage "models used", and its cost would be priced correctly.
+**Fallback, not escalation.** `LLM_FALLBACK_MODEL` (optional, same provider) is asked only when a call to `LLM_MODEL` fails; a poor answer never switches models. Each call is recorded under the model it was sent to, so a fallback shows up in the per-stage "models used". Its cost counts against the phase budget, and it must have a price or the worker does not start. The failed call is recorded with unknown cost. Conversation summarisation always uses `LLM_MODEL`.
 
 ## Compatibility test
 
@@ -41,7 +41,7 @@ A local, untracked script under `var/` is run by hand; it makes real model calls
 
 ### Persistence and idempotency
 
-- **Store:** usage items in the DynamoDB application table (`persistence/dynamodb/usage_store.py`), written once with a condition and never updated or deleted; reports query them by attempt and by Story (GSI1).
+- **Store:** usage items in the DynamoDB application table (`persistence/dynamodb/usage_store.py`), written once with a condition and never updated or deleted; reports query them by attempt and by issue (GSI1).
 - **Unique keys:** the call id and the provider message id each have a uniqueness guard item written in the same transaction as the record. A replayed insert or a replayed response is therefore stored once.
 - **Retries:**
   - A LangGraph node that really re-runs after a crash makes new provider calls. These are billed, so they are recorded.
@@ -68,7 +68,7 @@ call_cost = input x input_rate + output x output_rate + cache_write_5m x w5 + ca
 - A Haiku prompt is measured as input + cache writes + cache reads. Over 100,000 tokens, every category of that request pays the long-context rate.
 - `inference_geo: "us"` multiplies the cost by 1.1.
 - A model without a configured price is reported as unknown cost.
-- To override the rates, set `LLM_PRICING_FILE` to an absolute path to a JSON price list. The format is in `PriceTable.from_file`.
+- To override the rates, set `LLM_PRICING_FILE` to a JSON price list. It replaces the built-in table, so list every model you use. Format and example: [CONFIGURATION.md](CONFIGURATION.md#price-file-llm_pricing_file).
 
 ## Reports
 
@@ -84,7 +84,7 @@ call_cost = input x input_rate + output x output_rate + cache_write_5m x w5 + ca
   - per attempt: its cost;
   - the session total.
 - **Source of the numbers:** both reports are computed from the DynamoDB ledger (strongly consistent reads), so a restarted worker reports correct cumulative totals.
-- **On demand:** `uv run ai-code-change costs --issue KAN-7 [--attempt ID] [--session ID]` prints the same reports.
+- **On demand:** `make costs ISSUE=KAN-7` prints the same reports (`uv run ai-code-change costs` also takes `--attempt ID` and `--session ID`).
 - **Incomplete costs:** missing usage is printed as `at least $X (INCOMPLETE: n call(s) without usage)`, never as zero.
 
 ## Bedrock (staging and production)
@@ -94,7 +94,7 @@ call_cost = input x input_rate + output x output_rate + cache_write_5m x w5 + ca
 
 ## Bedrock through Floci (local only): provider `bedrock-floci`
 
-With `LLM_PROVIDER=bedrock` and `ACCA_BEDROCK_ENDPOINT_URL` (development and test only), `ChatBedrockConverse` talks to the Floci Bedrock Runtime, whose `proxy` backend forwards to Anthropic's OpenAI-compatible endpoint ([ADR-015](decisions/ADR-015-dynamodb-sqs-s3-persistence.md)). That is a real, paid Anthropic call.
+With `LLM_PROVIDER=bedrock` and `BEDROCK_ENDPOINT_URL` (development and test only), `ChatBedrockConverse` talks to the Floci Bedrock Runtime, whose `proxy` backend forwards to Anthropic's OpenAI-compatible endpoint ([ADR-015](decisions/ADR-015-dynamodb-sqs-s3-persistence.md)). That is a real, paid Anthropic call.
 
 - **Ledger label:** rows are recorded with provider `bedrock-floci` (`Settings.llm_ledger_provider`), and the cost report shows that label, so they are never mistaken for real Bedrock spend. Real Bedrock keeps `bedrock`.
 - **Usage:** input and output tokens only; the OpenAI-compatible path reports no cache tokens, so prompt caching neither shows up nor is billed as cached.
@@ -128,12 +128,13 @@ On KAN-9 the model kept sending one field in the wrong shape, and the SDK retrie
 | Tolerant list fields | Lists sent as a JSON string or plain text are accepted (the observed cause) |
 | Structured-output retries | 3 consecutive parse failures end the phase as `agent_output_invalid` |
 | `DEEP_AGENT_MAX_MODEL_CALLS` (80) | LangChain `ModelCallLimitMiddleware` per phase run → `agent_model_call_limit` |
+| `AGENT_MAX_TOOL_CALLS_PER_RUN` (200) | LangChain `ToolCallLimitMiddleware` per phase run → `agent_tool_call_limit` |
 | `LLM_MAX_COST_PER_PHASE_USD` (2.0) | Stops before the next model call once the phase run has spent its budget → `agent_cost_budget_exceeded` |
 
-- **Handler order:** `UsageTracker.handlers()` must keep `BudgetGuard` last. LangChain creates every handler's `on_chat_model_start` coroutine before awaiting them in order, so a handler placed after a guard that raises is never awaited (`RuntimeWarning: coroutine ... was never awaited`). `tests/unit/agents/test_coding_agent.py::test_a_tripped_cost_guard_leaves_no_unawaited_callback` pins this. It is last only among our own handlers: a handler the runtime appends after them (for example a LangSmith tracer when tracing is on) can still be skipped, which costs a warning and a missing trace start for a call that never ran, nothing more.
+- **Handler order:** `UsageTracker.handlers()` must keep `BudgetGuard` last. LangChain creates every handler's `on_chat_model_start` coroutine before awaiting them in order, so a handler placed after a guard that raises is never awaited (`RuntimeWarning: coroutine ... was never awaited`). `tests/unit/agents/test_coding_agent.py::test_a_tripped_cost_guard_leaves_no_unawaited_callback` pins this.
 
-- **Worst case per attempt:** an attempt has at most planning, implementation and `MAX_REPAIR_ATTEMPTS` correction phases, so it costs at most (2 + MAX_REPAIR_ATTEMPTS) × the phase budget.
-- **Worst case per Story:** a multi-repository Story costs at most that amount per child.
+- **Worst case per attempt:** an attempt has at most planning and `AGENT_MAX_REPAIR_CYCLES` implementation phases (the first and its corrections), so it costs at most (1 + AGENT_MAX_REPAIR_CYCLES) × the phase budget. The attempt record also keeps the summed `model_call_count` and `tool_call_count`.
+- **Worst case per issue:** a multi-repository issue costs at most that amount per child.
 - **No automatic retry:** a guard-stopped attempt is FAILED, never re-run automatically.
 
 **Prices.** Providers return token counts only, never dollars. Opus 5.5 is now in the built-in table. Bedrock bills at its own (partner) prices:

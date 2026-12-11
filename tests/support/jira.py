@@ -39,6 +39,53 @@ def payload(
     }
 
 
+ALLOWED_ACCOUNT = "557058:aaaa-bbbb-cccc"
+OTHER_ACCOUNT = "557058:dddd-eeee-ffff"
+
+
+def adf(text: str) -> dict[str, Any]:
+    """A Jira Cloud ADF document with one paragraph per line."""
+    return {
+        "type": "doc",
+        "version": 1,
+        "content": [
+            {"type": "paragraph", "content": [{"type": "text", "text": line}] if line else []}
+            for line in text.split("\n")
+        ],
+    }
+
+
+def comment_payload(
+    text: str = "/revise Rename greet() to farewell()",
+    *,
+    event: str = "comment_created",
+    comment_id: str = "20001",
+    author: str = ALLOWED_ACCOUNT,
+    issue_id: str = "10001",
+    key: str = "TST-1",
+    project: str | None = PROJECT,
+    issue_type: str | None = ISSUE_TYPE,
+    as_adf: bool = True,
+) -> dict[str, Any]:
+    """A synthetic Jira Cloud comment event (the issue block may omit project/type)."""
+    fields: dict[str, Any] = {"summary": "Synthetic story"}
+    if project is not None:
+        fields["project"] = {"key": project}
+    if issue_type is not None:
+        fields["issuetype"] = {"name": issue_type}
+    return {
+        "timestamp": 1700000000000,
+        "webhookEvent": event,
+        "issue": {"id": issue_id, "key": key, "fields": fields},
+        "comment": {
+            "id": comment_id,
+            "author": {"accountId": author, "displayName": "Reviewer"},
+            "body": adf(text) if as_adf else text,
+            "created": "2026-12-04T10:00:00.000+0000",
+        },
+    }
+
+
 def body_bytes(data: dict[str, Any] | None = None, **kw: Any) -> bytes:
     return json.dumps(data if data is not None else payload(**kw), indent=2).encode()
 

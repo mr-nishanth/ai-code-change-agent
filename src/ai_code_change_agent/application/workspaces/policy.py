@@ -9,7 +9,7 @@ from ai_code_change_agent.domain.repositories.profile import RepositoryProfile
 def authorise_command(
     profile: RepositoryProfile, policy: CommandPolicy, command_id: str
 ) -> ApprovedCommand:
-    """Look the command up in the published profile (never in model output) and check it against
+    """Look the command up in the built-in profile (never in model output) and check it against
     the platform policy again, now. Commands that need the network are not supported in 05B."""
     spec = next((c for c in profile.commands if c.id == command_id), None)
     if spec is None:

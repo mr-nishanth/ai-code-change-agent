@@ -35,7 +35,7 @@ from ai_code_change_agent.execution.docker.runtime import (
 from tests.support.directory_baseline import DirectoryBaseline
 
 pytestmark = pytest.mark.docker
-IMAGE = os.environ.get("WORKSPACE_IMAGE", "ai-code-change-agent/execution-python:0.2.0")
+IMAGE = os.environ.get("WORKSPACE_IMAGE", "ai-code-change-agent/execution-python:0.3.0")
 MEMORY_MB, PIDS = 256, 64
 
 
@@ -256,7 +256,7 @@ async def test_output_is_capped_and_marked_truncated(
     await rt.destroy(h)
 
 
-async def test_disk_quota_is_enforced_after_a_command(
+async def test_disk_quota_is_enforced_during_and_after_a_command(
     rt: DockerWorkspaceRuntime, sample: Path
 ) -> None:
     h = await make(rt, sample)
@@ -265,7 +265,7 @@ async def test_disk_quota_is_enforced_after_a_command(
         argv=["python", "-c", "open('/workspace/big.bin','wb').write(b'0'*(5*1024*1024))"],
         cwd=".", deadline_seconds=30, env={},
     )  # fmt: skip
-    assert (result.status, result.reason) == (CommandStatus.ERROR, "workspace_size_exceeded")
+    assert (result.status, result.reason) == (CommandStatus.ERROR, "workspace_limit_exceeded")
     await rt.destroy(h)
 
 
@@ -345,7 +345,3 @@ async def test_destroy_removes_files_and_containers(
     result = await rt.destroy(h)
     assert result.clean and not workspace_dir.exists() and leftovers() == []
     assert (await rt.destroy(h)).clean  # idempotent
-
-
-async def test_check_ready_sees_the_image(rt: DockerWorkspaceRuntime) -> None:
-    assert await rt.check_ready() == {"docker": True, "image:python": True}

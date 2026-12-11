@@ -15,6 +15,7 @@ from ai_code_change_agent.application.artifacts.redaction import find_secrets, r
 from ai_code_change_agent.application.artifacts.service import (
     REDACT_ON_SECRET,
     REFUSE_ON_SECRET,
+    STORE_VERBATIM,
     ArtifactService,
 )
 from tests.support.local_artifact_store import LocalFilesystemArtifactStore
@@ -23,6 +24,7 @@ K = ArtifactKind
 SCOPE = ArtifactScope(uuid.uuid4(), uuid.uuid4())
 AWS = "AKIAABCDEFGHIJKLMNOP"
 GH = "ghp_" + "a1B2c3D4e5" * 4
+PAT = "github_pat_" + "11ABCDEFG0" + "a1B2_c3D4e" * 8  # fine-grained PAT shape (fake)
 PEM = "-----BEGIN RSA PRIVATE KEY-----\nMIIEabc\n-----END RSA PRIVATE KEY-----"
 
 
@@ -40,6 +42,8 @@ def service(tmp_path: Path) -> ArtifactService:
     [
         (f"key={AWS}", "aws_access_key"),
         (f"token {GH}", "github_token"),
+        (f"APP_GITHUB_TOKEN={PAT}", "github_token"),
+        (f"Authorization: Bearer {PAT}", "github_token"),
         (PEM, "private_key"),
         ("sk-ant-" + "x1" * 20, "anthropic_key"),
         ("sk-" + "Ab1" * 10, "api_key"),
@@ -81,9 +85,27 @@ def test_redaction_replaces_values_and_keeps_surrounding_text() -> None:
     assert cleaned.startswith("a [REDACTED:aws_access_key] b ") and cleaned.endswith(" c")
 
 
+def test_a_fine_grained_pat_is_redacted_from_artifact_text() -> None:
+    cleaned, count = redact_text(f"cfg {PAT}\nnext")
+    assert count == 1 and PAT not in cleaned and "github_pat_" not in cleaned
+    assert cleaned == "cfg [REDACTED:github_token]\nnext"
+
+
 def test_every_artifact_kind_has_exactly_one_policy() -> None:
-    assert set(K) == REFUSE_ON_SECRET | REDACT_ON_SECRET
+    assert set(K) == REFUSE_ON_SECRET | REDACT_ON_SECRET | STORE_VERBATIM
     assert not REFUSE_ON_SECRET & REDACT_ON_SECRET
+    assert not STORE_VERBATIM & (REFUSE_ON_SECRET | REDACT_ON_SECRET)
+    # only untrusted input bytes, nothing platform-made: Story attachments and page screenshots
+    assert {K.JIRA_ATTACHMENT, K.BROWSER_SCREENSHOT} == STORE_VERBATIM
+
+
+async def test_attachment_bytes_are_stored_verbatim_and_never_decoded(
+    service: ArtifactService,
+) -> None:
+    scope = ArtifactScope(uuid.uuid4(), uuid.uuid4())
+    binary = b"\x89PNG\r\n\x1a\n\xff\xfe" + PAT.encode()  # not UTF-8, with a token-like run
+    meta = await service.put(scope, K.JIRA_ATTACHMENT, binary)
+    assert await service.get(scope, meta.id) == binary and meta.redactions == 0
 
 
 @pytest.mark.parametrize("kind", sorted(REFUSE_ON_SECRET))

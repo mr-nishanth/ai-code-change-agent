@@ -26,7 +26,6 @@ from langchain_core.callbacks import AsyncCallbackHandler, BaseCallbackHandler
 from langchain_core.messages import BaseMessage
 from langchain_core.outputs import LLMResult
 
-from ai_code_change_agent.application.costs.campaign import CampaignLedger, maximum_call_usd
 from ai_code_change_agent.application.costs.pricing import (
     WEB_SEARCH_USD_PER_REQUEST,
     PriceTable,
@@ -158,7 +157,21 @@ class UsageCallbackHandler(AsyncCallbackHandler):
         self._stage = stage
         self._provider = provider
         self._model = model
+        self._asked: dict[uuid.UUID, str] = {}  # the model each running call was sent to
         self._seen: set[uuid.UUID] = set()
+
+    async def on_chat_model_start(
+        self,
+        serialized: Any,
+        messages: Any,
+        *,
+        run_id: uuid.UUID,
+        metadata: dict[str, Any] | None = None,
+        **_: Any,
+    ) -> None:
+        # not always LLM_MODEL: LLM_FALLBACK_MODEL answers when it fails
+        if name := (metadata or {}).get("ls_model_name"):
+            self._asked[run_id] = str(name)
 
     async def on_llm_end(self, response: LLMResult, *, run_id: uuid.UUID, **_: Any) -> None:
         message: BaseMessage | None = next(
@@ -173,7 +186,8 @@ class UsageCallbackHandler(AsyncCallbackHandler):
         reported = (
             extract_usage(message) if message is not None else ReportedUsage(None, None, None, None)
         )
-        model = reported.model or self._model
+        asked = self._asked.pop(run_id, self._model)
+        model = reported.model or asked
         cost = (
             self._prices.price(model, reported.usage, inference_geo=reported.inference_geo)
             if reported.usage is not None
@@ -205,7 +219,7 @@ class UsageCallbackHandler(AsyncCallbackHandler):
                 attempt_id=self._attempt,
                 stage=self._stage,
                 provider=self._provider,
-                model=self._model,
+                model=self._asked.pop(run_id, self._model),
                 succeeded=False,
                 usage=None,  # a failed call reports no usage: unknown, not zero
                 cost_usd=None,
@@ -265,68 +279,6 @@ class BudgetGuard(AsyncCallbackHandler):
                     return
 
 
-class CampaignGuard(AsyncCallbackHandler):
-    """Reserves the campaign ceiling before a model call and settles it afterwards."""
-
-    raise_error = True
-    run_inline = True
-
-    def __init__(
-        self,
-        ledger: CampaignLedger,
-        prices: PriceTable,
-        *,
-        model: str,
-        max_input_tokens: int,
-        max_output_tokens: int,
-    ) -> None:
-        self._ledger = ledger
-        self._prices = prices
-        self._model = model
-        self._max_input = max_input_tokens
-        self._max_output = max_output_tokens
-
-    def _estimate(self) -> Decimal:
-        return maximum_call_usd(
-            self._prices,
-            self._model,
-            input_tokens=self._max_input,
-            output_tokens=self._max_output,
-        )
-
-    async def on_chat_model_start(
-        self, serialized: Any, messages: Any, *, run_id: uuid.UUID, **_: Any
-    ) -> None:
-        del serialized, messages
-        await self._ledger.authorize(run_id, self._estimate())
-
-    async def on_llm_end(self, response: LLMResult, *, run_id: uuid.UUID, **_: Any) -> None:
-        await self._ledger.settle(run_id, _response_cost(self._prices, response))
-
-    async def on_llm_error(self, error: BaseException, *, run_id: uuid.UUID, **_: Any) -> None:
-        del error
-        await self._ledger.settle(run_id, None)
-
-
-def _response_cost(prices: PriceTable, response: LLMResult) -> Decimal | None:
-    """Priced cost of the response, or None when the provider sent no usage."""
-    for batch in response.generations:
-        for generation in batch:
-            message = getattr(generation, "message", None)
-            if not isinstance(message, BaseMessage):
-                continue
-            reported = extract_usage(message)
-            if reported.usage is None or not reported.model:
-                return None
-            cost = prices.estimate(
-                reported.model, reported.usage, inference_geo=reported.inference_geo
-            )
-            if cost is None:
-                cost = prices.conservative(reported.usage)
-            return None if cost is None else cost.total
-    return None
-
-
 class UsageTracker:
     """Builds the callback handler for one agent phase run (passed to the coding agent)."""
 
@@ -339,9 +291,6 @@ class UsageTracker:
         model: str,
         session_id: uuid.UUID | None = None,
         phase_budget_usd: Decimal | None = None,
-        campaign: CampaignLedger | None = None,
-        max_input_tokens: int = 128_000,
-        max_output_tokens: int = 8192,
     ) -> None:
         self.phase_budget_usd = phase_budget_usd
         self.store = store
@@ -349,9 +298,6 @@ class UsageTracker:
         self.provider = provider
         self.model = model
         self.session_id = session_id or uuid.uuid4()
-        self._campaign = campaign
-        self._max_input = max_input_tokens
-        self._max_output = max_output_tokens
         self._guards: dict[str, BudgetGuard] = {}  # per phase run (thread id)
 
     def search_allowed(self, thread_id: str) -> bool:
@@ -378,10 +324,6 @@ class UsageTracker:
                 guard_cost = cost
             elif (worst := self.prices.conservative(usage)) is not None:
                 guard_cost = worst.total + fee
-        if self._campaign is not None and guard_cost > 0:
-            search_id = uuid.uuid4()
-            await self._campaign.authorize(search_id, guard_cost)
-            await self._campaign.settle(search_id, guard_cost)
         guard = self._guards.get(thread_id)
         if guard is not None:
             guard.spent += guard_cost  # searches count against the phase budget
@@ -418,17 +360,7 @@ class UsageTracker:
         if self.phase_budget_usd:
             guard = BudgetGuard(self.prices, self.phase_budget_usd)
             self._guards[thread_id] = guard
-            handlers.append(guard)
-        if self._campaign is not None:
             # Last: langchain creates every handler's coroutine before awaiting them in order, so
             # any handler after a raising guard would never be awaited (RuntimeWarning).
-            handlers.append(
-                CampaignGuard(
-                    self._campaign,
-                    self.prices,
-                    model=self.model,
-                    max_input_tokens=self._max_input,
-                    max_output_tokens=self._max_output,
-                )
-            )
+            handlers.append(guard)
         return handlers

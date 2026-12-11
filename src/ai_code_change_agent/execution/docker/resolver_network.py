@@ -48,9 +48,6 @@ def pid_alive(pid: int) -> bool:
     return True
 
 
-_pid_alive = pid_alive
-
-
 @dataclass(frozen=True)
 class ResolverRoute:
     """Where the resolver container runs and the proxy it must use."""
@@ -153,7 +150,8 @@ class ResolverEgress:
             "--label", f"aica.owner.host={_HOST}", "--label", f"aica.owner.pid={os.getpid()}",
             "--network", self._network,
             "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-            "--pids-limit", "64", "--memory", "128m", "--user", "65534:65534",
+            "--pids-limit", "64", "--memory", "128m", "--memory-swap", "128m",
+            "--cpus", "0.5", "--ulimit", "nofile=1024:1024", "--user", "65534:65534",
             "--mount", f"type=bind,src={PROXY_SCRIPT},dst=/proxy/egress_proxy.py,readonly",
             self._image, "python", "-I", "/proxy/egress_proxy.py", "--port", str(_PORT),
             "--lifetime", str(int(self._lifetime)), *allow,

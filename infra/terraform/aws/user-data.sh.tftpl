@@ -1,0 +1,92 @@
+#!/bin/bash
+# First boot of the worker (Ubuntu 24.04). Log: /var/log/acca-bootstrap.log.
+# The local Floci test runs this same script. No secrets here: acca-prepare.sh reads them at every
+# service start.
+set -euo pipefail
+exec > >(tee -a /var/log/acca-bootstrap.log) 2>&1
+trap 'echo "acca-bootstrap: failed at line $LINENO"' ERR
+export DEBIAN_FRONTEND=noninteractive
+until systemctl list-units >/dev/null 2>&1; do sleep 1; done
+
+# The classic image store: the release check compares the image id (the config digest).
+install -d -m 0755 /etc/docker
+echo '{"features": {"containerd-snapshotter": false}}' >/etc/docker/daemon.json
+apt-get -o DPkg::Lock::Timeout=300 update -q
+apt-get -o DPkg::Lock::Timeout=300 install -y -q \
+  ca-certificates curl unzip git docker.io docker-buildx logrotate python3-venv
+systemctl enable --now docker logrotate.timer
+
+# AWS CLI and CloudWatch agent, from AWS's download locations.
+curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-$(uname -m).zip" -o /tmp/awscli.zip
+unzip -q /tmp/awscli.zip -d /tmp && /tmp/aws/install
+curl -fsSL "https://amazoncloudwatch-agent.s3.amazonaws.com/ubuntu/$(dpkg --print-architecture)/latest/amazon-cloudwatch-agent.deb" -o /tmp/cloudwatch-agent.deb
+dpkg -i /tmp/cloudwatch-agent.deb
+rm -rf /tmp/aws /tmp/awscli.zip /tmp/cloudwatch-agent.deb
+
+# The sandbox runs containers as the worker's own uid, so the worker is not root.
+useradd --system --create-home --home-dir /var/lib/acca --shell /usr/sbin/nologin acca
+usermod -aG docker acca
+chmod 0700 /var/lib/acca
+
+# ---- code: the archive Terraform uploaded, verified by its hash ---------------------------------
+install -d -m 0755 /opt/acca /opt/acca/app /etc/acca /var/log/acca
+aws s3 cp "s3://${bucket}/${source_key}" /tmp/acca-source.tar.gz --region "${region}"
+echo "${source_hash}  /tmp/acca-source.tar.gz" | sha256sum -c -
+tar -xzf /tmp/acca-source.tar.gz -C /opt/acca/app --no-same-owner
+rm /tmp/acca-source.tar.gz
+
+python3 -m venv /opt/acca/uv
+/opt/acca/uv/bin/pip install --quiet uv==0.11.10
+(cd /opt/acca/app && UV_PROJECT_ENVIRONMENT=/opt/acca/venv \
+  /opt/acca/uv/bin/uv sync --frozen --no-dev --no-python-downloads --python /usr/bin/python3.12)
+
+# ---- settings (not secret) ----------------------------------------------------------------------
+cat >/etc/acca/worker.env <<'ACCA_ENV'
+%{ for key, value in environment ~}
+${key}="${replace(replace(value, "\\", "\\\\"), "\"", "\\\"")}"
+%{ endfor ~}
+ACCA_ENV
+chmod 0644 /etc/acca/worker.env
+
+# ---- logs ---------------------------------------------------------------------------------------
+cat >/etc/logrotate.d/acca <<'ACCA_ROTATE'
+/var/log/acca/worker.log {
+    daily
+    rotate 7
+    compress
+    copytruncate
+    missingok
+    notifempty
+}
+ACCA_ROTATE
+
+cat >/etc/acca/cloudwatch-agent.json <<'ACCA_CW'
+{
+  "logs": {
+%{ if endpoint_url != "" ~}
+    "endpoint_override": "${endpoint_url}",
+%{ endif ~}
+    "logs_collected": {
+      "files": {
+        "collect_list": [
+          {
+            "file_path": "/var/log/acca/worker.log",
+            "log_group_name": "${log_group}",
+            "log_stream_name": "{instance_id}"
+          }
+        ]
+      }
+    }
+  }
+}
+ACCA_CW
+/opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl -a fetch-config -m ec2 \
+  -c file:/etc/acca/cloudwatch-agent.json -s
+
+# ---- service ------------------------------------------------------------------------------------
+install -m 0644 /opt/acca/app/infra/terraform/aws/worker/acca-worker.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable acca-worker.service
+# --no-block: until the operator sets the secret the service keeps retrying.
+systemctl start --no-block acca-worker.service
+echo "acca-bootstrap: done"

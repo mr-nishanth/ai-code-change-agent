@@ -12,7 +12,10 @@ adapter provides them over `docker exec` into a container the application starte
 - no Docker socket, no host paths, no environment from the application (credentials never
   enter the container), no image pulls;
 - every command runs under `timeout -s KILL` inside the container, so a killed client never
-  leaves a process running; workspace disk use is checked after every command.
+  leaves a process running; what a command leaves in the background is killed after it returns;
+- one file is bounded by `--ulimit fsize`; the workspace's total size and entry count are monitored
+  by the host for the sandbox's whole life (`workspace_monitor.py`) and checked once more after
+  every command; a breach kills the container and every later command is refused.
 
 Filesystem permissions are not the security boundary: the container is.
 """
@@ -23,8 +26,8 @@ import re
 import subprocess
 import threading
 import uuid
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from deepagents.backends.protocol import (
@@ -37,23 +40,25 @@ from deepagents.backends.sandbox import BaseSandbox
 from ai_code_change_agent.application.workspaces import errors as e
 from ai_code_change_agent.application.workspaces.models import WorkspaceHandle
 from ai_code_change_agent.application.workspaces.paths import validate_relative_path
+from ai_code_change_agent.core.logging import get_logger
 from ai_code_change_agent.execution import fs
 from ai_code_change_agent.execution.docker.dependency_mount import dependency_args
-from ai_code_change_agent.execution.docker.process import ProcessRunner
+from ai_code_change_agent.execution.docker.process import ENV_PASSTHROUGH, ProcessRunner
+from ai_code_change_agent.execution.docker.python_toolchain import PYTHON_CONTAINER
+from ai_code_change_agent.execution.docker.toolchain import ContainerToolchain
+from ai_code_change_agent.execution.docker.workspace_monitor import (
+    LimitBreach,
+    WorkspaceQuota,
+    measure,
+)
+
+_log = get_logger("sandbox")
 
 MOUNT_POINT = "/workspace"
 # Flat file names inside the container's own /tmp tmpfs (never a host path).
 _TMP = re.compile(r"/tmp/[A-Za-z0-9._-]{1,128}")  # noqa: S108
 _NAME = re.compile(r"aica-sbx-[0-9a-f]{8}-[0-9a-f]{12}")
 _IMAGE = re.compile(r"[a-z0-9][a-z0-9._/-]{0,200}(:[A-Za-z0-9._-]{1,128})?(@sha256:[0-9a-f]{64})?")
-FIXED_ENV = {
-    "HOME": "/tmp",  # noqa: S108 - a path inside the container
-    "PYTHONDONTWRITEBYTECODE": "1",
-    "PIP_NO_INDEX": "1",  # no network anyway; make the intent explicit to package tools
-    "PYTEST_ADDOPTS": "-p no:cacheprovider",
-    "MYPY_CACHE_DIR": "/tmp/.mypy_cache",  # noqa: S108
-    "RUFF_CACHE_DIR": "/tmp/.ruff_cache",  # noqa: S108
-}
 
 
 @dataclass(frozen=True)
@@ -63,11 +68,38 @@ class SandboxLimits:
     pids: int = 256
     nofile: int = 1024
     tmpfs_mb: int = 256
-    disk_bytes: int = 1024 * 1024 * 1024
+    disk_bytes: int = 1024 * 1024 * 1024  # total bytes on disk of /workspace (monitored)
     command_timeout_seconds: int = 300
     lifetime_seconds: int = 7200
     max_output_bytes: int = 100_000
-    max_file_bytes: int = 5 * 1024 * 1024
+    max_file_bytes: int = 5 * 1024 * 1024  # one host-side upload
+    max_entries: int = 100_000  # files + directories in /workspace (monitored)
+    min_free_bytes: int = 64 * 1024 * 1024  # free space floor of the workspace filesystem
+    file_size_bytes: int | None = None  # --ulimit fsize (one file, kernel-enforced); None: disk
+
+    @property
+    def fsize(self) -> int:
+        return self.file_size_bytes or self.disk_bytes
+
+    @property
+    def quota(self) -> WorkspaceQuota:
+        return WorkspaceQuota(self.disk_bytes, self.max_entries, self.min_free_bytes)
+
+
+# Finds the sandbox's keeper process (`sleep <lifetime>`, the only child of the init process right
+# after start; `docker exec` processes have no parent inside the container).
+_KEEPER_SCRIPT = (
+    'for d in /proc/[0-9]*; do p="${d#/proc/}"; [ "$p" = 1 ] && continue; '
+    's=$(cat "$d/stat" 2>/dev/null) || continue; s="${s##*) }"; set -- $s; '
+    '[ "$2" = 1 ] && echo "$p"; done; exit 0'
+)
+# Kills every process of the sandbox except init (1), the keeper ($1) and itself: what a command
+# left running in the background (D2). Three passes catch children forked during a pass.
+_REAP_SCRIPT = (
+    'n=0; for _ in 1 2 3; do for d in /proc/[0-9]*; do p="${d#/proc/}"; '
+    'case "$p" in 1|"$1"|"$$") continue;; esac; kill -KILL "$p" 2>/dev/null && n=$((n+1)); '
+    'done; done; echo "$n"'
+)
 
 
 def sandbox_run_argv(
@@ -81,9 +113,11 @@ def sandbox_run_argv(
     limits: SandboxLimits,
     uid: int,
     gid: int,
+    root_label: str | None = None,
+    toolchain: ContainerToolchain = PYTHON_CONTAINER,
 ) -> list[str]:
     """The only way a sandbox container is started. Fixed hardening; nothing comes from a
-    repository, a Story or a model."""
+    repository, a Story or a model. The toolchain supplies only the environment."""
     if not _NAME.fullmatch(name) or not _IMAGE.fullmatch(image):
         raise e.WorkspaceRuntimeError("sandbox_identity_invalid")
     if uid == 0:
@@ -105,6 +139,7 @@ def sandbox_run_argv(
         f"aica.workspace={handle.id}",
         "--label",
         "aica.role=agent-sandbox",
+        *(["--label", f"aica.root={root_label}"] if root_label else []),
         "--network",
         "none",
         "--read-only",
@@ -122,6 +157,10 @@ def sandbox_run_argv(
         str(limits.cpus),
         "--ulimit",
         f"nofile={limits.nofile}:{limits.nofile}",
+        # One file is bounded by the kernel (fsize); the workspace total is monitored by the host
+        # while the sandbox lives (workspace_monitor.py), not a kernel quota.
+        "--ulimit",
+        f"fsize={limits.fsize}:{limits.fsize}",
         "--user",
         f"{uid}:{gid}",
         "--tmpfs",
@@ -132,14 +171,16 @@ def sandbox_run_argv(
         "--workdir",
         MOUNT_POINT,
     ]
-    for key, value in FIXED_ENV.items():
+    env = toolchain.sandbox_env(work, handle.dependency_dir)
+    for key, value in env.items():
         argv += ["--env", f"{key}={value}"]
-    return [*argv, image, "sleep", str(limits.lifetime_seconds)]
+    # --init: PID 1 reaps orphaned `docker exec` grandchildren so they cannot fill --pids-limit.
+    return [*argv, "--init", image, "sleep", str(limits.lifetime_seconds)]
 
 
 def _run_capped(argv: list[str], timeout: float, cap: int) -> tuple[int | None, bytes, bool]:
     """Run the docker client, keeping at most `cap` bytes of combined output."""
-    env = {k: os.environ[k] for k in ("PATH", "DOCKER_HOST", "DOCKER_CONTEXT") if k in os.environ}
+    env = {k: os.environ[k] for k in ENV_PASSTHROUGH if k in os.environ}
     proc = subprocess.Popen(  # noqa: S603 - fixed docker argv
         argv,
         stdin=subprocess.DEVNULL,
@@ -187,6 +228,7 @@ class DockerSandbox(BaseSandbox):
         uid: int,
         gid: int,
         docker: str = "docker",
+        keeper_pid: int | None = None,
     ) -> None:
         if not _NAME.fullmatch(name):
             raise e.WorkspaceRuntimeError("sandbox_identity_invalid")
@@ -196,7 +238,25 @@ class DockerSandbox(BaseSandbox):
         self._limits = limits
         self._uid, self._gid = uid, gid
         self._docker = docker
-        self.disk_limit_exceeded = False
+        self._keeper = keeper_pid
+        self._lock = threading.Lock()
+        self._in_flight = 0
+        self._notify: Callable[[LimitBreach], None] | None = None
+        self.breach: LimitBreach | None = None
+
+    @property
+    def disk_limit_exceeded(self) -> bool:
+        """True once any workspace limit was breached (kept for callers of the old flag)."""
+        return self.breach is not None
+
+    def mark_breach(self, breach: LimitBreach) -> None:
+        """Record a limit breach (sticky): every later command is refused."""
+        if self.breach is None:
+            self.breach = breach
+
+    def bind_monitor(self, notify: Callable[[LimitBreach], None]) -> None:
+        """Where a breach found by the post-command check is reported (the workspace monitor)."""
+        self._notify = notify
 
     @property
     def id(self) -> str:
@@ -207,6 +267,66 @@ class DockerSandbox(BaseSandbox):
         return self._writable
 
     def execute(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
+        if self.breach is not None:
+            return self._refused(self.breach)
+        with self._lock:
+            self._in_flight += 1
+        try:
+            response = self._execute(command, timeout)
+        finally:
+            with self._lock:
+                self._in_flight -= 1
+                if self._in_flight == 0:
+                    self._reap_background()
+        if self._writable:
+            # the second, post-command check: bytes and entries only; low free space is judged by
+            # the monitor's arbiter, which stops only the workspace that grew most
+            breach, _ = measure(self._work, replace(self._limits.quota, min_free_bytes=0))
+            if breach is not None:
+                self._breached(breach)
+        if self.breach is not None:
+            return self._refused(self.breach, response.output)
+        return response
+
+    @staticmethod
+    def _refused(breach: LimitBreach, output: str = "") -> ExecuteResponse:
+        return ExecuteResponse(
+            output + f"\n[sandbox] workspace limit exceeded ({breach.code}); the run is stopped",
+            1,
+            False,
+        )
+
+    def _breached(self, breach: LimitBreach) -> None:
+        if self.breach is not None:
+            return
+        self.mark_breach(breach)
+        _log.warning("workspace_limit_exceeded", container=self._name, **breach.fields())
+        if self._notify is not None:
+            self._notify(breach)  # the monitor kills the containers and stops the phase
+        else:
+            self._docker_quiet(["rm", "-f", self._name])
+
+    def _docker_quiet(self, args: list[str], timeout: float = 30) -> tuple[int | None, bytes]:
+        code, out, _ = _run_capped([self._docker, *args], timeout, 65_536)
+        return code, out
+
+    def _reap_background(self) -> None:
+        """Kill what the last command left running in the background (it would keep writing,
+        unmeasured, for the sandbox's whole life). Only when no other command is in flight;
+        init and the keeper process are spared, so the container stays up."""
+        if self._keeper is None:
+            return
+        code, out = self._docker_quiet(
+            [
+                "exec", "--user", f"{self._uid}:{self._gid}", self._name,
+                "/bin/sh", "-c", _REAP_SCRIPT, "sh", str(self._keeper),
+            ]
+        )  # fmt: skip
+        killed = out.decode(errors="replace").strip()
+        if code == 0 and killed.isdigit() and int(killed) > 0:
+            _log.info("sandbox_background_processes_killed", container=self._name, count=killed)
+
+    def _execute(self, command: str, timeout: int | None) -> ExecuteResponse:
         limit = self._limits.command_timeout_seconds
         seconds = limit if not timeout or timeout <= 0 else min(timeout, limit)
         argv = [
@@ -229,13 +349,6 @@ class DockerSandbox(BaseSandbox):
         text = out.decode("utf-8", errors="replace")
         if code == 137 or code is None:
             text += f"\n[sandbox] command stopped after {seconds}s or killed"
-        if self._writable and fs.tree_size(self._work) > self._limits.disk_bytes:
-            self.disk_limit_exceeded = True
-            return ExecuteResponse(
-                text + "\n[sandbox] workspace disk limit exceeded; the run will be stopped",
-                1,
-                truncated,
-            )
         return ExecuteResponse(text, code, truncated)
 
     @staticmethod
@@ -262,12 +375,16 @@ class DockerSandbox(BaseSandbox):
             "sh",
             path,
         ]
-        env = {
-            k: os.environ[k] for k in ("PATH", "DOCKER_HOST", "DOCKER_CONTEXT") if k in os.environ
-        }
-        done = subprocess.run(  # noqa: S603 - fixed docker argv; data on stdin
-            argv, input=data, capture_output=True, timeout=60, env=env, check=False
-        )
+        env = {k: os.environ[k] for k in ENV_PASSTHROUGH if k in os.environ}
+        with self._lock:  # counted in flight: the background-process kill never cuts it off
+            self._in_flight += 1
+        try:
+            done = subprocess.run(  # noqa: S603 - fixed docker argv; data on stdin
+                argv, input=data, capture_output=True, timeout=60, env=env, check=False
+            )
+        finally:
+            with self._lock:
+                self._in_flight -= 1
         return done.returncode == 0
 
     def upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
@@ -336,9 +453,16 @@ class SandboxManager:
         uid: int | None = None,
         gid: int | None = None,
         images: Mapping[str, str] | None = None,  # toolchain family -> execution image
+        root_label: str | None = None,  # aica.root label of the workspace root (orphan reaping)
+        containers: Mapping[str, ContainerToolchain] | None = None,  # family -> environment
     ) -> None:
-        self._image = image
-        self._images = dict(images or {})
+        self._root_label = root_label
+        # `image` is the Python image when no map is given; a family missing from the map never
+        # starts (no fallback to another toolchain's image or environment)
+        self._images = dict(images) if images is not None else {"python": image}
+        self._containers = dict(
+            containers if containers is not None else {"python": PYTHON_CONTAINER}
+        )
         self._limits = limits
         self._runner = runner
         self._docker = docker
@@ -348,23 +472,33 @@ class SandboxManager:
     async def start(
         self, handle: WorkspaceHandle, work: Path, *, writable: bool, toolchain: str = "python"
     ) -> DockerSandbox:
+        image = self._images.get(toolchain)
+        container = self._containers.get(toolchain)
+        if image is None or container is None:
+            raise e.WorkspaceRuntimeError("no_image_for_toolchain")
         name = f"aica-sbx-{str(handle.attempt_id)[:8]}-{uuid.uuid4().hex[:12]}"
         argv = sandbox_run_argv(
             docker=self._docker,
             name=name,
-            image=self._images.get(toolchain, self._image),
+            image=image,
             work=work,
             handle=handle,
             writable=writable,
             limits=self._limits,
             uid=self._uid,
             gid=self._gid,
+            root_label=self._root_label,
+            toolchain=container,
         )
         try:
             result = await self._runner.run(argv, deadline=60, max_output=65_536)
         except OSError as exc:
             raise e.WorkspaceRuntimeError("docker_unavailable") from exc
         if result.exit_code != 0:
+            await self.stop_named(name)
+            raise e.WorkspaceRuntimeError("sandbox_start_failed")
+        keeper = await self._keeper(name)
+        if keeper is None:  # without it, background processes could not be cleaned up safely
             await self.stop_named(name)
             raise e.WorkspaceRuntimeError("sandbox_start_failed")
         return DockerSandbox(
@@ -375,7 +509,24 @@ class SandboxManager:
             uid=self._uid,
             gid=self._gid,
             docker=self._docker,
+            keeper_pid=keeper,
         )
+
+    async def _keeper(self, name: str) -> int | None:
+        """The pid of the sandbox's keeper process, read once right after start (before any agent
+        command could start another process)."""
+        argv = [
+            self._docker, "exec", "--user", f"{self._uid}:{self._gid}", name,
+            "/bin/sh", "-c", _KEEPER_SCRIPT,
+        ]  # fmt: skip
+        try:
+            result = await self._runner.run(argv, deadline=30, max_output=4096)
+        except OSError:
+            return None
+        pids = result.stdout.decode(errors="replace").split()
+        if result.exit_code != 0 or len(pids) != 1 or not pids[0].isdigit():
+            return None
+        return int(pids[0])
 
     async def stop(self, sandbox: DockerSandbox) -> None:
         await self.stop_named(sandbox.id)

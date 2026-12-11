@@ -193,3 +193,66 @@ async def test_response_json_is_never_exposed_raw() -> None:
     issue = await reader.get_issue("TST-1")
     assert not isinstance(issue, httpx.Response | dict)
     json.loads(issue.model_dump_json())
+
+
+async def test_get_comment_reads_one_comment_by_its_id_and_flags_restricted_visibility() -> None:
+    """ADR-022: the worker's authoritative re-read of a revision comment."""
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        restricted = comment_payload("20001", "/revise x")
+        restricted["visibility"] = {"type": "role", "value": "Developers"}
+        return json_response(restricted)
+
+    comment = await _reader(handler).get_comment("TST-1", "20001")
+    assert seen == ["/rest/api/3/issue/TST-1/comment/20001"]
+    assert comment.id == "20001" and comment.restricted is True
+    assert comment.body is not None and comment.body.text.startswith("/revise x")
+
+
+async def test_get_comment_refuses_a_bad_id_and_maps_404_to_not_found() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return json_response({"errorMessages": ["gone"]}, status=404)
+
+    reader = _reader(handler)
+    with pytest.raises(JiraInvalidIssueReferenceError):
+        await reader.get_comment("TST-1", "../myself")
+    with pytest.raises(JiraIssueNotFoundError):
+        await reader.get_comment("TST-1", "20001")
+
+
+async def test_get_comment_expands_properties_and_flags_an_internal_service_desk_note() -> None:
+    """Jira Service Management: an internal note is restricted even without a visibility block."""
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        note = comment_payload("20001", "/revise x")
+        note["properties"] = [{"key": "sd.public.comment", "value": {"internal": True}}]
+        return json_response(note)
+
+    comment = await _reader(handler).get_comment("TST-1", "20001")
+    assert seen[0].url.params["expand"] == "properties"
+    assert comment.restricted is True
+
+
+async def test_get_comment_refuses_another_comment_in_the_answer() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return json_response(comment_payload("99", "other"))
+
+    with pytest.raises(JiraResponseError):
+        await _reader(handler).get_comment("TST-1", "20001")
+
+
+async def test_the_platform_account_id_is_read_once() -> None:
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        return json_response({"accountId": "557058:bot-1", "displayName": "ACCA"})
+
+    reader = _reader(handler)
+    assert await reader.get_current_account_id() == "557058:bot-1"
+    assert await reader.get_current_account_id() == "557058:bot-1"
+    assert calls == ["/rest/api/3/myself"]

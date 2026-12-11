@@ -4,6 +4,7 @@ Each test runs on its own `s2116-<uuid>` table; counts come from a consistent sc
 
 import asyncio
 import json
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -13,6 +14,7 @@ from botocore.exceptions import (  # type: ignore[import-untyped]
 )
 
 from ai_code_change_agent.domain.webhooks.models import (
+    DeliveryIdReused,
     IgnoreReason,
     IssueRef,
     Outcome,
@@ -164,8 +166,53 @@ async def test_duplicate_delivery_id_changes_nothing(
     await repo.record(accepted())
     before = items(app_table)
     assert await repo.record(accepted()) is Outcome.DUPLICATE
-    assert await repo.record(ignored("d-1")) is Outcome.DUPLICATE
+    assert await repo.record(replace(ignored("d-1"), payload_sha256="a" * 64)) is Outcome.DUPLICATE
     assert sorted(items(app_table), key=str) == sorted(before, key=str)
+
+
+async def test_a_reused_delivery_id_with_another_body_is_refused_and_changes_nothing(
+    repo: DynamoWebhookRepository, app_table: Table
+) -> None:
+    await repo.record(accepted())
+    before = items(app_table)
+    with pytest.raises(DeliveryIdReused) as reused:
+        await repo.record(replace(accepted(issue_id="20002"), payload_sha256="c" * 64))
+    assert reused.value.stored_sha256 == "a" * 64
+    with pytest.raises(DeliveryIdReused):
+        await repo.record(ignored("d-1"))  # another body, even of another kind
+    assert sorted(items(app_table), key=str) == sorted(before, key=str)
+
+
+async def test_a_reused_ignored_delivery_id_with_another_body_is_refused(
+    repo: DynamoWebhookRepository, app_table: Table
+) -> None:
+    await repo.record(ignored("d-x"))
+    with pytest.raises(DeliveryIdReused):
+        await repo.record(replace(ignored("d-x"), payload_sha256="d" * 64))
+    assert counts(app_table) == (1, 0, 0, 0)
+
+
+async def test_distinct_delivery_ids_with_the_same_body_are_both_recorded(
+    repo: DynamoWebhookRepository, app_table: Table
+) -> None:
+    assert await repo.record(accepted("d-1")) is Outcome.ACCEPTED
+    assert await repo.record(accepted("d-2")) is Outcome.DUPLICATE  # same Story, own delivery row
+    assert len(deliveries(app_table)) == 2
+
+
+async def test_a_concurrent_first_write_race_with_two_bodies_has_one_winner(
+    repo: DynamoWebhookRepository, app_table: Table
+) -> None:
+    other = replace(accepted(), payload_sha256="e" * 64)
+    results = await asyncio.gather(
+        *[repo.record(accepted() if i % 2 else other) for i in range(10)], return_exceptions=True
+    )
+    assert results.count(Outcome.ACCEPTED) == 1
+    assert all(
+        r is Outcome.ACCEPTED or r is Outcome.DUPLICATE or isinstance(r, DeliveryIdReused)
+        for r in results
+    )
+    assert counts(app_table) == (1, 1, 1, 1)
 
 
 async def test_new_delivery_for_same_issue_is_duplicate_issue_linked_to_the_request(
