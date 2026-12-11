@@ -30,7 +30,7 @@ from ai_code_change_agent.application.jira.comment_lines import (
     blocked_by_validation,
     blocked_notice,
     clarification_detail,
-    safe_line,
+    safe_prose,
     validation_detail,
 )
 from ai_code_change_agent.application.jira.task_options import TaskOptions
@@ -568,7 +568,7 @@ class Coordinator:
         latest = max(rejected, key=lambda a: a.decided_at, default=None)
         if latest is None or latest.actor == AUTOMATIC_ACTOR or not latest.reason:
             return []  # as the single-repository comment: only an operator's own reason
-        return [f"Reason given by the operator: {safe_line(latest.reason, 300)}"]
+        return [f"Reason given by the operator: {safe_prose(latest.reason, 300)}"]
 
     # ---- child lifecycle --------------------------------------------------------------------
     async def child_finished(self, child_id: uuid.UUID, attempt: CodeChangeAttempt) -> None:

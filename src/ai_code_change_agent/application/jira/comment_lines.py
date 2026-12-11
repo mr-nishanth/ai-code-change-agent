@@ -3,6 +3,8 @@
 Stored plans are scanned as JSON, where escaping can hide a secret from the detector (an escaped
 quote ends an assigned value early); a comment holds the decoded text, so it is scanned again."""
 
+import re
+
 from ai_code_change_agent.agents.coding.schemas import ImplementationPlan
 from ai_code_change_agent.application.artifacts.redaction import find_secrets
 from ai_code_change_agent.application.jira.task_options import TASK_OPTION_UNRECOGNISED
@@ -195,6 +197,25 @@ _DEFAULT_HINT = (
 )
 
 
+_ELLIPSIS = "..."
+_SENTENCE_END = re.compile(r"[.!?]\)?(?= )")
+
+
+def shorten(line: str, limit: int) -> str:
+    """`line` in at most `limit` characters. A cut one ends with an ellipsis, after the last whole
+    sentence, else the last whole word, that keeps at least half of the room."""
+    if len(line) <= limit:
+        return line
+    room = limit - len(_ELLIPSIS) - 1  # the space before the ellipsis after a sentence
+    ends = [m.end() for m in _SENTENCE_END.finditer(line[: room + 1])]
+    if ends and ends[-1] >= room // 2:
+        return f"{line[: ends[-1]]} {_ELLIPSIS}"
+    space = line.rfind(" ", 0, room + 2)
+    if space >= room // 2:
+        return line[:space].rstrip(" ,;:") + _ELLIPSIS
+    return line[: limit - len(_ELLIPSIS)] + _ELLIPSIS
+
+
 def safe_line(text: str, limit: int) -> str:
     """`text` on one line, cut to `limit` characters; WITHHELD when the platform's secret detector
     flags it. The whole text is scanned before the cut, so a cut never hides a secret."""
@@ -202,11 +223,16 @@ def safe_line(text: str, limit: int) -> str:
     return WITHHELD if find_secrets(text) or find_secrets(line) else line[:limit]
 
 
+def safe_prose(text: str, limit: int) -> str:
+    """`safe_line` for sentences a person reads: shortened at a sentence or word boundary."""
+    return shorten(safe_line(text, len(text)), limit)
+
+
 def clarification_detail(plan: ImplementationPlan) -> str:
     """The planner's summary and its questions for a Story that needs clarification (bounded)."""
-    questions = "".join(f"- {safe_line(q, 300)}\n" for q in plan.clarification_questions[:10])
+    questions = "".join(f"- {safe_prose(q, 300)}\n" for q in plan.clarification_questions[:10])
     return (
-        f"Summary: {safe_line(plan.summary, 300)}\n"
+        f"Summary: {safe_prose(plan.summary, 300)}\n"
         f"Questions to answer in the issue before a new attempt:\n{questions}"
     )
 

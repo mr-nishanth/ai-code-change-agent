@@ -80,6 +80,8 @@ from ai_code_change_agent.application.jira.comment_lines import (
     clarification_detail,
     evidence_summary,
     safe_line,
+    safe_prose,
+    shorten,
     validation_detail,
 )
 from ai_code_change_agent.application.jira.ports import JiraIssueReader
@@ -1935,7 +1937,7 @@ class CodeChangeSteps:
                 f"Repository: {await self._repository_name(a)}\n"
                 f"Branch: {manifest.branch} (fast-forwarded; no force push, no new pull request)\n"
                 f"New commit: {result.commit_sha}\n"
-                f"Summary: {safe_line(plan.summary, 600)}\n"
+                f"Summary: {safe_prose(plan.summary, 600)}\n"
                 f"Tests and checks run by independent validation: {commands}\n"
                 f"Validation outcome: {outcome}. Attempt {a.number} ({a.id}).\n"
                 "Review and merge are human decisions."
@@ -1950,7 +1952,7 @@ class CodeChangeSteps:
             f"Repository: {await self._repository_name(a)}\n"
             f"Branch: {manifest.branch}\n"
             f"Draft PR: {result.pr_url}\n"
-            f"Summary: {safe_line(plan.summary, 600)}\n"
+            f"Summary: {safe_prose(plan.summary, 600)}\n"
             f"Tests and checks run by independent validation: {commands}\n"
             f"{_options_line(validation)}"
             f"Validation outcome: {outcome}. Attempt {a.number} ({a.id}).\n"
@@ -2069,7 +2071,7 @@ class CodeChangeSteps:
             subject = "plan" if rejection.gate is ApprovalGate.PLAN else "final change"
             stage = f"{rejection.gate.value.lower()} approval gate"
             reason = f"{subject} rejected by an operator" + (
-                f"\nReason given by the operator: {safe_line(rejection.reason, REASON_MAX)}"
+                f"\nReason given by the operator: {safe_prose(rejection.reason, REASON_MAX)}"
                 if rejection.reason
                 else " (no rejection reason is recorded)"
             )
@@ -2078,7 +2080,7 @@ class CodeChangeSteps:
             doc = await load_verified(
                 self._d.artifacts, self._scope(a), latest.id, latest.sha256, AutomaticDecisionDoc
             )
-            reason = f"{doc.gate} policy rejected: " + "; ".join(doc.reasons)[:600]
+            reason = f"{doc.gate} policy rejected: " + shorten("; ".join(doc.reasons), 600)
             stage = f"automatic {doc.gate.lower()} policy gate"
         # A failure reported here is final for this attempt: nothing re-runs a terminal attempt,
         # and nothing starts another one for this Story (its webhook guard is permanent, so
@@ -2208,7 +2210,7 @@ class CodeChangeSteps:
         report = await load_verified(
             self._d.artifacts, self._scope(a), latest[0], latest[1], ImplementationReport
         )
-        return f"Agent summary: {safe_line(report.summary, 300)}\n"
+        return f"Agent summary: {safe_prose(report.summary, 300)}\n"
 
     async def _permission_detail(self, a: CodeChangeAttempt) -> str:
         """Which fine-grained token permission a refused write needed (a fixed line)."""

@@ -130,6 +130,19 @@ async def test_a_configured_branch_format_names_the_delivered_branch(tmp_path: P
     assert f"Branch: {published.branch}" in text
 
 
+async def test_a_long_summary_in_the_outcome_comment_ends_at_a_sentence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sentence = "The greeting now says goodbye, as the Story requires."
+    summary = f"{sentence} " * 11 + "Also note " + "that nothing else changed " * 5
+    monkeypatch.setattr(workflow.FakeAgent, "plan_result", plan_with(summary=summary))
+    rig = await make_rig(tmp_path, approval_mode="automatic")
+    assert await run(rig) is S.COMPLETED
+    ((_, text),) = rig.reporter.reports
+    (line,) = [ln for ln in text.splitlines() if ln.startswith("Summary: ")]
+    assert line.endswith(f"{sentence} ...") and len(line) <= len("Summary: ") + 600
+
+
 async def test_failed_validation_never_publishes_and_is_reported_once(tmp_path: Path) -> None:
     rig = await make_rig(tmp_path, approval_mode="automatic", max_repairs=0)
     rig.agent.edits = [{"app/greeting.py": b"x = 1\n", ".github/workflows/ci.yml": b"x"}]
