@@ -31,7 +31,7 @@ Out of scope: non-Python toolchains, automatic merging, Jira transitions or fiel
 | Trigger | Jira webhook `POST /webhooks/jira`, event `jira:issue_created` (configurable), signed with HMAC-SHA256; optionally `comment_created` carrying `/revise` (ADR-022); every Jira issue type |
 | Inputs | The issue (re-read from Jira REST by the worker; the webhook payload is not trusted), the repository named in the issue (checked live against the PAT) with the built-in default Python profile, the repository's default-branch commit read through the GitHub API |
 | Processing | Intake job, then the LangGraph workflow: prepare, plan, plan gate, implement, validate (with repair), final gate, deliver, report, cleanup |
-| Outputs | A draft pull request on a new `aica/...` branch; write-once artifacts in S3 (plan, changeset, reports, manifest); one Jira comment per outcome; an LLM cost ledger in DynamoDB |
+| Outputs | A draft pull request on a new branch (`aica/...`, or named by `GIT_BRANCH_FORMAT`); write-once artifacts in S3 (plan, changeset, reports, manifest); one Jira comment per outcome; an LLM cost ledger in DynamoDB |
 | External dependencies | Jira Cloud (webhook + REST), GitHub (REST API with a PAT, codeload tarball), the model provider (Anthropic API locally or AWS Bedrock), the Python package index (dependency resolution only), allow-listed documentation hosts (reference fetch/search) |
 | Managed services | AWS DynamoDB (two tables), SQS (job queue + DLQ), S3 (artifacts and checkpoint offload) |
 

@@ -32,6 +32,7 @@ from ai_code_change_agent.domain.browser.destinations import (
     parse_ip,
     valid_host_name,
 )
+from ai_code_change_agent.domain.repositories.branch import checked_branch_format
 
 Environment = Literal["development", "test", "staging", "production"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
@@ -71,6 +72,7 @@ _EMPTY_IS_UNSET = (
     "jira_options_field",
     "git_commit_identity_name",
     "git_commit_identity_email",
+    "git_branch_format",
     "app_github_token",
     "llm_model",
     "llm_fallback_model",
@@ -247,6 +249,9 @@ class Settings(BaseSettings):
     # The approved author AND committer of every commit ACCA creates (the worker requires both).
     git_commit_identity_name: str | None = None
     git_commit_identity_email: str | None = None
+    # The team's delivery branch names, e.g. feature/{key} (domain/repositories/branch.py);
+    # unset: aica/<issue key>-a<attempt>-<id>.
+    git_branch_format: str | None = None
     # The second key of the "Skip validation" task option: without it such a Story is BLOCKED.
     allow_unvalidated_delivery: bool = False
     # A GitHub rate limit whose wait is at most this is waited out inline (once); a longer one
@@ -582,6 +587,17 @@ class Settings(BaseSettings):
             msg = "GIT_COMMIT_IDENTITY_EMAIL must be an email address"
             raise ValueError(msg)  # the value itself is never part of the message
         return value.strip()
+
+    @field_validator("git_branch_format")
+    @classmethod
+    def _branch_format(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            return checked_branch_format(value.strip())
+        except ValueError as exc:
+            msg = f"GIT_BRANCH_FORMAT is invalid: {exc}"
+            raise ValueError(msg) from None
 
     @field_validator(
         "dynamodb_table_name",

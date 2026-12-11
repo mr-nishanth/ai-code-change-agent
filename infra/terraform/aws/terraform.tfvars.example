@@ -11,6 +11,7 @@ jira_base_url             = "https://your-site.atlassian.net"
 jira_email                = "bot@example.com"
 git_commit_identity_name  = "ACCA Bot"
 git_commit_identity_email = "bot@example.com"
+# worker_environment = { GIT_BRANCH_FORMAT = "feature/{key}" } # your branch names
 
 # The model or inference profile, and every ARN it needs (see the Bedrock console).
 llm_model = "us.anthropic.claude-sonnet-4-5-20250929-v1:0"

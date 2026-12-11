@@ -31,6 +31,7 @@ _AMBIENT_GITHUB = (
     "APP_GITHUB_TOKEN",
     "GIT_COMMIT_IDENTITY_NAME",
     "GIT_COMMIT_IDENTITY_EMAIL",
+    "GIT_BRANCH_FORMAT",
 )
 # Configured Jira REST means outcome comments are posted: never from the developer's shell.
 _AMBIENT_JIRA = ("JIRA_BASE_URL", "JIRA_EMAIL", "JIRA_API_TOKEN")

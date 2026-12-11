@@ -46,7 +46,7 @@ from ai_code_change_agent.application.delivery.errors import (
     REQUIRED_PERMISSION_MISSING,
 )
 from ai_code_change_agent.application.delivery.manifest import DeliveryManifest
-from ai_code_change_agent.application.delivery.naming import branch_name, commit_message
+from ai_code_change_agent.application.delivery.naming import commit_message
 from ai_code_change_agent.application.delivery.pull_request import (
     build_pull_request,
     not_validated_line,
@@ -139,6 +139,7 @@ from ai_code_change_agent.domain.dependencies.policy import (
     DependencyPolicyError,
     DependencyRequest,
 )
+from ai_code_change_agent.domain.repositories.branch import branch_name
 from ai_code_change_agent.domain.repositories.command_policy import CommandKind
 from ai_code_change_agent.domain.repositories.mapping import (
     MappedRepository,
@@ -717,6 +718,7 @@ class StepDependencies:
     # checked at validation, the automatic FINAL gate and publish. Read once at worker start:
     # restart the workers to revoke it (docs/SECURITY.md)
     allow_unvalidated_delivery: bool = False
+    branch_format: str | None = None  # GIT_BRANCH_FORMAT; None: the default branch names
 
 
 def dependency_preparation(profile: RepositoryProfile, toolchains: frozenset[str]) -> str | None:
@@ -1721,7 +1723,13 @@ class CodeChangeSteps:
             # a revision adds its commit to the pull request's own branch (ADR-022)
             branch=a.pr_branch
             if a.is_revision and a.pr_branch
-            else branch_name(request.jira_issue_key, a.number, cs_sha),
+            else branch_name(
+                request.jira_issue_key,
+                a.id,
+                a.number,
+                cs_sha,
+                branch_format=self._d.branch_format,
+            ),
             commit_message=commit_message(
                 issue_key=request.jira_issue_key,
                 attempt_number=a.number,

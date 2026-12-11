@@ -21,6 +21,7 @@ from ai_code_change_agent.domain.changes.models import (
 )
 from ai_code_change_agent.domain.changes.states import AttemptStatus
 from ai_code_change_agent.domain.dependencies.policy import DependencyPolicyError, DependencyRequest
+from ai_code_change_agent.domain.repositories.branch import is_delivery_branch
 from ai_code_change_agent.execution.docker.process import ProcessResult
 from ai_code_change_agent.integrations.jira.authentication import BasicAuthenticator
 from ai_code_change_agent.integrations.jira.reporting import JiraOutcomeReporter
@@ -116,6 +117,17 @@ async def test_story_to_draft_pull_request_without_any_human_decision(tmp_path: 
     assert key == "SHOP-1" and "Draft PR:" in text and "Branch: aica/shop-1-a1-" in text
     assert "acme/shop-service" in text and "test PASSED" in text
     assert (await kinds(rig)).count(ArtifactKind.AUTOMATIC_DECISION) == 2
+
+
+async def test_a_configured_branch_format_names_the_delivered_branch(tmp_path: Path) -> None:
+    rig = await make_rig(tmp_path, approval_mode="automatic")
+    rig.deps.branch_format = "feature/{key}-{id}"
+    assert await run(rig) is S.COMPLETED
+    (published,) = rig.publisher.requests
+    assert is_delivery_branch(published.branch)
+    assert published.branch.startswith("feature/SHOP-1-")
+    ((_, text),) = rig.reporter.reports
+    assert f"Branch: {published.branch}" in text
 
 
 async def test_failed_validation_never_publishes_and_is_reported_once(tmp_path: Path) -> None:

@@ -49,8 +49,8 @@ ever created refs and pull requests.
   still applies; the selected repository and credentials come only from the original request.
 - **Publisher exception (fast-forward only).** `GitHubPublisher.update_existing_branch` writes the commit (parent =
   the recorded head) and `PATCH /repos/{o}/{r}/git/refs/heads/<branch>` with `{"sha": ..., "force": false}`. It
-  requires the pull request open (not merged), the branch equal to the recorded `aica/` branch (never the default
-  branch) and the remote head equal to the expected head; otherwise `pr_head_changed` (or `revision_pr_closed`)
+  requires the pull request open (not merged), the branch equal to the recorded delivery branch (never the default
+  branch; the name need not match the current `GIT_BRANCH_FORMAT`) and the remote head equal to the expected head; otherwise `pr_head_changed` (or `revision_pr_closed`)
   and nothing is written. GitHub refuses a non-fast-forward with 422 when `force` is false. The owner's PAT is
   re-validated live first. No force push, no history rewrite, no merge, no second pull request. A retry finds its own
   commit on the branch and reconciles. Validation failure means no push.

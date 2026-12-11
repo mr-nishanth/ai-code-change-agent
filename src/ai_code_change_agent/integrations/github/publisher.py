@@ -6,9 +6,10 @@ changes, the pinned snapshot, the deterministic branch and commit message, platf
 text). Every object GitHub creates is compared with a locally computed expectation. The only write
 calls are POST to git/blobs, git/trees, git/commits, git/refs (create only) and pulls, plus ONE
 exception for a same-PR review revision (ADR-022, `update_existing_branch`): PATCH of the recorded
-pull request's own `aica/` branch ref with `force: false`, to a commit whose parent is the
+pull request's own branch ref with `force: false`, to a commit whose parent is the
 branch's current head (a fast-forward; GitHub refuses anything else). There is no force, no
-history rewrite, no merge, no delete, no second pull request and no write to the default branch.
+history rewrite, no merge, no delete, no second pull request and no write to the default branch,
+and the only branches written are names ACCA could have generated (`is_delivery_branch`).
 Remote state is re-read before every write so a retry after an unknown outcome reconciles instead
 of duplicating.
 The repository is re-checked live (id, default branch, archived, access) before the first write
@@ -34,7 +35,6 @@ from ai_code_change_agent.application.delivery.errors import (
     UNKNOWN_OUTCOME_CODE,
     DeliveryError,
 )
-from ai_code_change_agent.application.delivery.naming import BRANCH
 from ai_code_change_agent.application.git_providers.delivery import (
     DeliveryOutcome,
     DeliveryReceipt,
@@ -49,6 +49,7 @@ from ai_code_change_agent.application.workspaces.paths import (
     tree_hash,
     validate_relative_path,
 )
+from ai_code_change_agent.domain.repositories.branch import is_delivery_branch
 from ai_code_change_agent.domain.repositories.target import valid_default_branch
 from ai_code_change_agent.integrations.github.authentication import (
     API_BASE,
@@ -75,9 +76,6 @@ _SHA1 = re.compile(r"[0-9a-f]{40}")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _REGULAR = {"100644": False, "100755": True}
 _WRITE_PATHS = re.compile(r"/repos/[^/]+/[^/]+/(git/(blobs|trees|commits|refs)|pulls)")
-# The one ref update: a fast-forward of a platform branch (never the default branch, never force).
-_FAST_FORWARD_PATH = re.compile(r"/repos/[^/]+/[^/]+/git/refs/heads/aica/[a-z0-9][a-z0-9_-]{0,60}"
-                                r"-a[0-9]{1,4}-[0-9a-f]{12}")  # fmt: skip
 PR_HEAD_CHANGED = "pr_head_changed"
 PR_CLOSED = "revision_pr_closed"
 
@@ -91,11 +89,19 @@ class _Api:
     open pull request before any write, so no duplicate pull request can result."""
 
     def __init__(
-        self, client: httpx.AsyncClient, auth: GitHubTokenAuth, policy: GitHubRequestPolicy
+        self,
+        client: httpx.AsyncClient,
+        auth: GitHubTokenAuth,
+        policy: GitHubRequestPolicy,
+        *,
+        fast_forward_path: str | None = None,
     ) -> None:
         self._client = client
         self._auth = auth
         self._policy = policy
+        # The one ref that may be updated: the branch of the revision being delivered, set only
+        # after preflight (a delivery branch, never the default one). None: no update at all.
+        self._fast_forward_path = fast_forward_path
 
     async def call(
         self,
@@ -108,7 +114,7 @@ class _Api:
         write = method != "GET"
         fast_forward = (
             method == "PATCH"
-            and _FAST_FORWARD_PATH.fullmatch(path) is not None
+            and path == self._fast_forward_path
             and isinstance(json, dict)
             and set(json) == {"sha", "force"}
             and json["force"] is False
@@ -227,13 +233,13 @@ class GitHubPublisher:
             raise DeliveryError("target_identity_invalid")
         if not t.provider_repository_id.isdigit() or not valid_default_branch(t.default_branch):
             raise DeliveryError("target_identity_invalid")
-        if not BRANCH.fullmatch(request.branch) or not _SHA1.fullmatch(request.base_commit_sha):
+        if not is_delivery_branch(request.branch) or not _SHA1.fullmatch(request.base_commit_sha):
             raise DeliveryError("delivery_request_invalid")
         if (request.pull_request is None and not update) or not request.baseline:
             raise DeliveryError("delivery_request_invalid")
         if not request.changes:
             raise DeliveryError("delivery_request_invalid")
-        if update and request.branch == t.default_branch:
+        if request.branch == t.default_branch:
             raise DeliveryError("delivery_request_invalid")  # never the default branch
         if not _HEX64.fullmatch(request.result_tree_hash):
             raise DeliveryError("delivery_request_invalid")
@@ -656,7 +662,9 @@ class GitHubPublisher:
                 base_url=API_BASE, transport=self._transport, timeout=self._timeout,
                 follow_redirects=False,
             ) as client:  # fmt: skip
-                api = _Api(client, self._auth, self._policy)
+                t = request.target
+                ref = f"/repos/{t.owner}/{t.name}/git/refs/heads/{request.branch}"
+                api = _Api(client, self._auth, self._policy, fast_forward_path=ref)
                 return await self._update(api, request, pr_number, steps)
         except DeliveryError as exc:
             return DeliveryReceipt(

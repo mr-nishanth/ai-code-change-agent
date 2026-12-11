@@ -57,7 +57,7 @@ Full per-variable reference: [Jira REST](#jira-rest) and [GitHub](#github) below
 
 ## Settings you set
 
-These are the keys of [`.env.example`](../.env.example); the last four are optional and commented out there.
+These are the keys of [`.env.example`](../.env.example); the last five are optional and commented out there.
 
 | Variable | Default | Secret | Read by | Purpose |
 |---|---|---|---|---|
@@ -92,6 +92,28 @@ These are the keys of [`.env.example`](../.env.example); the last four are optio
 | `DEPENDENCY_INDEX_URL` | `https://pypi.org/simple` |  | worker | The only package index the dependency resolver may use (https, no credentials). |
 | `BROWSER_CREDENTIALS_FILE` | (none) |  | worker | Local JSON file of host-bound website credentials: mode `0600`, a regular file (one hard link) owned by you in a directory only you can use, usernames and passwords of at least 3 characters (for example `.secrets/browser-credentials.json`, git-ignored; shape in `config/browser-credentials.example.json`). Each reference names a username, a password and the host names it may be used on; the agent only sees reference names for the issue's own hosts. Unset: no login. An untrustworthy file stops the worker at start-up. |
 | `BROWSER_DENY_CIDRS` | (none) |  | worker | Extra IP networks (CIDR) the browser may never reach, comma-separated (for example a management subnet); added to the built-in rules. Names in `BROWSER_DENY_HOSTS` also deny their subdomains. |
+| `GIT_BRANCH_FORMAT` | (none) |  | worker | Your team's name for the pull request branch, for example `feature/{key}`; see [Branch names](#branch-names). Unset or empty: `aica/<issue key>-a<attempt>-<id>`. An invalid format stops the start. |
+
+### Branch names
+
+`GIT_BRANCH_FORMAT` is one setting for the whole deployment. It is plain text with placeholders:
+
+| Placeholder | Value |
+|---|---|
+| `{key}` | the Jira issue key as written, `KAN-67`. **Must be in the format.** |
+| `{key_lower}` | the same in lower case, `kan-67` |
+| `{attempt}` | the attempt number, `1` |
+| `{id}` | 12 hex characters, different for every attempt. Appended as `-{id}` when the format has none. |
+
+| `GIT_BRANCH_FORMAT` | Branch |
+|---|---|
+| (unset) | `aica/kan-67-a1-789464012789` |
+| `feature/{key}` | `feature/KAN-67-3f9c1a7b2e04` |
+| `bugfix/acme/{key}` | `bugfix/acme/KAN-67-3f9c1a7b2e04` |
+| `feature/{key}/{id}` | `feature/KAN-67/3f9c1a7b2e04` |
+| `feature/{key_lower}-{key}-try{attempt}` | `feature/kan-67-KAN-67-try1-3f9c1a7b2e04` |
+
+Besides the placeholders only letters, digits, `.`, `_`, `-` and `/` are allowed, the result must be a valid git branch name of at most 120 characters, and `{key}` and `{id}` must be separated from other letters and digits. Anything else stops the start with the reason. Every name holds the issue key and the id, so it cannot be a default branch such as `main`, and the publisher also refuses the repository's default branch. Changing the setting affects new pull requests only: a delivery being retried and a `/revise` keep the branch already recorded. With the AWS stack, set it in `worker_environment`.
 
 ## Advanced: the default is fine
 

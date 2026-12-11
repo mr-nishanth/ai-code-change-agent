@@ -194,6 +194,19 @@ async def test_the_first_delivery_persists_the_pull_request_pointer(tmp_path: Pa
     assert first.revision_id is None and ctx.ids() == [f"attempt-{first.id}"]
 
 
+@pytest.mark.parametrize("later", [None, "bugfix/acme/{key}"])
+async def test_a_revision_keeps_its_branch_when_the_format_changes(
+    tmp_path: Path, later: str | None
+) -> None:
+    ctx = await delivered(tmp_path, then={"branch_format": later})
+    await ctx.revise()
+    first, second = await ctx.attempts()
+    assert second.status is S.COMPLETED, second.failure_code
+    ((request, _),) = ctx.publisher.updates
+    assert request.branch == first.pr_branch == second.pr_branch
+    assert request.branch.startswith("aica/shop-1-a1-")
+
+
 # ----- the happy path ----------------------------------------------------------------------
 
 

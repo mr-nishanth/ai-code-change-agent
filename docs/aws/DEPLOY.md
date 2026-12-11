@@ -83,7 +83,9 @@ instance metadata hop limit, volume encryption, the alarm firing, or the approve
 ## 3. Apply
 
 1. `cp infra/terraform/aws/terraform.tfvars.example infra/terraform/aws/terraform.tfvars` and fill
-   it in. It holds no secrets.
+   it in. It holds no secrets. Other worker settings go into `worker_environment`, for example your
+   team's branch names, `GIT_BRANCH_FORMAT = "feature/{key}"`
+   ([CONFIGURATION.md](../CONFIGURATION.md#branch-names)).
 2. Build what is deployed, from the commit you want to run:
 
    ```bash
