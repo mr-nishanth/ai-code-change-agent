@@ -5,6 +5,8 @@ Status: accepted (2026-12-01, owner decision, milestone S2134). Supersedes the F
 `acca-api` container). Current architecture: [architecture/HLD.md](../architecture/HLD.md),
 [architecture/LLD.md](../architecture/LLD.md).
 
+> Superseded in part: `infra/terraform/webhook-ingress` is now a module of [`infra/terraform/aws`](../../infra/terraform/aws), which has been applied to Floci (never to AWS), and the webhook secret now comes from Secrets Manager ([DEPLOY.md](../aws/DEPLOY.md)).
+
 ## Context
 
 - The FastAPI application (`main.py`, `api/`, `docker/api/Dockerfile`, `compose.yaml`, container

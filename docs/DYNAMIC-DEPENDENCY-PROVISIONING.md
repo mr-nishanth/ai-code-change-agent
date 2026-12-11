@@ -36,7 +36,7 @@ pip prints the same "No matching distribution" after an index 500, 502, 503, 429
 
 ## Failure codes
 
-`DependencyFailureCode` in `domain/dependencies/policy.py`. The attempt fails closed. Nothing falls back to network inside the sandbox.
+`DependencyFailureCode` in `domain/dependencies/policy.py`, plus the TLS and network codes from `execution/docker/dependencies.py`. The attempt fails closed. Nothing falls back to network inside the sandbox.
 
 | Code | Meaning |
 |---|---|
@@ -58,6 +58,8 @@ pip prints the same "No matching distribution" after an index 500, 502, 503, 429
 | `dependency_dir_not_allowed` | Mount path outside the bundle root |
 | `dependency_hash_mismatch` | Wheel hash is not the index hash |
 | `dependency_metadata_unavailable` | Index metadata could not be checked |
+| `dependency_tls_certificate_error` | The index certificate is not trusted, or `CORPORATE_CA_FILE` is invalid |
+| `dependency_network_error` | The package index was not reachable |
 
 ## Supply chain
 

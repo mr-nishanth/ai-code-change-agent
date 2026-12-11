@@ -57,6 +57,7 @@ A local, untracked script under `var/` is run by hand; it makes real model calls
 | claude-haiku-5-5, prompt ≤ 100K | 0.10 | 0.50 | 0.125 | 0.20 | 0.01 |
 | claude-haiku-5-5, prompt > 100K | 0.50 | 2.50 | 0.625 | 1.00 | 0.05 |
 | claude-sonnet-5-5 | 2.00 | 10.00 | 2.50 | 4.00 | 0.10 |
+| claude-opus-5-5 | 4.00 | 20.00 | 5.00 | 8.00 | 0.20 |
 
 How a call is priced:
 

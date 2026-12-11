@@ -11,6 +11,8 @@ development and test. Current architecture: [architecture/HLD.md](../architectur
 Design: [DYNAMODB-DATA-MODEL.md](../aws/DYNAMODB-DATA-MODEL.md) ·
 [AWS-DEPLOYMENT-READINESS.md](../aws/AWS-DEPLOYMENT-READINESS.md).
 
+> Superseded in part: [ADR-023](ADR-023-summary-keyword-repository-mapping.md) added a third DynamoDB table (repository mappings).
+
 ## Context
 
 The application needs durable domain state, a durable job queue (C1) and LangGraph checkpoints (C8). The

@@ -80,7 +80,7 @@ An issue that is not accepted can be edited and a **new** issue filed: an attemp
 
 ## 2. Failure: `validation_failed` with `plan_scope: outside the approved plan: <test file>`
 
-Seen on KAN-57 (repository `mr-nishanth/reynolds_connector`). The repository match was correct; validation rejected a correct change.
+Seen on KAN-57 (repository `mr-nishanth/reynolds_connector`), before tests became opt-in: today a test file is allowed only when the issue ticked "Add tests". The repository match was correct; validation rejected a correct change.
 
 **Cause.** Independent validation allows a changed file only if the approved plan named it. A new test file is allowed when the plan's `tests` list names it. The planner wrote `tests` entries as descriptions that merely began with a path (`tests/test_converters.py: known values (0C->32F, ...)`). The old check compared the whole string with the path, so the agent's correct test file counted as outside the plan. The platform's own plan completion (`complete_plan_scope`) did not repair it because it only added files when the entry contained a change verb. The correction round could not help: a repair never widens the plan.
 

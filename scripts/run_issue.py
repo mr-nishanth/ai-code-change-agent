@@ -9,11 +9,11 @@ its resources and the webhook Lambda), or `make issue-status ISSUE=KAN-123`.
 Steps, all through the existing components:
  1. environment: .env present (never read here), Settings valid, Jira REST and webhook secret set,
     Docker up, Floci reachable, webhook Lambda Active with its route, job queue idle;
- 2. preflight (read-only): fetch the real issue (scripts/jira_webhook_simulator), check project and
-    issue type, refuse an issue already accepted (its per-issue guard exists), resolve the target
-    repositories exactly as the worker does (only the Summary's [keyword] declaration and the
-    mapping table;
-    the same all-or-nothing preflight with one read-only GET /repos/{owner}/{name} per repository
+ 2. preflight (read-only): fetch the real issue (scripts/jira_webhook_simulator), check its project
+    (any issue type is accepted), refuse an issue already accepted (its per-issue guard exists),
+    resolve the target repositories exactly as the worker does (only the Summary's [keyword]
+    declaration and the mapping table; the same all-or-nothing preflight with one read-only
+    GET /repos/{owner}/{name} per repository
     with the GitHub token);
  3. print the execution summary: issue, repository and base branch, model, caps, and whether the
     configuration lets the worker open a draft PR and post a Jira comment;
@@ -25,9 +25,9 @@ Steps, all through the existing components:
     job from SQS, re-reads the issue from Jira and runs the workflow (Deep Agent, Docker sandbox,
     validation, draft PR, Jira report) under its own approval policy and caps;
  7. follow the request and attempt states until a terminal state or the timeout (Ctrl-C stops only
-    the monitoring; the worker keeps going), then print the result: status, failure code, draft PR
-    (looked up read-only with `gh`), Jira report state and the attempt's model cost, and write it
-    to var/run-issue/<KEY>.md.
+    the monitoring; the worker keeps going), then print the result: status, failure code, the draft
+    PR the worker recorded (cross-checked read-only with `gh` when available), Jira report state
+    and the attempt's model cost, and write it to var/run-issue/<KEY>.md.
 
 Nothing here writes to GitHub or Jira itself, inserts jobs, or calls a model: the worker does, as
 configured. Secrets are never printed. Exit codes: 0 done (or dry run), 1 failure, 2 refused.

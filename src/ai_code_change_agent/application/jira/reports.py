@@ -16,7 +16,8 @@ never repeated blindly. Lifecycle (`ReportState`):
   issue's newest comments are searched for that marker; a match is recorded as POSTED.
 * A round that ends transient schedules the next (`next_retry_at`, exponential with jitter, the
   `Retry-After` hint honoured) until `MAX_ROUNDS`, then FAILED_PERMANENT
-  (`retries_exhausted:<code>`). The worker's dispatcher calls `retry_due` on its relay tick.
+  (`retries_exhausted:<code>`). The worker's maintenance task calls `retry_due` every
+  `JOB_SWEEP_SECONDS` (300 s by default).
 
 Reporting never changes an execution: callers keep the attempt/request status apart and only read
 the outcome. Only comments written by the reporting account (`/myself`) count as a marker match.

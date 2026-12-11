@@ -8,6 +8,8 @@ Docker-socket exception below amends the [ARCHITECTURE.md](../ARCHITECTURE.md#fu
 guidance; the owner should confirm its wording. Current architecture:
 [architecture/HLD.md](../architecture/HLD.md), [architecture/LLD.md](../architecture/LLD.md).
 
+> Superseded in part: [`infra/terraform/aws`](../../infra/terraform/aws) is now applied to Floci (never to AWS) by `make aws-local-test`, which also uses services listed as removed below, such as Secrets Manager and CloudWatch ([DEPLOY.md](../aws/DEPLOY.md)).
+
 ## Context
 
 The application persists to DynamoDB, SQS and S3 (ADR-015). Development and tests need those services

@@ -6,7 +6,7 @@ its sha256, write-once, read only to post) and `JIRAREPORT#<report_id>/REPORT` (
 `last_error` (a code), `comment_id`, `claimed_at` + `claim_token` (the round in flight) and
 `row_version`. While not settled it sits in the sparse GSI3 partition `REPORTDUE` with
 `GSI3SK = <due>#<id>` (due = next_retry_at, or claimed_at + stale for a claim in flight), which
-the worker's dispatcher queries for retries; GSI2 `LIST#JIRAREPORT` lists every report newest
+the worker's maintenance task queries for retries; GSI2 `LIST#JIRAREPORT` lists every report newest
 first for the operator CLI. A settled report leaves GSI3 and gets `expires_at` (TTL; the TEXT
 item is written once and never rewritten). Every write is conditional; failures are
 `PersistenceError` without driver text (`table`)."""
@@ -210,8 +210,8 @@ class DynamoJiraReportStore:
     async def requeue(self, report_id: str) -> bool:
         """Operator action: a report that ended FAILED_PERMANENT (a Jira 401/403/404 after the
         cause was fixed, or exhausted retries) goes back to PENDING, due now, so the worker's
-        dispatcher posts it again. Its rounds restart at 1 (not 0): the next claim is round 2, and
-        every round above 1 looks for the report marker before it posts, because an earlier POST
+        maintenance task posts it again. Its rounds restart at 1 (not 0): the next claim is round 2,
+        and every round above 1 looks for the report marker before it posts, because an earlier POST
         of the failed rounds may have reached Jira (a timeout or 5xx hides that).
         Refused (False) for any other state, for a report cancelled because its premise no longer
         held and for one whose text is gone."""

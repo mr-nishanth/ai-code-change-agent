@@ -41,6 +41,8 @@ src/ai_code_change_agent/
     changes/              request, attempt, approval models; attempt state machine; multi-repo declarations
     repositories/         selection (extractor), target, profile, command policy, resolution outcomes, templates
     webhooks/             webhook value objects, scope policy, ports
+    browser/              website targets and destination policy
+    attachments.py        Jira attachment rules
     dependencies/         Python dependency policy, manifest selection and repository inventory
   application/
     webhooks/             ReceiveJiraWebhook use case, strict payload parsing
@@ -55,17 +57,20 @@ src/ai_code_change_agent/
     git_providers/        baseline readers and publishers by provider key, delivery ports, RepositoryAccess port
     workspaces/           workspace ports, protected path rules, target baseline provider
     dependencies/, references/  ports
+    attachments/, browser/, revisions/  attachment collector; browser ports, credentials, evidence; revision ports
     retry.py, errors.py
   orchestration/
     langgraph/            graph.py, nodes.py, routing.py, state.py, runner.py, checkpointer.py, ports.py
     steps.py              CodeChangeSteps: the logic of every workflow node
     intake.py             job handlers: intake, resume, child, parent_report
     dead_jobs.py          AttemptRecovery (dead-job hooks)
+    revision.py, repair.py, transient.py, browser.py  review revisions, repair feedback, transient errors, browser sessions
   agents/coding/          the one Deep Agent: agent.py, configuration.py, prompts.py, schemas.py, tools.py, untrusted.py
   providers/llm/factory.py  ChatAnthropic / ChatBedrockConverse
   execution/
     docker/               sandbox.py, runtime.py, process.py, dependencies.py, dependency_mount.py,
                           egress_proxy.py, resolver_network.py, metadata_verifier.py
+    browser/              the disposable browser container
     s3_artifacts.py       S3ArtifactStore
     artifacts.py          shared artifact codec and root check (S3 is the production store)
     fs.py
@@ -78,7 +83,8 @@ src/ai_code_change_agent/
   persistence/dynamodb/   keys, codec, table, transactions, clock, errors and the stores:
                           change_store, job_queue, job_items, webhook_repository,
                           multirepo_store, jira_report_store, usage_store
-  cli/                    main.py (argparse), github.py (verify), operations.py (worker, reports, jobs, costs, changes), stores.py
+  acceptance/             local technical acceptance gates (CLI `acceptance local`)
+  cli/                    main.py (argparse), github.py (verify), operations.py (worker, reports, jobs, costs, changes), mappings.py, acceptance.py, stores.py
 ```
 
 Main package responsibilities:
@@ -124,7 +130,7 @@ Startup order:
 2. Fail fast: Jira REST configured (`:523-526`); a GitHub token configured (`APP_GITHUB_TOKEN`, `build_github_auth`); `WORKSPACE_ROOT` and `WORKSPACE_IMAGE` (`:292-297`, `:533`); `ARTIFACT_ROOT` for the dependency preparer (`:316-320`, `:603`); a commit identity (`commit_identity`); the approval signing key (`open_change_service`); app, checkpoint and repository-mapping tables `ACTIVE` (`require_tables`). The model factory raises when `LLM_MODEL` and the provider's key or region are missing (`providers/llm/factory.py:47-81`).
 3. Build: `CodeChangeService(max_repairs)` (`:489-493`), `DockerWorkspaceRuntime` (`:299-313`), `DynamoUsageStore`, `DynamoSqsJobQueue` with separate heartbeat clients (`:137-149`), `CostReporter`, `PriceTable`, `UsageTracker` with the phase budget (`:545-552`), `DynamoDBSaver` (`:555`), `ArtifactService` on S3 (`:279-289`, `:556`), `DurableJiraReporter` (`:558-561`), `LiveRepositoryResolver` (`:562`), multi-repo `Coordinator` (`:563-572`), the dependency preparer plus a best-effort cleanup of dependency containers and build directories a dead worker left behind (`_reap_dependency_orphans`, `:323-333`, `:573-574`), `StepDependencies` including `CodingAgent` (`:575-609`), `ValidationEngine` (`:709-712`), delivery publishers (the GitHub publisher for the configured credentials, `build_delivery_publishers`).
 4. Graph: `WorkflowRunner(build_graph(CodeChangeSteps(deps), saver))` (`:610-611`); `AttemptRecovery` (`:613-619`).
-5. Handlers per job kind (`:630-643`), dead hooks (`:652-657`), periodic task `("jira_report_retry", reporter.retry_due)` (`:658`), `Worker(...)` (`:644-659`).
+5. Handlers per job kind (`:630-643`), dead hooks (`:652-657`), periodic tasks `jira_report_retry` (`reporter.retry_due`) and `workspace_reaper`, `Worker(...)` (`:644-659`).
 6. Shutdown (`finally`): close the Jira client.
 
 Execution images: `{"python": WORKSPACE_IMAGE}` only (`composition.py:421-424`).
@@ -176,11 +182,11 @@ Responses: 200 `{"status": "accepted" | "ignored" | "duplicate", "deliveryId", "
 
 1. Re-read the issue from Jira REST (`:87`). Not found: refuse `jira_issue_not_found`. Transient (`unexpected_content_type`, `malformed_json`, 408, 425): `JobRetryableError`. Other non-retryable errors: refuse with their code. Retryable errors re-raise for backoff (`:45-55`, `:86-98`).
 2. Project changed: refuse `jira_project_changed` (`:99-100`).
-3. No stored target: use the request's stored resolution snapshot, else `resolve_summary(issue.summary, mappings)` (section 3.4; a `RepositorySelectionError` refuses with its code and a Jira text; a storage failure retries the job). More than one repository: `declarations_of(resolution, story_text)` (`DeclarationError` refuses) then `Coordinator.start(..., on_authorised=record_resolution)` (without a coordinator: `repository_selection_ambiguous`).
+3. No stored target: use the request's stored resolution snapshot, else `resolve_summary(issue.summary, mappings)` (section 3.4; a `RepositorySelectionError` refuses with its code and a Jira text; a storage failure retries the job). More than one repository: `declarations_of(resolution, story_text)` (`DeclarationError` refuses) then `Coordinator.start(..., on_authorised=record_resolution)` (without a coordinator: refused `repository_selection_ambiguous`).
 4. Single repository, no stored target: `LiveRepositoryResolver.authorise(reference)` (section 3.4; the verification record is logged as `repository_preflight`). Stored target and no attempt (a retry after `assign_repository`): no re-extraction; `recheck(stored)` live and the provider id must equal the stored id, else `repository_identity_changed`. Unresolved: a retryable result (`github_rate_limited`, `github_unavailable`) raises `JobRetryableError(code, retry_after_seconds)`; any other refuses once with its fixed code and a Jira text `Reason / Fix / Retryable: no`.
 5. Resolved: `assign_repository(..., target=, resolution=)` (each stored once, never replaced), `start_attempt` (copies the target), start the workflow.
 
-Refusal (`_refused`, `:199-226`): set the request `BLOCKED` and raise `JobFailedError(code)` so the job ends `DEAD`. A Jira comment is sent only when the refusal carries a text and Jira REST is configured: then the report `intake-<rid>` is stored before `BLOCKED` is written and posted after it. Refusals with a text: invalid declarations (`:103-106`), a blocked multi-repository start (`:114-115`) and an unresolved repository (`:118-129`). Refusals without a text, so no comment: `jira_issue_not_found` (`:89`), a non-retryable Jira error (`:97`), `jira_project_changed` (`:100`) and `multi_repository_disabled` (`:109`); the dead hook does not comment either, because the request is no longer `RECEIVED` (`:165-166`).
+Refusal (`_refused`, `:199-226`): set the request `BLOCKED` and raise `JobFailedError(code)` so the job ends `DEAD`. A Jira comment is sent only when the refusal carries a text and Jira REST is configured: then the report `intake-<rid>` is stored before `BLOCKED` is written and posted after it. Refusals with a text: a Summary selection error, `repository_selection_ambiguous`, invalid declarations, a blocked multi-repository start, an unresolved repository and `repository_identity_changed`. Refusals without a text, so no comment: `jira_issue_not_found`, a non-retryable Jira error, `jira_project_changed` and `repository_target_missing`; the dead hook does not comment either, because the request is no longer `RECEIVED` (`:165-166`).
 
 Dead hook (`:137-181`): an attempt exists: `AttemptRecovery.end_attempt` (`FAILED`, `job_attempts_exhausted`); a multi-repo parent exists: advance it; still `RECEIVED`: one "could not start" report and request `BLOCKED`.
 
@@ -205,7 +211,7 @@ Source: [diagrams/dynamodb-data-model.html](diagrams/dynamodb-data-model.html). 
 | Checkpoints | `acca-local-checkpoints` (`DYNAMODB_CHECKPOINT_TABLE_NAME`) | `PK`, `SK` | none | `ttl` | `infra/floci/schema/acca-checkpoints.json:1-24`; `infra/floci/init/60-dynamodb.sh:83` |
 | Repository mappings | `acca-local-repository-mappings` (`DYNAMODB_REPOSITORY_MAPPINGS_TABLE_NAME`) | `keyword` | none | none | `infra/floci/schema/acca-repository-mappings.json`; `persistence/dynamodb/repository_mapping_store.py` |
 
-Both are PAY_PER_REQUEST in the local schema. Production table settings are UNVERIFIED.
+All three are PAY_PER_REQUEST in the local schema. Production table settings are UNVERIFIED.
 
 ### 4.2 Index usage
 
@@ -349,7 +355,8 @@ Messages reach the DLQ only through `maxReceiveCount` (malformed body, unknown j
 
 - Maintenance runs on the sweep cadence with a 60 s budget (`worker.py:167-180`, `:204-211`):
   - **Dead hooks:** `dead_pending` from GSI3 `DEADHOOK`, claim window 300 s, at most 5 hook failures per job, then abandoned (`job_queue.py:63-67`, `:580-663`).
-  - **Periodic `jira_report_retry`:** `DurableJiraReporter.retry_due` (`composition.py:658`).
+  - **Periodic `jira_report_retry`:** `DurableJiraReporter.retry_due` (`composition.py`).
+  - **Periodic `workspace_reaper`:** removes stale workspaces (7.7).
 - An attempt that died in `DELIVERING` is reported as delivered when its latest delivery result says the pull request was created; otherwise it becomes `FAILED` `delivery_outcome_unknown` (see [../aws/DYNAMODB-DATA-MODEL.md](../aws/DYNAMODB-DATA-MODEL.md)).
 
 ### 5.8 Graceful shutdown
@@ -397,9 +404,9 @@ Runner (`orchestration/langgraph/runner.py:11-42`): thread `attempt:<aid>`; `sta
 | Step | Behaviour | Evidence |
 |---|---|---|
 | prepare | `PENDING -> PREPARING`; the profile toolchain needs an image and no network/INSTALL commands, else `BLOCKED` (`no_execution_image_for_toolchain`, `dependency_preparation_requires_network`); pin the baseline commit; `-> PLANNING` | `:289-296`, `:502-522` |
-| plan | read-only workspace and sandbox; with "Add tests" only (`needs_packages`), discover dependencies and inventory the repository (7.5; log `repository_dependencies_discovered`, or `repository_dependencies_refused` with the inventory counts and codes, and `BLOCKED`); `agent.plan` (fresh thread); complete plan scope; store `repository_dependencies` (when discovered) and `implementation_plan`; clarification needed: `FAILED` `story_needs_clarification`; record plan hash; `-> AWAITING_PLAN_APPROVAL` | `CodeChangeSteps.plan` |
+| plan | read-only workspace and sandbox; with "Add tests" only (`needs_packages`), discover dependencies and inventory the repository (7.5; log `repository_dependencies_discovered`, or `repository_dependencies_refused` with the inventory counts and codes, and `BLOCKED`; packages that cannot be obtained do not block: `dependency_unavailable` is stored and no test runs, 7.4.7); `agent.plan` (fresh thread); complete plan scope; store `repository_dependencies` (when discovered) and `implementation_plan`; clarification needed: `FAILED` `story_needs_clarification`; record plan hash; `-> AWAITING_PLAN_APPROVAL` | `CodeChangeSteps.plan` |
 | gate | valid approval for the current hash: approved, unless it is a `policy:automatic` FINAL approval while `manual_final_approval` is set; rejected or terminal: rejected; automatic mode calls `_decide_automatically` except for FINAL when that flag is set; otherwise pending | `CodeChangeSteps.gate` |
-| implement | `-> IMPLEMENTING` (domain re-checks approval); with "Add tests", the dependency bundle and `dependency_lock`, or `dependency_unavailable`; writable workspace; `agent.implement`; disk check; changeset extracted from baseline vs work manifests; store `implementation_report`, `changeset`; `-> VALIDATING` | `:669-741` |
+| implement | `-> IMPLEMENTING` (domain re-checks approval); with "Add tests", the dependency bundle and `dependency_lock`; if the packages cannot be obtained, a `dependency_unavailable` artifact instead and the run continues without tests (7.4.7); writable workspace; `agent.implement`; disk check; changeset extracted from baseline vs work manifests; store `implementation_report`, `changeset`; `-> VALIDATING` | `:669-741` |
 | validate | `ValidationEngine` with a fresh baseline (Git host retries 2 s, 8 s); store `validation_report`; a report that did not pass is routed by `_not_passed` (section 7.4.3): infrastructure (`BLOCKED` `validation_infrastructure_unavailable`), a workspace limit (`BLOCKED` with the limit code), `command_not_found` (`BLOCKED` `validation_command_not_found`), any other `BLOCKED` decision (`BLOCKED` with its first blocking reason code), all without a repair cycle; a `FAILED` decision goes to `_repair_or_fail`: an actionable failure with cycles left (`AGENT_MAX_REPAIR_CYCLES`, first cycle included): `-> IMPLEMENTING` with repair feedback and `RepairEvidence` (`orchestration/repair.py`); the same failure fingerprint and the same changeset as the previous cycle: `FAILED` `repair_no_progress`; no cycle left or nothing actionable: `FAILED` `validation_failed`; pass: `delivery_manifest`, record its hash, `-> AWAITING_FINAL_APPROVAL`. A `dependency_*` policy failure in any step ends the attempt `BLOCKED` (`_fail`) | `CodeChangeSteps.validate`, `_not_passed`, `_repair_or_fail` |
 | deliver | while `AWAITING_FINAL_APPROVAL`, `_final_publish_blocked` returns before `DELIVERING` and before `_publish` when the override is on and the latest FINAL approval is missing or `policy:automatic`; if already `DELIVERING` and that check fails: `FAILED` `manual_final_approval_required` and `_publish` does not run; else publish and store `delivery_result`; `PULL_REQUEST_CREATED -> REPORTING`; `DELIVERY_OUTCOME_UNKNOWN` raises `DeliveryOutcomeUnknownError` (attempt stays `DELIVERING`, job retried); GitHub transient read codes raise `TransientStepError`; any other receipt fails the attempt | `CodeChangeSteps.deliver`, `_publish` |
 | report | Jira text with branch, draft PR URL, each validation command's outcome; `-> COMPLETED` | `:972-1007` |
@@ -434,7 +441,7 @@ An automatic decision stores an `automatic_decision` artifact and an approval wi
 | IMPLEMENTATION | writable | `ImplementationReport` | `TodoListMiddleware`; a repair run is an implementation run with validation feedback (`steps.py:705-715`) |
 
 - Backend: `CompositeBackend(default=DockerSandbox)` with `/large_tool_results/` and `/conversation_history/` routed to `StateBackend` (`agent.py:60-63`, `:141-143`).
-- Tools: SDK built-ins (`ls`, `read_file`, `write_file`, `edit_file`, `delete`, `glob`, `grep`, `execute`, and `write_todos` in the implementation phase; no `task`) on the sandbox backend (`agent.py:10-14`); harness tools `fetch_reference` (when the allow-list is non-empty) and `search_docs` (when `REFERENCE_SEARCH_ENABLED` and the provider is `anthropic` with a key; Anthropic server tool `web_search_20250305` restricted to allow-listed hosts) (`composition.py:359-418`; `agents/coding/tools.py:94`, `:146`; `integrations/web/search.py:1-37`). No Git, GitHub or Jira tools.
+- Tools: SDK built-ins (`ls`, `read_file`, `write_file`, `edit_file`, `delete`, `glob`, `grep`, `execute`, and `write_todos` in the implementation phase; no `task`) on the sandbox backend (`agent.py:10-14`); harness tools `fetch_reference` (when the allow-list is non-empty) and `search_docs` (when `REFERENCE_SEARCH_ENABLED` and the provider is `anthropic` with a key; Anthropic server tool `web_search_20250305` restricted to allow-listed hosts) (`composition.py:359-418`; `agents/coding/tools.py:94`, `:146`; `integrations/web/search.py:1-37`). No Git, GitHub or Jira tools. An issue that names a website also gets the browser tools in the same agent (`agents/coding/browser_tools.py`; `BROWSER_ENABLED`).
 - Issue attachments (ADR-017): `CodeChangeSteps._story` calls `AttachmentCollector.collect` (`application/attachments/collector.py`) when `JIRA_ATTACHMENTS_ENABLED`. Here is what the collector does:
   - It takes `JiraIssue.attachments` (from the `attachment` field, mapped by `integrations/jira/mapper.py:map_attachments`) and applies the `domain/attachments.py` rules. The rules cover the allowlist, extension, size, total and count before download, and the size, signature and structure after it.
   - It downloads with `JiraCloudIssueReader.get_attachment_content` (`/rest/api/3/attachment/content/{id}?redirect=false` through `JiraHttpClient.get_bytes`).
@@ -750,8 +757,8 @@ A new language must add: an adapter (container toolchain, dependency toolchain, 
 - Keys: `artifacts/<request-uuid>/<attempt-uuid>/<artifact-id>.blob` and `.meta.json`; the same bucket holds checkpoint offload under `checkpoints/` (`execution/s3_artifacts.py:4-5`, `:55-57`).
 - Write-once: `PutObject` with `IfNoneMatch="*"`; never updated or deleted (`s3_artifacts.py:8-10`).
 - Integrity: every read re-hashes the bytes and compares size and SHA-256 with the metadata; callers compare with the hash recorded in DynamoDB (`load_verified`) (`s3_artifacts.py:11-19`; `application/artifacts/hashing.py`).
-- Id `art_<32 hex>`. Kinds: `repository_snapshot`, `repository_dependencies`, `implementation_plan`, `changeset`, `implementation_report`, `validation_report`, `validation_evidence`, `delivery_manifest`, `delivery_result`, `delivery_progress`, `dependency_lock`, `automatic_decision`, `jira_report`, `cross_repo_contract`, `jira_attachment`, `jira_attachments` (`application/artifacts/models.py`).
-- Redaction: refuse-on-secret for snapshot, dependencies, plan, changeset, manifest and cross-repo contract; redact for reports, evidence and the attachment manifest; store verbatim (never decoded) only for `jira_attachment`, the untrusted attachment bytes (`application/artifacts/service.py`, `STORE_VERBATIM`).
+- Id `art_<32 hex>`. Kinds: `repository_snapshot`, `repository_dependencies`, `implementation_plan`, `changeset`, `implementation_report`, `validation_report`, `validation_evidence`, `delivery_manifest`, `delivery_result`, `delivery_progress`, `dependency_lock`, `dependency_unavailable`, `automatic_decision`, `jira_report`, `cross_repo_contract`, `jira_attachment`, `jira_attachments`, `browser_screenshot`, `browser_evidence` (`application/artifacts/models.py`).
+- Redaction: refuse-on-secret for snapshot, dependencies, plan, changeset, manifest and cross-repo contract; redact for reports, evidence, delivery results, dependency lock and unavailability records, and the attachment manifest; store verbatim (never decoded) only for `jira_attachment` (untrusted attachment bytes) and `browser_screenshot` (`application/artifacts/service.py`, `STORE_VERBATIM`).
 - Limits: `ARTIFACT_MAX_BYTES` (5 MiB) per artifact, `ARTIFACT_MAX_ATTEMPT_BYTES` (100 MiB) per attempt; changed-file read cap 1 MiB (`steps.py:280`).
 - Lifecycle: no lifecycle or retention rule for `artifacts/` in the repository (UNVERIFIED for production).
 
@@ -853,6 +860,7 @@ stateDiagram-v2
     IN_PROGRESS --> PENDING: retryable failure (next_retry_at)
     IN_PROGRESS --> FAILED_PERMANENT: permanent error, MAX_ROUNDS reached, text missing, or Jira not configured
     PENDING --> FAILED_PERMANENT: cancelled (report_cancelled)
+    FAILED_PERMANENT --> PENDING: reports requeue (not for cancelled or text missing)
     POSTED --> [*]: TTL 90 days
     FAILED_PERMANENT --> [*]: TTL 90 days
 ```
@@ -914,6 +922,8 @@ stateDiagram-v2
 Env names are case-insensitive. No values of secrets are shown; secrets are `SecretStr` (or, for the GitHub key, a file path). "Process": L (webhook Lambda), W (worker), CLI. Line numbers refer to `core/config.py`. Settings are read from the environment and `.env`; see [../CONFIGURATION.md](../CONFIGURATION.md).
 
 ### 12.1 Fields
+
+The tables below are not complete. Jira attachment, browser, approval (`APPROVAL_*`), `CORPORATE_CA_FILE` and other settings are in [../CONFIGURATION.md](../CONFIGURATION.md) and `core/config.py`.
 
 **Application**
 
@@ -1066,13 +1076,17 @@ Program `ai-code-change`, global `--json` (`cli/main.py:65-73`). There is no HTT
 | `worker [--once]` | run the job worker | `cli/operations.py:41-42`, `:104-164` |
 | `reports list [--state S] [--limit N]` | newest durable Jira reports and their state | `cli/operations.py:43-51`, `:226-250` |
 | `reports show <report_id>` | one report (never its text) | `cli/operations.py:52-53` |
+| `reports requeue <report_id>` | post a permanently failed report again | `cli/operations.py` |
 | `jobs dlq [--max 1..10]` | peek at DLQ messages (no redrive) | `cli/operations.py:54-61`, `:256-271` |
 | `costs [--issue K] [--attempt U] [--session U]` | LLM cost reports from the ledger | `cli/operations.py:62-65`, `:167-183` |
 | `changes show <attempt>` | an attempt and its approvals | `cli/operations.py:73-74` |
 | `changes approve <attempt> --gate PLAN or FINAL --sha256 H` | record a hash-bound approval and enqueue a resume job | `cli/operations.py:75-85`, `:210-223` |
 | `changes reject <attempt> --gate PLAN or FINAL --sha256 H [--reason R]` | record a rejection; the reason is refused if it looks like a secret | `cli/operations.py:75-96` |
 | `changes retry-child <child>` | re-run a failed, rejected or blocked child | `cli/operations.py:68-72`, `:189-192` |
+| `changes revoke <attempt> <approval>` | revoke one sealed approval so delivery cannot use it | `cli/operations.py` |
 | `github verify` | read-only PAT check: owner, expiry, accessible repositories | `cli/github.py` |
+| `mappings list`, `add`, `update`, `enable`, `disable` | maintain the keyword to repository mappings | `cli/mappings.py` |
+| `acceptance local [--root P]` | local technical acceptance gates; never grants owner authorization | `cli/acceptance.py` |
 
 ## 14. Observability
 
@@ -1101,7 +1115,7 @@ Program `ai-code-change`, global `--json` (`cli/main.py:65-73`). There is no HTT
 | F10 | Corrected: the Floci bootstrap no longer creates ECR, Secrets Manager, CloudWatch Logs or a scratch bucket; it creates only what the application uses | `infra/floci/init/` |
 | F11 | No IaC applied to real AWS. `infra/terraform/aws` (tables, queue, bucket, webhook ingress, secrets, alarm, EC2 worker, IAM) is applied to Floci only (`make aws-local-test`); IAM enforcement, network rules and Bedrock are UNVERIFIED. `infra/terraform/local` stays validate-only | `infra/terraform/aws`, `scripts/aws_local_test.py` |
 | F12 | No S3 lifecycle rule for `artifacts/` (only the checkpoint saver's rule) | `orchestration/langgraph/checkpointer.py:61` |
-| F13 | Stale docstring: `application/jira/reports.py` says the worker's dispatcher calls `retry_due` on its relay tick; it runs as the periodic `jira_report_retry` step of the maintenance task on the sweep cadence | `application/jira/reports.py:19`; `application/jobs/worker.py:167-180`; `composition.py:658` |
+| F13 | Fixed 2026-12-11: the `application/jira/reports.py` docstring now says `retry_due` runs in the maintenance task on the sweep cadence | `application/jira/reports.py`; `application/jobs/worker.py` |
 
 **History (corrected in `cf07578`; comment-only edits, no behaviour change):** stale docstrings or headers in `execution/s3_artifacts.py` (S3 store is wired), `infra/docker-compose.yml` (Floci is the local AWS endpoint of the Lambda and worker), `agents/coding/agent.py` (both harness tools, `fetch_reference` and `search_docs`), `integrations/github/credentials.py` (env name `GITHUB_APP_PRIVATE_KEY_PATH`; that module was later removed by the fine-grained PAT migration) and `domain/changes/states.py` (gates decided automatically by default or by an operator). `StepDependencies` still defaults to `manual` (`orchestration/steps.py:282`), but composition always passes `WORKFLOW_APPROVAL_MODE`.
 
