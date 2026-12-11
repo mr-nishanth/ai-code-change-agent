@@ -27,6 +27,7 @@ from ai_code_change_agent.application.workspaces.models import (
     WorkspaceSpec,
 )
 from ai_code_change_agent.application.workspaces.ports import BaselineSource, WorkspaceRuntime
+from ai_code_change_agent.domain.dependencies.policy import Unobtainable
 from ai_code_change_agent.domain.repositories.command_policy import CommandPolicy
 from ai_code_change_agent.domain.repositories.profile import RepositoryProfile
 from ai_code_change_agent.validation import rules, task_options_rules
@@ -91,6 +92,11 @@ class ValidationInput:
     dependency_dir: str | None = None  # the attempt's verified dependency bundle (read-only)
     # the attempt's task-option snapshot (the Story's Jira options; never re-read from Jira)
     task_options: TaskOptions = NO_OPTIONS
+    unobtainable: Unobtainable | None = None  # "Add tests", but the packages cannot be obtained
+
+    @property
+    def runs_tests(self) -> bool:
+        return self.task_options.add_tests and self.unobtainable is None
 
 
 @dataclass(frozen=True)
@@ -212,8 +218,8 @@ def _evidence_bound(
 
 
 def _unasked(data: ValidationInput) -> tuple[CheckKind, ...]:
-    """The extra mandatory checks of a Story without "Add tests"."""
-    return () if data.task_options.add_tests else (CheckKind.TASK_OPTIONS, CheckKind.SYNTAX)
+    """The extra mandatory checks of a run without tests."""
+    return () if data.runs_tests else (CheckKind.TASK_OPTIONS, CheckKind.SYNTAX)
 
 
 def _no_adapter(data: ValidationInput) -> list[CheckRecord]:
@@ -276,7 +282,7 @@ class ValidationEngine:
         commands: list[CommandRecord] = []
         static_ok = all(c.status is CheckStatus.PASSED for c in checks)
         adapter = self._adapter(data.profile)
-        add_tests = data.task_options.add_tests
+        add_tests = data.runs_tests
         if static_ok and adapter is None:
             checks += _no_adapter(data)
         elif static_ok:
@@ -300,9 +306,14 @@ class ValidationEngine:
             elif run.syntax is None:  # a test file was changed: nothing executes
                 reason = ReasonCode.STATIC_CHECKS_FAILED.value
                 checks += _skipped(reason, CheckKind.SYNTAX, *_NOT_RUN)
-            else:  # the Story did not ask for tests: none ran, never a pass
+            else:  # no test ran (not asked for, or no packages to run it with): never a pass
                 checks.append(run.syntax)
-                checks += _skipped(ReasonCode.TESTS_NOT_REQUESTED.value, *_NOT_RUN)
+                reason = (
+                    ReasonCode.TESTS_NOT_REQUESTED
+                    if data.unobtainable is None
+                    else ReasonCode.TEST_DEPENDENCIES_UNOBTAINABLE
+                )
+                checks += _skipped(reason.value, *_NOT_RUN)
         else:  # nothing is executed for a changeset that already fails a static rule
             kinds: tuple[CheckKind, ...] = (
                 *_unasked(data),
@@ -324,6 +335,7 @@ class ValidationEngine:
             reasons=reasons,
             evidence_version=REPORT_EVIDENCE_VERSION,
             task_options=[o.value for o in data.task_options.codes],
+            unobtainable=data.unobtainable,
             attempt_id=str(data.attempt_id),
         )
 
@@ -366,7 +378,7 @@ class ValidationEngine:
             baseline: TreeManifest = await self._runtime.manifest(handle, "baseline")
             baseline_text = await self._baseline_text(handle, data)
             ctx = ChecksContext(self._runtime, handle, data, baseline, baseline_text, self._policy)
-            if not data.task_options.add_tests:
+            if not data.runs_tests:
                 return await self._without_tests(ctx, adapter)
             try:
                 before = await adapter.before_change(ctx)

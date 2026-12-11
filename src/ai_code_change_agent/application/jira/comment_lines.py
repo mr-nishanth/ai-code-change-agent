@@ -39,6 +39,9 @@ BLOCKED_HINTS: dict[str, str] = {
         "the validation report ran no test but this attempt's recorded task options asked for "
         "tests; a person must investigate"
     ),
+    "test_dependencies_unobtainable": (
+        "the repository's packages cannot be installed, so no test ran, which is never a pass"
+    ),
     "tests_not_requested": (
         'the issue did not ask for tests (task option "Add tests"): no test ran, which is never '
         "a pass"

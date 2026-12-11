@@ -139,6 +139,8 @@ from ai_code_change_agent.domain.dependencies.policy import (
     DependencyFailureCode,
     DependencyPolicyError,
     DependencyRequest,
+    Unobtainable,
+    unobtainable,
 )
 from ai_code_change_agent.domain.repositories.branch import branch_name
 from ai_code_change_agent.domain.repositories.command_policy import CommandKind
@@ -384,6 +386,10 @@ def _discovery_summary(found: ManifestDiscoveryResult) -> dict[str, Any]:
         "provisioned": len(found.provisioned),
         **inventory_summary(found.inventory, found.warnings),
     }
+
+
+class DependencyUnavailableDoc(BaseModel):
+    dependency: Unobtainable
 
 
 class AutomaticDecisionDoc(BaseModel):
@@ -1138,6 +1144,38 @@ class CodeChangeSteps:
             raise InvalidTransitionError(f"{kind.value}_missing")
         return latest
 
+    async def _unobtainable(self, a: CodeChangeAttempt) -> Unobtainable | None:
+        """Recorded once planning or implementation found the attempt's packages cannot be
+        obtained; from then on it never prepares them and runs no test."""
+        latest = await self._latest_optional(a, ArtifactKind.DEPENDENCY_UNAVAILABLE)
+        if latest is None:
+            return None
+        doc = await load_verified(
+            self._d.artifacts, self._scope(a), latest[0], latest[1], DependencyUnavailableDoc
+        )
+        return doc.dependency
+
+    async def _record_unobtainable(
+        self, a: CodeChangeAttempt, error: DependencyPolicyError
+    ) -> Unobtainable:
+        """Record an allow-listed failure (`unobtainable`); any other is raised again."""
+        found = unobtainable(error)
+        if found is None:
+            raise error
+        _log.warning(
+            "tests_not_run_dependencies_unobtainable",
+            attempt_id=str(a.id),
+            code=found.code,
+            package=found.package,
+        )
+        await store_model(
+            self._d.artifacts,
+            self._scope(a),
+            ArtifactKind.DEPENDENCY_UNAVAILABLE,
+            DependencyUnavailableDoc(dependency=found),
+        )
+        return found
+
     async def _discovered(self, a: CodeChangeAttempt) -> ManifestDiscoveryResult:
         latest = await self._latest_optional(a, ArtifactKind.REPOSITORY_DEPENDENCIES)
         if latest is None or not needs_packages(a.task_options):
@@ -1184,12 +1222,19 @@ class CodeChangeSteps:
                 baseline_tree = self._d.runtime.tree_path(handle, "baseline")
                 needed = needs_packages(story.task_options)
                 discovered = ManifestDiscoveryResult()
-                if needed:
+                missing = await self._unobtainable(a) if needed else None
+                if needed and missing is None:
                     toolchain = await self._dependency_toolchain(a)
-                    discovered = await toolchain.discover(baseline_tree)
-                    _log.info(
-                        "repository_dependencies_discovered", **_discovery_summary(discovered)
-                    )
+                    try:
+                        discovered = await toolchain.discover(baseline_tree)
+                    except DependencyPolicyError as exc:
+                        missing = await self._record_unobtainable(a, exc)
+                    else:
+                        _log.info(
+                            "repository_dependencies_discovered", **_discovery_summary(discovered)
+                        )
+                if missing is not None:
+                    story = replace(story, packages_unavailable=missing.text())
                 if discovered.provisioned:
                     story = replace(
                         story,
@@ -1401,7 +1446,18 @@ class CodeChangeSteps:
             )
             discovered = await self._discovered(a)
             story = await self._story(a)
-            bundle = await self._bundle(a, plan, discovered)
+            missing = await self._unobtainable(a)
+            bundle = None
+            if missing is None:
+                try:
+                    bundle = await self._bundle(a, plan, discovered)
+                except DependencyPolicyError as exc:
+                    # never after an earlier cycle worked with a bundle
+                    if await self._latest_optional(a, ArtifactKind.DEPENDENCY_LOCK) is not None:
+                        raise
+                    missing = await self._record_unobtainable(a, exc)
+            if missing is not None:
+                story = replace(story, packages_unavailable=missing.text())
             if bundle is not None:
                 await store_model(
                     self._d.artifacts,
@@ -1419,8 +1475,10 @@ class CodeChangeSteps:
                         },
                     ),
                 )
-            elif needs_packages(a.task_options) and (
-                await self._latest_optional(a, ArtifactKind.DEPENDENCY_LOCK) is not None
+            elif (
+                needs_packages(a.task_options)
+                and missing is None
+                and await self._latest_optional(a, ArtifactKind.DEPENDENCY_LOCK) is not None
             ):
                 raise DependencyPolicyError(DependencyFailureCode.BUNDLE_CHANGED)
             async with self._workspace(
@@ -1506,7 +1564,9 @@ class CodeChangeSteps:
             commit = a.base_commit_sha
             options = TaskOptions.of_snapshot(a.task_options)  # never Jira again
             discovered = await self._discovered(a)
-            bundle = await self._bundle(a, plan, discovered)  # the same verified bundle (cache hit)
+            missing = await self._unobtainable(a)
+            # the same verified bundle as implementation (cache hit)
+            bundle = None if missing else await self._bundle(a, plan, discovered)
             if bundle is not None:  # validation must use exactly what the agent worked with
                 lock_ref, lock_sha = await self._latest(a, ArtifactKind.DEPENDENCY_LOCK)
                 used = await load_verified(
@@ -1514,8 +1574,10 @@ class CodeChangeSteps:
                 )
                 if used.lock_sha256 != bundle.lock_sha256:
                     raise DependencyPolicyError(DependencyFailureCode.BUNDLE_CHANGED)
-            elif needs_packages(a.task_options) and (
-                await self._latest_optional(a, ArtifactKind.DEPENDENCY_LOCK) is not None
+            elif (
+                needs_packages(a.task_options)
+                and missing is None
+                and await self._latest_optional(a, ArtifactKind.DEPENDENCY_LOCK) is not None
             ):
                 raise DependencyPolicyError(DependencyFailureCode.BUNDLE_CHANGED)
 
@@ -1554,6 +1616,7 @@ class CodeChangeSteps:
                     validation_policy=profile.validation_policy,
                     dependency_dir=bundle.site_dir if bundle else None,
                     task_options=options,
+                    unobtainable=missing,
                 )
             )
             stored = await store_model(
@@ -2383,7 +2446,8 @@ def _validation_outcome(report: ValidationReport, issue_key: str, commands: str)
     TESTS NOT RUN line of a change delivered without tests (never PASSED for it)."""
     if report.tests_not_run:
         return (
-            f"{tests_not_run_line(issue_key)} (only a syntax check and static checks)",
+            f"{tests_not_run_line(issue_key, report.unobtainable)} "
+            "(only a syntax check and static checks)",
             "none (tests were not run)",
         )
     return report.decision.value, commands

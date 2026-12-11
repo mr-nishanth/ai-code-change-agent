@@ -251,6 +251,14 @@ def _story_block(story: StoryContext) -> str:
         if TaskOption.ADD_TESTS in story.task_options
         else "The platform runs no tests for this Story; it compiles every changed Python file."
     )
+    if story.packages_unavailable:
+        checks = (
+            "The repository's packages cannot be installed "
+            f"({story.packages_unavailable}): they are NOT importable and the platform runs no "
+            "tests for this Story; it compiles every changed Python file. Still write the "
+            "planned tests (they are delivered unrun), but do not try to run them. This "
+            "overrides the instructions above about installed packages and running tests."
+        )
     return (
         frame_untrusted(f"Jira Story {story.issue_key}", story_text)
         + f"\nRepository: {story.repository_key} at commit {story.base_commit_sha}.\n"

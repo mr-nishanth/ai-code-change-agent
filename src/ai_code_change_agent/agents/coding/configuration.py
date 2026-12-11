@@ -46,7 +46,7 @@ class MultiRepoBrief:
     responsibility: str | None
     downstream: tuple[str, ...]  # repositories that consume this one's published contract
     upstream_contracts: tuple[tuple[str, str, str], ...] = ()  # (repository key, sha256, text)
-    # upstream repositories whose run skipped validation on the Story's request (NOT VALIDATED)
+    # upstream repositories whose run ran no test (NOT_VALIDATED)
     unvalidated_upstreams: tuple[str, ...] = ()
     # (repository key, role, responsibility) of the other repositories, changed by separate
     # isolated runs: what is NOT this run's part
@@ -101,6 +101,7 @@ class StoryContext:
     repository_role: str | None = None
     repository_description: str | None = None
     repository_dependencies: tuple[str, ...] = ()
+    packages_unavailable: str | None = None  # why they cannot be installed: no test will run
     # Jira's Environment field: read for browser targets only.
     environment: str | None = None
     attachments: tuple[StoryAttachment, ...] = ()

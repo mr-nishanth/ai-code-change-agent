@@ -515,7 +515,7 @@ class DockerDependencyPreparer:
             if code == DEPENDENCY_NETWORK_ERROR:
                 detail = EGRESS_DENIED_DETAIL if reason == "proxy_denied" else reason
                 raise DependencyPolicyError(code, detail=detail)
-            raise DependencyPolicyError(code)
+            raise DependencyPolicyError(code, detail=reason)
         return result.stdout or b""
 
     async def _download(self, tmp: Path) -> None:

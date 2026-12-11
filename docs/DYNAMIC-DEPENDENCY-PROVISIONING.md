@@ -8,6 +8,10 @@ Sandbox network is `--network none` in code. The removed name `WORKSPACE_NETWORK
 
 Only for an issue that ticked "Add tests" (`needs_packages` in `orchestration/steps.py`, the one place this is decided). Without it nothing runs the repository's code (changed files are only compiled; the browser opens an already running website), so no manifest is discovered, nothing is downloaded or mounted and no `repository_dependencies` or `dependency_lock` artifact is written. The plan's requirement strings are still validated. The profile gate in step 3 still applies.
 
+## Packages that cannot be obtained
+
+With "Add tests", three failures do not block, decided by the allow-list `unobtainable` (`domain/dependencies/policy.py`): `dependency_wheel_unavailable` for a source-only lock entry or no matching distribution (for example a private package that is not on the index), `dependency_python_unsupported` and `dependency_platform_unsupported`. It applies at discovery (planning) and at preparation (implementation). The attempt records a `dependency_unavailable` artifact and from then on prepares nothing: the agent still writes the tests, validation runs the static checks and compiles the changed files, and the draft pull request and Jira comment say TESTS NOT RUN with the code and, when known, the package. Everything else blocks, including an unlisted code, an unexpected file in the download, and any failure after the attempt has already worked with a bundle. A `/revise` is a new attempt and tries again.
+
 ## Flow
 
 1. The plan's `dependencies` are requirement strings. `domain/dependencies/policy.py` refuses URLs, paths, VCS references, extras, markers, options, duplicates and counts over `DEPENDENCY_MAX_PACKAGES`. The automatic PLAN policy rejects an invalid request. There is no separate human approval of the package list. The PLAN approval is bound to the plan hash, so a changed list needs a new approval.

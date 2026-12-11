@@ -9,6 +9,8 @@
 
 Packages are prepared only for an attempt whose issue ticked "Add tests" (2026-12-11): without tests nothing imports them, so there is no discovery, resolver run or bundle.
 
+Amendment (2026-12-11, owner decision): with "Add tests", packages that cannot be obtained no longer block. The allow-list is `unobtainable` in `domain/dependencies/policy.py`: `dependency_wheel_unavailable` (only a source-only lock entry or no matching distribution), `dependency_python_unsupported` and `dependency_platform_unsupported`. The attempt records `dependency_unavailable`, runs no test, only compiles the changed files, and delivers a draft that says TESTS NOT RUN and why. Every other code blocks as before, as does any failure after the attempt has worked with a bundle. Decision 6 below is amended accordingly; the sandbox still never gets network.
+
 - **No human dependency approval.** The plan's `dependencies` list (requirement strings) is validated by `domain/dependencies/policy.py`, which refuses URLs, paths, VCS refs, extras, markers, options, duplicates and over-limit counts. The automatic PLAN policy rejects invalid requests.
 - `execution/docker/dependencies.py::DockerDependencyPreparer` (port `application/dependencies/ports.py`):
   1. A **resolver container** (Docker `--internal` network `DEPENDENCY_RESOLVER_NETWORK`, read-only rootfs, caps dropped, non-root, no app env, no workspace) runs only `pip download --only-binary=:all: --index-url <DEPENDENCY_INDEX_URL>`. Its only exit is the allow-list CONNECT proxy described under Production readiness. It is not attached to a bridge network.

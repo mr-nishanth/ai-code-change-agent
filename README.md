@@ -75,7 +75,7 @@ Without the checkbox, ACCA does not run tests, does not add, change or delete te
 2. Add the field to your project's create and edit screens.
 3. Look up the field id (`customfield_<number>`), set `JIRA_OPTIONS_FIELD=customfield_<number>` in `.env` and restart the worker.
 
-Tick **Add tests** when you create the issue. Only the checkbox counts: writing "add tests" in the description does nothing. With it, a repository whose tests cannot run or do not pass gets no pull request.
+Tick **Add tests** when you create the issue. Only the checkbox counts: writing "add tests" in the description does nothing. With it, a repository whose tests cannot run or do not pass gets no pull request, with one exception: when its packages cannot be installed at all (a source-only package such as PySpark, a private package that is not on the index, an unsupported Python version or platform), you still get a draft pull request with the written tests. It says **TESTS NOT RUN** and why.
 
 ## Status
 

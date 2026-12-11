@@ -503,19 +503,6 @@ async def test_conflicting_plan_dependency_vs_manifest_is_rejected(tmp_path: Pat
     ("files", "expected_code"),
     [
         ({"requirements.txt": b"-e ../other\n"}, "dependency_manifest_invalid"),
-        (
-            {"pyproject.toml": b'[project]\nname = "x"\nrequires-python = ">=3.13"\n'},
-            "dependency_python_unsupported",
-        ),
-        (
-            {
-                "pyproject.toml": (
-                    b'[project]\nname = "x"\n'
-                    b"[tool.uv]\nrequired-environments = [\"sys_platform == 'darwin'\"]\n"
-                )
-            },
-            "dependency_platform_unsupported",
-        ),
     ],
 )
 async def test_invalid_baseline_manifest_fails_fast_before_llm_plan(

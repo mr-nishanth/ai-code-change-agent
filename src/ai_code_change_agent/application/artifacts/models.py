@@ -21,6 +21,7 @@ class ArtifactKind(StrEnum):
     DELIVERY_RESULT = "delivery_result"
     DELIVERY_PROGRESS = "delivery_progress"
     DEPENDENCY_LOCK = "dependency_lock"  # the verified bundle the attempt ran with (ADR-010)
+    DEPENDENCY_UNAVAILABLE = "dependency_unavailable"  # why the attempt's tests cannot run
     AUTOMATIC_DECISION = "automatic_decision"  # policy result behind an automatic gate decision
     JIRA_REPORT = "jira_report"  # marks the outcome comment as posted (idempotent reporting)
     CROSS_REPO_CONTRACT = "cross_repo_contract"  # an upstream child's published interface

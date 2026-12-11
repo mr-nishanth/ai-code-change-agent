@@ -95,7 +95,8 @@ def blocking_reason(checks: Sequence[CheckRecord]) -> str:
 def decide(checks: Sequence[CheckRecord]) -> tuple[Decision, list[str]]:
     """Any mandatory FAILED: FAILED. Else any mandatory BLOCKED or SKIPPED: BLOCKED (a mandatory
     check is never silently skipped), except when every one of them is SKIPPED because the Story
-    did not ask for tests: NOT_VALIDATED (never a pass). Else PASSED; no checks at all: BLOCKED.
+    did not ask for tests, or because their packages cannot be obtained: NOT_VALIDATED (never a
+    pass). Else PASSED; no checks at all: BLOCKED.
     The reasons list every mandatory check that did not pass."""
     if not checks:
         return Decision.BLOCKED, [f"validation: {ReasonCode.NO_CHECKS_RECORDED.value}"]
@@ -110,8 +111,11 @@ def decide(checks: Sequence[CheckRecord]) -> tuple[Decision, list[str]]:
     ]
     if any(c.status is CheckStatus.FAILED for c in open_):
         return Decision.FAILED, reasons
-    unasked = ReasonCode.TESTS_NOT_REQUESTED.value
-    if open_ and all(c.status is CheckStatus.SKIPPED and c.reason_code == unasked for c in open_):
+    unrun = (
+        ReasonCode.TESTS_NOT_REQUESTED.value,
+        ReasonCode.TEST_DEPENDENCIES_UNOBTAINABLE.value,
+    )
+    if open_ and all(c.status is CheckStatus.SKIPPED and c.reason_code in unrun for c in open_):
         return Decision.NOT_VALIDATED, reasons
     if open_:
         return Decision.BLOCKED, reasons
