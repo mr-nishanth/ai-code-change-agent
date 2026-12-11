@@ -287,7 +287,7 @@ async def _reports(args: argparse.Namespace, out: TextIO) -> None:
     if args.command == "requeue":
         done = await store.requeue(args.report_id)
         out.write(
-            f"report {args.report_id} requeued; the worker posts it on its next relay tick\n"
+            f"report {args.report_id} requeued; the worker posts it on its next maintenance sweep\n"
             if done
             else f"report {args.report_id} not requeued (it must exist, be FAILED_PERMANENT and "
             "not cancelled or missing its text)\n"

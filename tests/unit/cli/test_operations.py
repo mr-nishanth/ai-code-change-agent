@@ -534,7 +534,7 @@ def test_reports_requeue_goes_through_the_store_and_says_when_it_refuses(
     code, out, _ = run("reports", "requeue", "attempt-ok")
     assert (
         code == 0
-        and out == "report attempt-ok requeued; the worker posts it on its next relay tick\n"
+        and out == "report attempt-ok requeued; the worker posts it on its next maintenance sweep\n"
     )
     code, out, _ = run("reports", "requeue", "attempt-posted")
     assert code == 0 and out.startswith("report attempt-posted not requeued")

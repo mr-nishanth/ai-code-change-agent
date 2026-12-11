@@ -86,6 +86,7 @@ Last updated 2026-12-11.
 A ticked box means it was seen working.
 
 - [x] Full test suite: 6919 passed, coverage 94.43% (2026-12-11, local Floci and Docker)
+- [x] Documentation checked against the code (2026-12-11); live, AWS and external claims were not re-checked
 - [x] Issue to draft PR, end to end, on local Floci with the worker on a Floci EC2 instance and a real model (Claude Haiku): signed webhook (forwarded locally, because Jira cannot reach a laptop), API Gateway, Lambda, DynamoDB, SQS, EC2 worker, Docker sandbox, agent, validation (39 tests), draft PR, Jira comment. About 2 minutes and USD 0.014
 - [x] `make aws-local-test`: Terraform apply, smoke checks, destroy
 - [x] Default run without tests, single repository: verified live on 2026-12-11 on local Floci with the worker on a Floci EC2 instance (draft PR and Jira comment both say tests were not run; only source files changed)
