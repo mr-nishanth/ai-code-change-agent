@@ -56,7 +56,7 @@ Last updated 2026-12-11. A ticked box means it was seen working.
 - [x] `make aws-local-test`: Terraform apply, smoke checks, destroy
 - [ ] `/revise` updates the open PR: built and unit-tested, **live test pending**. It needs a comment from a second Jira account (the reporter or assignee), because ACCA ignores comments from the account whose API token it uses; a live attempt with that account was correctly refused (`revision_comment_from_bot`)
 - [ ] `/revise` after the PR was closed: not supported (refused with `revision_pr_closed`)
-- [ ] Custom branch names (`GIT_BRANCH_FORMAT`): built and tested, live run pending
+- [x] Custom branch names (`GIT_BRANCH_FORMAT`): verified live with `KAN-{key}` and `KAN-{key}-{id}`
 - [ ] Deployment to real AWS: Terraform written, tested on Floci only (IAM is not enforced there; Bedrock, real EC2 and the approved amd64 images are untested)
 - [ ] Real Jira webhook delivering directly: so far forwarded by hand
 - [ ] Several repositories per issue: built, not re-verified live in this round
