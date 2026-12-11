@@ -433,7 +433,6 @@ _TRANSIENT = (  # failure codes of a temporary cause (the comment names an opera
     "timeout",
     "unavailable",
     "rate_limited",
-    "agent_error",
     "agent_output",
     "connection",
     "outcome",
