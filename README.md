@@ -1,133 +1,108 @@
 # AI Code Change Agent
 
-Turns a Jira issue of any type (Story, Bug, Task, Epic, Sub-task or a custom type) into **draft pull requests**, for one repository or several. One LangGraph workflow, one Deep Agent and one independent Python validation engine. The coding agent works in an offline, hardened Docker sandbox, every change is validated independently, and nothing is merged automatically.
+Turns a Jira issue into a **draft pull request** on your Python repository. An AI agent writes the change in an offline sandbox, a separate validator checks it, and a person decides whether to merge. The result is reported back as a Jira comment.
 
-**Status (2026-11-26):** verified end to end with claude-haiku-5-5:
-- KAN-7 and KAN-8: single repository;
-- KAN-9: backend and client repositories, with the backend's API contract handed to the client.
+## End-to-end flow
 
-## Components
+```mermaid
+flowchart TD
+    A["1. Jira issue: [shop] Add a discount code"] -->|signed webhook| B["2. API Gateway (HTTP API)"]
+    B --> C["3. Lambda: verify signature, drop duplicates"]
+    C --> D[("4. DynamoDB: request and job")]
+    D -->|worker relays the job| E["5. SQS queue (+ dead-letter queue)"]
+    E --> F["6. Worker on EC2: find the repository, check GitHub access"]
+    F --> G["7. Deep Agent plans, then codes, in an offline Docker sandbox"]
+    G <-->|model calls| M["Claude: Anthropic API locally, Amazon Bedrock on AWS"]
+    G --> H["8. Independent validation in a fresh container"]
+    H -->|failed: repair| G
+    H -->|passed| I["9. GitHub: new branch and draft pull request"]
+    I --> J["10. Jira comment: PR link, summary, test results"]
+    F -.-> S[("S3: plans, changes, reports")]
+```
 
-| Component | Technology | Role |
+On AWS, the worker reads its secrets from Secrets Manager and sends its logs to CloudWatch. Locally the same AWS services run in the [Floci](https://github.com/floci-io/floci) emulator.
+
+## Features
+
+| Feature | Use case | How it works |
 |---|---|---|
-| Webhook ingress | API Gateway HTTP API → native Python Lambda | Jira webhook intake only; never runs agents ([ADR-016](docs/decisions/ADR-016-native-lambda-webhook-ingress.md)) |
-| Workflow | Python / LangGraph | One workflow per attempt, gates, retries |
-| Coding agent | Python / Deep Agents | Plans and implements inside the sandbox; also sees the issue's validated image/PDF attachments as untrusted evidence ([ADR-017](docs/decisions/ADR-017-multimodal-jira-attachments.md)) and, when an issue names a website and the browser is enabled, investigates it through read-only browser tools with real screenshots and host-bound login ([ADR-018](docs/decisions/ADR-018-browser-credentials-login-and-screenshot-evidence.md)) |
-| Execution sandbox | Python Docker image (`execution-python:0.3.0`) | Offline, hardened; runs **Python repositories only** |
-| Validation | Python, independent of the agent | Fresh offline container; runs the profile's Python commands |
-| Persistence | AWS DynamoDB, SQS, S3 (locally the Floci emulator) | DynamoDB: requests, attempts (with the authorised repository target), job state, cost ledger, LangGraph checkpoints; SQS (+ DLQ): job delivery; S3: artifacts and large checkpoints ([ADR-015](docs/decisions/ADR-015-dynamodb-sqs-s3-persistence.md)) |
+| Issue to draft PR | Hand a small, well-described change to the agent | Any issue type. One workflow: plan, code, validate, deliver |
+| Pick the repository from the title | No per-issue configuration | `[shop] Title` in the Summary is looked up in a mapping table (`make repo-add`) |
+| Access check | The agent only touches repositories you allowed | The one GitHub token is checked live before any work and again before writing |
+| Asks when unclear | Avoid guessed code | No code is written; the Jira comment lists the questions |
+| Offline sandbox | Safe to run generated code | Docker with no network, no credentials, non-root, read-only system |
+| Dependencies | Tests need packages | The worker prepares a hash-locked wheel bundle, mounted read-only |
+| Documentation search | The agent needs current library docs | Two tools limited to trusted documentation hosts, run outside the sandbox |
+| Independent validation | Do not trust the agent's own report | A fresh container runs the repository's tests and checks; it alone decides whether a PR is allowed |
+| Repair cycles | A first attempt fails its tests | The failure goes back to the agent (3 cycles by default) |
+| Approval gates | Control what gets published | Plan and final gate, automatic by default; in staging and production a person approves the final one |
+| Draft PR only | A human stays in charge | Never merges, never force-pushes, never writes the default branch |
+| Your branch names | Match your team's convention | Optional `GIT_BRANCH_FORMAT`, for example `feature/{key}` gives `feature/KAN-67-3f9c1a7b2e04` ([details](docs/CONFIGURATION.md#branch-names)) |
+| Jira report | See the outcome where you asked | One comment: PR link, summary and checks, or why it stopped. Retried if Jira is down |
+| Review changes with `/revise` | Ask for a fix on the open PR | The reporter or assignee comments `/revise <feedback>`; one commit is added to the same PR (3 times by default; single-repository issues) |
+| Several repositories | One issue spans a service and its client | `[api, client] Title`; one isolated run and draft PR per repository, in dependency order |
+| Attachments | The issue has a mock-up or a spec | Validated images and PDFs are given to the agent as untrusted input |
+| Browser | The issue describes a bug on a web page | Read-only browser tools with screenshots, only for sites the issue names |
+| Cost limits | No runaway model bill | Call cap and USD budget per phase; every call is recorded (`make costs ISSUE=KAN-123`) |
+| One-command AWS stack | Deploy or rehearse the deployment | Terraform in [`infra/terraform/aws`](infra/terraform/aws) |
 
-**Scope:** an issue names its repositories with keywords at the start of its Jira Summary (`[billing] Title`, `[automation, billing] Title`), mapped to repositories in a DynamoDB table (`ai-code-change mappings`, [docs/MULTI-REPOSITORY.md](docs/MULTI-REPOSITORY.md#choosing-repositories-summary-keywords)). Each repository is authorised live with the one GitHub token, `APP_GITHUB_TOKEN` (fine-grained recommended, resource owner = your organisation; repositories under several owners need a classic token; [docs/CONFIGURATION.md](docs/CONFIGURATION.md#repository-mapping-and-the-github-token)). Multi-repository means several **Python** repositories per issue, possibly of different owners, all or nothing (for example a backend API and a Python client, SDK or worker). Node.js, React/Next.js, Android, Kotlin/Java, Flutter and iOS/Swift repositories are out of scope.
+Only **Python** repositories are supported.
 
-## Start here
+## Status
 
-| Doc | What |
-|---|---|
-| [docs/architecture/README.md](docs/architecture/README.md) · [docs/architecture/HLD.md](docs/architecture/HLD.md) · [docs/architecture/LLD.md](docs/architecture/LLD.md) | **Authoritative current architecture** (high-level and low-level design, diagrams) |
-| [docs/PROJECT-FLOW.md](docs/PROJECT-FLOW.md) | How the whole flow works, issue to PR |
-| [docs/GETTING-STARTED.md](docs/GETTING-STARTED.md) | Setup and run guide |
-| [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | Every environment variable |
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [docs/ARCHITECTURE-DECISIONS.md](docs/ARCHITECTURE-DECISIONS.md) | Architecture summary and decisions (ADRs) |
-| [docs/SECURITY.md](docs/SECURITY.md) | Security model |
-| [docs/AUTOMATED-PIPELINE.md](docs/AUTOMATED-PIPELINE.md) | Automatic gates, retries, onboarding |
-| [docs/MULTI-REPOSITORY.md](docs/MULTI-REPOSITORY.md) | Issues across several repositories |
-| [docs/PYTHON-EXECUTION-AND-RESEARCH.md](docs/PYTHON-EXECUTION-AND-RESEARCH.md) | Python execution image, sandbox, documentation search |
-| [docs/DYNAMIC-DEPENDENCY-PROVISIONING.md](docs/DYNAMIC-DEPENDENCY-PROVISIONING.md) | Offline dependency bundles |
-| [docs/LLM-COST-TRACKING.md](docs/LLM-COST-TRACKING.md) | Cost ledger, reports, runaway-cost guards |
-| [docs/aws/DYNAMODB-DATA-MODEL.md](docs/aws/DYNAMODB-DATA-MODEL.md) · [docs/aws/AWS-DEPLOYMENT-READINESS.md](docs/aws/AWS-DEPLOYMENT-READINESS.md) | DynamoDB/SQS/S3 design, cost, AWS readiness |
-| [docs/GRAPHIFY.md](docs/GRAPHIFY.md) | Committed code graph: setup, pre-commit hook, opt-in CI check |
-| [docs/DOCKER-DEBUGGING.md](docs/DOCKER-DEBUGGING.md) | Inspecting containers, images, sandboxes and the Floci console |
-| [docs/SETUP-GITHUB-PAT.md](docs/SETUP-GITHUB-PAT.md) · [docs/SETUP-JIRA-WEBHOOK.md](docs/SETUP-JIRA-WEBHOOK.md) · [docs/EXTERNAL-INTEGRATIONS.md](docs/EXTERNAL-INTEGRATIONS.md) | External setup |
+Last updated 2026-12-11. A ticked box means it was seen working.
+
+- [x] Issue to draft PR, end to end, on local Floci with the worker on a Floci EC2 instance and a real model (Claude Haiku): signed webhook (forwarded locally, because Jira cannot reach a laptop), API Gateway, Lambda, DynamoDB, SQS, EC2 worker, Docker sandbox, agent, validation (39 tests), draft PR, Jira comment. About 2 minutes and USD 0.014
+- [x] `make aws-local-test`: Terraform apply, smoke checks, destroy
+- [ ] `/revise` updates the open PR: built and unit-tested, **live test pending**. It needs a comment from a second Jira account (the reporter or assignee), because ACCA ignores comments from the account whose API token it uses; a live attempt with that account was correctly refused (`revision_comment_from_bot`)
+- [ ] `/revise` after the PR was closed: not supported (refused with `revision_pr_closed`)
+- [ ] Custom branch names (`GIT_BRANCH_FORMAT`): built and tested, live run pending
+- [ ] Deployment to real AWS: Terraform written, tested on Floci only (IAM is not enforced there; Bedrock, real EC2 and the approved amd64 images are untested)
+- [ ] Real Jira webhook delivering directly: so far forwarded by hand
+- [ ] Several repositories per issue: built, not re-verified live in this round
+- [ ] Attachments: built, not re-verified live in this round
+- [ ] Browser testing: built, not re-verified live in this round
+- [ ] Node.js and Java repositories: not built (Python only)
+- [ ] Linux sandbox acceptance workflow on GitHub: not run for this code
 
 ## Quick start
 
-New machine: [fresh-clone checklist](docs/GETTING-STARTED.md#fresh-clone-checklist) (`make doctor`, `make install`, `make infra-up infra-bootstrap`, `make image-build`; give the token access to the repository, map a keyword to it with `make repo-add`, and start the issue's Summary with `[keyword]`). [Register repositories and make a real run](docs/LOCAL-POC.md#register-repositories-and-make-a-real-run) lists the commands and the `.env` settings. One command per service (see `make help`):
+You need Docker, [uv](https://docs.astral.sh/uv/), a Jira Cloud project, a [GitHub token](docs/SETUP-GITHUB-PAT.md) and an Anthropic API key. Full guide: [fresh-clone checklist](docs/GETTING-STARTED.md#fresh-clone-checklist).
 
 ```bash
-make local-prepare                     # Floci + bootstrap + webhook Lambda/HTTP API (no worker, no ngrok)
-make repo-add KEY=shop REPO=owner/shop-service ROLE="Shop backend" DESC="Orders API"  # once per repository
-make run-issue ISSUE=KAN-123 DRY_RUN=1 # checks + read-only preflight of an issue you created in Jira
-make run-issue ISSUE=KAN-123           # no prompt: webhook -> worker -> draft PR -> Jira report (real writes if enabled; use DRY_RUN=1 first)
-make issue-status ISSUE=KAN-123        # where that issue is now
-make local-status                      # Floci resources, Lambda/API id, queue depth, worker
-make help                              # every target
+make doctor                      # check the prerequisites
+make install
+cp .env.example .env             # fill it in
+make image-build                 # the sandbox image
+make local-prepare               # Floci (local AWS) and the webhook Lambda
+make repo-add KEY=shop REPO=owner/shop-service ROLE="Shop backend" DESC="Orders API"
 ```
 
-The local end-to-end run needs no ngrok: the simulator posts the signed event straight to the Floci HTTP API.
-It does not prove that Jira Cloud itself delivers webhooks; that is the separate, optional tunnel test.
-Workflow and test levels: [docs/LOCAL-POC.md](docs/LOCAL-POC.md). Every make command, what it writes and an example: [Command reference](docs/LOCAL-POC.md#command-reference).
-
-Or step by step:
+Create a Jira issue whose Summary starts with `[shop]`, then:
 
 ```bash
-make install && cp .env.example .env                  # fill in .env
-docker compose -f infra/docker-compose.yml up -d --wait   # Floci (DynamoDB, SQS, S3) on 127.0.0.1:4566
-sh infra/floci/init/bootstrap.sh                          # tables, job queue + DLQ, bucket; idempotent
-make image-build                                          # execution image (FORCE=1 rebuilds; behind TLS inspection set CORPORATE_CA_FILE)
-uv run python scripts/deploy_webhook_lambda_floci.py   # webhook Lambda + HTTP API on Floci; prints the API id and ngrok command
-ngrok http 4566 --host-header=<apiId>.execute-api.localhost.floci.io:4566   # Jira webhook: https://<id>.ngrok-free.dev/webhooks/jira
-uv run ai-code-change worker
+make run-issue ISSUE=KAN-123 DRY_RUN=1   # checks only, sends nothing
+make run-issue ISSUE=KAN-123             # real run: model calls, draft PR, Jira comment
+make issue-status ISSUE=KAN-123
 ```
 
-Never run a plain `ngrok http 4566`: it publishes every Floci service (DynamoDB, S3, IAM, Lambda configuration
-with the webhook secret) without authentication. `--host-header` pins the tunnel to the webhook API, so any other
-path gets 404. Full walkthrough: [docs/GETTING-STARTED.md](docs/GETTING-STARTED.md#10-local-poc-demo-on-floci).
-
-## Code graph (Graphify)
-
-`graphify-out/` holds a knowledge graph of this repository, so a fresh clone can be queried at once (`graphify query "..."`). After cloning, run `make graphify-setup` once: a pre-commit hook then keeps the graph in the same commit as your changes. Details: [docs/GRAPHIFY.md](docs/GRAPHIFY.md).
-
-## Webhook ingress (Lambda)
-
-Jira posts to `POST /webhooks/jira` on an API Gateway HTTP API (payload format 2.0), which invokes a
-native Python Lambda (`ai_code_change_agent.ingress.lambda_handler.lambda_handler`). It verifies the HMAC
-over the exact raw body, de-duplicates and records the delivery, request and intake job in one DynamoDB
-transaction, and answers at once; it never calls SQS, S3, Jira REST, GitHub or a model. There is no FastAPI
-app, no API container and no health endpoint ([ADR-016](docs/decisions/ADR-016-native-lambda-webhook-ingress.md)).
+Test the whole AWS stack locally (needs Terraform; takes about 10 minutes; restarts Floci; calls no model, GitHub or Jira):
 
 ```bash
-uv run python scripts/build_lambda_package.py --output dist/webhook-lambda.zip   # reproducible ZIP (arm64 default)
-make aws-local-test   # the whole AWS stack on Floci, EC2 worker included, then destroyed
+make aws-local-test
 ```
 
-[`infra/terraform/aws`](infra/terraform/aws) is the whole AWS deployment; follow
-[docs/aws/DEPLOY.md](docs/aws/DEPLOY.md). It has never been applied to AWS. Locally the same handler also runs on Floci
-(`scripts/deploy_webhook_lambda_floci.py`); see [docs/GETTING-STARTED.md](docs/GETTING-STARTED.md).
+`make help` lists every command. To let Jira Cloud call your machine, follow [the tunnel instructions](docs/LOCAL-POC.md#test-levels); never run a plain `ngrok http 4566`, which exposes all of Floci.
 
-## Local AWS emulator (Floci)
+## Documentation
 
-[Floci](https://github.com/floci-io/floci) 2.5.0, pinned by digest, is the **local AWS endpoint** of the webhook
-Lambda and the worker in development and test ([ADR-014](docs/decisions/ADR-014-floci-local-aws-emulator.md),
-[ADR-015](docs/decisions/ADR-015-dynamodb-sqs-s3-persistence.md)). It runs as its own Compose project
-`acca-floci` on `127.0.0.1:4566` with the dummy credentials `test`/`test`. Host processes use
-`APP_AWS_ENDPOINT_URL=http://127.0.0.1:4566`; the webhook Lambda, which Floci runs as a sibling container on the
-`acca-floci` network, uses `http://acca-floci:4566`. Settings refuse any non-local endpoint in development and test and any endpoint
-override in staging and production.
-
-```bash
-docker compose -f infra/docker-compose.yml up -d --wait   # own project "acca-floci"
-sh infra/floci/init/bootstrap.sh                          # idempotent; loopback + test/test only
-uv run pytest -m floci -rs                                # skips with a reason when Floci is down
-```
-
-The web console opens on demand at `http://127.0.0.1:4566/_floci/ui` (a pinned `floci-ui` sidecar on
-`127.0.0.1:4500`); see [docs/DOCKER-DEBUGGING.md](docs/DOCKER-DEBUGGING.md).
-
-When a schema change alters a DynamoDB index (for example a GSI projection), the bootstrap refuses the
-existing local table (exit 5) because DynamoDB cannot change a projection in place. Floci holds local
-dev data only; recreate the tables from `infra/floci/schema` (their items are lost):
-
-```bash
-DYNAMODB_RECREATE_ON_DRIFT=1 sh infra/floci/init/60-dynamodb.sh
-```
-
-Stop and clean up (Floci-spawned containers and volumes are labelled `floci=true` and are not part of the Compose project). `down -v` deletes all local application data (tables, queue, bucket):
-
-```bash
-docker rm -f $(docker ps -aq --filter label=floci=true)   # e.g. the ECR registry sidecar
-docker compose -f infra/docker-compose.yml down -v        # Floci container, network and data volume
-docker volume ls --filter label=floci=true                # remove leftovers with docker volume rm
-```
-
-- Never export `AWS_ENDPOINT_URL` in the shell that runs the worker: the DynamoDB, SQS, S3 and Floci-mode Bedrock clients ignore it, but the real-Bedrock client (`LLM_PROVIDER=bedrock` without `BEDROCK_ENDPOINT_URL`) uses the standard AWS chain and would follow it.
-- Never run `docker compose ... --remove-orphans` on project `ai-code-change-agent`: containers left in that project by an older checkout count as orphans and would be removed.
+| Topic | Document |
+|---|---|
+| Setup and local runs | [Getting started](docs/GETTING-STARTED.md), [local run](docs/LOCAL-POC.md), [settings](docs/CONFIGURATION.md) |
+| Jira and GitHub setup | [Jira webhook](docs/SETUP-JIRA-WEBHOOK.md), [GitHub token](docs/SETUP-GITHUB-PAT.md) |
+| Architecture | [High-level design](docs/architecture/HLD.md), [low-level design](docs/architecture/LLD.md), [decisions](docs/ARCHITECTURE-DECISIONS.md), [flow in detail](docs/PROJECT-FLOW.md) |
+| Security | [Security model](docs/SECURITY.md) |
+| Features | [Pipeline and gates](docs/AUTOMATED-PIPELINE.md), [several repositories](docs/MULTI-REPOSITORY.md), [attachments](docs/S2137-MULTIMODAL-ATTACHMENTS.md), [browser](docs/S2138-DYNAMIC-BROWSER-ARCHITECTURE.md), [cost tracking](docs/LLM-COST-TRACKING.md) |
+| AWS | [Deploy](docs/aws/DEPLOY.md), [data model](docs/aws/DYNAMODB-DATA-MODEL.md) |
+| Operating and debugging | [Runbook](docs/OPERATIONS-RUNBOOK.md), [Docker debugging](docs/DOCKER-DEBUGGING.md) |
+| Contributing | [Agent and engineering rules](AGENTS.md), [code graph](docs/GRAPHIFY.md) |
