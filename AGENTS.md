@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Rules for any coding agent working in this repository. Product: **AI Code Change Agent**: Jira Story to draft pull request for any authorised **Python** repository (execution and validation are Python-only). Current architecture: `docs/architecture/HLD.md` and `docs/architecture/LLD.md`.
+Rules for any coding agent working in this repository. Product: **AI Code Change Agent**: Jira issue (any type) to draft pull request for any authorised **Python** repository (execution and validation are Python-only). Current architecture: `docs/architecture/HLD.md` and `docs/architecture/LLD.md`.
 
 ## Architecture (fixed)
 - **One parent LangGraph workflow** (`orchestration/langgraph`), **one Deep Agent** (`agents/coding`, Deep Agents SDK `create_deep_agent`) and **one independent Python validation engine** (`validation/`). Do not add agent roles (no separate analyzer or planner agents) or agent services.
@@ -9,8 +9,8 @@ Rules for any coding agent working in this repository. Product: **AI Code Change
   - **implementation:** writable sandbox.
 
   Two gates bind to exact hashes (plan, then manifest). By default (`WORKFLOW_APPROVAL_MODE=automatic`) deterministic policy decides them (actor `policy:automatic`); `manual` restores operator approval. Changing an artifact invalidates its approval. When `APP_ENV` is `staging` or `production` and GitHub credentials are configured, the FINAL gate stays manual: `policy:automatic` cannot publish. The PLAN gate, and development and test, are unchanged. See docs/AUTOMATED-PIPELINE.md and docs/SECURITY.md.
-- The validation engine decides PR eligibility. The agent's report is never authoritative.
-- Multi-repository Stories: a deterministic coordinator (`application/multirepo`) runs one isolated child attempt per repository of the same workflow; no extra agents (ADR-013).
+- The validation engine decides PR eligibility. Tests are opt-in: without the Jira checkbox "Add tests", no test is written or run, changed Python files are only compiled, and the draft PR says TESTS NOT RUN. The agent's report is never authoritative.
+- Multi-repository issues: a deterministic coordinator (`application/multirepo`) runs one isolated child attempt per repository of the same workflow; no extra agents (ADR-013).
 - Cost guards are mandatory for every model: model-call cap, phase USD budget, bounded structured-output retries. Do not remove them.
 - One application, two runtimes:
   - **webhook ingress**: an API Gateway HTTP API (payload format 2.0) in front of a native Python Lambda (`ingress/lambda_handler.py`), webhook intake only. No web framework or HTTP adapter (no FastAPI, Mangum or uvicorn) and no second ingress (ADR-016);
@@ -21,11 +21,11 @@ Rules for any coding agent working in this repository. Product: **AI Code Change
   Persistence is AWS-native (ADR-015): DynamoDB is the only database (application table + checkpoint table), job state lives in DynamoDB and SQS (standard queue + DLQ) only delivers job ids, artifacts are write-once S3 objects, LangGraph checkpoints use `DynamoDBSaver` with S3 offload. The webhook Lambda never calls SQS or S3. Do not add another database, cache or queue service. Locally all of it runs on Floci (ADR-014, ADR-015).
 
 ## Security invariants
-- The Jira payload never grants access. The Story only *names* its repositories with the keywords at the start of its Summary (`[billing] Title`; `domain/repositories/declaration.py`), looked up in the DynamoDB mapping table (`domain/repositories/mapping.py`, ADR-023; the description never selects one). A mapping grants nothing: the authority is what the one GitHub token (`APP_GITHUB_TOKEN`) may access, checked live, all or nothing. Use a fine-grained token for the team's organisation ("Only select repositories"); a classic token is needed for several owners, and for it the mapping table is the practical boundary:
+- The Jira payload never grants access. The issue only *names* its repositories with the keywords at the start of its Summary (`[billing] Title`; `domain/repositories/declaration.py`), looked up in the DynamoDB mapping table (`domain/repositories/mapping.py`, ADR-023; the description never selects one). A mapping grants nothing: the authority is what the one GitHub token (`APP_GITHUB_TOKEN`) may access, checked live, all or nothing. Use a fine-grained token for the team's organisation ("Only select repositories"); a classic token is needed for several owners, and for it the mapping table is the practical boundary:
   - at intake (`LiveRepositoryResolver`, one `GET /repos/{owner}/{repo}`), again at the start of every baseline read (`GET /repositories/{id}`), before the first push and immediately before the draft-PR POST;
   - the authorised target (provider, canonical owner/name, immutable provider repository id, default branch) is stored on the request and attempt and reused by every retry, which re-checks it live; the agent and its tools never receive a repository argument.
 
-  There is no repository registry (removed, ADR-020): the mapping table only translates keywords into names and never authorises, and every Story (single- or multi-repository) is resolved by the same live check. The resolution snapshot is stored once on the request and reused by retries. Never hard-code a repository, project or owner in code. Jira project scope is only the webhook's `JIRA_PROJECT_KEYS` filter.
+  There is no repository registry (removed, ADR-020): the mapping table only translates keywords into names and never authorises, and every issue (single- or multi-repository) is resolved by the same live check. The resolution snapshot is stored once on the request and reused by retries. Never hard-code a repository, project or owner in code. Jira project scope is only the webhook's `JIRA_PROJECT_KEYS` filter.
 - **Sandbox hardening is fixed in code** (`execution/docker/sandbox.py`):
   - no network, non-root user, read-only root filesystem, all capabilities dropped, `no-new-privileges`, default seccomp;
   - resource limits; no Docker socket, host paths or credentials.
