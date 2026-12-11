@@ -407,9 +407,9 @@ Runner (`orchestration/langgraph/runner.py:11-42`): thread `attempt:<aid>`; `sta
 
 Automatic gate policy reasons (`steps.py:606-655`):
 
-- PLAN: dependency policy error, `plan_exceeds_changed_file_limit`, `plan_path_invalid`, `plan_touches_protected_path`, `profile_defines_no_test_command`.
-- FINAL: `independent_validation_not_passed`, `manifest_plan_mismatch`, `tests_not_executed_and_passed` (no test command, or a test command whose outcome is not `PASSED`; a run that exited 0 without executing a test is `BLOCKED`).
-- Publishing (`_publish`) refuses a manifest whose validation report did not pass (`FAILED` `validation_not_passed`, no GitHub write), for a revision too; a manual FINAL approval cannot override it, and a report that did not pass never gets a manifest to approve.
+- PLAN: dependency policy error, `plan_exceeds_changed_file_limit`, `plan_path_invalid`, `plan_touches_protected_path`, `profile_defines_no_test_command` (only with "Add tests"), `plan_violates_task_option` (only without it).
+- FINAL: `independent_validation_not_passed`, `manifest_plan_mismatch`, `tests_not_executed_and_passed` (no test command, or a test command whose outcome is not `PASSED`; a run that exited 0 without executing a test is `BLOCKED`), and the delivery eligibility refusals. A `NOT_VALIDATED` report (no tests asked for, 7.4.7) skips the first and third and is judged by eligibility alone.
+- Publishing (`_publish`) refuses a manifest whose validation report is not eligible, that is did not pass and is not an eligible `NOT_VALIDATED` report (`FAILED` `validation_not_passed`, no GitHub write), for a revision too; a manual FINAL approval cannot override it, and a report that did not pass never gets a manifest to approve.
 
 An automatic decision stores an `automatic_decision` artifact and an approval with actor `policy:automatic` (`steps.py:572-604`).
 
@@ -511,6 +511,8 @@ Default seccomp, no Docker socket, no host paths, no credentials (`sandbox.py:7-
 4. The runtime copies files into `baseline` and `work` directories under `WORKSPACE_ROOT` (mode 0700) (`execution/docker/runtime.py:171-250`). Earlier workspaces of the same attempt are destroyed first (`orchestration/steps.py:459`).
 
 ### 7.4 Validation
+
+Tests are opt-in (7.4.7): unless the issue ticked "Add tests", no profile command runs and the changed `.py` files are only compiled. What this section says about running tests applies to attempts that asked for them.
 
 `ValidationEngine` (`validation/engine.py`) rebuilds a fresh workspace from the baseline, applies the changeset, proves tree = baseline + changes, runs the profile commands in new containers (`docker run --rm`, same hardening, `--tmpfs /tmp:rw,noexec,nosuid,size=64m`), checks protected paths, test-harness control files and secrets (`validation/rules.py`; `validation/security_scanner.py`) and decides. Static checks run before any command. A static failure skips command execution.
 

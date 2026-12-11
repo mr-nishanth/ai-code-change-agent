@@ -1,5 +1,7 @@
 # Multimodal Jira attachments (design)
 
+> Superseded in part: attachments work for every Jira issue type; read "Story" below as "issue".
+
 Status: implemented on branch `feature/multimodal-jira-attachments` (S2137). This extends the existing
 worker; it adds no service, agent or framework.
 

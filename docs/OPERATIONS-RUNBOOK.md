@@ -62,11 +62,11 @@ make repo-enable KEY=billing         # re-enable
 
 Set `GIT_COMMIT_IDENTITY_NAME` and `GIT_COMMIT_IDENTITY_EMAIL`; they are the author and committer of every commit and the worker does not start without them. **Drain jobs before changing them:** a delivery retried with another identity computes another commit and ends with `branch_conflict`.
 
-Owner credentials:
+Check the token:
 
 ```bash
 uv run ai-code-change github verify          # the token: login, expiry, repositories (read-only)
-make run-issue ISSUE=KAN-123 DRY_RUN=1       # the worker's own preflight: declaration, mapping, owner credential, visibility, pull/push
+make run-issue ISSUE=KAN-123 DRY_RUN=1       # the worker's own preflight: declaration, mapping, token, visibility, pull/push
 ```
 
 | Refusal | Operator action |
@@ -185,6 +185,8 @@ The agent runs a ReAct loop (model call, tool calls, model call ...) inside one 
 The `validation_report` artifact holds, per test command, `evidence` (verification, reason, runner counts, binding, the change's tests). Jira and the draft PR show the counts; node ids and output never leave the artifact.
 
 ### Validation BLOCKED: reason codes
+
+Tests run only when the issue ticked "Add tests", so the test codes below apply to those attempts only. Without it the checks specific to the run are `syntax_error` (a changed `.py` file does not compile; repaired) and `task_option_violated` (a test file was changed; repaired). In either case an unknown option in the checkbox field blocks the attempt with `task_option_unrecognised` before any agent run ([LLD 7.4.7](architecture/LLD.md#747-tests-are-opt-in)).
 
 `make issue-status` shows the attempt BLOCKED with the code; the `validation_report` artifact holds each command's `outcome`, `reason_code` and a redacted output tail (never in Jira). Full classification: [LLD 7.4.2](architecture/LLD.md#742-outcomes-and-aggregation).
 

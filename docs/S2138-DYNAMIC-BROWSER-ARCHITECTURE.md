@@ -1,5 +1,7 @@
 # S2138: dynamic browser access (architecture)
 
+> Superseded in part: the browser is on by default and works for every Jira issue type; read "Story" below as "issue".
+
 Status: implemented (first built on `feature/dynamic-browser-access`, base 17e34ea): URL extraction, hard-deny policy, policy proxy,
 the Playwright runner and the disposable Docker session (section 14); agent tools, settings and worker wiring (section 15); credentials
 and evidence artifacts (section 17); private destinations (section 20). Local POC only; nothing here is production-ready.

@@ -15,7 +15,8 @@ Jira issue_created ─► webhook Lambda (HMAC, dedupe) ─► intake job (Dynam
    ─► PLAN policy gate (automatic) ─ reject ─► REJECTED ─► Jira comment
    ─► dependency bundle (wheels only, hash-locked, offline install, cached) ─ fail ─► BLOCKED
    ─► IMPLEMENT (writable sandbox, bundle read-only at /opt/deps, --network none)
-   ─► independent VALIDATION (fresh container, profile commands; tests must run and pass)
+   ─► independent VALIDATION (fresh container; default: static checks and compile, no tests.
+      With the "Add tests" checkbox: profile commands, tests must run and pass)
         ├─ FAILED ─► bounded repair (AGENT_MAX_REPAIR_CYCLES) ─► still failing ─► FAILED ─► Jira comment
         └─ BLOCKED (could not prove anything) ─► BLOCKED, no repair ─► Jira comment
    ─► FINAL gate (automatic in development/test; manual in staging/production when GitHub is configured)
@@ -30,8 +31,8 @@ Gate decisions are recorded exactly like operator approvals: bound to the plan o
 
 | Gate | Rejects when |
 |---|---|
-| PLAN | the dependency request is invalid (URL, path, VCS, extras, markers, duplicates, over limit); a planned path is unsafe or protected (`.git`, `.github`, CI, secrets…); more files than the profile allows; **the profile defines no test command** |
-| FINAL | independent validation did not pass; no test command ran or a test command's outcome is not PASSED (a run that exited 0 without executing a test is BLOCKED); the manifest does not match the approved plan |
+| PLAN | the dependency request is invalid (URL, path, VCS, extras, markers, duplicates, over limit); a planned path is unsafe or protected (`.git`, `.github`, CI, secrets…); more files than the profile allows; without "Add tests", a test file in the plan; **with "Add tests", the profile defines no test command** |
+| FINAL | independent validation did not pass (without "Add tests": the static and compile checks); with "Add tests", no test command ran or a test command's outcome is not PASSED (a run that exited 0 without executing a test is BLOCKED); the manifest does not match the approved plan |
 
 `WORKFLOW_APPROVAL_MODE=manual` restores operator gates (`make change-approve` / `make change-reject`, which run `ai-code-change changes approve|reject`). In staging and production with GitHub credentials configured, FINAL is manual even when the mode is `automatic`. The PLAN gate still follows the mode. `deliver` refuses to publish while the latest FINAL approval is missing or is `policy:automatic`. Worker startup logs `manual_final_approval_required` in that case. Development and test are unchanged. There is no `local` value of `APP_ENV`. `changes reject --reason TEXT` (optional, one line, at most 500 characters) records why; the Jira comment shows it as "Reason given by the operator: ..." (withheld when it looks like a secret), otherwise "(no rejection reason is recorded)". The comment shows up to 500 characters of it; a multi-repository issue comment shows up to 300 per child, within that comment's detail budget.
 
@@ -39,7 +40,7 @@ Gate decisions are recorded exactly like operator approvals: bound to the plan o
 
 Before the plan is stored and approved, the platform completes its scope deterministically: an existing file that the plan's own `findings` or `todo` say must change (no negation), or a path named in a `tests` entry (an existing file, or a new `test_*.py`/`*_test.py` module), is added to `changes` with a "added by the platform" purpose when it is missing; protected paths are never added (nor any test file, unless the issue ticked "Add tests"; without it no test is written or run, [LLD 7.4.7](architecture/LLD.md#747-tests-are-opt-in)), and the PLAN policy and validation treat the added entries like any other. Test-harness control files are not protected. A plan that names `conftest.py`, `pytest.ini`, `pytest.toml`, `tox.ini`, `setup.cfg`, `pyproject.toml` or `noxfile.py` can therefore include that exact path. Validation then allows it. An unlisted touch fails with `test_harness_control_unapproved`. Nested `conftest.py` is matched by file name, and one path does not approve another. Sandbox and validation pytest set `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`; a profile cannot pass `-p` (the command policy refuses it). The platform loads pytest-asyncio, pytest-cov and anyio itself, only when the repository's verified dependency bundle declares them and the repository does not already load them by module name in its root configuration, `conftest.py` or `tests/conftest.py` ([LLD 7.4.1](architecture/LLD.md#741-pytest-plugins)); a missing plugin ends `BLOCKED` `pytest_plugin_unavailable`, a double registration `BLOCKED` `pytest_plugin_conflict`. The implementation prompt forbids touching any other file (a repair cannot widen the plan). A validation's Jira comment lists the failed checks with their detail (for example the files outside the approved plan), then blocked and skipped checks and failed, blocked and skipped commands under their own labels, never file content or command output.
 
-The rebuilt tree must equal baseline + changes. Also checked: path safety, protected paths, plan scope, change limits and secrets in the diff. Every profile command (re-checked against the command policy) must pass in a fresh, network-less container with the same dependency bundle. **A profile without a test command can never pass** (`profile_defines_no_test_command`). The agent's own report is never an input.
+The rebuilt tree must equal baseline + changes. Also checked: path safety, protected paths, plan scope, change limits and secrets in the diff. By default no test runs: the changed `.py` files are compiled in a fresh, network-less container, the result is `NOT_VALIDATED` (never `PASSED`) and the draft PR says TESTS NOT RUN. When the issue ticked "Add tests", every profile command (re-checked against the command policy) must pass in a fresh, network-less container with the same dependency bundle, and **a profile without a test command can never pass** (`profile_defines_no_test_command`). The agent's own report is never an input.
 
 ## Failure, retry and idempotency
 
@@ -109,7 +110,7 @@ What the GitHub token may access is the authority ([ADR-019](decisions/ADR-019-l
 
 The worker reads it live (`GET /repos/{owner}/{name}` with the token), refuses an archived, read-only or non-Python repository and uses the built-in Python profile (default test command `python -m pytest -q`). There is no redeploy. `make run-issue ISSUE=KAN-123 [DRY_RUN=1]` runs the same keyword resolution and the same read-only preflight and prints the canonical `owner/repo`, the default branch and, on refusal, the fix per code (`repository_keyword_unknown`: add the mapping; `repository_not_accessible`: give the token access to this repository; `github_credential_invalid`: replace the token).
 
-There is no repository registry (removed, ADR-020). The PLAN gate still rejects a plan when the effective profile has no test command (`profile_defines_no_test_command`).
+There is no repository registry (removed, ADR-020). For an issue with "Add tests", the PLAN gate rejects a plan when the effective profile has no test command (`profile_defines_no_test_command`).
 
 ## Several repositories in one issue
 

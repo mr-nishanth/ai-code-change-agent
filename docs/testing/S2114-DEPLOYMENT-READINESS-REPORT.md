@@ -1,5 +1,7 @@
 # S2114 deployment readiness report
 
+> Superseded: historical report. The API container, PostgreSQL and the GitHub App described here no longer exist; see [AWS deployment readiness](../aws/AWS-DEPLOYMENT-READINESS.md) and the [README status](../../README.md#status).
+
 Date: 2026-11-27. No Jira Story created, no agent run, no model call, no branch or PR in connector repositories.
 
 | Component | Status | Evidence |

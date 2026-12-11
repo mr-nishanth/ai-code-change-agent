@@ -11,7 +11,7 @@ AI Code Change Agent turns a Jira issue into reviewed-ready **draft pull request
 | Worker | `uv run ai-code-change worker` (host process; `make worker-start` / `make worker-stop`) | The trusted control plane: runs jobs, the workflow, Docker sandboxes, validation, GitHub delivery and Jira reporting. Holds the credentials |
 | Repository resolution | `application/repositories/summary_selection.py`, `live_resolver.py`, `application/multirepo/preflight.py` | Keywords at the start of the Jira Summary, looked up in the mapping table (the description is never a selection), then every repository checked live with the GitHub token (`APP_GITHUB_TOKEN`), all or nothing; the authorised target and a resolution snapshot are stored on the request. No registry (ADR-020, ADR-021, ADR-023) |
 | Coding agent | `agents/coding` (Deep Agents) | Plans (read-only sandbox), then implements (writable sandbox). Has no network and no credentials |
-| Validation engine | `validation/` | Rebuilds a fresh workspace from the pinned commit plus the changeset and checks paths, limits and secrets. Runs the profile's test command offline and decides PR eligibility |
+| Validation engine | `validation/` | Rebuilds a fresh workspace from the pinned commit plus the changeset and checks paths, limits and secrets. Compiles the changed Python files, or, when the issue ticked "Add tests", runs the profile's test command offline. Decides PR eligibility |
 | Multi-repo coordinator | `application/multirepo` | One child per repository of an issue: ordering, contracts, aggregation |
 
 ## Single-repository issue
@@ -29,14 +29,16 @@ Jira issue created (Summary: "[keyword] Title")
   2 plan       Deep Agent in a read-only, offline sandbox -> structured ImplementationPlan
                (may use search_docs / fetch_reference, which run in the worker)
   3 PLAN gate  automatic policy, unless WORKFLOW_APPROVAL_MODE=manual: safe paths, no protected
-               files, limits, valid dependency request, a test command exists -> approved
-               (bound to the plan's hash). Staging/production delivery does not change this gate
+               files, limits, valid dependency request; without "Add tests" no test file in
+               the plan, with it a test command exists -> approved (bound to the plan's hash). Staging/production delivery does not change this gate
   4 deps       if the plan asks for packages: a trusted resolver container on an internal network
                downloads hash-locked wheels -> read-only bundle mounted into the offline sandbox
                (ADR-010, DYNAMIC-DEPENDENCY-PROVISIONING.md)
-  5 implement  Deep Agent in a writable offline sandbox: edits, runs tests, reports
-  6 validate   independent engine: fresh rebuild, harness-control check, test command offline
-               with pytest plugin autoload disabled
+  5 implement  Deep Agent in a writable offline sandbox: edits, reports. It writes and runs tests
+               only when the issue ticked "Add tests"
+  6 validate   independent engine: fresh rebuild and static checks. Default: compile the changed
+               .py files (no test runs; the draft PR says TESTS NOT RUN). With "Add tests": the
+               test command offline, with pytest plugin autoload disabled
                -> FAILED -> bounded correction runs (AGENT_MAX_REPAIR_CYCLES) -> validate again
                -> BLOCKED (could not prove anything) -> attempt BLOCKED, no correction run
                -> Git host outage during the baseline fetch -> retried inside this step
@@ -59,13 +61,13 @@ Details: [MULTI-REPOSITORY.md](MULTI-REPOSITORY.md).
 
 ## Local run from a fresh clone
 
-`make doctor`, `make install`, `make infra-up infra-bootstrap`, `make image-build`, give the token (`APP_GITHUB_TOKEN`) access to the repository, map a keyword to it (`ai-code-change mappings add`) and start the issue's Summary with `[keyword]` ( see [GETTING-STARTED.md](GETTING-STARTED.md#naming-the-repository-in-an-issue)), then `make run-issue ISSUE=KAN-n DRY_RUN=1` and `make run-issue ISSUE=KAN-n`. The run needs no terminal prompt; if delivery and Jira reporting are enabled the worker makes real draft-PR and Jira writes. Exact commands, the repository error codes and the corporate-CA setup: [GETTING-STARTED.md](GETTING-STARTED.md#fresh-clone-checklist).
+`make doctor`, `make install`, `make infra-up infra-bootstrap`, `make image-build`, give the token (`APP_GITHUB_TOKEN`) access to the repository, map a keyword to it (`ai-code-change mappings add`) and start the issue's Summary with `[keyword]` ( see [GETTING-STARTED.md](GETTING-STARTED.md#naming-the-repository-in-an-issue)), then `make run-issue ISSUE=KAN-n DRY_RUN=1` and `make run-issue ISSUE=KAN-n`. The run needs no terminal prompt; with GitHub and Jira configured the worker makes real draft-PR and Jira writes. Exact commands, the repository error codes and the corporate-CA setup: [GETTING-STARTED.md](GETTING-STARTED.md#fresh-clone-checklist).
 
 ## Safety in one place
 
 - **Access:** the GitHub PAT's repository selection is the authority, checked live at intake, at each baseline read, before the push and before the PR. The issue only names the repository and never grants access. No static allowlist.
 - **Sandboxes:** no network, non-root user, read-only root filesystem, no capabilities, no Docker socket and no secrets. Dependencies come only from verified, read-only bundles.
-- **Validation:** independent of the model. Only validated changes are delivered, always as draft PRs.
+- **Validation:** independent of the model. Only changes that pass it are delivered, always as draft PRs. By default that means static and compile checks, not tests.
 - **Cost:**
   - every model call is recorded and priced;
   - per phase run there are hard caps on model calls and USD, and bounded retries;

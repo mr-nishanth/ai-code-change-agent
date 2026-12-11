@@ -4,7 +4,7 @@ Current-state architecture of the AI Code Change Agent, last re-checked against 
 
 | Document | Audience | Covers |
 |---|---|---|
-| [HLD.md](HLD.md) | leadership, new developers | purpose, scope, system context, runtime units (API, worker, sandboxes, managed and external services, local-only infrastructure), end-to-end workflow with approval gates, refusal, retry and failure paths, infrastructure (local Floci vs. staging/production), security architecture, operations, known limitations, deferred decisions |
+| [HLD.md](HLD.md) | leadership, new developers | purpose, scope, system context, runtime units (webhook Lambda, worker, sandboxes, managed and external services, local-only infrastructure), end-to-end workflow with approval gates, refusal, retry and failure paths, infrastructure (local Floci vs. staging/production), security architecture, operations, known limitations, deferred decisions |
 | [LLD.md](LLD.md) | developers, reviewers | package tree, composition and configuration loading, Jira intake, DynamoDB tables, keys, indexes and transactions, outbox, queue and worker, LangGraph workflow and the Deep Agent, cost ledger, Docker execution and dependency egress, GitHub delivery, durable Jira reporting, artifacts, state machines, configuration and CLI reference, observability, known code findings, deferred items; with `path:line` citations |
 
 Shorter existing summaries: [../ARCHITECTURE.md](../ARCHITECTURE.md), [../SECURITY.md](../SECURITY.md), [../aws/DYNAMODB-DATA-MODEL.md](../aws/DYNAMODB-DATA-MODEL.md).

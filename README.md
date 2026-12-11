@@ -79,22 +79,35 @@ Tick **Add tests** when you create the issue. Only the checkbox counts: writing 
 
 ## Status
 
-Last updated 2026-12-11. A ticked box means it was seen working.
+Last updated 2026-12-11.
+
+### Verified
+
+A ticked box means it was seen working.
 
 - [x] Issue to draft PR, end to end, on local Floci with the worker on a Floci EC2 instance and a real model (Claude Haiku): signed webhook (forwarded locally, because Jira cannot reach a laptop), API Gateway, Lambda, DynamoDB, SQS, EC2 worker, Docker sandbox, agent, validation (39 tests), draft PR, Jira comment. About 2 minutes and USD 0.014
 - [x] `make aws-local-test`: Terraform apply, smoke checks, destroy
-- [x] Default run without tests: verified live (draft PR and Jira comment both say tests were not run; only source files changed)
-- [ ] **Add tests** checkbox: built and unit-tested, not yet run live
-- [ ] `/revise` updates the open PR: built and unit-tested, **live test pending**. It needs a comment from a second Jira account (the reporter or assignee), because ACCA ignores comments from the account whose API token it uses; a live attempt with that account was correctly refused (`revision_comment_from_bot`)
-- [ ] `/revise` after the PR was closed: not supported (refused with `revision_pr_closed`)
-- [x] Custom branch names (`GIT_BRANCH_FORMAT`): verified live with `KAN-{key}` and `KAN-{key}-{id}`
-- [ ] Deployment to real AWS: Terraform written, tested on Floci only (IAM is not enforced there; Bedrock, real EC2 and the approved amd64 images are untested)
-- [ ] Real Jira webhook delivering directly: so far forwarded by hand
-- [x] Several repositories per issue: verified live with two repositories (one draft PR each, one Jira comment)
-- [ ] Attachments: built, not re-verified live in this round
-- [ ] Browser testing: built, not re-verified live in this round
-- [ ] Node.js and Java repositories: not built (Python only)
-- [ ] Linux sandbox acceptance workflow on GitHub: not run for this code
+- [x] Default run without tests, single repository: verified live on 2026-12-11 on local Floci with the worker on a Floci EC2 instance (draft PR and Jira comment both say tests were not run; only source files changed)
+- [x] Several repositories per issue, default run without tests: verified live on 2026-12-11 with two repositories (one draft PR each, one Jira comment)
+- [x] Custom branch names (`GIT_BRANCH_FORMAT`): verified live on 2026-12-11 with `KAN-{key}` and `KAN-{key}-{id}`
+
+### Pending testing
+
+- [ ] "Add tests" checkbox, live. Needs a Checkbox field with option "Add tests" added by hand to the Jira project (team-managed projects cannot get fields through the API), then `JIRA_OPTIONS_FIELD=customfield_<number>`
+- [ ] `/revise` comment, live. Needs a second Jira user as reporter or assignee (ACCA ignores comments from the account whose API token it uses)
+- [ ] `/revise` refused on a closed PR, live
+- [ ] Full test suite on main
+- [ ] Jira attachments, live
+- [ ] Browser testing, live (the approved browser image is amd64; the local Floci instance is arm64)
+- [ ] Linux sandbox acceptance workflow on GitHub (manual)
+- [ ] Real AWS deployment and one end-to-end run (AWS account, region, network, Bedrock model access)
+- [ ] Real Jira webhook calling AWS directly
+
+### Not built yet
+
+- `/revise` on a closed PR (it is refused with `revision_pr_closed`)
+- Node.js and Java repositories (Python only)
+- A uv workspace whose root has an empty dependency list gets no member dependencies installed
 
 ## Quick start
 

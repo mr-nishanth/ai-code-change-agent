@@ -14,9 +14,13 @@ Configure one Jira webhook that sends issue creation events (every issue type) t
 
 ## Repository declaration in the Summary
 
-No Jira custom field is needed. The issue's repositories come **only** from the keywords at the start of its Summary, for example `[billing] Fix invoice rounding` or `[automation, billing] Migrate the workflow` ([ADR-023](decisions/ADR-023-summary-keyword-repository-mapping.md)). Keywords are mapped to repositories by an operator. Format, mapping commands and refusal codes: [MULTI-REPOSITORY.md](MULTI-REPOSITORY.md#choosing-repositories-summary-keywords).
+No Jira custom field is needed to choose repositories (the only optional field is the "Add tests" checkbox, [below](#task-option-add-tests-optional)). The issue's repositories come **only** from the keywords at the start of its Summary, for example `[billing] Fix invoice rounding` or `[automation, billing] Migrate the workflow` ([ADR-023](decisions/ADR-023-summary-keyword-repository-mapping.md)). Keywords are mapped to repositories by an operator. Format, mapping commands and refusal codes: [MULTI-REPOSITORY.md](MULTI-REPOSITORY.md#choosing-repositories-summary-keywords).
 
 **Migration:** the former "Target Repositories" field and its setting are no longer read; remove the setting from `.env`. An issue without a declaration is refused with `repository_declaration_missing`; file a new issue.
+
+## Task option: Add tests (optional)
+
+By default no test is written or run. To let an issue ask for tests, create a **Checkboxes** custom field with one option named exactly `Add tests`, add it to the project's create and edit screens (by hand: team-managed projects cannot get fields through the API), set `JIRA_OPTIONS_FIELD=customfield_<number>` and restart the worker. Any other checked option blocks the attempt (`task_option_unrecognised`). The description is never read for an option.
 
 ## Request contract
 
@@ -33,7 +37,7 @@ No Jira custom field is needed. The issue's repositories come **only** from the 
 | Same delivery id again, same body | 200 `duplicate`. Nothing new is written. |
 | Same delivery id again, **different body** (checked after the signature, by SHA-256) | 422 `delivery_id_conflict` (not 409: Jira retries 409 up to five times). No job, outbox entry or guard is created or changed; a warning `webhook_delivery_id_reused` logs the delivery id, issue key and the first 12 characters of both hashes (never the body). Atlassian documents the identifier as the same across retries but not that retried bodies are identical; 422 is not in its retry list, so a conflicting delivery is not re-sent. |
 | New delivery id for the same issue | 200 `duplicate`. Recorded as `DUPLICATE_ISSUE`; no second request or job. |
-| Out of scope (project, type or event) | 200 `ignored`, with the reason recorded |
+| Out of scope (project or event) | 200 `ignored`, with the reason recorded |
 | Comment: ordinary text, `/revise` without usable feedback, platform report, `comment_updated`/`comment_deleted`, issue without a request | 200 `ignored` (`comment_not_a_command`, `comment_command_invalid`, `comment_from_bot`, `comment_event_not_executed`, `revision_request_unknown`); never executed |
 | Comment: valid `/revise` on a known issue (any author; the worker authorises) | 200 `accepted`: comment guard, revision record and `code_change.revise` job in one transaction |
 | Same comment again (new delivery id) | 200 `duplicate` (`DUPLICATE_COMMENT`), no second job |
