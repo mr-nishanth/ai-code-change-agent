@@ -38,7 +38,7 @@ On AWS, the worker reads its secrets from Secrets Manager and sends its logs to 
 | Dependencies | The tests need packages (**Add tests** only) | The worker prepares a hash-locked wheel bundle, mounted read-only |
 | Documentation search | The agent needs current library docs | Two tools limited to trusted documentation hosts, run outside the sandbox |
 | Independent validation | Do not trust the agent's own report | A fresh container rebuilds the change and checks it (scope, protected paths, secrets, size limits, compile); it alone decides whether a PR is allowed |
-| Tests on request | Your repository has tests, or you want them | Tick **Add tests**: the agent writes tests and the repository's tests must pass. Otherwise no test file is touched and no test runs |
+| Tests on request | Your repository has tests, or you want them | Tick **Add tests**: the agent writes tests and the repository's tests must pass (if the packages cannot be installed at all, the draft PR says tests were not run). Otherwise no test file is touched and no test runs |
 | Repair cycles | A first attempt does not compile or fails its tests | The failure goes back to the agent (3 cycles by default) |
 | Approval gates | Control what gets published | Plan and final gate, automatic by default; in staging and production a person approves the final one |
 | Draft PR only | A human stays in charge | Never merges, never force-pushes, never writes the default branch |
@@ -75,7 +75,7 @@ Without the checkbox, ACCA does not run tests, does not add, change or delete te
 2. Add the field to your project's create and edit screens.
 3. Look up the field id (`customfield_<number>`), set `JIRA_OPTIONS_FIELD=customfield_<number>` in `.env` and restart the worker.
 
-Tick **Add tests** when you create the issue. Only the checkbox counts: writing "add tests" in the description does nothing. With it, a repository whose tests cannot run or do not pass gets no pull request, with one exception: when its packages cannot be installed at all (a source-only package such as PySpark, a private package that is not on the index, an unsupported Python version or platform), you still get a draft pull request with the written tests. It says **TESTS NOT RUN** and why.
+Tick **Add tests** when you create the issue. Only the checkbox counts: writing "add tests" in the description does nothing. With it, a repository whose tests cannot run or do not pass gets no pull request, with one exception: when its packages cannot be installed at all (a source-only package such as PySpark, a private package that is not on the index, an unsupported Python version or platform), you still get a draft pull request with the written tests. It says **TESTS NOT RUN** and why. An index outage or expired credentials still blocks, as does a missing package that only the agent asked for, and a `/revise` that could not run its tests on a pull request whose tests passed.
 
 ## Status
 
@@ -97,6 +97,7 @@ A ticked box means it was seen working.
 - [ ] `/revise` comment, live. Needs a second Jira user as reporter or assignee (ACCA ignores comments from the account whose API token it uses)
 - [ ] `/revise` refused on a closed PR, live
 - [ ] Full test suite on main
+- [ ] Skipping dependencies without "Add tests", and the TESTS NOT RUN fallback when packages cannot be installed, live (automated tests only; no live run or real package index)
 - [ ] Jira attachments, live
 - [ ] Browser testing, live (the approved browser image is amd64; the local Floci instance is arm64)
 - [ ] Linux sandbox acceptance workflow on GitHub (manual)

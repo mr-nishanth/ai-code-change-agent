@@ -613,6 +613,8 @@ BRANCH_CONFLICT = "branch_conflict"  # the delivery branch name is taken by othe
 SLOT_UNUSED_LINE = "No revision slot was used."
 # a revision attempt without the comment/pull request re-check wired never runs or pushes
 REVISION_CHECK_UNAVAILABLE = "revision_check_unavailable"
+# a revision whose tests cannot run, on a pull request whose body says they passed
+REVISION_TESTS_NOT_RUNNABLE = "revision_tests_not_runnable"
 IMPLEMENTATION_BLOCKED = "implementation_blocked"  # the agent reported blocked and changed nothing
 DELIVERY_UNKNOWN = "delivery_outcome_unknown"  # a dead job left the attempt in DELIVERING
 FAILURE_REPORT_UNSAVED = "failure_report_unsaved"
@@ -1156,11 +1158,16 @@ class CodeChangeSteps:
         return doc.dependency
 
     async def _record_unobtainable(
-        self, a: CodeChangeAttempt, error: DependencyPolicyError
+        self,
+        a: CodeChangeAttempt,
+        error: DependencyPolicyError,
+        declared: Collection[str] = (),
     ) -> Unobtainable:
-        """Record an allow-listed failure (`unobtainable`); any other is raised again."""
+        """Record an allow-listed failure (`unobtainable`); any other is raised again. A package
+        the index does not have is tolerated only when the repository declares it (`declared`): a
+        name only the plan asks for may be invented or injected."""
         found = unobtainable(error)
-        if found is None:
+        if found is None or (found.absent and found.package not in declared):
             raise error
         _log.warning(
             "tests_not_run_dependencies_unobtainable",
@@ -1455,7 +1462,8 @@ class CodeChangeSteps:
                     # never after an earlier cycle worked with a bundle
                     if await self._latest_optional(a, ArtifactKind.DEPENDENCY_LOCK) is not None:
                         raise
-                    missing = await self._record_unobtainable(a, exc)
+                    declared = {r.name for r in discovered.provisioned}
+                    missing = await self._record_unobtainable(a, exc, declared)
             if missing is not None:
                 story = replace(story, packages_unavailable=missing.text())
             if bundle is not None:
@@ -1624,6 +1632,8 @@ class CodeChangeSteps:
             )
             if not report.passed and not report.tests_not_run:
                 return await self._not_passed(a, report, cs_sha)
+            if a.is_revision and report.unobtainable and await self._pull_request_tested(a):
+                return await self._block(a.id, REVISION_TESTS_NOT_RUNNABLE)
             claim = current_claim()
             refusals = delivery_refusals(  # without tests: the explicit no-tests branch
                 report,
@@ -1650,6 +1660,27 @@ class CodeChangeSteps:
             return StepResult(a.status.value)
         except Exception as exc:
             return await self._fail_unless_transient(attempt_id, exc)
+
+    async def _pull_request_tested(self, a: CodeChangeAttempt) -> bool:
+        """Whether the attempt that opened a revision's pull request, and so wrote its body,
+        passed its tests. True when that cannot be established (fail closed)."""
+        first = a
+        while first.parent_attempt_id is not None:
+            first = await self._attempt(first.parent_attempt_id)
+        if not (first.manifest_ref and first.manifest_sha256):
+            return True
+        scope = self._scope(first)
+        manifest = await load_verified(
+            self._d.artifacts, scope, first.manifest_ref, first.manifest_sha256, DeliveryManifest
+        )
+        report = await load_verified(
+            self._d.artifacts,
+            scope,
+            manifest.validation_report_ref,
+            manifest.validation_report_sha256,
+            ValidationReport,
+        )
+        return report.passed
 
     async def _not_passed(
         self, a: CodeChangeAttempt, report: ValidationReport, changeset_sha256: str

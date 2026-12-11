@@ -15,6 +15,7 @@ import pytest
 from ai_code_change_agent.domain.dependencies.policy import (
     DependencyPolicyError,
     DependencyRequest,
+    unobtainable,
     validate_requests,
 )
 from ai_code_change_agent.execution.docker import dependencies as deps_mod
@@ -707,3 +708,55 @@ async def test_install_disk_full_publishes_nothing_and_a_later_prepare_works(
     docker.block = False
     bundle = await preparer(tmp_path, docker).prepare(req("flask==3.1.0"))
     assert bundle is not None and bundle.packages
+
+
+NO_MATCH = (
+    b"ERROR: Could not find a version that satisfies the requirement Py_Spark==3.5.0 "
+    b"(from versions: none)\nERROR: No matching distribution found for Py_Spark==3.5.0\n"
+)
+
+
+class IndexAnswers(PublishedVerifier):
+    def __init__(self, status: int | None) -> None:
+        super().__init__()
+        self.status = status
+        self.asked: list[str] = []
+
+    def project_status(self, name: str) -> int | None:
+        self.asked.append(name)
+        return self.status
+
+
+@pytest.mark.parametrize(
+    ("status", "detail"),
+    [
+        (200, "no_usable_wheel:py-spark"),
+        (404, "not_on_index:py-spark"),
+        # pip prints the same line for these: an outage or expired credentials, never a fallback
+        (401, "no_matching_distribution"),
+        (403, "no_matching_distribution"),
+        (429, "no_matching_distribution"),
+        (500, "no_matching_distribution"),
+        (503, "no_matching_distribution"),
+        (None, "no_matching_distribution"),
+    ],
+)
+async def test_a_missing_distribution_is_confirmed_with_the_index(
+    tmp_path: Path, status: int | None, detail: str
+) -> None:
+    index = IndexAnswers(status)
+    with pytest.raises(DependencyPolicyError) as refused:
+        await preparer(tmp_path, FakeDocker(fail=NO_MATCH), verifier=index).prepare(
+            req("py-spark==3.5.0")
+        )
+    assert (refused.value.code, refused.value.detail) == ("dependency_wheel_unavailable", detail)
+    assert index.asked == ["py-spark"]
+    assert (unobtainable(refused.value) is not None) is (status in (200, 404))
+
+
+async def test_an_unnamed_missing_distribution_is_never_unobtainable(tmp_path: Path) -> None:
+    index = IndexAnswers(404)
+    docker = FakeDocker(fail=b"ERROR: No matching distribution found for \n")
+    with pytest.raises(DependencyPolicyError) as refused:
+        await preparer(tmp_path, docker, verifier=index).prepare(req("flask"))
+    assert unobtainable(refused.value) is None and index.asked == []

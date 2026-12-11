@@ -33,7 +33,8 @@ Jira issue created (Summary: "[keyword] Title")
                the plan, with it a test command exists -> approved (bound to the plan's hash). Staging/production delivery does not change this gate
   4 deps       only with "Add tests", for the repository's and the plan's packages: a trusted resolver container on an internal network
                downloads hash-locked wheels -> read-only bundle mounted into the offline sandbox
-               (ADR-010, DYNAMIC-DEPENDENCY-PROVISIONING.md)
+               (ADR-010, DYNAMIC-DEPENDENCY-PROVISIONING.md); packages that cannot be obtained
+               -> no bundle, no test run, the draft PR says TESTS NOT RUN
   5 implement  Deep Agent in a writable offline sandbox: edits, reports. It writes and runs tests
                only when the issue ticked "Add tests"
   6 validate   independent engine: fresh rebuild and static checks. Default: compile the changed

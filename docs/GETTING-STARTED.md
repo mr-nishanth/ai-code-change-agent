@@ -72,12 +72,12 @@ Behind a TLS-inspecting proxy the Python wheel index and the base-image build fa
    - **Image build:** the PEM is passed as the BuildKit secret `corporate_ca` and exists only inside the dependency-install step, as a temporary bundle (system bundle plus your CA) deleted in the same step. It is not in any layer, `/tmp` or environment of the image, and `update-ca-certificates` is not used. Hash checking stays on.
    - **Dependency resolver:** certificate blocks only are taken from the PEM (keys and other text dropped, at most 1 MiB), added to the resolver container's default trust store in a private 0600 temporary file, mounted read-only with `PIP_CERT` and `SSL_CERT_FILE`, and removed afterwards. The installer, the coding sandbox and the egress proxy are unchanged.
 
-Troubleshooting dependency failures:
+Troubleshooting dependency failures (dependencies are prepared only for issues with "Add tests"):
 
 | Code | Meaning | What to do |
 |---|---|---|
 | `dependency_tls_certificate_error` (TLS_CERTIFICATE_ERROR) | the resolver rejected the index certificate | set `CORPORATE_CA_FILE` to the root PEM of the inspecting proxy (if it is already set, it is the wrong or incomplete root) |
-| `dependency_wheel_unavailable` (WHEEL_UNAVAILABLE) | no matching wheel, and no TLS or network marker | the package has no wheel for this platform or version; not a certificate problem |
+| `dependency_wheel_unavailable` (WHEEL_UNAVAILABLE) | no matching wheel, and no TLS or network marker | the package has no wheel for this platform or version, or is not on the index: the run then delivers a TESTS NOT RUN draft. It blocks when the index did not confirm this (error, 401, 429, 5xx) or only the agent's plan named a missing package |
 | `dependency_network_error` (DEPENDENCY_NETWORK_ERROR) | the detail is a reason token such as `proxy_denied`, `name_resolution`, `connection_refused`, `timeout` | check network, VPN and the proxy allow-list for the index host |
 
 Not verified: a real Netskope-intercepted fetch (the tests use a throwaway CA and a local HTTPS index), the checklist on a second laptop, and the host-side metadata check (`dependency_metadata_unavailable` can still occur under interception, because it runs in the worker's own trust store; point `SSL_CERT_FILE` at the PEM for the worker if it does).

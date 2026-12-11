@@ -55,6 +55,7 @@ from ai_code_change_agent.domain.dependencies.policy import (
     merge_two_requests,
     parse_manifest_requirement,
     specifiers_compatible,
+    unobtainable,
     validate_python_requirement,
     validate_requests,
     wheel_identity,
@@ -789,6 +790,38 @@ def _wheel_matches_env(filename: str, env: TargetEnvironment) -> tuple[bool, boo
     return matches_platform, matches_python
 
 
+def _check_lock_source(src: object, norm: str, expected_index_url: str | None) -> None:
+    if not isinstance(src, dict) or set(src.keys()) != {"registry"}:
+        raise DependencyPolicyError(
+            DependencyFailureCode.MANIFEST_INVALID, detail=f"unsafe_lock_source:{norm}"
+        )
+    reg_url = _validate_https_url(src["registry"], detail=f"unsafe_registry_url:{norm}")
+    if expected_index_url is not None and reg_url.rstrip("/") != expected_index_url.rstrip("/"):
+        raise DependencyPolicyError(
+            DependencyFailureCode.MANIFEST_INVALID, detail=f"unexpected_registry:{norm}"
+        )
+
+
+def _refuse_unsafe_lock(reader: _RepoReader, expected_index_url: str | None) -> None:
+    """Every locked package's source and wheel URLs, whatever the parser reached: run before a
+    refusal that may be tolerated (`unobtainable`), so it never hides an unsafe lock."""
+    if not reader.exists_regular("uv.lock"):
+        return
+    packages = _read_toml(reader, "uv.lock", "invalid_uv_lock_toml").get("package")
+    for pkg in packages if isinstance(packages, list) else ():
+        if not isinstance(pkg, dict):
+            continue
+        src = pkg.get("source")
+        if isinstance(src, dict) and ("editable" in src or "virtual" in src):
+            continue  # the project itself and its workspace members
+        norm = str(canonicalize_name(str(pkg.get("name"))))
+        _check_lock_source(src, norm, expected_index_url)
+        wheels = pkg.get("wheels")
+        for wheel in wheels if isinstance(wheels, list) else ():
+            if isinstance(wheel, dict):
+                _validate_https_url(wheel.get("url"), detail=f"unsafe_wheel_url:{norm}")
+
+
 def _parse_uv_lock(
     reader: _RepoReader,
     env: TargetEnvironment,
@@ -919,16 +952,7 @@ def _parse_uv_lock(
     ) -> DependencyRequest:
         norm = str(canonicalize_name(pkg["name"]))
         ver = str(pkg["version"])
-        src = pkg.get("source")
-        if not isinstance(src, dict) or set(src.keys()) != {"registry"}:
-            raise DependencyPolicyError(
-                DependencyFailureCode.MANIFEST_INVALID, detail=f"unsafe_lock_source:{norm}"
-            )
-        reg_url = _validate_https_url(src["registry"], detail=f"unsafe_registry_url:{norm}")
-        if expected_index_url is not None and reg_url.rstrip("/") != expected_index_url.rstrip("/"):
-            raise DependencyPolicyError(
-                DependencyFailureCode.MANIFEST_INVALID, detail=f"unexpected_registry:{norm}"
-            )
+        _check_lock_source(pkg.get("source"), norm, expected_index_url)
 
         wheels = pkg.get("wheels", [])
         if not isinstance(wheels, list):
@@ -1433,6 +1457,10 @@ def _discover(
         selected = _select(
             reader, env=env, max_packages=max_packages, expected_index_url=expected_index_url
         )
+    except DependencyPolicyError as exc:
+        if unobtainable(exc) is not None:  # a security failure wins over a tolerable one
+            _refuse_unsafe_lock(reader, expected_index_url)
+        raise
     except RecursionError:  # nesting deeper than any real manifest (include groups, markers)
         raise DependencyPolicyError(
             DependencyFailureCode.MANIFEST_INVALID, detail="manifest_nesting_too_deep"

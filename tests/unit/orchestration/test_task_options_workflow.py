@@ -246,6 +246,7 @@ async def test_a_revision_follows_the_default_and_snapshots_its_own_options(
 
 # a manifest discovery refuses outright (a case a default run must never reach)
 UNREADABLE_MANIFEST = {"requirements.txt": b"-e ../other\n"}
+PYSPARK = {"requirements.txt": b"pyspark==3.5.0\n"}
 
 
 @pytest.mark.parametrize(
@@ -337,7 +338,8 @@ def assert_reported_untested(rig: Rig, reason: str) -> None:
 @pytest.mark.parametrize(
     ("code", "detail", "reason"),
     [
-        ("dependency_wheel_unavailable", "no_matching_distribution", "wheel_unavailable"),
+        ("dependency_wheel_unavailable", "no_usable_wheel:pyspark", "wheel_unavailable"),
+        ("dependency_wheel_unavailable", "not_on_index:pyspark", "not on the package index"),
         ("dependency_platform_unsupported", "no_linux_wheel:pyspark", "package pyspark"),
         ("dependency_python_unsupported", "requires_python", "python_unsupported"),
     ],
@@ -382,6 +384,7 @@ async def test_add_tests_with_a_source_only_lock_entry_never_calls_the_preparer(
         ("dependency_tls_certificate_error", None),
         ("dependency_preparation_timeout", None),
         ("dependency_wheel_unavailable", None),  # not a wheel in the download directory
+        ("dependency_wheel_unavailable", "no_matching_distribution"),  # unconfirmed by the index
         ("dependency_something_new", "sdist_only:x"),
     ],
 )
@@ -403,7 +406,7 @@ async def test_packages_that_vanish_after_implementation_still_block(tmp_path: P
         async def prepare(self, requests: Any) -> Any:
             if self.calls:
                 raise DependencyPolicyError(
-                    "dependency_wheel_unavailable", detail="no_matching_distribution"
+                    "dependency_wheel_unavailable", detail="no_usable_wheel:flask"
                 )
             return await super().prepare(requests)
 
@@ -435,3 +438,49 @@ async def test_add_tests_with_an_unsupported_target_in_the_manifest_delivers_unt
     assert (await run(rig)).status is S.COMPLETED
     assert not ran_tests(rig)
     assert_reported_untested(rig, reason)
+
+
+@pytest.mark.parametrize(
+    ("detail", "delivered_"),
+    [("not_on_index:evil-pkg", False), ("no_usable_wheel:evil-pkg", True)],
+)
+async def test_a_package_only_the_plan_names_falls_back_only_when_it_exists(
+    tmp_path: Path, detail: str, delivered_: bool
+) -> None:
+    """A name the model invented (or was told to add) is not on the index: that blocks."""
+    preparer = RefusingPreparer(tmp_path / "deps", "dependency_wheel_unavailable", detail)
+    rig = await rig_with(tmp_path, "Add tests", dependencies=preparer)
+    workflow.FakeAgent.plan_result = plan_with(dependencies=["evil-pkg"])
+    try:
+        a = await run(rig)
+    finally:
+        workflow.FakeAgent.plan_result = None
+    if delivered_:
+        assert a.status is S.COMPLETED, a.failure_code
+    else:
+        assert (a.status, a.failure_code) == (S.BLOCKED, "dependency_wheel_unavailable")
+        assert rig.publisher.requests == []
+
+
+@pytest.mark.parametrize("first_tested", [True, False], ids=["tested-pr", "untested-pr"])
+async def test_a_revision_never_adds_unrun_tests_to_a_tested_pull_request(
+    tmp_path: Path, first_tested: bool
+) -> None:
+    """The revision cannot rewrite the pull request body, which may say that tests passed."""
+    preparer = RefusingPreparer(
+        tmp_path / "deps", "dependency_wheel_unavailable", "not_on_index:pyspark"
+    )
+    # the first attempt asks for tests; with a manifest its packages are unobtainable
+    reader = None if first_tested else StubReader({**workflow.FILES, **PYSPARK})
+    ctx = await delivered(tmp_path, dependencies=preparer, reader=reader)
+    if first_tested:
+        _patch_baseline_files(ctx.rig, PYSPARK)
+    revision = await ctx.revise()
+    _, second = await ctx.attempts()
+    if not first_tested:
+        assert revision.status is RevisionStatus.REVISION_DELIVERED, second.failure_code
+        return
+    assert (second.status, second.failure_code) == (S.BLOCKED, "revision_tests_not_runnable")
+    assert ctx.publisher.updates == []
+    text = ctx.reporter.reports[-1][1]
+    assert "revision_tests_not_runnable" in text and "validated with tests" in text

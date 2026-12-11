@@ -71,13 +71,17 @@ class DependencyPolicyError(Exception):
 @dataclass(frozen=True)
 class Unobtainable:
     """Why the repository's packages cannot be obtained: a fixed code and, when the platform
-    knows it, the package."""
+    knows it, the package. `absent`: the index has no such project."""
 
     code: str
     package: str | None = None
+    absent: bool = False
 
     def text(self) -> str:
-        return f"{self.code} (package {self.package})" if self.package else self.code
+        if not self.package:
+            return self.code
+        where = ", not on the package index" if self.absent else ""
+        return f"{self.code} (package {self.package}{where})"
 
 
 # The allow-list of failures that mean "no wheel exists for the execution target": with "Add
@@ -85,12 +89,17 @@ class Unobtainable:
 # (None: any). Everything else blocks: integrity, security and temporary failures, and a
 # wheel_unavailable without one of these tokens (an unexpected file in the download).
 _UNOBTAINABLE: dict[str, frozenset[str] | None] = {
-    DependencyFailureCode.WHEEL_UNAVAILABLE: frozenset({"sdist_only", "no_matching_distribution"}),
+    # pip's bare "no_matching_distribution" is not listed: it also follows an index 5xx, 429 or
+    # 401, so the worker asks the index first (no_usable_wheel: 200, not_on_index: 404)
+    DependencyFailureCode.WHEEL_UNAVAILABLE: frozenset(
+        {"sdist_only", "no_usable_wheel", "not_on_index"}
+    ),
     DependencyFailureCode.PYTHON_UNSUPPORTED: None,
     DependencyFailureCode.PLATFORM_UNSUPPORTED: None,
 }
 _PACKAGE_DETAIL = re.compile(
-    r"(?:sdist_only|no_linux_wheel|no_py[0-9]+_wheel|resolution_markers):([a-z0-9-]{1,100})"
+    r"(?:sdist_only|no_usable_wheel|not_on_index|no_linux_wheel|no_py[0-9]+_wheel"
+    r"|resolution_markers):([a-z0-9-]{1,100})"
 )
 
 
@@ -103,7 +112,9 @@ def unobtainable(error: DependencyPolicyError) -> Unobtainable | None:
     if tokens is not None and detail.partition(":")[0] not in tokens:
         return None
     named = _PACKAGE_DETAIL.fullmatch(detail)
-    return Unobtainable(str(error.code), named.group(1) if named else None)
+    return Unobtainable(
+        str(error.code), named.group(1) if named else None, detail.startswith("not_on_index:")
+    )
 
 
 @dataclass(frozen=True)

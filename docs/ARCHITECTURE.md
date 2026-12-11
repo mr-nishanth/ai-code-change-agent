@@ -79,7 +79,7 @@ sequenceDiagram
 
 `PENDING -> PREPARING -> PLANNING -> AWAITING_PLAN_APPROVAL -> IMPLEMENTING -> VALIDATING -> AWAITING_FINAL_APPROVAL -> DELIVERING -> REPORTING -> COMPLETED`
 
-- A bounded repair loops `VALIDATING -> IMPLEMENTING`, only after a FAILED validation. A validation that could not prove anything (a BLOCKED report) and a `dependency_*` policy failure end the attempt `BLOCKED` with a reason code and no repair cycle (LLD 7.4).
+- A bounded repair loops `VALIDATING -> IMPLEMENTING`, only after a FAILED validation. A validation that could not prove anything (a BLOCKED report) and a `dependency_*` policy failure end the attempt `BLOCKED` with a reason code and no repair cycle (LLD 7.4). Dependencies are prepared only with "Add tests"; packages that cannot be obtained then end in a TESTS NOT RUN draft instead ([DYNAMIC-DEPENDENCY-PROVISIONING.md](DYNAMIC-DEPENDENCY-PROVISIONING.md#packages-that-cannot-be-obtained)).
 - An attempt waiting at an approval gate can become `FAILED` only with `checkpoint_expired`: its LangGraph checkpoint expired (`CHECKPOINT_TTL_DAYS`) before the approval, so it cannot resume.
 - Terminal states: `COMPLETED`, `BLOCKED`, `FAILED`, `CANCELLED`, `REJECTED`.
 - Every transition goes through the domain (`CodeChangeAttempt.transition`).
