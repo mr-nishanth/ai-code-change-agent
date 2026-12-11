@@ -77,6 +77,7 @@ from ai_code_change_agent.application.jira.comment_lines import (
     VALIDATION_OPT_OUT_NOT_SUPPORTED_FOR_REVISION,
     blocked_by_validation,
     blocked_notice,
+    branch_exists_line,
     clarification_detail,
     evidence_summary,
     safe_line,
@@ -611,6 +612,7 @@ _EXHAUSTED_ADVICE = (
     "should check the services it depends on (GitHub, Jira, the model provider, AWS). " + _NEW_STORY
 )
 PR_HEAD_CHANGED = "pr_head_changed"  # a revision found the pull request moved (ADR-022)
+BRANCH_CONFLICT = "branch_conflict"  # the delivery branch name is taken by other commits
 # a revision attempt that ended before any agent ran gave its reservation back (ADR-022)
 SLOT_UNUSED_LINE = "No revision slot was used."
 # a revision attempt without the comment/pull request re-check wired never runs or pushes
@@ -1821,6 +1823,7 @@ class CodeChangeSteps:
             baseline_tree_hash=baseline.tree_hash,
             result_tree_hash=manifest.result_tree_hash,
             branch=manifest.branch,
+            issue_key=manifest.issue_key,
             changes=doc.changes(),
             commit_message=manifest.commit_message,
             commit_time=manifest.commit_time,
@@ -2190,6 +2193,12 @@ class CodeChangeSteps:
             return await self._validation_detail(a)
         if a.failure_code == REQUIRED_PERMISSION_MISSING:
             return await self._permission_detail(a)
+        if a.failure_code == BRANCH_CONFLICT and a.manifest_ref and a.manifest_sha256:
+            manifest = await load_verified(
+                self._d.artifacts, self._scope(a), a.manifest_ref, a.manifest_sha256,
+                DeliveryManifest,
+            )  # fmt: skip
+            return branch_exists_line(manifest.branch)
         if a.failure_code == IMPLEMENTATION_BLOCKED:
             return await self._blocked_detail(a)
         if a.failure_code != "story_needs_clarification":

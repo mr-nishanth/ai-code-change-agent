@@ -37,7 +37,7 @@ On AWS, the worker reads its secrets from Secrets Manager and sends its logs to 
 | Repair cycles | A first attempt fails its tests | The failure goes back to the agent (3 cycles by default) |
 | Approval gates | Control what gets published | Plan and final gate, automatic by default; in staging and production a person approves the final one |
 | Draft PR only | A human stays in charge | Never merges, never force-pushes, never writes the default branch |
-| Your branch names | Match your team's convention | Optional `GIT_BRANCH_FORMAT`, for example `feature/{key}` gives `feature/KAN-67-3f9c1a7b2e04` ([details](docs/CONFIGURATION.md#branch-names)) |
+| Your branch names | Match your team's convention | Optional `GIT_BRANCH_FORMAT`, used exactly as written: `feature/{key}` gives `feature/KAN-67`. An existing branch is never overwritten ([details](docs/CONFIGURATION.md#branch-names)) |
 | Jira report | See the outcome where you asked | One comment: PR link, summary and checks, or why it stopped. Retried if Jira is down |
 | Review changes with `/revise` | Ask for a fix on the open PR | The reporter or assignee comments `/revise <feedback>`; one commit is added to the same PR (3 times by default; single-repository issues) |
 | Several repositories | One issue spans a service and its client | `[api, client] Title`; one isolated run and draft PR per repository, in dependency order |

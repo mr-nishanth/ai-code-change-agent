@@ -76,6 +76,7 @@ class DeliveryRequest:
     baseline_tree_hash: str
     result_tree_hash: str
     branch: str
+    issue_key: str  # the Story's Jira key: the publisher writes no branch without it
     changes: tuple[FileChange, ...]
     commit_message: str
     commit_time: datetime

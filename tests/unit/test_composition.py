@@ -334,6 +334,25 @@ async def test_the_worker_reaps_stale_workspaces_once_at_startup(
     assert len(calls) == 1
 
 
+async def test_the_worker_takes_its_branch_names_from_git_branch_format(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GIT_BRANCH_FORMAT", "KAN/{key}")
+    built: list[Any] = []
+    real = CodeChangeSteps
+
+    def steps(deps: Any) -> Any:
+        built.append(deps)
+        return real(deps)
+
+    async def reaper(self: object, *a: object) -> int:
+        return 0
+
+    monkeypatch.setattr(composition, "CodeChangeSteps", steps)
+    await _worker_start(tmp_path, monkeypatch, reaper)
+    assert [deps.branch_format for deps in built] == ["KAN/{key}"]
+
+
 @pytest.mark.parametrize("error", [OSError("docker down"), TimeoutError()])
 async def test_a_failing_workspace_reaper_does_not_abort_worker_startup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: Exception

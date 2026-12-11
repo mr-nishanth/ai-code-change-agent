@@ -9,7 +9,8 @@ exception for a same-PR review revision (ADR-022, `update_existing_branch`): PAT
 pull request's own branch ref with `force: false`, to a commit whose parent is the
 branch's current head (a fast-forward; GitHub refuses anything else). There is no force, no
 history rewrite, no merge, no delete, no second pull request and no write to the default branch,
-and the only branches written are names ACCA could have generated (`is_delivery_branch`).
+and the only branches written hold the request's own issue key (`is_delivery_branch`). A branch
+that already exists with any other commit is `branch_conflict`: never overwritten.
 Remote state is re-read before every write so a retry after an unknown outcome reconciles instead
 of duplicating.
 The repository is re-checked live (id, default branch, archived, access) before the first write
@@ -233,7 +234,9 @@ class GitHubPublisher:
             raise DeliveryError("target_identity_invalid")
         if not t.provider_repository_id.isdigit() or not valid_default_branch(t.default_branch):
             raise DeliveryError("target_identity_invalid")
-        if not is_delivery_branch(request.branch) or not _SHA1.fullmatch(request.base_commit_sha):
+        if not is_delivery_branch(request.branch, request.issue_key):
+            raise DeliveryError("delivery_request_invalid")
+        if not _SHA1.fullmatch(request.base_commit_sha):
             raise DeliveryError("delivery_request_invalid")
         if (request.pull_request is None and not update) or not request.baseline:
             raise DeliveryError("delivery_request_invalid")
@@ -530,12 +533,16 @@ class GitHubPublisher:
         if not isinstance(listing, list) or not all(isinstance(p, dict) for p in listing):
             raise DeliveryError(UNEXPECTED_RESPONSE)
         found = [p for p in listing if (p.get("head") or {}).get("ref") == request.branch]
-        if not found:
-            return None
         for pr in found:
             if self._matches(pr, request, commit):
                 return int(pr["number"])
-        raise DeliveryError("pull_request_conflict")  # closed, merged or another head: not reused
+        # A closed pull request of another commit is from an earlier use of the name (a branch
+        # since deleted). Ours closed or merged, or any other still open, is never replaced.
+        if any(
+            p.get("state") != "closed" or (p.get("head") or {}).get("sha") == commit for p in found
+        ):
+            raise DeliveryError("pull_request_conflict")
+        return None
 
     @staticmethod
     def _matches(pr: dict[str, Any], request: DeliveryRequest, commit: str) -> bool:

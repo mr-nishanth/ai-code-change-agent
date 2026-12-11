@@ -1,9 +1,10 @@
-"""Delivery branch names: ACCA's default, or the team's GIT_BRANCH_FORMAT.
+"""Delivery branch names: ACCA's default, or the team's GIT_BRANCH_FORMAT, exactly as written.
 
 Only verified identifiers go into a name: the Jira issue key (matched against its strict pattern),
-the attempt number and a short hex id. Whatever the format, every name ACCA generates keeps the
-issue key and the id, so the publisher can refuse any other branch without knowing which format
-was configured when the branch was created (a revision of an older pull request still works).
+the attempt number and a short hex id. Every name holds the issue key, so the publisher can refuse
+any other branch without knowing which format was configured when the branch was created (a
+revision of an older pull request still works). A format without {id} or {attempt} can name a
+branch that already exists; the publisher never touches one that is not its delivery's own.
 """
 
 import hashlib
@@ -19,9 +20,6 @@ _PLACEHOLDERS = ("key", "key_lower", "attempt", "id")
 _PLACEHOLDER = re.compile(r"\{([^{}]*)\}")
 _SAFE = re.compile(r"[A-Za-z0-9._/-]*")
 _ISSUE_KEY = re.compile(r"[A-Z][A-Z0-9_]{0,63}-[0-9]{1,10}")
-# The two parts of a custom name, each set apart from other letters and digits.
-_KEY_PART = re.compile(rf"(?<![A-Za-z0-9]){_ISSUE_KEY.pattern}(?![A-Za-z0-9])")
-_ID_PART = re.compile(r"(?<![A-Za-z0-9])[0-9a-f]{12}(?![A-Za-z0-9])")
 _LONG_KEY = "A" * 32 + "-" + "9" * 10  # what a format is checked with at startup
 
 
@@ -38,20 +36,25 @@ def _valid_ref(name: str) -> bool:
     )
 
 
-def is_delivery_branch(name: str) -> bool:
-    """Whether ACCA could have generated `name`: the default shape, or a safe ref of bounded length
-    holding an issue key and a short id. The only branches the publisher ever writes."""
-    return DEFAULT_BRANCH.fullmatch(name) is not None or (
+def is_delivery_branch(name: str, issue_key: str) -> bool:
+    """Whether `name` is a branch of this issue: the default name of its key, or a safe ref of
+    bounded length holding the key as written, set apart from other letters and digits. The only
+    branches the publisher ever writes."""
+    if _ISSUE_KEY.fullmatch(issue_key) is None:
+        return False
+    if DEFAULT_BRANCH.fullmatch(name) and re.fullmatch(
+        rf"aica/{re.escape(issue_key.lower())}-a[0-9]+-[0-9a-f]{{12}}", name
+    ):
+        return True
+    return (
         len(name) <= MAX_BRANCH_LENGTH
         and _valid_ref(name)
-        and _KEY_PART.search(name) is not None
-        and _ID_PART.search(name) is not None
+        and re.search(rf"(?<![A-Za-z0-9]){re.escape(issue_key)}(?![A-Za-z0-9])", name) is not None
     )
 
 
 def checked_branch_format(value: str) -> str:
-    """The format to use, with `-{id}` appended when it has no {id} (a name must be unique per
-    attempt). ValueError says what is wrong."""
+    """`value`, when every name it can give is a delivery branch. ValueError says what is wrong."""
     names = _PLACEHOLDER.findall(value)
     allowed = ", ".join(f"{{{p}}}" for p in _PLACEHOLDERS)
     if unknown := [n for n in names if n not in _PLACEHOLDERS]:
@@ -63,19 +66,17 @@ def checked_branch_format(value: str) -> str:
     if "key" not in names:
         msg = "the placeholder {key} is required"
         raise ValueError(msg)
-    full = value if "id" in names else f"{value}-{{id}}"
-    sample = _fill(full, _LONG_KEY, 9999, "0" * 12)
+    sample = _fill(value, _LONG_KEY, 9999, "0" * 12)
     if len(sample) > MAX_BRANCH_LENGTH:
         msg = f"the branch name could be longer than {MAX_BRANCH_LENGTH} characters"
         raise ValueError(msg)
-    # the appended id must not hide a format that is no branch name by itself ("feature/{key}/")
-    if not (_valid_ref(_fill(value, _LONG_KEY, 9999, "0" * 12)) and _valid_ref(sample)):
+    if not _valid_ref(sample):
         msg = "it is not a valid git branch name"
         raise ValueError(msg)
-    if not is_delivery_branch(sample):
-        msg = "separate {key} and {id} from other letters and digits with '/', '-', '_' or '.'"
+    if not is_delivery_branch(sample, _LONG_KEY):
+        msg = "separate {key} from other letters and digits with '/', '-', '_' or '.'"
         raise ValueError(msg)
-    return full
+    return value
 
 
 def branch_name(
@@ -86,16 +87,17 @@ def branch_name(
     *,
     branch_format: str | None = None,
 ) -> str:
-    """The same attempt and changeset always give the same name (a resumed delivery finds its
-    branch); another attempt gives another one."""
+    """The same attempt and changeset always give the same name, so a resumed delivery finds its
+    branch. Another attempt gives another one by default, or when the format has {id} or
+    {attempt}."""
     if branch_format is None:
         name = f"aica/{issue_key.lower()}-a{attempt_number}-{changeset_sha256[:12]}"
         valid = DEFAULT_BRANCH.fullmatch(name) is not None
     else:
-        # the attempt id too: a format need not show the attempt number
+        # the attempt id too: the same changeset in a new attempt gets a new id
         short_id = hashlib.sha256(f"{attempt_id}:{changeset_sha256}".encode()).hexdigest()[:12]
         name = _fill(checked_branch_format(branch_format), issue_key, attempt_number, short_id)
-        valid = _ISSUE_KEY.fullmatch(issue_key) is not None and is_delivery_branch(name)
+        valid = is_delivery_branch(name, issue_key)
     if not valid:
         msg = "branch_name_invalid"
         raise ValueError(msg)

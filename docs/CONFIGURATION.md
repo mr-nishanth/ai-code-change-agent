@@ -96,24 +96,26 @@ These are the keys of [`.env.example`](../.env.example); the last five are optio
 
 ### Branch names
 
-`GIT_BRANCH_FORMAT` is one setting for the whole deployment. It is plain text with placeholders:
+`GIT_BRANCH_FORMAT` is one setting for the whole deployment, so each team writes its own. The branch is **exactly** what you write, with the placeholders filled in; nothing is added.
 
 | Placeholder | Value |
 |---|---|
 | `{key}` | the Jira issue key as written, `KAN-67`. **Must be in the format.** |
 | `{key_lower}` | the same in lower case, `kan-67` |
 | `{attempt}` | the attempt number, `1` |
-| `{id}` | 12 hex characters, different for every attempt. Appended as `-{id}` when the format has none. |
+| `{id}` | 12 hex characters, different for every attempt |
 
 | `GIT_BRANCH_FORMAT` | Branch |
 |---|---|
 | (unset) | `aica/kan-67-a1-789464012789` |
-| `feature/{key}` | `feature/KAN-67-3f9c1a7b2e04` |
-| `bugfix/acme/{key}` | `bugfix/acme/KAN-67-3f9c1a7b2e04` |
-| `feature/{key}/{id}` | `feature/KAN-67/3f9c1a7b2e04` |
-| `feature/{key_lower}-{key}-try{attempt}` | `feature/kan-67-KAN-67-try1-3f9c1a7b2e04` |
+| `KAN/{key}` | `KAN/KAN-67` |
+| `feature/{key}` | `feature/KAN-67` |
+| `bugfix/acme/{key}` | `bugfix/acme/KAN-67` |
+| `feature/{key}-{id}` | `feature/KAN-67-3f9c1a7b2e04` |
 
-Besides the placeholders only letters, digits, `.`, `_`, `-` and `/` are allowed, the result must be a valid git branch name of at most 120 characters, and `{key}` and `{id}` must be separated from other letters and digits. Anything else stops the start with the reason. Every name holds the issue key and the id, so it cannot be a default branch such as `main`, and the publisher also refuses the repository's default branch. Changing the setting affects new pull requests only: a delivery being retried and a `/revise` keep the branch already recorded. With the AWS stack, set it in `worker_environment`.
+**If the branch already exists**, ACCA does not touch it: the attempt fails with `branch_conflict` and the Jira comment says to rename or delete the branch, or to add `{id}` to the format. A retry of the same delivery recognises its own commit and carries on. Without `{id}` (or `{attempt}`) every attempt of an issue uses the same name, so add one if your branch rules allow it.
+
+Besides the placeholders only letters, digits, `.`, `_`, `-` and `/` are allowed, the result must be a valid git branch name of at most 120 characters, and `{key}` must be separated from other letters and digits. Anything else stops the start with the reason. The publisher writes only a branch holding the issue's own key, and never the repository's default branch. Changing the setting affects new pull requests only: a delivery being retried and a `/revise` keep the branch already recorded. With the AWS stack, set it in `worker_environment`.
 
 ## Advanced: the default is fine
 

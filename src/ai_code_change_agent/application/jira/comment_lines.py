@@ -237,6 +237,15 @@ def clarification_detail(plan: ImplementationPlan) -> str:
     )
 
 
+def branch_exists_line(branch: str) -> str:
+    """Why `branch_conflict` stopped delivery, and what a person can do about it."""
+    return (
+        f"Branch {safe_line(branch, 200)} already exists in the repository with commits that are "
+        "not this delivery's, so it was not changed. Rename or delete that branch, or add {id} to "
+        "GIT_BRANCH_FORMAT so that every attempt gets its own name.\n"
+    )
+
+
 def blocked_by_validation(status: str, failure_code: str | None) -> bool:
     """A BLOCKED attempt that validation ended (so its comment carries the BLOCKED notice and the
     validation detail); preparation and dependency blocks are not validation's."""

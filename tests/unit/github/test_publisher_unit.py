@@ -40,7 +40,7 @@ def base_request(**over: Any) -> DeliveryRequest:
     )  # fmt: skip
     req = DeliveryRequest(
         target=target, base_commit_sha="a" * 40, baseline_tree_hash="1" * 64,
-        result_tree_hash="2" * 64, branch="aica/shop-1-a1-0123456789ab",
+        result_tree_hash="2" * 64, branch="aica/shop-1-a1-0123456789ab", issue_key="SHOP-1",
         changes=(FileChange("src/app.py", ChangeOp.MODIFY, b"x"),), commit_message="m",
         commit_time=datetime(2026, 1, 1, tzinfo=UTC), manifest_sha256="3" * 64,
         baseline=(BaselineEntry("src/app.py", False, "4" * 64),),

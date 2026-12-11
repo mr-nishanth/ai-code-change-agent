@@ -29,6 +29,7 @@ from ai_code_change_agent.application.errors import ArtifactIntegrityError
 from ai_code_change_agent.application.jira.comment_lines import (
     blocked_by_validation,
     blocked_notice,
+    branch_exists_line,
     clarification_detail,
     safe_prose,
     validation_detail,
@@ -513,8 +514,9 @@ class Coordinator:
     async def _child_detail(self, c: Child) -> list[str]:
         """Bounded, scanned detail lines of a failed child, from its attempt's latest artifact:
         the planner's summary and questions for a Story that needs clarification, or why
-        validation failed, or the reason an operator gave for rejecting it. Best effort: a missing
-        or unreadable artifact only omits the detail."""
+        validation failed, or the reason an operator gave for rejecting it, or the branch that
+        was already taken (`branch_conflict`). Best effort: a missing or unreadable artifact
+        only omits the detail."""
         code = c.failure_code or ""
         if code == "rejected" and c.attempt_id is not None:
             return await self._operator_reason(c)
@@ -525,13 +527,19 @@ class Coordinator:
         notice = ""
         try:
             attempt = await self._changes.get_attempt(c.attempt_id)
+            scope = ArtifactScope(attempt.request_id, c.attempt_id)
+            if code == "branch_conflict" and attempt.manifest_ref and attempt.manifest_sha256:
+                manifest = await load_verified(
+                    self._artifacts, scope, attempt.manifest_ref, attempt.manifest_sha256,
+                    DeliveryManifest,
+                )  # fmt: skip
+                return branch_exists_line(manifest.branch).splitlines()
             # the same detail as a single-repository comment: validation failures, a repair that
             # made no progress, and an attempt validation BLOCKED (with the fixed BLOCKED notice)
             if blocked_by_validation(attempt.status.value, attempt.failure_code):
                 notice = blocked_notice(attempt.failure_code)
             elif not (clarify or code.startswith("validation") or code == _NO_PROGRESS):
                 return []
-            scope = ArtifactScope(attempt.request_id, c.attempt_id)
             metas = [m for m in await self._artifacts.list(scope) if m.kind is kind]
             if not metas:
                 return []

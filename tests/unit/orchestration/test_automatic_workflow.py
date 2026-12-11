@@ -13,6 +13,11 @@ from ai_code_change_agent.agents.coding.schemas import ImplementationPlan
 from ai_code_change_agent.application.artifacts.hashing import load_verified, store_model
 from ai_code_change_agent.application.artifacts.models import ArtifactKind
 from ai_code_change_agent.application.dependencies.ports import DependencyBundle, LockedPackage
+from ai_code_change_agent.application.git_providers.delivery import (
+    DeliveryOutcome,
+    DeliveryReceipt,
+    DeliveryRequest,
+)
 from ai_code_change_agent.application.jira.reports import DurableJiraReporter, ReportState
 from ai_code_change_agent.domain.changes.models import (
     AUTOMATIC_ACTOR,
@@ -21,7 +26,6 @@ from ai_code_change_agent.domain.changes.models import (
 )
 from ai_code_change_agent.domain.changes.states import AttemptStatus
 from ai_code_change_agent.domain.dependencies.policy import DependencyPolicyError, DependencyRequest
-from ai_code_change_agent.domain.repositories.branch import is_delivery_branch
 from ai_code_change_agent.execution.docker.process import ProcessResult
 from ai_code_change_agent.integrations.jira.authentication import BasicAuthenticator
 from ai_code_change_agent.integrations.jira.reporting import JiraOutcomeReporter
@@ -121,13 +125,29 @@ async def test_story_to_draft_pull_request_without_any_human_decision(tmp_path: 
 
 async def test_a_configured_branch_format_names_the_delivered_branch(tmp_path: Path) -> None:
     rig = await make_rig(tmp_path, approval_mode="automatic")
-    rig.deps.branch_format = "feature/{key}-{id}"
+    rig.deps.branch_format = "KAN/{key}"
     assert await run(rig) is S.COMPLETED
     (published,) = rig.publisher.requests
-    assert is_delivery_branch(published.branch)
-    assert published.branch.startswith("feature/SHOP-1-")
+    assert (published.branch, published.issue_key) == ("KAN/SHOP-1", "SHOP-1")
     ((_, text),) = rig.reporter.reports
-    assert f"Branch: {published.branch}" in text
+    assert "Branch: KAN/SHOP-1\n" in text
+
+
+async def test_a_branch_that_already_exists_is_explained_in_the_jira_comment(
+    tmp_path: Path,
+) -> None:
+    class Taken(workflow.RecordingPublisher):
+        async def publish(self, request: DeliveryRequest) -> DeliveryReceipt:
+            return DeliveryReceipt(DeliveryOutcome.DELIVERY_FAILED, failure_code="branch_conflict")
+
+    rig = await make_rig(tmp_path, approval_mode="automatic")
+    rig.deps.branch_format = "KAN/{key}"
+    rig.deps.publishers.register("github", Taken())
+    assert await run(rig) is S.FAILED
+    ((_, text),) = rig.reporter.reports
+    assert "Reason: branch_conflict" in text and "No pull request was created" in text
+    assert "Branch KAN/SHOP-1 already exists in the repository" in text
+    assert "Rename or delete that branch, or add {id} to GIT_BRANCH_FORMAT" in text
 
 
 async def test_a_long_summary_in_the_outcome_comment_ends_at_a_sentence(

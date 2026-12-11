@@ -60,6 +60,7 @@ def publish_rig(tmp_path: Path, changes: tuple[FileChange, ...] = CHANGES) -> Pu
         baseline_tree_hash=baseline_hash,
         result_tree_hash=tree_hash((p, x, h) for p, (x, h) in platform.items()),
         branch="aica/shop-1-a1-0123456789ab",
+        issue_key="SHOP-1",
         changes=changes,
         commit_message="AI Code Change: SHOP-1 (attempt 1)\n",
         commit_time=datetime(2026, 1, 1, tzinfo=UTC),

@@ -80,3 +80,35 @@ async def test_the_parent_report_states_each_childs_real_validation_outcome(
         in b_part
     )
     assert "PASSED" not in b_part
+
+
+async def test_a_childs_taken_branch_is_explained_in_the_parent_report(tmp_path: Path) -> None:
+    artifacts = artifact_service(tmp_path / "artifacts")
+    coordinator, store, _, _, changes = make_real(artifacts)
+    parent = await coordinator.start(
+        uuid.uuid4(), "SHOP-100", declare("Repository: acme/a\nRepository: acme/b\n")
+    )
+    attempt = await begin(store, changes, "a")
+    scope = ArtifactScope(attempt.request_id, attempt.id)
+    manifest = DeliveryManifest(
+        issue_key="SHOP-100", request_id=str(attempt.request_id), attempt_id=str(attempt.id),
+        attempt_number=1, repository_id=str(uuid.uuid4()), base_commit_sha="c" * 40,
+        plan_sha256="a" * 64, changeset_ref="art_c", changeset_sha256="d" * 64,
+        validation_report_ref="art_v", validation_report_sha256="b" * 64,
+        result_tree_hash="e" * 64, branch="KAN/SHOP-100", commit_message="m",
+        commit_time=datetime(2026, 12, 1, tzinfo=UTC),
+    )  # fmt: skip
+    stored = await store_model(artifacts, scope, ArtifactKind.DELIVERY_MANIFEST, manifest)
+    attempt = replace(
+        attempt,
+        status=AttemptStatus.FAILED,
+        failure_code="branch_conflict",
+        manifest_ref=stored.ref,
+        manifest_sha256=stored.sha256,
+    )
+    changes.attempts[attempt.id] = attempt
+    await coordinator.child_finished(by_key(store, "a").id, attempt)
+    loaded, children = await store.load(parent.id)
+    text = await coordinator.summary(loaded, children, "SHOP-100")
+    assert "Reason: branch_conflict" in text
+    assert "Branch KAN/SHOP-100 already exists in the repository" in text
