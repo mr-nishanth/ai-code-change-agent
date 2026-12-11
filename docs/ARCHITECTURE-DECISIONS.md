@@ -6,6 +6,8 @@ Status: **approved**. These are the owner decisions for the project, with the re
 
 > Superseded in part 2026-12-10: third-party tracing was removed; one GitHub token (`APP_GITHUB_TOKEN`) replaced the per-owner `GITHUB_PAT_*` settings; environment variables lost the `ACCA_` prefix (`APP_AWS_REGION`, `APP_AWS_ENDPOINT_URL`); accepted repository languages come from the execution adapters; the review command is `/revise`; the browser is on by default. The text below is the historical record.
 
+> Superseded in part 2026-12-11: tests are opt-in. Rows that require tests (ADR-024, source coverage) apply only when the issue ticks "Add tests" ([Tests are opt-in](#tests-are-opt-in-2026-12-11-replaces-the-2026-12-09-task-options)).
+
 | # | Decision | As implemented |
 |---|---|---|
 | C1 | **Durable job queue ([ADR-015](decisions/ADR-015-dynamodb-sqs-s3-persistence.md)).** Job state in DynamoDB; the intake job is written in the same `TransactWriteItems` as the Jira webhook receipt; delivery through an SQS standard queue with a DLQ; outbox relay and lost-message sweep run inside the worker process; conditional claim with lease, heartbeat, retry limit with backoff, and recovery from worker crashes. | `persistence/dynamodb/job_queue.py`, `persistence/dynamodb/webhook_repository.py`, `application/jobs/worker.py` |

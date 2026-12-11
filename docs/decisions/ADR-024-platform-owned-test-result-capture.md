@@ -1,5 +1,7 @@
 # ADR-024: Platform-owned test result capture
 
+> Superseded in part 2026-12-11: tests are opt-in. This capture applies only when the issue ticks "Add tests"; by default no test runs and delivery is marked as not tested ([LLD 7.4.7](../architecture/LLD.md#747-tests-are-opt-in)).
+
 Status: accepted (2026-12-05). Extends ADR-023 (validation outcomes, recorded in ARCHITECTURE-DECISIONS.md).
 
 ## Context

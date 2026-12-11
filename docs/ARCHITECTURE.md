@@ -17,7 +17,7 @@ Persistence is AWS-native ([ADR-015](decisions/ADR-015-dynamodb-sqs-s3-persisten
 | Workflow | Python / LangGraph | One workflow per attempt, gates, retries |
 | Coding agent | Python / Deep Agents | Plans and implements inside the sandbox |
 | Execution sandbox | Python Docker image (`execution-python:0.3.0`) | Offline, hardened; runs **Python repositories only** |
-| Validation | Python, independent of the agent | Fresh offline container; runs the profile's Python commands; a test command passes only on verified platform-captured evidence (ADR-024) |
+| Validation | Python, independent of the agent | Fresh offline container. Default: static checks and a compile check of the changed Python files, no tests. With the "Add tests" checkbox: runs the profile's Python commands, and a test command passes only on verified platform-captured evidence (ADR-024) |
 | Persistence | AWS DynamoDB, SQS, S3 (locally Floci) | DynamoDB: domain state (with the authorised repository targets), job state and outbox, cost ledger, checkpoints; SQS (+ DLQ): job delivery; S3: artifacts and large checkpoint payloads |
 
 **Scope:** multi-repository means several **Python** repositories per issue, each authorised by the same live check, (for example a backend API and a Python client, SDK or worker). Node.js, React/Next.js, Android, Kotlin/Java, Flutter and iOS/Swift repositories are out of scope.
@@ -48,8 +48,8 @@ sequenceDiagram
     G->>A: planning phase (read-only sandbox) -> plan
     G-->>G: PLAN gate on the plan hash (default automatic policy; manual: interrupt, operator approves via CLI)
     G->>A: implementation phase (writable sandbox, no network)
-    G->>V: changeset -> fresh workspace -> profile commands -> decision
-    V-->>G: PASSED (manifest) / FAILED (bounded repair or fail) / BLOCKED (could not prove anything: BLOCKED, no repair)
+    G->>V: changeset -> fresh workspace -> compile check (or profile commands with Add tests) -> decision
+    V-->>G: PASSED or NOT_VALIDATED (manifest) / FAILED (bounded repair or fail) / BLOCKED (could not prove anything: BLOCKED, no repair)
     G-->>G: FINAL gate on the manifest hash (automatic in development/test; manual in staging/production when GitHub is configured)
     G->>GH: re-verify repository access (live, PAT), create-only branch/commit, draft PR, re-read
     G->>J: one outcome comment per attempt, success or failure (when Jira REST is configured)
@@ -94,7 +94,7 @@ sequenceDiagram
 - **The DynamoDB application table** (`DYNAMODB_TABLE_NAME`) is the source of truth for decisions and status ([DYNAMODB-DATA-MODEL.md](aws/DYNAMODB-DATA-MODEL.md)). Reads that decide are strongly consistent.
 - **LangGraph checkpoints** live in the checkpoint table (`DYNAMODB_CHECKPOINT_TABLE_NAME`, `DynamoDBSaver`, consistent reads); payloads over 358,400 bytes are offloaded to `s3://<bucket>/checkpoints/`. Thread id: `attempt:<id>`.
 - **Jobs:** state in DynamoDB, delivery through SQS (standard queue + DLQ, at least once); the conditional claim decides ownership.
-- **The Deep Agent's runs** checkpoint under their own thread ids (`attempt:<id>:planning:<8 hex>`, `attempt:<id>:implementation:<repair count>:<8 hex>`, a fresh thread per phase run) in the same checkpoint table. They do not share the parent's checkpoint.
+- **The Deep Agent's runs are not checkpointed** (`checkpointer=None` in `agents/coding/agent.py`): a phase interrupted by a crash runs again from the parent workflow's checkpoint.
 - **Artifacts** (plan, changeset, implementation report, validation report, manifest, delivery result) are write-once S3 objects under `artifacts/<request>/<attempt>/`, re-hashed on read and redacted. Workspaces and dependency bundles stay on local disk.
 
 ## Why the agent cannot validate itself
@@ -105,7 +105,7 @@ The engine never reads the agent's report. It works from three things:
 - the approved plan;
 - the built-in default profile.
 
-It rebuilds a fresh workspace from the pinned baseline, applies the changeset, proves the tree equals baseline plus changes, and runs the profile's commands in a new network-less container.
+It rebuilds a fresh workspace from the pinned baseline, applies the changeset, proves the tree equals baseline plus changes, and, in a new network-less container, compiles the changed Python files (default) or runs the profile's commands (the issue ticked "Add tests"). Without tests the result is `NOT_VALIDATED`, never `PASSED`, and the draft PR says tests were not run ([LLD 7.4.7](architecture/LLD.md#747-tests-are-opt-in)).
 
 ## Future worker deployment (proposed, not implemented)
 

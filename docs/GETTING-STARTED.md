@@ -29,7 +29,7 @@ Notes:
 
 ### Naming the repository in an issue
 
-An issue names its repositories with keywords at the start of its **Summary**, and each keyword is looked up in the repository mapping table. The token **of each repository's owner** then decides whether ACCA may touch it (setup: [SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md)). The description never selects a repository ([ADR-023](decisions/ADR-023-summary-keyword-repository-mapping.md)).
+An issue names its repositories with keywords at the start of its **Summary**, and each keyword is looked up in the repository mapping table. The GitHub token (`APP_GITHUB_TOKEN`) then decides whether ACCA may touch it (setup: [SETUP-GITHUB-PAT.md](SETUP-GITHUB-PAT.md)). The description never selects a repository ([ADR-023](decisions/ADR-023-summary-keyword-repository-mapping.md)).
 
 ```text
 Summary: [shop] Reject negative quantities in the cart API
@@ -102,6 +102,7 @@ Minimum `.env` values:
 - **Model:** `LLM_PROVIDER=anthropic`, `LLM_MODEL=claude-haiku-5-5`, `ANTHROPIC_API_KEY`. For production use `LLM_PROVIDER=bedrock` with `BEDROCK_REGION` and AWS credentials.
 - **Workspaces:** `WORKSPACE_ROOT`, `ARTIFACT_ROOT` (absolute, `~/...` or `./...` in the checkout; the example ships `./var/workspaces` and `./var/artifacts`) and `WORKSPACE_IMAGE`.
 - **Approval key:** `APPROVAL_SIGNING_KEY`, at least 32 random bytes (`make approval-key` prints one). Required whenever GitHub credentials are configured.
+- **Optional, to be able to ask for tests:** `JIRA_OPTIONS_FIELD`, the id of a Jira checkbox field with the option "Add tests" ([setup](../README.md#tests-are-opt-in)).
 
 All variables are described in [CONFIGURATION.md](CONFIGURATION.md).
 
@@ -153,11 +154,13 @@ The worker refuses to start when the execution image is missing (`Run: make imag
 
 ## 7. Create an issue
 
+By default no test is written or run: the changed Python files are compiled and statically checked, and the draft PR says tests were not run. Tick **Add tests** on the issue to have tests written and run ([how](../README.md#tests-are-opt-in)).
+
 Create a Jira issue of any type (Story, Bug, Task, Epic, Sub-task or custom). Single repository: start the Summary with its keyword and describe the change:
 
 ```text
 Summary: [shop] Add a health endpoint
-Description: Add a /health endpoint with a test.
+Description: Add a /health endpoint.
 ```
 
 A Bug works the same way:

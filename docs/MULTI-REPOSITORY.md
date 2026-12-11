@@ -156,6 +156,10 @@ The aggregated result is posted to the **parent issue** (the issue the webhook c
 - **Rounds:** `retry-child` opens a new round, so earlier comments of the issue stay as history and the new outcome gets one new comment.
 - **Limits:** the lookup reads the newest 100 comments of the issue. Comments posted before this lifecycle existed have no Report ID; KAN-9's final comment (10009) was reconciled by hand.
 
+## Verified live (2026-12-11)
+
+Two repositories, default run without tests, on local Floci with the worker on a Floci EC2 instance: one draft PR each and one Jira comment. The runs below are older records.
+
 ## Verified (2026-11-26, KAN-9, claude-haiku-5-5)
 
 | Repository | Role | Result | Draft PR |
