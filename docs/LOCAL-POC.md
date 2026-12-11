@@ -134,7 +134,7 @@ runs start at once and cost money too.
      outbox read uses index GSI3, which is eventually consistent, so a job written a moment ago can still
      be missed. `FORCE=1` overrides `make local-up`.
 4. **Read-only preflight.**
-   - Fetches the real issue through the Jira REST API and checks its project and issue type.
+   - Fetches the real issue through the Jira REST API and checks its project (any issue type is accepted).
    - **Refuses an issue that was already accepted.** The per-issue guard exists, so a new delivery would be
      a duplicate.
    - Resolves the repository with the worker's resolver and shows its base branch.
@@ -162,7 +162,7 @@ runs start at once and cost money too.
 9. **Progress and result.** It follows the request and attempt states until a terminal state, or until
    `--timeout-minutes` (90 by default) runs out. Then it prints:
    - the status and failure code;
-   - the draft PR, looked up read-only with `gh` by its title;
+   - the draft PR the worker recorded, cross-checked read-only with `gh` when available;
    - the Jira report state, from `reports list`;
    - the attempt's model cost, from `costs --issue`.
 

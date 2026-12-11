@@ -53,3 +53,4 @@ anything, so a credential or a write must never depend on the model behaving.
   binding limits where it goes, not what a compromised bound site does with it.
 - A screenshot can show anything the logged-in page shows (personal data); it is stored, sent to the model and may reach
   checkpoints and traces according to their existing settings.
+  (Superseded: the coding agent now runs with no checkpointer, so screenshots are not in checkpoints.)

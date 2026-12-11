@@ -100,7 +100,7 @@ DEEP_AGENT_RUN_TIMEOUT_SECONDS=5400
 AGENT_MAX_REPAIR_CYCLES=2
 ```
 
-Keep delivery and reporting **false** when evaluating a new model or repository. The pipeline then stops before publishing, with the attempt waiting at the FINAL gate.
+There is no switch that turns delivery or reporting off. When evaluating a new model or repository, set `WORKFLOW_APPROVAL_MODE=manual` and do not approve FINAL: nothing is published, and the attempt waits at the FINAL gate.
 
 ## Onboarding a repository (no registration, no redeploy)
 

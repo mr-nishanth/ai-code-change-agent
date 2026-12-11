@@ -53,7 +53,7 @@ These are OS-level guarantees and stronger than tool-level rules. Real-Docker te
 
 | Decision | As implemented |
 |---|---|
-| [ADR-014](decisions/ADR-014-floci-local-aws-emulator.md): **Floci as the local AWS emulator** (development and test only). Own Compose project and network, loopback ports, dummy credentials; the local AWS endpoint of the API and worker (ADR-015). The only container with the Docker socket (an explicit, local-only exception). There is no production infrastructure as code; see [aws/AWS-DEPLOYMENT-READINESS.md](aws/AWS-DEPLOYMENT-READINESS.md). | `infra/docker-compose.yml`, `infra/floci/init/`, `tests/integration/floci/`, `tests/support/floci.py` |
+| [ADR-014](decisions/ADR-014-floci-local-aws-emulator.md): **Floci as the local AWS emulator** (development and test only). Own Compose project and network, loopback ports, dummy credentials; the local AWS endpoint of the API and worker (ADR-015). The only container with the Docker socket (an explicit, local-only exception). There is no production infrastructure as code; see [aws/AWS-DEPLOYMENT-READINESS.md](aws/AWS-DEPLOYMENT-READINESS.md). (Superseded by `infra/terraform/aws`, applied to Floci only, never to AWS; see [aws/DEPLOY.md](aws/DEPLOY.md).) | `infra/docker-compose.yml`, `infra/floci/init/`, `tests/integration/floci/`, `tests/support/floci.py` |
 
 ## Story attachments (2026-12-01)
 

@@ -2,7 +2,7 @@
 
 Settings are defined in `src/ai_code_change_agent/core/config.py` (Pydantic Settings) and read from the process environment or `.env`. Every field is read from one variable: its name in upper case, except the AWS region and endpoint, `APP_AWS_REGION` and `APP_AWS_ENDPOINT_URL` ([AWS services](#aws-services-dynamodb-sqs-s3)). Private attributes (`_reference_hosts`, `_reference_secondary_hosts`) are not settings.
 
-[`.env.example`](../.env.example) holds only what you must set or realistically change; this page lists every variable. The ones in the example come first, under [Settings you set](#settings-you-set); the rest are under [Advanced: the default is fine](#advanced-the-default-is-fine). `tests/unit/test_settings_docs.py` fails when an example key is not a setting, a setting is missing here, a required key is missing from the example, or the secret flags are wrong.
+[`.env.example`](../.env.example) holds only what you must set or realistically change; this page lists every variable. The ones in the example come first, under [Settings you set](#settings-you-set); the rest are under [Advanced: the default is fine](#advanced-the-default-is-fine) (the example's `JIRA_OPTIONS_FIELD` is under [Jira REST](#jira-rest) there). `tests/unit/test_settings_docs.py` fails when an example key is not a setting, a setting is missing here, a required key is missing from the example, or the secret flags are wrong.
 
 - **Read by:** `worker` (`uv run ai-code-change worker`), `Lambda` (the Jira webhook intake handler, `ingress/lambda_handler.py`), `CLI` (the other `ai-code-change` commands), `all` (all three). Every process builds the whole `Settings` at start-up, so every process validates the value of every variable, even one it never uses. Process-specific staging and production requirements are checked by that process only (least privilege): the worker requires `LLM_PROVIDER=bedrock` (`composition.require_worker_environment`), the Lambda requires `JIRA_WEBHOOK_SECRET` and `JIRA_PROJECT_KEYS` (`WebhookHandler.from_settings`); neither needs the other's variables.
 - **Required:** a bold **Required** in the Purpose column means the local worker refuses to start without it; other conditions are spelled out as `Required: <condition>`. `--deployed` (both scripts; for a staging or production worker env file) skips the conditional requirement of `APP_AWS_ENDPOINT_URL` and reports the local-only keys (`APP_AWS_ENDPOINT_URL`, `BEDROCK_ENDPOINT_URL`) when they are set; `check_env_keys.py` then exits with status 1. The requirements are the worker's: a Lambda-only env file will list worker keys as missing; the Lambda needs only the keys marked "Read by: Lambda" (or `all`).
@@ -57,7 +57,7 @@ Full per-variable reference: [Jira REST](#jira-rest) and [GitHub](#github) below
 
 ## Settings you set
 
-These are the keys of [`.env.example`](../.env.example); the last five are optional and commented out there.
+These are the keys of [`.env.example`](../.env.example), except `JIRA_OPTIONS_FIELD` ([Jira REST](#jira-rest)). The last five below are optional and commented out there.
 
 | Variable | Default | Secret | Read by | Purpose |
 |---|---|---|---|---|
@@ -119,7 +119,7 @@ Besides the placeholders only letters, digits, `.`, `_`, `-` and `/` are allowed
 
 ## Advanced: the default is fine
 
-Every setting below has a code default and is not in `.env.example`. Add one to `.env`, or export it, only to change it.
+Every setting below has a code default and, except `JIRA_OPTIONS_FIELD` (commented out there), is not in `.env.example`. Add one to `.env`, or export it, only to change it.
 
 ### Common (all processes)
 
@@ -346,7 +346,7 @@ Five counters bound one issue; none of them resets another, and none is a substi
 - A repair cycle is a fresh implementation run on a workspace rebuilt from the pinned baseline. Its prompt carries the issue's acceptance criteria and the repair feedback (budget left, failed checks, commands, failing test names, files changed, the agent's previous summary, trimmed and redacted output; at most 8,000 characters, inside an untrusted-data frame).
 - Only a `FAILED` validation the agent can act on spends a cycle, and its feedback holds only `FAILED` checks and commands. Validation that could not prove anything ends the attempt `BLOCKED` without a cycle, with its reason code: infrastructure (`validation_infrastructure_unavailable`, including a missing execution image), a workspace limit breached by a validation command or met while the fresh workspace is created (`workspace_limit_exceeded`, `workspace_file_count_exceeded`, `workspace_disk_space_low`), a missing executable (`validation_command_not_found`), or any other `BLOCKED` report (for example `no_tests_found`, `missing_python_module`, `pytest_plugin_unavailable`; see [LLD 7.4.2](architecture/LLD.md#742-outcomes-and-aggregation)). One exception stays a repairable failure: a change whose own files exceed the workspace limit while it is applied (`rebuild_integrity` `FAILED` `workspace_limit_exceeded`). Provider, credential and approval failures keep the job's transient/permanent path.
 - No blind loop: when a repair produces the same changeset and the same failure fingerprint (failed checks, failing test ids or normalised error head) as the cycle before, the attempt ends `repair_no_progress` before the budget is used up.
-- Delivery still requires a passed validation report; an attempt never reaches the final gate on a `FAILED` or `BLOCKED` cycle, and publishing refuses a report that did not pass whatever approved it.
+- Delivery requires a passed validation report, or one marked TESTS NOT RUN (the issue did not ask for tests with "Add tests", or its test packages cannot be obtained). An attempt never reaches the final gate on a `FAILED` or `BLOCKED` cycle, and publishing refuses any other report whatever approved it. A review revision that cannot run tests on a pull request whose tests had passed ends `BLOCKED` (`revision_tests_not_runnable`).
 - The attempt record keeps `repair_count`, the summed `model_call_count` and `tool_call_count` of every phase run, and the last cycle's `repair_fingerprint`, `repair_changeset_sha256` and `repair_note` (why the cycle ran). `changes show` prints the repair count.
 - A review revision (a reviewer asking for changes on a delivered pull request, `/revise`, ADR-022) is a new attempt with its own repair cycles, not a repair cycle of the delivered attempt. Revisions are counted separately (`AGENT_MAX_REVIEW_REVISIONS` per pull request, durable slots; a revision spends its slot only if its agent started). Counters stay separate: repair cycles (per attempt), model and tool calls (per phase run), job attempts (transient retries), review revisions (per pull request).
 

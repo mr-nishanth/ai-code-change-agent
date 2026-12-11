@@ -318,7 +318,7 @@ Status: design review only (Slice 5); nothing was deployed or called on AWS. Lin
 | Bedrock image tool results | text tool results proven only | needs one canary call |
 | VPC, security groups, IMDS | none | real; needs the settings above |
 
-## 19. Browser image release identity (implemented; approval pending until a manifest is committed)
+## 19. Browser image release identity (implemented; the manifest `release/browser-image.json` is committed)
 
 **What the image is.** `docker/browser/Dockerfile`: the official Playwright Python image `mcr.microsoft.com/playwright/python:v1.64.1-noble` (pinned by tag and by its multi-arch **index** digest), plus ACCA's hash-pinned Playwright client 1.64.1 (the client must equal the base tag's version; the Dockerfile asserts it and labels the image `ai-code-change-agent.playwright-version`) and an apt-installed, **unpinned** `iproute2` (only for the one-shot gateway-blackhole helper). The base also ships Firefox and WebKit, unused here (accepted: the run-time boundary, not the file list, is the control). The same image runs the proxy, the browser and the helper.
 

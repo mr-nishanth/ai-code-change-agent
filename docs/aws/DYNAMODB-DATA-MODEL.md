@@ -22,11 +22,10 @@ stays; no extra datastore or cache, no agent roles, no static repository allowli
 
 Both tables, and the [repository mappings table](#repository-mappings-table-adr-023), are on-demand (`PAY_PER_REQUEST`) in the local schema (`infra/floci/schema/*.json`).
 
-**Required for production, not implemented in the repository** (there is no production IaC, so none of
-this exists yet and production names are set only through the settings above): deletion protection on
-both tables; point-in-time recovery on `acca-app` (optional on `acca-checkpoints`, section 13);
-encryption at rest; for the bucket, Block Public Access on, SSE-S3 or SSE-KMS, versioning off (artifacts
-are write-once by `If-None-Match: *`). See [AWS-DEPLOYMENT-READINESS.md](AWS-DEPLOYMENT-READINESS.md).
+**For AWS**, [`infra/terraform/aws`](../../infra/terraform/aws) defines (applied only to Floci, never to AWS):
+deletion protection on the tables; point-in-time recovery on the application table; for the bucket,
+Block Public Access and SSE-S3, versioning off (artifacts are write-once by `If-None-Match: *`).
+See [AWS-DEPLOYMENT-READINESS.md](AWS-DEPLOYMENT-READINESS.md).
 
 ### Repository mappings table (ADR-023)
 
@@ -221,8 +220,7 @@ process) every `JOB_RELAY_SECONDS` (default 30 s; only a fallback, producers sen
    are: `WorkflowRunner.start` resumes, the coordinator uses CAS, Jira reporting reconciles).
 4. **Poison**: `maxReceiveCount` 20 moves a message that keeps failing before any state change (bad body,
    unknown job) to the DLQ; DynamoDB still says what happened. Not-due reschedules also count as
-   receives, hence 20 and not `max_attempts`. A DLQ depth alarm is required for production and is not
-   implemented. There is no automatic redrive; operators can redrive manually with
+   receives, hence 20 and not `max_attempts`. The AWS Terraform stack defines a DLQ depth alarm. There is no automatic redrive; operators can redrive manually with
    `StartMessageMoveTask` (the SQS DLQ redrive API); `ai-code-change jobs dlq` only peeks.
 5. **Standard, not FIFO**: FIFO's 5-minute deduplication window cannot replace permanent dedupe, and no
    handler needs ordering. Claim order is best-effort.
@@ -494,8 +492,8 @@ request price, so it pays off only when storage is the larger part of a table's 
 read data); the app table's ledger could reach that after years, the checkpoint table
 never will with a 30-day TTL. The class can be switched with `UpdateTable` (AWS limits how often).
 
-**Point-in-time recovery and deletion protection** are required for production and not implemented
-(no production IaC); they are not enabled locally. Deletion protection has no charge and should be on for both production tables. Point-in-time recovery is
+**Point-in-time recovery and deletion protection** are set by the AWS Terraform stack
+(`infra/terraform/aws`, never applied to AWS); the local bootstrap does not enable them. Deletion protection has no charge and should be on for both production tables. Point-in-time recovery is
 charged per GB-month of table size: worth it for `acca-app` (the only copy of requests, attempts and the
 ledger), optional for `acca-checkpoints` (30-day TTL; re-creatable only for finished attempts: an attempt paused at an approval gate cannot resume without its checkpoint and fails with `checkpoint_expired`).
 

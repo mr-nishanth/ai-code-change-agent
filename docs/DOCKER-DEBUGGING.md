@@ -11,6 +11,7 @@ added to `infra/docker-compose.yml`.
 | `acca-floci` | `infra/docker-compose.yml` | `acca-floci` (DynamoDB, SQS, S3, Bedrock Runtime on `127.0.0.1:4566`) | `acca-floci` |
 | none (started by Floci) | - | the web console sidecar (`127.0.0.1:4500`), the webhook Lambda deployed by `scripts/deploy_webhook_lambda_floci.py` (`floci-aws-<function>-<id>`, created on the first invocation, removed after 300 s idle); all labelled `floci=true` | `acca-floci` |
 | none (started by the worker) | - | sandboxes `aica-sbx-*`, validation and command containers `aica-<attempt>-*`, dependency `aica-resolver-*` / `aica-installer-*`, the allow-list proxy `aica-egress-*`; all labelled `aica.managed=true` | `none`, or the `--internal` `aica-dep-resolver` network |
+| none (started by the worker, only for issues that name a website) | - | the browser `aica-browser-*`, its proxy and a short-lived network helper; labelled `aica.managed=true` | a per-session `--internal` `aica-browser-net-*` network (the proxy also joins `bridge`) |
 
 The worker itself is a host process (`uv run ai-code-change worker`; `make worker-start` runs it in the background and `make logs` follows `var/log/worker.log`), not a container. There is no application Compose project any more: the FastAPI API container (`acca-api`, `compose.yaml`) was removed in favour of the webhook Lambda (ADR-016).
 
@@ -49,9 +50,9 @@ docker inspect <aica-sbx-...> --format '{{.HostConfig.NetworkMode}} {{.HostConfi
 | Label | Set on | Meaning |
 |---|---|---|
 | `aica.managed=true` | every worker-started container | owned by the worker; it removes them itself |
-| `aica.role` | sandboxes (`agent-sandbox`), dependency containers (`resolver`, `installer`), proxy (`egress`) | what the container does |
+| `aica.role` | sandboxes (`agent-sandbox`), dependency containers (`resolver`, `installer`), proxy (`egress`), browser containers (`browser`, `browser-proxy`, `browser-netfix`) | what the container does |
 | `aica.attempt`, `aica.workspace` | sandboxes and command containers | the attempt and workspace ids |
-| `aica.owner.host`, `aica.owner.pid` | dependency containers and the egress proxy | the worker host and process that started them; a worker removes those on its host whose owner process is dead |
+| `aica.owner.host`, `aica.owner.pid` | dependency containers, the egress proxy and browser containers | the worker host and process that started them; a worker removes those on its host whose owner process is dead |
 | `floci=true` | containers and volumes Floci started | owned by Floci |
 
 Do not stop or exec into a live sandbox while an attempt runs: a stopped or changed sandbox can fail the

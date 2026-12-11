@@ -10,6 +10,8 @@ Stories link documentation (for example `https://docs.langchain.com/llms.txt`) t
 
 ## Decision
 
+> Superseded in part: the agent now also has `search_docs` (Anthropic provider only) and, for an issue that names a website, browser tools ([ADR-018](ADR-018-browser-credentials-login-and-screenshot-evidence.md)).
+
 The Deep Agent gets exactly one custom tool, `fetch_reference(url)`:
 
 - **Runs in the worker** (`integrations/web/fetcher.py` behind `application/references/ports.py`), never in the sandbox. The agent module imports no HTTP client; composition injects the tool per phase (`CodingAgent(tools=factory)`).
