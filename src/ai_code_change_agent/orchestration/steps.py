@@ -9,7 +9,7 @@ import asyncio
 import hashlib
 import re
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -721,6 +721,13 @@ def dependency_preparation(profile: RepositoryProfile, toolchains: frozenset[str
     return None
 
 
+def needs_packages(options: Collection[TaskOption] | None) -> bool:
+    """Whether the attempt needs the repository's packages: only to run tests. Without "Add
+    tests" the changed files are only compiled and the browser opens an already running website,
+    so no dependency is discovered, downloaded, mounted or required."""
+    return TaskOption.ADD_TESTS in (options or ())
+
+
 # A token starts at a boundary (never inside ../x, .github/x, /abs/x, a\x or ~/x, so an unsafe
 # path is dropped whole, not read from its tail); only an explicit leading ./ is stripped.
 _PATH_TOKEN = re.compile(
@@ -1133,7 +1140,7 @@ class CodeChangeSteps:
 
     async def _discovered(self, a: CodeChangeAttempt) -> ManifestDiscoveryResult:
         latest = await self._latest_optional(a, ArtifactKind.REPOSITORY_DEPENDENCIES)
-        if latest is None:
+        if latest is None or not needs_packages(a.task_options):
             return ManifestDiscoveryResult()
         doc = await load_verified(
             self._d.artifacts, self._scope(a), latest[0], latest[1], RepositoryDependenciesDoc
@@ -1175,9 +1182,14 @@ class CodeChangeSteps:
                 return await self._block(attempt_id, exc.code)
             async with self._workspace(a, writable=False) as (handle, sandbox, monitor):
                 baseline_tree = self._d.runtime.tree_path(handle, "baseline")
-                toolchain = await self._dependency_toolchain(a)
-                discovered = await toolchain.discover(baseline_tree)
-                _log.info("repository_dependencies_discovered", **_discovery_summary(discovered))
+                needed = needs_packages(story.task_options)
+                discovered = ManifestDiscoveryResult()
+                if needed:
+                    toolchain = await self._dependency_toolchain(a)
+                    discovered = await toolchain.discover(baseline_tree)
+                    _log.info(
+                        "repository_dependencies_discovered", **_discovery_summary(discovered)
+                    )
                 if discovered.provisioned:
                     story = replace(
                         story,
@@ -1209,12 +1221,13 @@ class CodeChangeSteps:
                     baseline = await self._d.runtime.manifest(handle, "baseline")
                     frozen = TaskOption.ADD_TESTS not in story.task_options
                     plan = complete_plan_scope(plan, baseline.paths, tests_frozen=frozen)
-            await store_model(
-                self._d.artifacts,
-                self._scope(a),
-                ArtifactKind.REPOSITORY_DEPENDENCIES,
-                RepositoryDependenciesDoc.from_result(discovered),
-            )
+            if needed:
+                await store_model(
+                    self._d.artifacts,
+                    self._scope(a),
+                    ArtifactKind.REPOSITORY_DEPENDENCIES,
+                    RepositoryDependenciesDoc.from_result(discovered),
+                )
             stored = await store_model(
                 self._d.artifacts, self._scope(a), ArtifactKind.IMPLEMENTATION_PLAN, plan
             )
@@ -1349,6 +1362,8 @@ class CodeChangeSteps:
     async def _bundle(
         self, a: CodeChangeAttempt, plan: ImplementationPlan, discovered: ManifestDiscoveryResult
     ) -> DependencyBundle | None:
+        if not needs_packages(a.task_options):
+            return None
         toolchain = await self._dependency_toolchain(a)
         return await toolchain.bundle(toolchain.merge(discovered, plan.dependencies))
 
@@ -1404,7 +1419,9 @@ class CodeChangeSteps:
                         },
                     ),
                 )
-            elif await self._latest_optional(a, ArtifactKind.DEPENDENCY_LOCK) is not None:
+            elif needs_packages(a.task_options) and (
+                await self._latest_optional(a, ArtifactKind.DEPENDENCY_LOCK) is not None
+            ):
                 raise DependencyPolicyError(DependencyFailureCode.BUNDLE_CHANGED)
             async with self._workspace(
                 a, writable=True, dependency_dir=bundle.site_dir if bundle else None
@@ -1497,7 +1514,9 @@ class CodeChangeSteps:
                 )
                 if used.lock_sha256 != bundle.lock_sha256:
                     raise DependencyPolicyError(DependencyFailureCode.BUNDLE_CHANGED)
-            elif await self._latest_optional(a, ArtifactKind.DEPENDENCY_LOCK) is not None:
+            elif needs_packages(a.task_options) and (
+                await self._latest_optional(a, ArtifactKind.DEPENDENCY_LOCK) is not None
+            ):
                 raise DependencyPolicyError(DependencyFailureCode.BUNDLE_CHANGED)
 
             async def fresh_baseline() -> Any:

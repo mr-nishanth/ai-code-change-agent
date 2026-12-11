@@ -35,7 +35,7 @@ On AWS, the worker reads its secrets from Secrets Manager and sends its logs to 
 | Access check | The agent only touches repositories you allowed | The one GitHub token is checked live before any work and again before writing |
 | Asks when unclear | Avoid guessed code | No code is written; the Jira comment lists the questions |
 | Offline sandbox | Safe to run generated code | Docker with no network, no credentials, non-root, read-only system |
-| Dependencies | The code and its tests need packages | The worker prepares a hash-locked wheel bundle, mounted read-only |
+| Dependencies | The tests need packages (**Add tests** only) | The worker prepares a hash-locked wheel bundle, mounted read-only |
 | Documentation search | The agent needs current library docs | Two tools limited to trusted documentation hosts, run outside the sandbox |
 | Independent validation | Do not trust the agent's own report | A fresh container rebuilds the change and checks it (scope, protected paths, secrets, size limits, compile); it alone decides whether a PR is allowed |
 | Tests on request | Your repository has tests, or you want them | Tick **Add tests**: the agent writes tests and the repository's tests must pass. Otherwise no test file is touched and no test runs |
@@ -69,7 +69,7 @@ Only **Python** repositories are supported.
 
 ## Tests are opt-in
 
-Without the checkbox, ACCA does not run tests, does not add, change or delete test files, and does not need the repository to have any. To be able to ask for tests, create the checkbox once:
+Without the checkbox, ACCA does not run tests, does not add, change or delete test files, and does not need the repository to have any. It also installs no packages, so a dependency it could not install (a source-only package such as PySpark, a private package) does not stop the run. To be able to ask for tests, create the checkbox once:
 
 1. In Jira, create a custom field of type **Checkboxes** (for example "AI options") with one option named exactly `Add tests`.
 2. Add the field to your project's create and edit screens.

@@ -148,6 +148,21 @@ _PLAN_NO_TESTS = (
     "an EMPTY `tests` list (this Story did not ask for tests: never plan to create, modify or "
     "delete a test file)"
 )
+_PLAN_DEPENDENCIES = _PLANNING_WITH_TESTS[_PLANNING_WITH_TESTS.index("DEPENDENCIES:") :]
+_PLAN_NO_DEPENDENCIES = (
+    "DEPENDENCIES: no package is installed for this Story, from the repository's manifests or\n"
+    "from the plan: only the packages of the execution image are importable, so a failing import\n"
+    "of a repository dependency is expected. Leave `dependencies` EMPTY; when the change needs a\n"
+    "new package, declare it in the repository's manifest as part of the change."
+)
+_INSTALLED_ITEM = (
+    "Packages from the plan's\n`dependencies` are already importable (read-only, under "
+    "/opt/deps); never run pip install."
+)
+_NOT_INSTALLED_ITEM = (
+    "The repository's packages\nare NOT installed (this Story runs no tests), so importing them "
+    "fails; never run pip install."
+)
 _RUN_ITEM = "You may write files and run commands inside the sandbox to build, test and diagnose."
 _RUN_ITEM_NO_TESTS = (
     "You may write files and run commands inside the sandbox to build and diagnose."
@@ -173,9 +188,12 @@ _COMPILE_ITEM = (
 )
 
 
-PLANNING_SYSTEM = _PLANNING_WITH_TESTS.replace(_PLAN_TESTS, _PLAN_NO_TESTS)
+PLANNING_SYSTEM = _PLANNING_WITH_TESTS.replace(_PLAN_TESTS, _PLAN_NO_TESTS).replace(
+    _PLAN_DEPENDENCIES, _PLAN_NO_DEPENDENCIES
+)
 IMPLEMENTATION_SYSTEM = (
-    _IMPLEMENTATION_WITH_TESTS.replace(_RUN_ITEM, _RUN_ITEM_NO_TESTS)
+    _IMPLEMENTATION_WITH_TESTS.replace(_INSTALLED_ITEM, _NOT_INSTALLED_ITEM)
+    .replace(_RUN_ITEM, _RUN_ITEM_NO_TESTS)
     .replace(_TESTS_ITEM, _NO_TESTS_ITEM)
     .replace(_IMPORT_ITEM, _COMPILE_ITEM)
 )

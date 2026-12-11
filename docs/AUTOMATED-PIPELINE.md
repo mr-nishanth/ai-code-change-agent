@@ -13,7 +13,7 @@ Jira issue_created ─► webhook Lambda (HMAC, dedupe) ─► intake job (Dynam
    ─► attempt: pin default-branch commit (repository re-read with the GitHub PAT = access check)
    ─► PLAN  (Deep Agent, read-only sandbox, may fetch allow-listed docs)
    ─► PLAN policy gate (automatic) ─ reject ─► REJECTED ─► Jira comment
-   ─► dependency bundle (wheels only, hash-locked, offline install, cached) ─ fail ─► BLOCKED
+   ─► "Add tests" only: dependency bundle (wheels only, hash-locked, offline install, cached) ─ fail ─► BLOCKED
    ─► IMPLEMENT (writable sandbox, bundle read-only at /opt/deps, --network none)
    ─► independent VALIDATION (fresh container; default: static checks and compile, no tests.
       With the "Add tests" checkbox: profile commands, tests must run and pass)

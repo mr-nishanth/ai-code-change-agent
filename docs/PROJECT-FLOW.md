@@ -31,7 +31,7 @@ Jira issue created (Summary: "[keyword] Title")
   3 PLAN gate  automatic policy, unless WORKFLOW_APPROVAL_MODE=manual: safe paths, no protected
                files, limits, valid dependency request; without "Add tests" no test file in
                the plan, with it a test command exists -> approved (bound to the plan's hash). Staging/production delivery does not change this gate
-  4 deps       if the plan asks for packages: a trusted resolver container on an internal network
+  4 deps       only with "Add tests", for the repository's and the plan's packages: a trusted resolver container on an internal network
                downloads hash-locked wheels -> read-only bundle mounted into the offline sandbox
                (ADR-010, DYNAMIC-DEPENDENCY-PROVISIONING.md)
   5 implement  Deep Agent in a writable offline sandbox: edits, reports. It writes and runs tests

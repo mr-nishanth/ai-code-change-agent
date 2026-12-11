@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 from ai_code_change_agent.agents.coding.schemas import ImplementationPlan
-from ai_code_change_agent.application.artifacts.hashing import load_verified
+from ai_code_change_agent.application.artifacts.hashing import load_verified, store_model
 from ai_code_change_agent.application.artifacts.models import ArtifactKind
 from ai_code_change_agent.application.jira.models import JiraCustomField, JiraIssue
 from ai_code_change_agent.domain.changes.models import (
@@ -19,11 +19,17 @@ from ai_code_change_agent.domain.changes.models import (
 from ai_code_change_agent.domain.changes.revisions import RevisionStatus
 from ai_code_change_agent.domain.changes.states import AttemptStatus as S
 from ai_code_change_agent.execution.docker.process import ProcessResult
-from ai_code_change_agent.orchestration.steps import CodeChangeSteps
+from ai_code_change_agent.orchestration.steps import CodeChangeSteps, DependencyLockDoc
 from ai_code_change_agent.validation.schemas import Decision, ValidationReport
 from tests.support import workflow
 from tests.support.workflow import UNTESTED_FILES, FakeJira, Rig, StubReader, make_rig
 from tests.unit.execution.fakes import runs_tests
+from tests.unit.orchestration.test_automatic_workflow import (
+    FakePreparer,
+    _patch_baseline_files,
+    kinds,
+    plan_with,
+)
 from tests.unit.orchestration.test_revision_flow import delivered
 
 FIELD_ID = "customfield_10099"
@@ -233,3 +239,57 @@ async def test_a_revision_follows_the_default_and_snapshots_its_own_options(
     ((update, _),) = ctx.publisher.updates
     assert "Tests: not run" in update.commit_message
     assert "TESTS NOT RUN" in ctx.reporter.reports[-1][1]
+
+
+# ----- packages are needed only to run tests --------------------------------------------------
+
+# a manifest discovery refuses outright (a case a default run must never reach)
+UNREADABLE_MANIFEST = {"requirements.txt": b"-e ../other\n"}
+
+
+@pytest.mark.parametrize(
+    "files", [{"requirements.txt": b"pyspark==3.5.0\n"}, UNREADABLE_MANIFEST], ids=["sdist", "bad"]
+)
+async def test_by_default_no_dependency_is_discovered_or_prepared(
+    tmp_path: Path, files: dict[str, bytes]
+) -> None:
+    preparer = FakePreparer(tmp_path / "deps", error="dependency_wheel_unavailable")
+    rig = await rig_with(tmp_path, dependencies=preparer)
+    _patch_baseline_files(rig, files)
+    workflow.FakeAgent.plan_result = plan_with(dependencies=["pyspark"], tests=[])
+    try:
+        assert (await run(rig)).status is S.COMPLETED
+    finally:
+        workflow.FakeAgent.plan_result = None
+    assert preparer.calls == []
+    assert all(h.dependency_dir is None for h in rig.sandboxes.handles)
+    stored = await kinds(rig)
+    assert ArtifactKind.DEPENDENCY_LOCK not in stored
+    assert ArtifactKind.REPOSITORY_DEPENDENCIES not in stored
+
+
+async def test_add_tests_still_prepares_dependencies_and_blocks_on_failure(
+    tmp_path: Path,
+) -> None:
+    preparer = FakePreparer(tmp_path / "deps", error="dependency_wheel_unavailable")
+    rig = await rig_with(tmp_path, "Add tests", dependencies=preparer)
+    _patch_baseline_files(rig, {"requirements.txt": b"pyspark==3.5.0\n"})
+    a = await run(rig)
+    assert (a.status, a.failure_code) == (S.BLOCKED, "dependency_wheel_unavailable")
+    assert [r.requirement() for r in preparer.calls[0]] == ["pyspark==3.5.0"]
+    assert rig.publisher.requests == []
+
+
+async def test_by_default_a_dependency_lock_recorded_earlier_does_not_block(
+    tmp_path: Path,
+) -> None:
+    """An attempt that was in flight when dependencies stopped being prepared without tests."""
+    rig = await rig_with(tmp_path)
+    a = await rig.deps.changes.get_attempt(rig.attempt_id)
+    await store_model(
+        rig.artifacts,
+        CodeChangeSteps._scope(a),
+        ArtifactKind.DEPENDENCY_LOCK,
+        DependencyLockDoc(key="k1", lock_sha256="b" * 64, packages=[]),
+    )
+    assert (await run(rig)).status is S.COMPLETED

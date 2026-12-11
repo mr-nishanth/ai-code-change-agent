@@ -4,6 +4,10 @@ Current behaviour of [ADR-010](decisions/ADR-010-dynamic-dependency-provisioning
 
 Sandbox network is `--network none` in code. The removed name `WORKSPACE_NETWORK_POLICY` is not a setting.
 
+## When it runs
+
+Only for an issue that ticked "Add tests" (`needs_packages` in `orchestration/steps.py`, the one place this is decided). Without it nothing runs the repository's code (changed files are only compiled; the browser opens an already running website), so no manifest is discovered, nothing is downloaded or mounted and no `repository_dependencies` or `dependency_lock` artifact is written. The plan's requirement strings are still validated. The profile gate in step 3 still applies.
+
 ## Flow
 
 1. The plan's `dependencies` are requirement strings. `domain/dependencies/policy.py` refuses URLs, paths, VCS references, extras, markers, options, duplicates and counts over `DEPENDENCY_MAX_PACKAGES`. The automatic PLAN policy rejects an invalid request. There is no separate human approval of the package list. The PLAN approval is bound to the plan hash, so a changed list needs a new approval.

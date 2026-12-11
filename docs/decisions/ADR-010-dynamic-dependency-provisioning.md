@@ -7,6 +7,8 @@
 
 ## Implemented form
 
+Packages are prepared only for an attempt whose issue ticked "Add tests" (2026-12-11): without tests nothing imports them, so there is no discovery, resolver run or bundle.
+
 - **No human dependency approval.** The plan's `dependencies` list (requirement strings) is validated by `domain/dependencies/policy.py`, which refuses URLs, paths, VCS refs, extras, markers, options, duplicates and over-limit counts. The automatic PLAN policy rejects invalid requests.
 - `execution/docker/dependencies.py::DockerDependencyPreparer` (port `application/dependencies/ports.py`):
   1. A **resolver container** (Docker `--internal` network `DEPENDENCY_RESOLVER_NETWORK`, read-only rootfs, caps dropped, non-root, no app env, no workspace) runs only `pip download --only-binary=:all: --index-url <DEPENDENCY_INDEX_URL>`. Its only exit is the allow-list CONNECT proxy described under Production readiness. It is not attached to a bridge network.
