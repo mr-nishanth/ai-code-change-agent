@@ -26,7 +26,7 @@ from ai_code_change_agent.validation.schemas import (
     Decision,
     ValidationReport,
 )
-from tests.support.changes import python_profile
+from tests.support.changes import ADD_TESTS, python_profile
 from tests.support.result_frames import focus, honest_response, launcher_module, payload
 from tests.unit.execution.fakes import FakeRunner, ListBaseline, make_runtime, runs_tests
 
@@ -124,7 +124,7 @@ async def validate(
     report = await ValidationEngine(runtime).validate(
         ValidationInput(
             uuid.uuid4(), attempt, uuid.uuid4(), uuid.uuid4(), "c" * 40, profile,
-            plan(changes), changes, baseline,
+            plan(changes), changes, baseline, task_options=ADD_TESTS,
         )
     )  # fmt: skip
     return report, attempt

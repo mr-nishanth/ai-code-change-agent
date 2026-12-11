@@ -49,7 +49,7 @@ from ai_code_change_agent.application.delivery.manifest import DeliveryManifest
 from ai_code_change_agent.application.delivery.naming import commit_message
 from ai_code_change_agent.application.delivery.pull_request import (
     build_pull_request,
-    not_validated_line,
+    tests_not_run_line,
 )
 from ai_code_change_agent.application.dependencies.ports import DependencyBundle, DependencyPreparer
 from ai_code_change_agent.application.dependencies.python import (
@@ -73,8 +73,6 @@ from ai_code_change_agent.application.jira.comment_lines import (
     BLOCKED_HINTS,
     NO_EXECUTION_IMAGE,
     PLANNING_BLOCKS,
-    VALIDATION_OPT_OUT_NOT_ENABLED,
-    VALIDATION_OPT_OUT_NOT_SUPPORTED_FOR_REVISION,
     blocked_by_validation,
     blocked_notice,
     branch_exists_line,
@@ -169,8 +167,8 @@ from ai_code_change_agent.orchestration.transient import GITHUB_TRANSIENT_CODES,
 from ai_code_change_agent.validation.classification import ReasonCode
 from ai_code_change_agent.validation.decision import blocking_reason
 from ai_code_change_agent.validation.eligibility import (
-    OPT_OUT_REFUSAL_CODES,
     REFUSAL_CODES,
+    TESTS_REQUESTED_NOT_RUN,
     VALIDATION_NOT_PASSED,
     delivery_refusals,
 )
@@ -188,7 +186,7 @@ from ai_code_change_agent.validation.schemas import (
     Decision,
     ValidationReport,
 )
-from ai_code_change_agent.validation.task_options_rules import plan_violations
+from ai_code_change_agent.validation.task_options_rules import is_test_path, plan_violations
 
 S = AttemptStatus
 _log = get_logger("workflow")
@@ -487,15 +485,7 @@ _CODE_ADVICE.update(
             "no, fix the cause first: correct the issue's task-options field (only the listed "
             "options are accepted). " + _NEW_STORY
         ),
-        VALIDATION_OPT_OUT_NOT_ENABLED: (
-            "no, fix the cause first: remove the Skip validation option, or an operator must set "
-            "ALLOW_UNVALIDATED_DELIVERY (unvalidated delivery needs both). " + _NEW_STORY
-        ),
-        VALIDATION_OPT_OUT_NOT_SUPPORTED_FOR_REVISION: (
-            "no: remove the Skip validation option from the issue, then post a new "
-            "'/revise <feedback>' comment (the revision limit applies)"
-        ),
-        "validation_opt_out_not_requested": _OPERATOR_REVALIDATE,
+        TESTS_REQUESTED_NOT_RUN: _OPERATOR_REVALIDATE,
     }
 )
 # Git host refusals after the Story's repository was authorised (terminal; retrying cannot help).
@@ -718,10 +708,6 @@ class StepDependencies:
     # before its push (a gate may have held it for days); returns a refusal code or None.
     revision_check: Any = None
     browser: Any = None  # BrowserProvider (S2138): None = browser disabled, never started
-    # ALLOW_UNVALIDATED_DELIVERY: the operator's key of the Story's "Skip validation" option,
-    # checked at validation, the automatic FINAL gate and publish. Read once at worker start:
-    # restart the workers to revoke it (docs/SECURITY.md)
-    allow_unvalidated_delivery: bool = False
     branch_format: str | None = None  # GIT_BRANCH_FORMAT; None: the default branch names
 
 
@@ -769,13 +755,14 @@ def complete_plan_scope(
     paths in `findings`, `todo` and `tests` items that say the file changes (a whole change verb
     and no negation). Only safe, unprotected paths; an existing file is modified (from `tests`
     only a test module or conftest.py), a new file only when `tests` names a test module; never a
-    deletion. tests_frozen ("No test file changes"): `tests` lists existing
-    coverage only, so it adds no existing test, whatever its wording. The policy gate and
-    validation then treat the added entries like any other."""
+    deletion. tests_frozen (no "Add tests" task option): never adds a test file, whatever the
+    plan's words. The policy gate and validation then treat the added entries like any other."""
     planned = {c.path for c in plan.changes} | set(plan.tests)
     added: list[dict[str, str]] = []
 
     def add(path: str, operation: str, field: str) -> None:
+        if tests_frozen and is_test_path(path):
+            return
         if path not in planned and len(plan.changes) + len(added) < 100:
             planned.add(path)
             purpose = f"added by the platform: the plan's {field} names this file as changing"
@@ -805,14 +792,13 @@ def complete_plan_scope(
         lead = plan_test_path(item)
         if lead and lead != item.strip() and _TEST_MODULE.fullmatch(lead):
             if lead in existing:
-                if not tests_frozen:
-                    add(lead, "modify", "tests")
+                add(lead, "modify", "tests")
             elif _NEW_TEST_FILE.fullmatch(lead):
                 add(lead, "create", "tests")
     for item in filter(asks_change, plan.tests):
         for path in paths(item):
             if path in existing:
-                if _TEST_MODULE.fullmatch(path) and not tests_frozen:
+                if _TEST_MODULE.fullmatch(path):
                     add(path, "modify", "tests")
             elif _NEW_TEST_FILE.fullmatch(path):
                 add(path, "create", "tests")
@@ -1011,18 +997,6 @@ class CodeChangeSteps:
             self._d.browser,
         )
 
-    def _opt_out_refusal(self, a: CodeChangeAttempt, options: TaskOptions) -> str | None:
-        """Why a Story asking to skip validation cannot (before any agent run): the operator's
-        switch is off, or the attempt is a review revision (its pull request's body was written
-        as validated and cannot be corrected)."""
-        if not options.skip_validation:
-            return None
-        if not self._d.allow_unvalidated_delivery:
-            return VALIDATION_OPT_OUT_NOT_ENABLED
-        if a.is_revision:
-            return VALIDATION_OPT_OUT_NOT_SUPPORTED_FOR_REVISION
-        return None
-
     async def _review_feedback(self, a: CodeChangeAttempt) -> str | None:
         """A revision attempt's review feedback: the authoritative comment text the revision
         handler stored on the revision record (untrusted data). None for any other attempt."""
@@ -1199,10 +1173,6 @@ class CodeChangeSteps:
                 story = await self._story(a, record_options=True)
             except TaskOptionError as exc:
                 return await self._block(attempt_id, exc.code)
-            # before any workspace, model call or revision slot
-            refused = self._opt_out_refusal(a, TaskOptions(frozenset(story.task_options)))
-            if refused:
-                return await self._block(attempt_id, refused)
             async with self._workspace(a, writable=False) as (handle, sandbox, monitor):
                 baseline_tree = self._d.runtime.tree_path(handle, "baseline")
                 toolchain = await self._dependency_toolchain(a)
@@ -1237,7 +1207,7 @@ class CodeChangeSteps:
                     raise breach.error()
                 if not plan.needs_clarification:
                     baseline = await self._d.runtime.manifest(handle, "baseline")
-                    frozen = TaskOption.NO_TEST_FILE_CHANGES in story.task_options
+                    frozen = TaskOption.ADD_TESTS not in story.task_options
                     plan = complete_plan_scope(plan, baseline.paths, tests_frozen=frozen)
             await store_model(
                 self._d.artifacts,
@@ -1328,11 +1298,11 @@ class CodeChangeSteps:
                 continue
             if is_protected(path):
                 reasons.append(f"plan_touches_protected_path:{path[:120]}")
-        if not any(c.kind is CommandKind.TEST for c in profile.commands):
-            reasons.append("profile_defines_no_test_command")
         options = TaskOptions.of_snapshot(a.task_options)
+        if options.add_tests and not any(c.kind is CommandKind.TEST for c in profile.commands):
+            reasons.append("profile_defines_no_test_command")
         planned = ((c.path, c.operation) for c in plan.changes)
-        for violation in plan_violations(options, planned):  # the file-level test options
+        for violation in plan_violations(options, planned):  # test files stay untouched
             reasons.append(f"plan_violates_task_option:{violation.path[:120]}")
         return reasons
 
@@ -1350,8 +1320,8 @@ class CodeChangeSteps:
             ValidationReport,
         )
         reasons: list[str] = []
-        # an opted-out (NOT_VALIDATED) report is judged by the eligibility branch alone
-        if not report.passed and not report.opted_out:
+        # a report that ran no test (NOT_VALIDATED) is judged by the eligibility branch alone
+        if not report.passed and not report.tests_not_run:
             reasons.append("independent_validation_not_passed")
         if manifest.plan_sha256 != a.plan_sha256:
             reasons.append("manifest_plan_mismatch")
@@ -1359,7 +1329,7 @@ class CodeChangeSteps:
         # every test command executed and passed: its outcome, not only its exit status (a run
         # that exited 0 but executed nothing is BLOCKED no_tests_executed)
         executed = tests and all(c.outcome is CheckStatus.PASSED for c in tests)
-        if not report.opted_out and not executed:
+        if not report.tests_not_run and not executed:
             reasons.append("tests_not_executed_and_passed")
         doc = await load_verified(
             self._d.artifacts, scope, manifest.changeset_ref, manifest.changeset_sha256,
@@ -1372,7 +1342,6 @@ class CodeChangeSteps:
             base_commit_sha=manifest.base_commit_sha,
             profile=await self._d.profiles.get(a.profile_version_id),
             task_options=TaskOptions.of_snapshot(a.task_options),
-            allow_unvalidated=self._d.allow_unvalidated_delivery,
         )
         reasons += [r for r in refusals if r != VALIDATION_NOT_PASSED]  # already stated above
         return reasons
@@ -1571,10 +1540,10 @@ class CodeChangeSteps:
             stored = await store_model(
                 self._d.artifacts, scope, ArtifactKind.VALIDATION_REPORT, report
             )
-            if not report.passed and not report.opted_out:
+            if not report.passed and not report.tests_not_run:
                 return await self._not_passed(a, report, cs_sha)
             claim = current_claim()
-            refusals = delivery_refusals(  # an opted-out report: the explicit opt-out branch
+            refusals = delivery_refusals(  # without tests: the explicit no-tests branch
                 report,
                 attempt_id=a.id,
                 changes=changes,
@@ -1582,14 +1551,15 @@ class CodeChangeSteps:
                 profile=profile,
                 job_id=str(claim.job_id) if claim else None,
                 task_options=options,
-                allow_unvalidated=self._d.allow_unvalidated_delivery,
             )
             if refusals:  # the engine's own report must be deliverable before any manifest
                 _log.error(
                     "validation_report_not_deliverable", attempt_id=str(a.id), codes=refusals
                 )
                 return await self._block(a.id, refusals[0])
-            manifest = await self._manifest(a, cs_ref, cs_sha, stored.ref, stored.sha256, changes)
+            manifest = await self._manifest(
+                a, cs_ref, cs_sha, stored.ref, stored.sha256, changes, not report.tests_not_run
+            )
             m = await store_model(
                 self._d.artifacts, scope, ArtifactKind.DELIVERY_MANIFEST, manifest
             )
@@ -1702,6 +1672,7 @@ class CodeChangeSteps:
         report_ref: str,
         report_sha: str,
         changes: Any,
+        tests_run: bool,
     ) -> DeliveryManifest:
         assert a.base_commit_sha and a.plan_sha256  # noqa: S101
         request = await self._d.changes.get_request(a.request_id)
@@ -1742,6 +1713,7 @@ class CodeChangeSteps:
                 changeset_sha256=cs_sha,
                 validation_report_sha256=report_sha,
                 revision_number=a.revision_number,
+                tests_run=tests_run,
             ),
             commit_time=datetime.now(UTC).replace(microsecond=0),
         )
@@ -1776,12 +1748,10 @@ class CodeChangeSteps:
             manifest.validation_report_sha256,
             ValidationReport,
         )
-        if not (report.passed or report.opted_out):
+        if not (report.passed or report.tests_not_run):
             # Delivery only from a passed report, whatever approved the manifest (a revision
             # builds no pull request body, so nothing else would check it): no GitHub write.
             return await self._fail(a.id, "validation_not_passed")
-        if report.opted_out and a.is_revision:  # its pull request body says validated
-            return await self._fail(a.id, VALIDATION_OPT_OUT_NOT_SUPPORTED_FOR_REVISION)
         doc = await load_verified(
             self._d.artifacts,
             scope,
@@ -1798,7 +1768,6 @@ class CodeChangeSteps:
             base_commit_sha=manifest.base_commit_sha,
             profile=await self._d.profiles.get(a.profile_version_id),
             task_options=TaskOptions.of_snapshot(a.task_options),
-            allow_unvalidated=self._d.allow_unvalidated_delivery,  # off in this worker = refused
         )
         if refusals:
             # DELIVERING cannot end BLOCKED; the report names the remedy and the branch an earlier
@@ -2385,18 +2354,18 @@ def _option_lines(a: CodeChangeAttempt) -> str:
     """The hint of an attempt the Story's task options stopped (planning, validation or
     publish); validation BLOCKED ones carry it in _blocked_lines already."""
     code = a.failure_code or ""
-    if code not in PLANNING_BLOCKS | OPT_OUT_REFUSAL_CODES or _blocked_lines(a):
+    if code not in PLANNING_BLOCKS | {TESTS_REQUESTED_NOT_RUN} or _blocked_lines(a):
         return ""
     return f"Hint ({code}): {BLOCKED_HINTS[code]}.\n"
 
 
 def _validation_outcome(report: ValidationReport, issue_key: str, commands: str) -> tuple[str, str]:
     """The delivered report's outcome and its command list for the Jira comment: PASSED, or the
-    NOT VALIDATED line of an opted-out change (never PASSED for it)."""
-    if report.opted_out:
+    TESTS NOT RUN line of a change delivered without tests (never PASSED for it)."""
+    if report.tests_not_run:
         return (
-            f"{not_validated_line(issue_key)} (no validation command ran)",
-            "none (validation was skipped on request)",
+            f"{tests_not_run_line(issue_key)} (only a syntax check and static checks)",
+            "none (tests were not run)",
         )
     return report.decision.value, commands
 

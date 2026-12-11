@@ -48,10 +48,7 @@ class TaskOption(StrEnum):
     """A Story's task option (the Jira options field, JIRA_OPTIONS_FIELD), as snapshotted on the
     attempt. Declaration order is the snapshot's canonical order."""
 
-    SKIP_VALIDATION = "skip_validation"
-    NO_NEW_TESTS = "no_new_tests"
-    NO_NEW_TEST_FILES = "no_new_test_files"
-    NO_TEST_FILE_CHANGES = "no_test_file_changes"
+    ADD_TESTS = "add_tests"  # write tests and run them; without it no test is written or run
 
 
 class ApprovalGate(StrEnum):

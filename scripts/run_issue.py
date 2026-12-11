@@ -233,8 +233,7 @@ async def preflight(settings: Settings, stores: CliStores, raw: dict[str, Any]) 
         raise StopRun(
             EXIT_REFUSED,
             f"task options not understood: {exc.code}. Check only these options in the Jira "
-            "options field (JIRA_OPTIONS_FIELD): Skip validation, No new tests, "
-            "No new test files, No test file changes.",
+            "options field (JIRA_OPTIONS_FIELD): Add tests.",
         ) from None
     # The same decision as the worker's intake: the Summary's declaration and the mapping table
     # alone say whether it is one repository or several. The description never selects one.

@@ -1,10 +1,10 @@
 """What the validation engine needs from a toolchain (execution adapters, docs/architecture/LLD.md).
 
 The engine owns everything that decides: the fresh workspace and its destruction, the static and
-security rules, the tamper scan, the task options, the Skip-validation branch, applying the
+security rules, the tamper scan, the task options (whether tests run at all), applying the
 changeset and the rebuild proof, the required-tests and commands checks and the decision. A
 `ValidationToolchain` only runs its toolchain's checks in the workspace the engine gives it and
-returns command records; it never decides eligibility.
+returns records; it never decides eligibility.
 """
 
 from collections.abc import Mapping
@@ -63,6 +63,11 @@ class ValidationToolchain(Protocol):
         self, ctx: ChecksContext, rebuilt: TreeManifest, before: object
     ) -> ChecksRun:
         """Run the profile's validation commands on the rebuilt tree (baseline + changes)."""
+        ...
+
+    async def syntax_check(self, ctx: ChecksContext) -> CheckRecord:
+        """Whether the changed source files compile, on the rebuilt tree: the check of a change
+        whose Story did not ask for tests. Runs no test and no repository code."""
         ...
 
     async def coverage(

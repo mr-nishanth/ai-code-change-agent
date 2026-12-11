@@ -31,7 +31,7 @@ from ai_code_change_agent.validation.schemas import (
     Decision,
     ValidationReport,
 )
-from tests.support.changes import python_profile
+from tests.support.changes import ADD_TESTS, python_profile
 from tests.support.result_frames import (
     OTHER_NONCE,
     focus,
@@ -87,6 +87,7 @@ def data(
         plan(changes),
         changes,
         baseline,
+        task_options=ADD_TESTS,
     )
 
 

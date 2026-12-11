@@ -27,7 +27,8 @@ class CheckKind(StrEnum):
     # a changed source file is imported by a passing test, and its technology can be validated
     SOURCE_COVERAGE = "source_coverage"
     # the Story's test-file task options (Jira), when it has one: a static, repairable rule
-    TASK_OPTIONS = "task_options"
+    TASK_OPTIONS = "task_options"  # no test file touched (a Story without "Add tests")
+    SYNTAX = "syntax"  # the changed source files compile (a Story without "Add tests")
     ACCEPTANCE_EVIDENCE = "acceptance_evidence"  # informational
 
 
@@ -45,9 +46,9 @@ class CheckStatus(StrEnum):
 
 
 class Decision(StrEnum):
-    """NOT_VALIDATED: the Story's "Skip validation" task option; every static check passed and no
-    validation command ran. Never a pass: `ValidationReport.passed` is False for it, and only the
-    explicit opt-out branch of delivery eligibility can deliver it."""
+    """NOT_VALIDATED: the Story did not ask for tests; the changed files compile, every static
+    check passed and no test ran. Never a pass: `ValidationReport.passed` is False for it, and
+    only the explicit no-tests branch of delivery eligibility can deliver it."""
 
     PASSED = "PASSED"
     FAILED = "FAILED"
@@ -316,8 +317,8 @@ class ValidationReport(BaseModel):
         return self.decision is Decision.PASSED
 
     @property
-    def opted_out(self) -> bool:
-        """Validation was skipped on the Story's request (never a pass)."""
+    def tests_not_run(self) -> bool:
+        """No test ran because the Story did not ask for tests (never a pass)."""
         return self.decision is Decision.NOT_VALIDATED
 
     def feedback(self) -> str:

@@ -567,19 +567,19 @@ async def test_the_task_option_snapshot_is_recorded_once_and_its_absence_reads_n
     rid = await seed_request(app_table, repository_id=uuid.uuid4())
     aid = (await svc.start_attempt(rid)).id
     assert (await svc.get_attempt(aid)).task_options is None
-    recorded = await svc.record_task_options(aid, [TaskOption.NO_NEW_TESTS])
+    recorded = await svc.record_task_options(aid, [TaskOption.ADD_TESTS])
     assert (await svc.get_attempt(aid)) == recorded
-    assert recorded.task_options == (TaskOption.NO_NEW_TESTS,)
+    assert recorded.task_options == (TaskOption.ADD_TESTS,)
 
     current = await svc.get_attempt(aid)
-    for forged in ((), None, (TaskOption.SKIP_VALIDATION,)):
+    for forged in ((), None):
         async with uow(app_table) as u:
             with pytest.raises(ChangeConflictError, match="task_options_immutable"):
                 await u.store.update_attempt(
                     replace(current, task_options=forged, row_version=current.row_version + 1),
                     expected_version=current.row_version,
                 )
-    assert (await svc.get_attempt(aid)).task_options == (TaskOption.NO_NEW_TESTS,)
+    assert (await svc.get_attempt(aid)).task_options == (TaskOption.ADD_TESTS,)
 
     empty_rid = await seed_request(app_table, repository_id=uuid.uuid4())
     empty = await svc.start_attempt(empty_rid)

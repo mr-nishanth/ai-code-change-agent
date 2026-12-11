@@ -22,7 +22,7 @@ from ai_code_change_agent.validation.schemas import (
     Decision,
 )
 from ai_code_change_agent.validation.security_scanner import secrets
-from tests.support.changes import python_profile
+from tests.support.changes import ADD_TESTS, python_profile
 from tests.support.workflow import FILES, PLAN
 from tests.unit.execution.fakes import FakeRunner, ListBaseline, make_runtime, runs_tests
 
@@ -141,6 +141,7 @@ def _input(
         PLAN,
         changes,
         baseline,
+        task_options=ADD_TESTS,
     )
 
 
@@ -196,6 +197,7 @@ async def test_a_change_that_cannot_be_applied_fails_rebuild_integrity(tmp_path:
             plan_ok,
             missing,
             data.baseline,
+            task_options=ADD_TESTS,
         )
     )
     rebuild = next(c for c in report.checks if c.kind is CheckKind.REBUILD_INTEGRITY)

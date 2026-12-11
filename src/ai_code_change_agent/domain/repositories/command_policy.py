@@ -93,6 +93,17 @@ DEFAULT_TOOLCHAINS: tuple[ToolchainPolicy, ...] = (
                 max_positional=5,
             ),
             _rule(K.FORMAT_CHECK, "ruff", "format", "--check", positional=_PATH, max_positional=5),
+            # The platform's syntax check of changed files. -I: the repository is not on
+            # sys.path, so no file in it can stand in for py_compile.
+            _rule(
+                K.BUILD,
+                "python",
+                "-I",
+                "-m",
+                "py_compile",
+                positional=_PATH,
+                max_positional=50,
+            ),
             _rule(
                 K.LINT,
                 "mypy",

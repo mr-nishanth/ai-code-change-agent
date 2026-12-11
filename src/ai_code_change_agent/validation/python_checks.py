@@ -1,16 +1,23 @@
-"""The Python validation toolchain: baseline collection, pytest and the profile's Python commands,
-and source coverage. Moved unchanged from engine.py (execution adapter foundation); the engine
-still owns the workspace, the rebuild proof and the decision."""
+"""The Python validation toolchain: for a Story asking for tests, baseline collection, pytest and
+the profile's Python commands, and source coverage; otherwise a compile check of the changed
+files. The engine owns the workspace, the rebuild proof and the decision."""
 
 import asyncio
 from dataclasses import dataclass
 
 from ai_code_change_agent.application.workspaces.errors import WorkspaceError
-from ai_code_change_agent.application.workspaces.models import FileChange, TreeManifest
+from ai_code_change_agent.application.workspaces.models import (
+    ApprovedCommand,
+    ChangeOp,
+    CommandStatus,
+    FileChange,
+    TreeManifest,
+)
+from ai_code_change_agent.domain.repositories.command_policy import CommandKind
 from ai_code_change_agent.validation import source_coverage
 from ai_code_change_agent.validation.adapter import ChecksBlocked, ChecksContext, ChecksRun
 from ai_code_change_agent.validation.classification import ReasonCode
-from ai_code_change_agent.validation.schemas import CheckRecord
+from ai_code_change_agent.validation.schemas import CheckKind, CheckRecord, CheckStatus
 from ai_code_change_agent.validation.test_evidence import (
     BaselineTests,
     ChangeFocus,
@@ -20,6 +27,9 @@ from ai_code_change_agent.validation.test_evidence import (
 
 MAX_CONFTESTS_READ = 200  # baseline conftest.py files read for pytest_plugins (more: dynamic)
 MAX_CONFTEST_BYTES = 256 * 1024
+SYNTAX_ARGV = ("python", "-I", "-m", "py_compile")
+SYNTAX_BATCH = 50  # files per command (the command policy's bound)
+SYNTAX_TIMEOUT_SECONDS = 120
 
 
 @dataclass(frozen=True)
@@ -145,6 +155,44 @@ class PythonChecks:
             tree, frozenset(passed_files), frozenset(collected_files)
         )
         return ChecksRun(commands, evidence)
+
+    async def syntax_check(self, ctx: ChecksContext) -> CheckRecord:
+        """Compile every created or modified .py file in the sandbox (py_compile: nothing is
+        imported or executed). A file that does not compile is FAILED (repairable); a run that
+        could not reach a verdict is BLOCKED."""
+        paths = sorted(
+            c.path
+            for c in ctx.data.changes
+            if c.op is not ChangeOp.DELETE and c.path.endswith(".py")
+        )
+        for start in range(0, len(paths), SYNTAX_BATCH):
+            command = ApprovedCommand(
+                command_id="syntax",
+                family="python",
+                kind=CommandKind.BUILD,
+                argv=(*SYNTAX_ARGV, *paths[start : start + SYNTAX_BATCH]),
+                cwd=".",
+                timeout_seconds=SYNTAX_TIMEOUT_SECONDS,
+            )
+            result = await ctx.runtime.run_command(ctx.handle, command)
+            if result.status is CommandStatus.PASSED:
+                continue
+            output = (result.stderr + result.stdout).decode("utf-8", errors="replace").strip()
+            if result.status is CommandStatus.FAILED and result.reason is None:
+                return CheckRecord(
+                    kind=CheckKind.SYNTAX,
+                    status=CheckStatus.FAILED,
+                    detail=output or "a changed file does not compile",
+                    reason_code=ReasonCode.SYNTAX_ERROR.value,
+                )
+            return CheckRecord(
+                kind=CheckKind.SYNTAX,
+                status=CheckStatus.BLOCKED,
+                detail="the changed files could not be compiled",
+                reason_code=result.reason or ReasonCode.SYNTAX_CHECK_INCOMPLETE.value,
+            )
+        detail = f"{len(paths)} Python file(s) compiled" if paths else "no Python file to compile"
+        return CheckRecord(kind=CheckKind.SYNTAX, status=CheckStatus.PASSED, detail=detail)
 
     async def coverage(
         self, changes: tuple[FileChange, ...], evidence: object | None

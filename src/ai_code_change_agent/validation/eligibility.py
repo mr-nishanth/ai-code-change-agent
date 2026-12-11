@@ -10,12 +10,12 @@ to this exact changeset. A report without platform evidence (evidence_version 0)
 the mandatory source-coverage check, is never deliverable. These rules
 live here, not in the model validators, so that a refused report still loads for reporting.
 
-One explicit branch delivers a NOT_VALIDATED report (the Story's "Skip validation" task option,
-docs/SECURITY.md "Unvalidated delivery"): only when the worker's ALLOW_UNVALIDATED_DELIVERY setting
-(read at worker start) is on, the attempt's own task-option snapshot asks for it, the report says
-so consistently (every static mandatory check PASSED, exactly the validation checks SKIPPED as
-opted out, no command claiming PASSED) and the report is bound to this attempt, base commit and
-changeset."""
+One explicit branch delivers a NOT_VALIDATED report (the default: a Story without the "Add
+tests" task option, docs/SECURITY.md "Delivery without tests"): only when the attempt's own
+task-option snapshot did not ask for tests, the report says so consistently (every static
+mandatory check PASSED, among them the syntax check and the untouched test files, exactly the
+test checks SKIPPED as not requested, no command claiming PASSED) and the report is bound to this
+attempt, base commit and changeset."""
 
 import hashlib
 import json
@@ -47,13 +47,8 @@ EVIDENCE_MISMATCH = "validation_evidence_mismatch"
 REFUSAL_CODES = frozenset(
     {VALIDATION_NOT_PASSED, REPORT_INCONSISTENT, EVIDENCE_MISSING, EVIDENCE_MISMATCH}
 )
-# The opt-out branch's own refusals: the operator's switch is off (now), or this attempt's
-# snapshot never asked for it.
-VALIDATION_OPT_OUT_NOT_ENABLED = "validation_opt_out_not_enabled"
-VALIDATION_OPT_OUT_NOT_REQUESTED = "validation_opt_out_not_requested"
-OPT_OUT_REFUSAL_CODES = frozenset(
-    {VALIDATION_OPT_OUT_NOT_ENABLED, VALIDATION_OPT_OUT_NOT_REQUESTED}
-)
+# The no-tests branch's own refusal: this attempt's snapshot asked for tests, or none was given.
+TESTS_REQUESTED_NOT_RUN = "tests_requested_not_run"
 MANDATORY_KINDS = frozenset(
     {
         CheckKind.CHANGESET_PRESENT,
@@ -139,30 +134,33 @@ def _profile_mismatch(tests: Sequence[CommandRecord], profile: RepositoryProfile
     )
 
 
-# Validation checks that execute something: SKIPPED (opted out) in a NOT_VALIDATED report. Every
-# other mandatory kind is static and must have PASSED.
+# Validation checks that run tests: SKIPPED (not requested) in a NOT_VALIDATED report. Every
+# other mandatory kind is static and must have PASSED, as must the no-tests checks.
 _EXECUTED_KINDS = frozenset(
     {CheckKind.REQUIRED_TESTS, CheckKind.COMMANDS, CheckKind.SOURCE_COVERAGE}
 )
+_NO_TESTS_KINDS = frozenset({CheckKind.TASK_OPTIONS, CheckKind.SYNTAX})
 
 
-def _opt_out_inconsistent(report: ValidationReport) -> bool:
+def _untested_inconsistent(report: ValidationReport) -> bool:
     if decide(report.checks)[0] is not Decision.NOT_VALIDATED:
         return True
     if report.evidence_version < REPORT_EVIDENCE_VERSION:
         return True
     recorded = _report_options(report)
-    if recorded is None or not recorded.skip_validation:
+    if recorded is None or recorded.add_tests:
         return True
     mandatory = [c for c in report.checks if c.mandatory]
-    opted_out = ReasonCode.VALIDATION_OPTED_OUT.value
+    unasked = ReasonCode.TESTS_NOT_REQUESTED.value
     skipped = {
-        c.kind for c in mandatory if c.status is CheckStatus.SKIPPED and c.reason_code == opted_out
+        c.kind for c in mandatory if c.status is CheckStatus.SKIPPED and c.reason_code == unasked
     }
     passed = {c.kind for c in mandatory if c.status is CheckStatus.PASSED}
-    if skipped != _EXECUTED_KINDS or not passed >= MANDATORY_KINDS - _EXECUTED_KINDS:
+    if skipped != _EXECUTED_KINDS:
         return True
-    if any(c.kind in _EXECUTED_KINDS for c in mandatory if c.status is CheckStatus.PASSED):
+    if not passed >= (MANDATORY_KINDS - _EXECUTED_KINDS) | _NO_TESTS_KINDS:
+        return True
+    if passed & _EXECUTED_KINDS:
         return True
     return any(c.outcome is CheckStatus.PASSED or c.status == "PASSED" for c in report.commands)
 
@@ -175,21 +173,18 @@ def _report_options(report: ValidationReport) -> TaskOptions | None:
         return None
 
 
-def _unvalidated_refusals(
+def _untested_refusals(
     report: ValidationReport,
     *,
     attempt_id: uuid.UUID | str,
     changes: Sequence[FileChange],
     base_commit_sha: str,
     task_options: TaskOptions | None,
-    allow_unvalidated: bool,
 ) -> list[str]:
     found: list[str] = []
-    if not allow_unvalidated:
-        found.append(VALIDATION_OPT_OUT_NOT_ENABLED)
-    if task_options is None or not task_options.skip_validation:
-        found.append(VALIDATION_OPT_OUT_NOT_REQUESTED)
-    if _opt_out_inconsistent(report) or _options_unchecked(report, task_options):
+    if task_options is None or task_options.add_tests:
+        found.append(TESTS_REQUESTED_NOT_RUN)
+    if _untested_inconsistent(report):
         found.append(REPORT_INCONSISTENT)
     if (
         report.base_commit_sha != base_commit_sha
@@ -199,15 +194,6 @@ def _unvalidated_refusals(
     ):
         found.append(EVIDENCE_MISMATCH)
     return found
-
-
-def _options_unchecked(report: ValidationReport, options: TaskOptions | None) -> bool:
-    """A test-file option is set and the report does not show its check PASSED."""
-    if options is None or not options.forbids_new_tests:
-        return False
-    return not any(
-        c.kind is CheckKind.TASK_OPTIONS and c.status is CheckStatus.PASSED for c in report.checks
-    )
 
 
 def _options_differ(report: ValidationReport, options: TaskOptions) -> bool:
@@ -243,7 +229,6 @@ def delivery_refusals(
     profile: RepositoryProfile | None = None,
     job_id: str | None = None,
     task_options: TaskOptions | None = None,
-    allow_unvalidated: bool = False,
 ) -> list[str]:
     """Why `report` must not be delivered for this attempt and changeset (fixed codes, in a
     stable order); empty when it is eligible. `profile`: the attempt's published profile (the
@@ -251,17 +236,15 @@ def delivery_refusals(
     `job_id`: the job that ran this validation, when the caller IS that job (the validate step);
     later steps run in other jobs and only check that every test command names the same job.
     A report from before platform evidence existed is refused first as evidence missing.
-    `task_options`: the attempt's task-option snapshot (the report must have been judged with it);
-    `allow_unvalidated`: the worker's ALLOW_UNVALIDATED_DELIVERY setting. A NOT_VALIDATED report
-    takes the opt-out branch alone (`_unvalidated_refusals`)."""
+    `task_options`: the attempt's task-option snapshot (the report must have been judged with
+    it). A NOT_VALIDATED report takes the no-tests branch alone (`_untested_refusals`)."""
     if report.decision is Decision.NOT_VALIDATED:
-        return _unvalidated_refusals(
+        return _untested_refusals(
             report,
             attempt_id=attempt_id,
             changes=changes,
             base_commit_sha=base_commit_sha,
             task_options=task_options,
-            allow_unvalidated=allow_unvalidated,
         )
     found: list[str] = []
     no_evidence = report.evidence_version < REPORT_EVIDENCE_VERSION
@@ -270,7 +253,8 @@ def delivery_refusals(
         found.append(EVIDENCE_MISSING)
     if report.decision is not Decision.PASSED:
         found.append(VALIDATION_NOT_PASSED)
-    if _inconsistent(report) or _options_unchecked(report, task_options):
+    # a PASSED report exists only for a Story that asked for tests
+    if _inconsistent(report) or (task_options is not None and not task_options.add_tests):
         found.append(REPORT_INCONSISTENT)
     expected = changeset_sha256(tuple(changes))
     mismatch = report.base_commit_sha != base_commit_sha or report.changeset_sha256 != expected

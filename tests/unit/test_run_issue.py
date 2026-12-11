@@ -1169,10 +1169,10 @@ def test_an_unreadable_stored_state_still_prints_the_run_result(
 
 async def test_preflight_reads_the_task_options_field_and_refuses_an_unknown_option() -> None:
     raw = _raw()
-    raw["fields"]["customfield_10099"] = [{"value": "No new tests", "id": "1"}]
+    raw["fields"]["customfield_10099"] = [{"value": "Add tests", "id": "1"}]
     settings = _settings(jira_options_field="customfield_10099")
     plan = await run_issue.preflight(settings, _stores(github=_Github()), raw)
-    assert plan.task_options == ("No new tests",)
+    assert plan.task_options == ("Add tests",)
     assert (
         await run_issue.preflight(_settings(), _stores(github=_Github()), raw)
     ).task_options == ()

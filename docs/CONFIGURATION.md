@@ -154,7 +154,6 @@ The Lambda builds its webhook service from these variables plus `APP_ENV`, `LOG_
 | `WORKFLOW_APPROVAL_MODE` | `automatic` |  | worker | automatic: policy decides the PLAN and FINAL gates; manual: an operator approves with the CLI. staging/production with GitHub credentials configured keep a manual FINAL gate either way. Not a bypass of the production FINAL gate: `manual_final_approval_required()` forces a person there, and there is no variable to override it. Start-up logs `manual_final_approval_required` when automatic mode cannot approve FINAL. See [architecture/HLD.md](architecture/HLD.md#61-approval-gates). |
 | `APPROVAL_TTL_SECONDS` | `86400` |  | worker, CLI | Lifetime of a sealed approval (60..604800). A later delivery of an expired seal fails closed. |
 | `APPROVAL_AUTHORIZED_ACTORS` | (empty) |  | worker, CLI | Comma-separated extra approver names besides `cli:<name>` and `policy:automatic`. Any other actor is rejected when a signing key is configured. |
-| `ALLOW_UNVALIDATED_DELIVERY` | `false` |  | worker | Second key of the "Skip validation" task option (`JIRA_OPTIONS_FIELD`). Off: such an issue is BLOCKED (`validation_opt_out_not_enabled`). On: no validation commands run, every static check still must pass, and delivery is a Draft PR marked NOT VALIDATED; checked again at every delivery step. Read at worker start: restart the workers to revoke. |
 
 #### What `APPROVAL_SIGNING_KEY` is for
 
@@ -237,7 +236,7 @@ unless the host provides one (docs/OPERATIONS-RUNBOOK.md, optional xfs project q
 
 | Variable | Default | Secret | Read by | Purpose |
 |---|---|---|---|---|
-| `JIRA_OPTIONS_FIELD` | - |  | worker, CLI | Optional. Id of the Jira multi-checkbox field (`customfield_<number>`) of the issue's task options: "Skip validation", "No new tests", "No new test files", "No test file changes" (exact labels, case-insensitive). Unset, absent, null or empty = no options (unchanged behaviour). An unknown label or a value that is not a checkbox list BLOCKs the issue (`task_option_unrecognised`). The options are snapshotted on the attempt before the first agent run; later Jira edits do not change that attempt. The description is never read for an option. |
+| `JIRA_OPTIONS_FIELD` | - |  | worker, CLI | Optional. Id of the Jira multi-checkbox field (`customfield_<number>`) of the issue's task options. One option: "Add tests" (exact label, case-insensitive): the agent writes tests and the change must pass the repository's tests. Without it (also when unset, absent, null or empty) no test is written or run, no test file may change, the changed Python files are compiled, and the draft PR and Jira comment say tests were not run. An unknown label or a value that is not a checkbox list BLOCKs the issue (`task_option_unrecognised`). The option is snapshotted on the attempt before the first agent run; later Jira edits do not change that attempt. The description is never read for an option. How to create the field: [README](../README.md#tests-are-opt-in). |
 | `JIRA_CONNECT_TIMEOUT_SECONDS` | `5` |  | worker | REST connect timeout. |
 | `JIRA_READ_TIMEOUT_SECONDS` | `20` |  | worker, CLI | REST read timeout (also the outcome-comment timeout). |
 | `JIRA_MAX_RETRIES` | `3` |  | worker | REST retries (0..10). |

@@ -2,6 +2,10 @@
 
 Turns a Jira issue into a **draft pull request** on your Python repository. An AI agent writes the change in an offline sandbox, a separate validator checks it, and a person decides whether to merge. The result is reported back as a Jira comment.
 
+**Tests are opt-in.** By default ACCA does not write or run any test: it checks that the changed Python files compile, applies its safety checks and opens a draft pull request that says tests were not run. Tick **Add tests** on the Jira issue to have tests written and run ([how](#tests-are-opt-in)).
+
+> Be aware: by default, a change that compiles but breaks existing behaviour will reach the PR with nothing catching it. Your developers' review becomes the only check.
+
 ## End-to-end flow
 
 ```mermaid
@@ -13,10 +17,10 @@ flowchart TD
     E --> F["6. Worker on EC2: find the repository, check GitHub access"]
     F --> G["7. Deep Agent plans, then codes, in an offline Docker sandbox"]
     G <-->|model calls| M["Claude: Anthropic API locally, Amazon Bedrock on AWS"]
-    G --> H["8. Independent validation in a fresh container"]
+    G --> H["8. Independent validation in a fresh container (tests only if the issue asks)"]
     H -->|failed: repair| G
-    H -->|passed| I["9. GitHub: new branch and draft pull request"]
-    I --> J["10. Jira comment: PR link, summary, test results"]
+    H -->|ok| I["9. GitHub: new branch and draft pull request"]
+    I --> J["10. Jira comment: PR link, summary, checks"]
     F -.-> S[("S3: plans, changes, reports")]
 ```
 
@@ -31,10 +35,11 @@ On AWS, the worker reads its secrets from Secrets Manager and sends its logs to 
 | Access check | The agent only touches repositories you allowed | The one GitHub token is checked live before any work and again before writing |
 | Asks when unclear | Avoid guessed code | No code is written; the Jira comment lists the questions |
 | Offline sandbox | Safe to run generated code | Docker with no network, no credentials, non-root, read-only system |
-| Dependencies | Tests need packages | The worker prepares a hash-locked wheel bundle, mounted read-only |
+| Dependencies | The code and its tests need packages | The worker prepares a hash-locked wheel bundle, mounted read-only |
 | Documentation search | The agent needs current library docs | Two tools limited to trusted documentation hosts, run outside the sandbox |
-| Independent validation | Do not trust the agent's own report | A fresh container runs the repository's tests and checks; it alone decides whether a PR is allowed |
-| Repair cycles | A first attempt fails its tests | The failure goes back to the agent (3 cycles by default) |
+| Independent validation | Do not trust the agent's own report | A fresh container rebuilds the change and checks it (scope, protected paths, secrets, size limits, compile); it alone decides whether a PR is allowed |
+| Tests on request | Your repository has tests, or you want them | Tick **Add tests**: the agent writes tests and the repository's tests must pass. Otherwise no test file is touched and no test runs |
+| Repair cycles | A first attempt does not compile or fails its tests | The failure goes back to the agent (3 cycles by default) |
 | Approval gates | Control what gets published | Plan and final gate, automatic by default; in staging and production a person approves the final one |
 | Draft PR only | A human stays in charge | Never merges, never force-pushes, never writes the default branch |
 | Your branch names | Match your team's convention | Optional `GIT_BRANCH_FORMAT`, used exactly as written: `feature/{key}` gives `feature/KAN-67`. An existing branch is never overwritten ([details](docs/CONFIGURATION.md#branch-names)) |
@@ -48,12 +53,37 @@ On AWS, the worker reads its secrets from Secrets Manager and sends its logs to 
 
 Only **Python** repositories are supported.
 
+## Opt-in and opt-out
+
+| Feature | Default | How to switch it | Why that is the default |
+|---|---|---|---|
+| Write and run tests | Off | Tick **Add tests** on the issue ([setup](#tests-are-opt-in)) | Most company repositories have no tests, and requiring them blocked the pull request |
+| A person approves the plan and the result | Off (policy decides). In staging and production the final approval is always a person | `WORKFLOW_APPROVAL_MODE=manual` | The result is only a draft PR, which a person still reviews and merges |
+| `/revise` comments on the open PR | Off | Tick **Comment: created** on the Jira webhook ([setup](docs/SETUP-JIRA-WEBHOOK.md#review-revisions-revise)) | The webhook only needs "issue created" to work; reacting to comments is your choice |
+| Your own branch names | Off (`aica/<key>-a<attempt>-<id>`) | `GIT_BRANCH_FORMAT=feature/{key}` | The built-in name never collides with an existing branch |
+| A fallback model when a model call fails | Off (but `.env.example` fills it in) | `LLM_FALLBACK_MODEL=<model>`, empty for none | Another model can cost and behave differently, so you pick it |
+| Browser, for issues that name a website | On | `BROWSER_ENABLED=false` | Other issues are unaffected, and if the browser cannot start the run continues without it |
+| Browser login | Off | `BROWSER_CREDENTIALS_FILE=<file>` | No password is used unless you provide one |
+| Issue attachments (images, PDFs) given to the agent | On | `JIRA_ATTACHMENTS_ENABLED=false` | A mock-up or spec is usually part of the request |
+| Library documentation search (Anthropic API only) | On | `REFERENCE_SEARCH_ENABLED=false` | Current docs mean fewer wrong API calls; only trusted documentation sites |
+
+## Tests are opt-in
+
+Without the checkbox, ACCA does not run tests, does not add, change or delete test files, and does not need the repository to have any. To be able to ask for tests, create the checkbox once:
+
+1. In Jira, create a custom field of type **Checkboxes** (for example "AI options") with one option named exactly `Add tests`.
+2. Add the field to your project's create and edit screens.
+3. Look up the field id (`customfield_<number>`), set `JIRA_OPTIONS_FIELD=customfield_<number>` in `.env` and restart the worker.
+
+Tick **Add tests** when you create the issue. Only the checkbox counts: writing "add tests" in the description does nothing. With it, a repository whose tests cannot run or do not pass gets no pull request.
+
 ## Status
 
 Last updated 2026-12-11. A ticked box means it was seen working.
 
 - [x] Issue to draft PR, end to end, on local Floci with the worker on a Floci EC2 instance and a real model (Claude Haiku): signed webhook (forwarded locally, because Jira cannot reach a laptop), API Gateway, Lambda, DynamoDB, SQS, EC2 worker, Docker sandbox, agent, validation (39 tests), draft PR, Jira comment. About 2 minutes and USD 0.014
 - [x] `make aws-local-test`: Terraform apply, smoke checks, destroy
+- [ ] Tests opt-in (no tests by default, **Add tests** checkbox): built and unit-tested, not yet run live. The end-to-end run above ran tests
 - [ ] `/revise` updates the open PR: built and unit-tested, **live test pending**. It needs a comment from a second Jira account (the reporter or assignee), because ACCA ignores comments from the account whose API token it uses; a live attempt with that account was correctly refused (`revision_comment_from_bot`)
 - [ ] `/revise` after the PR was closed: not supported (refused with `revision_pr_closed`)
 - [x] Custom branch names (`GIT_BRANCH_FORMAT`): verified live with `KAN-{key}` and `KAN-{key}-{id}`

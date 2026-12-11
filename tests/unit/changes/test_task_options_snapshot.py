@@ -32,19 +32,19 @@ def test_a_new_attempt_has_no_snapshot_yet() -> None:
     assert attempt().task_options is None
 
 
-def test_the_snapshot_is_recorded_once_in_a_fixed_order() -> None:
+def test_the_snapshot_is_recorded_once() -> None:
     a = attempt(status=S.PREPARING)
-    recorded = a.record_task_options([T.NO_TEST_FILE_CHANGES, T.SKIP_VALIDATION, T.SKIP_VALIDATION])
-    assert recorded.task_options == (T.SKIP_VALIDATION, T.NO_TEST_FILE_CHANGES)
+    recorded = a.record_task_options([T.ADD_TESTS, T.ADD_TESTS])
+    assert recorded.task_options == (T.ADD_TESTS,)
     assert recorded.row_version == a.row_version + 1
     none = a.record_task_options(())
     assert none.task_options == ()  # recorded: no options (distinct from "not recorded")
-    again = recorded.record_task_options([T.SKIP_VALIDATION, T.NO_TEST_FILE_CHANGES])
+    again = recorded.record_task_options([T.ADD_TESTS])
     assert again.task_options == recorded.task_options  # the same snapshot: idempotent
     with pytest.raises(ChangeValidationError, match="task_options_already_recorded"):
-        recorded.record_task_options([T.SKIP_VALIDATION])  # a Jira edit never replaces it
+        recorded.record_task_options([])  # a Jira edit never replaces it
     with pytest.raises(ChangeValidationError, match="task_options_already_recorded"):
-        none.record_task_options([T.NO_NEW_TESTS])
+        none.record_task_options([T.ADD_TESTS])
 
 
 def test_the_snapshot_refuses_unknown_values_and_terminal_attempts() -> None:
@@ -68,7 +68,7 @@ def item_of(a: CodeChangeAttempt) -> dict[str, Any]:
 
 
 def test_the_item_round_trips_and_an_old_item_reads_as_not_recorded() -> None:
-    for options in (None, (), (T.SKIP_VALIDATION, T.NO_NEW_TESTS)):
+    for options in (None, (), (T.ADD_TESTS,)):
         a = attempt(task_options=options)
         item = item_of(a)
         assert _attempt(item) == a
@@ -94,8 +94,8 @@ async def test_the_service_records_the_snapshot_once() -> None:
     req = changes.add_request(repository_id=uuid.uuid4(), profile_version_id=uuid.uuid4())
     svc = changes.service()
     att = await svc.start_attempt(req.id)
-    recorded = await svc.record_task_options(att.id, [T.NO_NEW_TEST_FILES])
-    assert recorded.task_options == (T.NO_NEW_TEST_FILES,)
-    assert (await svc.get_attempt(att.id)).task_options == (T.NO_NEW_TEST_FILES,)
+    recorded = await svc.record_task_options(att.id, [T.ADD_TESTS])
+    assert recorded.task_options == (T.ADD_TESTS,)
+    assert (await svc.get_attempt(att.id)).task_options == (T.ADD_TESTS,)
     with pytest.raises(ChangeValidationError, match="task_options_already_recorded"):
         await svc.record_task_options(att.id, [])

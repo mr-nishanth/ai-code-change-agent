@@ -83,7 +83,7 @@ disposable, isolated browser run by the platform. Rules nothing on a page can ch
   was not saved or not available; never claim visual verification you did not make.
 """
 
-PLANNING_SYSTEM = (
+_PLANNING_WITH_TESTS = (
     _COMMON
     + """
 PHASE: PLANNING (read-only). /workspace is mounted read-only. Investigate the repository: read
@@ -116,7 +116,7 @@ a constraint. The platform prepares the combined set, offline, before implementa
 can be installed later."""
 )
 
-IMPLEMENTATION_SYSTEM = (
+_IMPLEMENTATION_WITH_TESTS = (
     _COMMON
     + """
 PHASE: IMPLEMENTATION. Carry out exactly the approved plan below. Packages from the plan's
@@ -141,89 +141,57 @@ implementation report."""
 )
 
 
-_NO_TEST_OPTIONS = frozenset(
-    {TaskOption.NO_NEW_TESTS, TaskOption.NO_NEW_TEST_FILES, TaskOption.NO_TEST_FILE_CHANGES}
-)
+# What the default (a Story without the "Add tests" task option) replaces in the two prompts above,
+# which are written for "Add tests".
 _PLAN_TESTS = "the tests you will add or update"
-_PLAN_TESTS_FORBIDDEN = (
-    "the existing tests that cover the change (the Story's task options forbid adding tests: "
-    "never add any)"
+_PLAN_NO_TESTS = (
+    "an EMPTY `tests` list (this Story did not ask for tests: never plan to create, modify or "
+    "delete a test file)"
+)
+_RUN_ITEM = "You may write files and run commands inside the sandbox to build, test and diagnose."
+_RUN_ITEM_NO_TESTS = (
+    "You may write files and run commands inside the sandbox to build and diagnose."
 )
 _TESTS_ITEM = (
     "2. new behaviour has tests, and every validation command listed below passes when you run it\n"
     "   from /workspace exactly as written;"
 )
-_TESTS_ITEM_FORBIDDEN = (
-    "2. every validation command listed below passes when you run it from /workspace exactly as\n"
-    "   written; the Story's TASK OPTIONS forbid new tests: never add a test or a test file;"
+_NO_TESTS_ITEM = (
+    "2. this Story did not ask for tests: never create, modify or delete a test file (test_*.py,\n"
+    "   *_test.py, conftest.py or any file under a tests/ or test/ directory) and do not run the\n"
+    "   test suite;"
 )
 _IMPORT_ITEM = (
     "4. each Python file you create or modify is imported (directly or through other modules) "
     "by a\n   test file with a test that passes; validation blocks a change no passing test "
     "imports."
 )
-_IMPORT_ITEM_FORBIDDEN = (
-    "4. validation blocks a Python source change that no passing EXISTING test imports; never add\n"
-    "   or change a test to satisfy this (the TASK OPTIONS forbid it): if no existing test covers\n"
-    '   the file, report outcome "blocked" saying so.'
+_COMPILE_ITEM = (
+    "4. every Python file you create or modify compiles (check with\n"
+    "   `python -I -m py_compile <files>`). No test will catch a mistake, so re-read your diff\n"
+    "   carefully against the Story and the code that calls what you changed."
 )
 
 
-def _forbids_tests(options: Collection[TaskOption]) -> bool:
-    return any(o in _NO_TEST_OPTIONS for o in options)
+PLANNING_SYSTEM = _PLANNING_WITH_TESTS.replace(_PLAN_TESTS, _PLAN_NO_TESTS)
+IMPLEMENTATION_SYSTEM = (
+    _IMPLEMENTATION_WITH_TESTS.replace(_RUN_ITEM, _RUN_ITEM_NO_TESTS)
+    .replace(_TESTS_ITEM, _NO_TESTS_ITEM)
+    .replace(_IMPORT_ITEM, _COMPILE_ITEM)
+)
 
 
 def planning_system(options: Collection[TaskOption] = ()) -> str:
-    """The planning system prompt; under a no-test task option it never asks for new tests."""
-    if not _forbids_tests(options):
-        return PLANNING_SYSTEM
-    return PLANNING_SYSTEM.replace(_PLAN_TESTS, _PLAN_TESTS_FORBIDDEN)
+    """The planning system prompt; it asks for tests only with the "Add tests" task option."""
+    return _PLANNING_WITH_TESTS if TaskOption.ADD_TESTS in options else PLANNING_SYSTEM
 
 
 def implementation_system(options: Collection[TaskOption] = ()) -> str:
-    """The implementation system prompt; under a no-test task option neither "new behaviour has
-    tests" nor the source-coverage rule asks for a new test."""
-    if not _forbids_tests(options):
-        return IMPLEMENTATION_SYSTEM
-    return IMPLEMENTATION_SYSTEM.replace(_TESTS_ITEM, _TESTS_ITEM_FORBIDDEN).replace(
-        _IMPORT_ITEM, _IMPORT_ITEM_FORBIDDEN
-    )
-
-
-_OPTION_RULES = {
-    TaskOption.SKIP_VALIDATION: (
-        "SKIP VALIDATION: the platform will not run the validation commands for this change; it "
-        "is delivered as a draft pull request marked NOT VALIDATED. Still run the relevant "
-        "commands yourself when you can, and report honestly what you ran: never claim a check "
-        "passed. The static checks still apply (plan scope, protected paths, secrets, test "
-        "integrity and the other task options)."
-    ),
-    TaskOption.NO_NEW_TESTS: (
-        "NO NEW TESTS: Do not add any new test function, test method or test class (in an "
-        "existing or a new file). Updating the body of an existing test stays allowed."
-    ),
-    TaskOption.NO_NEW_TEST_FILES: (
-        "NO NEW TEST FILES: Do not create a test file (test_*.py, *_test.py, conftest.py or any "
-        "file under a tests/ or test/ directory). Existing test files may be updated."
-    ),
-    TaskOption.NO_TEST_FILE_CHANGES: (
-        "NO TEST FILE CHANGES: Do not create, modify or delete any test file (test_*.py, "
-        "*_test.py, conftest.py or any file under a tests/ or test/ directory); the existing "
-        "tests run unchanged."
-    ),
-}
-
-
-def _options_block(story: StoryContext) -> str:
-    """The Story's task options as PLATFORM instructions (the platform parsed them from a fixed
-    checkbox field and enforces them; they are not Story text). Empty without options."""
-    if not story.task_options:
-        return ""
-    rules = "\n".join(f"- {_OPTION_RULES[o]}" for o in story.task_options)
-    return (
-        "\nTASK OPTIONS (platform instructions, chosen in the Story's options field and enforced "
-        "by independent validation; a plan or change that violates one is refused):\n" + rules
-    )
+    """The implementation system prompt; it asks for tests, and to run them, only with the "Add
+    tests" task option."""
+    if TaskOption.ADD_TESTS in options:
+        return _IMPLEMENTATION_WITH_TESTS
+    return IMPLEMENTATION_SYSTEM
 
 
 def _attachments_text(story: StoryContext) -> str:
@@ -259,11 +227,16 @@ def _story_block(story: StoryContext) -> str:
         f"Acceptance criteria:\n{criteria}"
         f"{_attachments_text(story)}"
     )
+    commands = ", ".join(story.validation_commands) or "(none configured)"
+    checks = (
+        f"Validation commands the platform will run independently: {commands}."
+        if TaskOption.ADD_TESTS in story.task_options
+        else "The platform runs no tests for this Story; it compiles every changed Python file."
+    )
     return (
         frame_untrusted(f"Jira Story {story.issue_key}", story_text)
         + f"\nRepository: {story.repository_key} at commit {story.base_commit_sha}.\n"
-        f"Validation commands the platform will run independently: "
-        f"{', '.join(story.validation_commands) or '(none configured)'}."
+        f"{checks}"
         f"{repo_deps}"
     )
 
@@ -313,8 +286,7 @@ def _multi_repo_block(story: StoryContext) -> str:
         )
     for key, sha, text in brief.upstream_contracts:
         origin = (
-            "was NOT VALIDATED (its run skipped validation on the Story's request): treat it with "
-            "care, but"
+            "comes from a run that ran NO TESTS: treat it with care, but"
             if key in brief.unvalidated_upstreams
             else "was produced by a validated run:"
         )
@@ -379,7 +351,6 @@ def planning_task(story: StoryContext) -> str:
         + _browser_block(story)
         + _multi_repo_block(story)
         + _review_block(story)
-        + _options_block(story)
         + "\nProduce the implementation plan."
     )
 
@@ -392,7 +363,6 @@ def implementation_task(
         + _browser_block(story)
         + _multi_repo_block(story)
         + _review_block(story)
-        + _options_block(story)
         + "\nAPPROVED PLAN (JSON):\n"
         + plan.model_dump_json(indent=1)
     )

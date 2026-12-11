@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 
 from ai_code_change_agent.agents.coding.schemas import ImplementationPlan
+from ai_code_change_agent.application.jira.task_options import NO_OPTIONS, TaskOptions
 from ai_code_change_agent.application.workspaces.models import ChangeOp, FileChange
 from ai_code_change_agent.domain.repositories.command_policy import CommandPolicy
 from ai_code_change_agent.domain.repositories.profile import RepositoryProfile
@@ -30,6 +31,7 @@ from ai_code_change_agent.validation.schemas import (
     Decision,
     ValidationReport,
 )
+from tests.support.changes import ADD_TESTS
 from tests.unit.execution.fakes import ListBaseline
 
 pytestmark = pytest.mark.docker
@@ -87,6 +89,7 @@ async def validate(
     profile: RepositoryProfile | None = None,
     image: str = IMAGE,
     runtime: DockerWorkspaceRuntime | None = None,
+    options: TaskOptions = ADD_TESTS,
 ) -> ValidationReport:
     runtime = runtime or DockerWorkspaceRuntime(
         root=tmp_path / f"ws-{uuid.uuid4().hex[:6]}",
@@ -100,7 +103,7 @@ async def validate(
     return await ValidationEngine(runtime).validate(
         ValidationInput(
             uuid.uuid4(), uuid.uuid4(), uuid.uuid4(), uuid.uuid4(), "c" * 40,
-            profile or builtin_profile(), _plan(changes), changes, baseline,
+            profile or builtin_profile(), _plan(changes), changes, baseline, task_options=options,
         )
     )  # fmt: skip
 
@@ -910,3 +913,24 @@ async def test_known_limitation_a_conftest_patching_a_test_under_its_own_id_stil
     }
     report = await validate(tmp_path, (TOUCH, patch), base)
     assert report.decision is Decision.PASSED, report.reasons
+
+
+@pytest.mark.parametrize(
+    ("source", "decision"),
+    [
+        (b"def greet():\n    return 'Bye'\n", Decision.NOT_VALIDATED),
+        (b"def greet(:\n    return 'Bye'\n", Decision.FAILED),
+    ],
+    ids=["compiles", "syntax_error"],
+)
+async def test_without_add_tests_the_sandbox_only_compiles_the_change(
+    tmp_path: Path, source: bytes, decision: Decision
+) -> None:
+    # a repository's own py_compile.py must not stand in for the standard one (python -I)
+    base = {"app/greeting.py": b"def greet():\n    return 'Hi'\n", "py_compile.py": b"x = 1\n"}
+    changes = (FileChange("app/greeting.py", ChangeOp.MODIFY, source),)
+    report = await validate(tmp_path, changes, base, options=NO_OPTIONS)
+    assert report.decision is decision, report.reasons
+    (syntax,) = [c for c in report.checks if c.kind is CheckKind.SYNTAX]
+    if decision is Decision.FAILED:
+        assert "SyntaxError" in (syntax.detail or "")

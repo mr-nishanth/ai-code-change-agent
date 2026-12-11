@@ -27,9 +27,9 @@ def pull_request_title(issue_key: str) -> str:
     return f"[{issue_key}] AI Code Change Agent change"
 
 
-def not_validated_line(issue_key: str) -> str:
-    """The fixed wording of a change delivered without validation (PR body, Jira comments)."""
-    return f"NOT VALIDATED: validation was skipped on request of Jira issue {issue_key}"
+def tests_not_run_line(issue_key: str) -> str:
+    """The fixed wording of a change delivered without running tests (PR body, Jira comments)."""
+    return f"TESTS NOT RUN: Jira issue {issue_key} did not ask for tests"
 
 
 def _option_labels(report: ValidationReport) -> str:
@@ -40,12 +40,12 @@ def _option_labels(report: ValidationReport) -> str:
 def build_pull_request(
     manifest: DeliveryManifest, report: ValidationReport, *, draft: bool = True
 ) -> PullRequestSpec:
-    """A PASSED report's draft pull request, or a NOT_VALIDATED one's (the Story's "Skip
-    validation" option; eligibility decided it may be delivered): that one is always a draft,
-    headed by the NOT VALIDATED line, and never has a PASSED word anywhere in its body."""
-    if not (report.passed or report.opted_out):
+    """A PASSED report's draft pull request, or a NOT_VALIDATED one's (the Story did not ask for
+    tests; eligibility decided it may be delivered): that one is always a draft, headed by the
+    TESTS NOT RUN line, and never has a PASSED word anywhere in its body."""
+    if not (report.passed or report.tests_not_run):
         raise DeliveryError("validation_not_passed")
-    unvalidated = report.opted_out
+    untested = report.tests_not_run
     rows = [
         ("Jira issue", manifest.issue_key),
         ("Attempt", manifest.attempt_id),
@@ -55,12 +55,13 @@ def build_pull_request(
         ("Validation report SHA-256", manifest.validation_report_sha256),
     ]
     lines = ["## AI Code Change Agent", ""]
-    if unvalidated:
+    if untested:
         lines += [
-            f"> **{not_validated_line(manifest.issue_key)}.** No test or validation command ran; "
-            "only the platform's static checks (scope, protected paths, secrets, test-file "
-            "options, rebuild and test-integrity) were applied. Review and test this change "
-            "yourself before relying on it.",
+            f"> **{tests_not_run_line(manifest.issue_key)}.** No test was written or run. The "
+            "changed Python files compile and the platform's static checks (scope, protected "
+            "paths, secrets, untouched test files, rebuild) passed. Nothing shows that the "
+            "change behaves correctly or that existing behaviour still works: review and test "
+            'it yourself. Tick "Add tests" on a Jira issue to have tests written and run.',
             "",
         ]
     lines += ["| Field | Value |", "|---|---|"]
@@ -69,9 +70,9 @@ def build_pull_request(
         lines.append(f"| Task options (Jira) | {_option_labels(report)} |")
     lines += ["", "### Changed files", ""]
     lines += [f"- `{safe(f.path)}` ({f.operation})" for f in report.changed_files[:200]]
-    heading = "Static checks (validation NOT run)" if unvalidated else "Independent validation"
+    heading = "Static checks (tests NOT run)" if untested else "Independent validation"
     lines += ["", f"### {heading}", "", "| Check | Result |", "|---|---|"]
-    lines += [f"| {c.kind.value} | {_result(c.status, unvalidated)} |" for c in report.checks]
+    lines += [f"| {c.kind.value} | {_result(c.status, untested)} |" for c in report.checks]
     lines += [
         f"| command {safe(c.command_id)} | {c.outcome.value}"
         + (f" ({summary})" if (summary := evidence_summary(c)) else "")
@@ -79,9 +80,8 @@ def build_pull_request(
         for c in report.commands
     ]
     validated = (
-        "- NOT validated: the issue asked to skip validation and the operator allowed it "
-        "(ALLOW_UNVALIDATED_DELIVERY)"
-        if unvalidated
+        "- Checked by the platform without running tests"
+        if untested
         else "- Validated independently by the platform"
     )
     lines += [
@@ -96,16 +96,16 @@ def build_pull_request(
         "in_process): evidence of an honest run, not proof against code that deliberately "
         "forges results. Review the tests themselves.",
     ]
-    if unvalidated:  # the capture note is about test runs: none happened
+    if untested:  # the capture note is about test runs: none happened
         lines.pop()
     body = "\n".join(lines)
     if len(body) > MAX_BODY or find_secrets(body):
         raise DeliveryError("pr_text_rejected")
-    return PullRequestSpec(pull_request_title(manifest.issue_key), body, draft=draft or unvalidated)
+    return PullRequestSpec(pull_request_title(manifest.issue_key), body, draft=draft or untested)
 
 
-def _result(status: CheckStatus, unvalidated: bool) -> str:
-    """A check's result; in a NOT VALIDATED body a static pass reads "ok", never PASSED."""
-    if unvalidated and status is CheckStatus.PASSED:
+def _result(status: CheckStatus, untested: bool) -> str:
+    """A check's result; in a TESTS NOT RUN body a static pass reads "ok", never PASSED."""
+    if untested and status is CheckStatus.PASSED:
         return "ok"
     return status.value

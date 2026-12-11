@@ -1,12 +1,16 @@
 """The Story's task options: the configured Jira multi-checkbox field (JIRA_OPTIONS_FIELD).
 
+There is one option, "Add tests". Without it (the default) no test is written, changed or run: the
+change is only compiled and statically checked, and delivered marked as not tested. With it tests
+are written and the change is validated by running them.
+
 The field's checked option values are the only source; free text (the description, comments,
 labels) is never parsed as an option. Labels are exact, compared case-insensitively. A field that
-is unconfigured, absent, null or empty is no option (the existing behaviour, never an opt-out); an
-unknown label or a value that is not a list of select options is refused with
-`task_option_unrecognised` (the workflow BLOCKs before any agent run). The parsed value is
-snapshotted on the attempt (`CodeChangeAttempt.record_task_options`); later jobs rebuild it with
-`TaskOptions.of_snapshot` and never read Jira again.
+is unconfigured, absent, null or empty is no option; an unknown label or a value that is not a
+list of select options is refused with `task_option_unrecognised` (the workflow BLOCKs before any
+agent run). The parsed value is snapshotted on the attempt
+(`CodeChangeAttempt.record_task_options`); later jobs rebuild it with `TaskOptions.of_snapshot`
+and never read Jira again.
 """
 
 from collections.abc import Iterable
@@ -18,16 +22,8 @@ from ai_code_change_agent.domain.changes.models import TaskOption
 TASK_OPTIONS_FIELD = "task_options"  # logical name of the configured field in the Jira field map
 TASK_OPTION_UNRECOGNISED = "task_option_unrecognised"
 
-LABELS: dict[TaskOption, str] = {
-    TaskOption.SKIP_VALIDATION: "Skip validation",
-    TaskOption.NO_NEW_TESTS: "No new tests",
-    TaskOption.NO_NEW_TEST_FILES: "No new test files",
-    TaskOption.NO_TEST_FILE_CHANGES: "No test file changes",
-}
+LABELS: dict[TaskOption, str] = {TaskOption.ADD_TESTS: "Add tests"}
 _BY_LABEL = {label.casefold(): option for option, label in LABELS.items()}
-_NO_TEST_OPTIONS = frozenset(
-    {TaskOption.NO_NEW_TESTS, TaskOption.NO_NEW_TEST_FILES, TaskOption.NO_TEST_FILE_CHANGES}
-)
 
 
 class TaskOptionError(Exception):
@@ -57,25 +53,9 @@ class TaskOptions:
         return tuple(LABELS[o] for o in self.codes)
 
     @property
-    def skip_validation(self) -> bool:
-        return TaskOption.SKIP_VALIDATION in self.options
-
-    @property
-    def no_new_tests(self) -> bool:
-        return TaskOption.NO_NEW_TESTS in self.options
-
-    @property
-    def no_new_test_files(self) -> bool:
-        return TaskOption.NO_NEW_TEST_FILES in self.options
-
-    @property
-    def no_test_file_changes(self) -> bool:
-        return TaskOption.NO_TEST_FILE_CHANGES in self.options
-
-    @property
-    def forbids_new_tests(self) -> bool:
-        """Any test-file option: the agent must not be asked to add tests."""
-        return bool(self.options & _NO_TEST_OPTIONS)
+    def add_tests(self) -> bool:
+        """The Story asked for tests: they are written, and the change is validated by them."""
+        return TaskOption.ADD_TESTS in self.options
 
     @classmethod
     def of_snapshot(cls, snapshot: Iterable[TaskOption] | None) -> "TaskOptions":

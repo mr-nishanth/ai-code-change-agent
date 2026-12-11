@@ -218,8 +218,8 @@ class Settings(BaseSettings):
     jira_project_keys: Annotated[frozenset[str], NoDecode] = frozenset()
     jira_webhook_event: str = "jira:issue_created"
     jira_webhook_max_body_bytes: int = Field(default=1_048_576, ge=1024, le=10_485_760)
-    # The Jira multi-checkbox field (customfield_<number>) of the Story's task options ("Skip
-    # validation", "No new tests", "No new test files", "No test file changes"); unset = none.
+    # The Jira multi-checkbox field (customfield_<number>) of the Story's task options ("Add
+    # tests"); unset: no test is ever written or run.
     jira_options_field: str | None = None
     jira_connect_timeout_seconds: float = Field(default=5.0, gt=0, le=60)
     jira_read_timeout_seconds: float = Field(default=20.0, gt=0, le=120)
@@ -252,8 +252,6 @@ class Settings(BaseSettings):
     # The team's delivery branch names, e.g. feature/{key} (domain/repositories/branch.py);
     # unset: aica/<issue key>-a<attempt>-<id>.
     git_branch_format: str | None = None
-    # The second key of the "Skip validation" task option: without it such a Story is BLOCKED.
-    allow_unvalidated_delivery: bool = False
     # A GitHub rate limit whose wait is at most this is waited out inline (once); a longer one
     # reschedules the job through the queue's retry path instead of holding a worker slot.
     github_rate_limit_inline_wait_seconds: float = Field(default=30.0, ge=0, le=120)

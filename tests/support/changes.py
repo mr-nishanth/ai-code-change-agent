@@ -8,11 +8,13 @@ from typing import Any, Self
 
 from ai_code_change_agent.application.changes.ports import AttemptListing
 from ai_code_change_agent.application.changes.service import CodeChangeService
+from ai_code_change_agent.application.jira.task_options import TaskOptions
 from ai_code_change_agent.domain.changes.errors import ChangeConflictError
 from ai_code_change_agent.domain.changes.models import (
     Approval,
     CodeChangeAttempt,
     CodeChangeRequest,
+    TaskOption,
 )
 from ai_code_change_agent.domain.repositories.target import RepositoryTarget
 
@@ -193,3 +195,7 @@ def python_profile(key: str = "shop-service", **over: Any) -> dict[str, Any]:
     }
     doc.update(over)
     return doc
+
+
+# the "Add tests" task option: validation writes and runs tests (without it no test runs)
+ADD_TESTS = TaskOptions(frozenset({TaskOption.ADD_TESTS}))

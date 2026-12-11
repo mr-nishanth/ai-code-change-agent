@@ -22,15 +22,7 @@ BLOCKED_HEADLINE = (
 NO_EXECUTION_IMAGE = "no_execution_image_for_toolchain"
 # A BLOCKED attempt that planning ended before any agent run because of the Story's task options
 # (orchestration.steps.CodeChangeSteps.plan): not validation's either.
-VALIDATION_OPT_OUT_NOT_ENABLED = "validation_opt_out_not_enabled"
-VALIDATION_OPT_OUT_NOT_SUPPORTED_FOR_REVISION = "validation_opt_out_not_supported_for_revision"
-PLANNING_BLOCKS = frozenset(
-    {
-        TASK_OPTION_UNRECOGNISED,
-        VALIDATION_OPT_OUT_NOT_ENABLED,
-        VALIDATION_OPT_OUT_NOT_SUPPORTED_FOR_REVISION,
-    }
-)
+PLANNING_BLOCKS = frozenset({TASK_OPTION_UNRECOGNISED})
 _DEPENDENCY = "dependency_"
 _INFRA_HINT = (
     "Docker or the validation runtime was unavailable (daemon, container start, execution image "
@@ -41,27 +33,24 @@ _INFRA_HINT = (
 BLOCKED_HINTS: dict[str, str] = {
     TASK_OPTION_UNRECOGNISED: (
         "the issue's task-options field holds a value that is not one of the known options "
-        "(Skip validation, No new tests, No new test files, No test file changes); fix the field "
-        "and file a new issue"
+        "(Add tests); fix the field and file a new issue"
     ),
-    VALIDATION_OPT_OUT_NOT_ENABLED: (
-        "the issue asked to skip validation, but unvalidated delivery is not allowed here "
-        "(ALLOW_UNVALIDATED_DELIVERY is off); remove the option, or an operator must enable it"
+    "tests_requested_not_run": (
+        "the validation report ran no test but this attempt's recorded task options asked for "
+        "tests; a person must investigate"
     ),
-    VALIDATION_OPT_OUT_NOT_SUPPORTED_FOR_REVISION: (
-        "a review revision cannot skip validation: the existing pull request's body could not be "
-        "corrected to say NOT VALIDATED; remove the option before requesting a revision"
-    ),
-    "validation_opt_out_not_requested": (
-        "the validation report skipped validation but this attempt's recorded task options never "
-        "asked for it; a person must investigate"
-    ),
-    "validation_opted_out": (
-        "validation was skipped on the issue's request (task option Skip validation): no command "
-        "ran, which is never a pass"
+    "tests_not_requested": (
+        'the issue did not ask for tests (task option "Add tests"): no test ran, which is never '
+        "a pass"
     ),
     "task_option_violated": (
-        "the change creates, changes or adds tests although the issue's task options forbid it"
+        'the change creates, changes or deletes a test file although the issue did not tick "Add '
+        'tests"'
+    ),
+    "syntax_error": "a changed Python file does not compile",
+    "syntax_check_incomplete": (
+        "the changed files could not be compiled in the sandbox; an operator should check the "
+        "worker host"
     ),
     "validation_infrastructure_unavailable": _INFRA_HINT,
     "validation_command_not_found": (

@@ -1,6 +1,6 @@
 """Multi-repository Stories and the Jira task options: the parent report derives each completed
 child's validation outcome from its delivered report, and an upstream contract from a run that
-skipped validation is marked for the dependent."""
+ran no test is marked for the dependent."""
 
 import uuid
 from dataclasses import replace
@@ -24,17 +24,17 @@ from tests.unit.multirepo.test_multirepo import (
 )
 
 
-async def test_an_upstream_that_skipped_validation_marks_its_contract(tmp_path: Path) -> None:
+async def test_an_upstream_that_ran_no_test_marks_its_contract(tmp_path: Path) -> None:
     coordinator, store, _, _, changes, _ = await published_backend(tmp_path)
     backend = by_key(store, "backend-api")
     assert backend.attempt_id is not None
     web = await begin(store, changes, "web-app")
     ctx = await coordinator.context_for(web.id)
-    assert ctx is not None and [c.validated for c in ctx.upstream_contracts] == [True]
-    attempt = changes.attempts[backend.attempt_id]
-    changes.attempts[attempt.id] = replace(attempt, task_options=(TaskOption.SKIP_VALIDATION,))
-    ctx = await coordinator.context_for(web.id)
     assert ctx is not None and [c.validated for c in ctx.upstream_contracts] == [False]
+    attempt = changes.attempts[backend.attempt_id]
+    changes.attempts[attempt.id] = replace(attempt, task_options=(TaskOption.ADD_TESTS,))
+    ctx = await coordinator.context_for(web.id)
+    assert ctx is not None and [c.validated for c in ctx.upstream_contracts] == [True]
 
 
 async def test_the_parent_report_states_each_childs_real_validation_outcome(
@@ -75,10 +75,7 @@ async def test_the_parent_report_states_each_childs_real_validation_outcome(
     text = await coordinator.summary(loaded, children, "SHOP-100")
     a_part, b_part = text.split("2. ", 1)
     assert "Validation: PASSED" in a_part
-    assert (
-        "Validation: NOT VALIDATED: validation was skipped on request of Jira issue SHOP-100"
-        in b_part
-    )
+    assert "Validation: TESTS NOT RUN: Jira issue SHOP-100 did not ask for tests" in b_part
     assert "PASSED" not in b_part
 
 

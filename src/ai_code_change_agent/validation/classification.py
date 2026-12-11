@@ -66,10 +66,12 @@ class ReasonCode(StrEnum):
     # checks
     PROFILE_DEFINES_NO_TEST_COMMAND = "profile_defines_no_test_command"
     STATIC_CHECKS_FAILED = "static_checks_failed"
-    # the Story's task options (Jira): "Skip validation" (SKIPPED, never a pass) and a test-file
-    # option the change violates (FAILED, repairable)
-    VALIDATION_OPTED_OUT = "validation_opted_out"
+    # a Story without the "Add tests" task option: its tests are SKIPPED (never a pass), a
+    # changed test file is FAILED, and so is a changed file that does not compile (repairable)
+    TESTS_NOT_REQUESTED = "tests_not_requested"
     TASK_OPTION_VIOLATED = "task_option_violated"
+    SYNTAX_ERROR = "syntax_error"
+    SYNTAX_CHECK_INCOMPLETE = "syntax_check_incomplete"
     REBUILT_TREE_DIFFERS = "rebuilt_tree_differs"
     # validation required, but the profile does not name exactly one toolchain with an adapter
     UNSUPPORTED_TOOLCHAIN = "unsupported_toolchain"

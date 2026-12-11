@@ -92,6 +92,9 @@ FAST: dict[str, Any] = {
 }
 
 
+OPTIONS_FIELD = "customfield_10050"
+
+
 def settings_document(
     *,
     endpoint: str,
@@ -239,6 +242,8 @@ class FakeJira:
                     summary=summary_for(*self.repositories),
                     description=jira_rest.adf(*self.description),
                     project={"id": "100", "key": PROJECT, "name": "Shop"},
+                    # "Add tests": the pipeline writes and runs tests
+                    **{OPTIONS_FIELD: [{"value": "Add tests", "id": "1"}]},
                 )
             )
         return jira_rest.json_response({"errorMessages": ["not found"]}, status=404)
@@ -293,7 +298,7 @@ def install(world: World, setattr_: Callable[[Any, str, Any], None]) -> None:
     def jira_reader(settings: Settings) -> JiraCloudIssueReader:
         return JiraCloudIssueReader(
             jira_rest.make_client(world.jira.handle),
-            field_map={},
+            field_map={"task_options": OPTIONS_FIELD},
             comment_page_size=settings.jira_comment_page_size,
             max_comments=settings.jira_max_comments,
         )

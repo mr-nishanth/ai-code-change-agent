@@ -26,6 +26,7 @@ from ai_code_change_agent.application.git_providers.delivery import (
     DeliveryRequest,
 )
 from ai_code_change_agent.application.jira.models import (
+    JiraCustomField,
     JiraIssue,
     JiraProject,
     JiraRichText,
@@ -177,9 +178,22 @@ class FakeAgent:
         )
 
 
+def add_tests_fields() -> dict[str, JiraCustomField]:
+    """The task-options field with "Add tests" ticked: the workflow writes and runs tests."""
+    return {
+        "task_options": JiraCustomField(
+            field_id="customfield_10050",
+            kind="options",
+            values=("Add tests",),
+            select_options=True,
+        )
+    }
+
+
 class FakeJira:
     async def get_issue(self, issue_ref: str) -> JiraIssue:
         return JiraIssue(
+            custom_fields=add_tests_fields(),
             id="10001",
             key="SHOP-1",
             summary="Say goodbye",

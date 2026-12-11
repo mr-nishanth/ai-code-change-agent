@@ -14,7 +14,7 @@ import pytest
 from ai_code_change_agent.application.dependencies.ports import DependencyBundle
 from ai_code_change_agent.application.dependencies.python import PythonDependencyToolchain
 from ai_code_change_agent.application.jira.comment_lines import NO_EXECUTION_IMAGE
-from ai_code_change_agent.application.jira.task_options import TaskOptions
+from ai_code_change_agent.application.jira.task_options import NO_OPTIONS
 from ai_code_change_agent.application.workspaces.errors import WorkspaceRuntimeError
 from ai_code_change_agent.application.workspaces.models import ApprovedCommand, FileChange
 from ai_code_change_agent.composition import (
@@ -24,7 +24,7 @@ from ai_code_change_agent.composition import (
     validation_engine,
 )
 from ai_code_change_agent.core.config import Settings
-from ai_code_change_agent.domain.changes.models import ApprovalDecision, ApprovalGate, TaskOption
+from ai_code_change_agent.domain.changes.models import ApprovalDecision, ApprovalGate
 from ai_code_change_agent.domain.changes.states import AttemptStatus
 from ai_code_change_agent.domain.dependencies.manifests import ManifestDiscoveryResult
 from ai_code_change_agent.domain.repositories.command_policy import CommandKind
@@ -60,7 +60,6 @@ from tests.unit.execution.fakes import FILES, FakeRunner, ListBaseline, created,
 from tests.unit.validation.test_engine_evidence import APP, data
 
 P, B = CheckStatus.PASSED, CheckStatus.BLOCKED
-SKIP = TaskOptions(frozenset({TaskOption.SKIP_VALIDATION}))
 UNSUPPORTED = "unsupported_toolchain"
 
 
@@ -92,7 +91,9 @@ class FakeChecks:
         raises: BaseException | None = None,
         blocked: ChecksBlocked | None = None,
         coverage_record: CheckRecord | None = None,
+        syntax_record: CheckRecord | None = None,
     ) -> None:
+        self.syntax_record = syntax_record or CheckRecord(kind=CheckKind.SYNTAX, status=P)
         self.commands = commands
         self.raises = raises
         self.blocked = blocked
@@ -112,6 +113,10 @@ class FakeChecks:
         if self.raises is not None:
             raise self.raises
         return ChecksRun(self.commands, "evidence")  # type: ignore[arg-type]  # a tuple
+
+    async def syntax_check(self, ctx: ChecksContext) -> CheckRecord:
+        self.calls.append(("syntax_check", ctx.data.attempt_id))
+        return self.syntax_record
 
     async def coverage(
         self, changes: tuple[FileChange, ...], evidence: object | None
@@ -348,21 +353,30 @@ async def test_an_adapter_exception_destroys_the_workspace_and_yields_no_report(
     assert counting.created == counting.destroyed == 1
 
 
-async def test_skip_validation_calls_no_executing_adapter_method(tmp_path: Path) -> None:
+async def test_without_add_tests_only_the_syntax_check_is_called(tmp_path: Path) -> None:
     fake = FakeChecks((passed_test(),))
-    d = dataclasses.replace(data((APP,), profile("fake")), task_options=SKIP)
+    d = dataclasses.replace(data((APP,), profile("fake")), task_options=NO_OPTIONS)
     report, _, runner = await engine_run(tmp_path, {"fake": fake}, d)
     assert fake.executed() == [] and runner.runs() == []
+    assert [name for name, _ in fake.calls] == ["syntax_check"]
     assert report.decision is Decision.NOT_VALIDATED and not report.passed
     refusals = delivery_refusals(
         report,
         attempt_id=d.attempt_id,
         changes=d.changes,
         base_commit_sha=d.base_commit_sha,
-        task_options=SKIP,
-        allow_unvalidated=True,
+        task_options=NO_OPTIONS,
     )
-    assert refusals == []  # only the explicit opt-out branch, with the operator's key
+    assert refusals == []  # only the explicit no-tests branch
+
+
+async def test_an_invalid_syntax_record_becomes_a_mandatory_block(tmp_path: Path) -> None:
+    fake = FakeChecks(syntax_record=CheckRecord(kind=CheckKind.SECRETS, status=P))
+    d = dataclasses.replace(data((APP,), profile("fake")), task_options=NO_OPTIONS)
+    report, _, _ = await engine_run(tmp_path, {"fake": fake}, d)
+    assert report.decision is Decision.BLOCKED
+    (syntax,) = [c for c in report.checks if c.kind is CheckKind.SYNTAX]
+    assert syntax.status is B and syntax.mandatory
 
 
 async def test_the_python_adapter_keeps_the_attempt_identity(tmp_path: Path) -> None:

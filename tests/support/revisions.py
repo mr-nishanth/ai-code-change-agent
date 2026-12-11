@@ -22,6 +22,7 @@ from ai_code_change_agent.domain.changes.revisions import (
     predecessors,
     revision_id_for,
 )
+from tests.support.workflow import add_tests_fields
 
 ALLOWED = "557058:aaaa-bbbb-cccc"  # the issue's reporter in these fakes
 ASSIGNEE = "557058:assignee-0001"
@@ -149,6 +150,7 @@ class FakeComments:
         if self.issue_error is not None:
             raise self.issue_error
         return JiraIssue(
+            custom_fields=add_tests_fields(),
             id="10001",
             key=issue_ref,
             issue_type=self.issue_type,

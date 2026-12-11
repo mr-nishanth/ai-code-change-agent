@@ -43,7 +43,7 @@ from ai_code_change_agent.validation.schemas import (
 )
 from ai_code_change_agent.validation.test_evidence import ChangeFocus, extract_frame, verify_run
 from ai_code_change_agent.validation.test_runner import run_commands
-from tests.support.changes import python_profile
+from tests.support.changes import ADD_TESTS, python_profile
 from tests.support.local_artifact_store import LocalFilesystemArtifactStore
 from tests.support.result_frames import run_launcher
 from tests.support.workflow import FILES, PLAN, UNTESTED_FILES
@@ -585,6 +585,7 @@ def _input(
         PLAN,
         changes,
         baseline,
+        task_options=ADD_TESTS,
     )
 
 

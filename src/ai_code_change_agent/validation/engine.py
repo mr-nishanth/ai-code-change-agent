@@ -3,9 +3,11 @@
 Input: the pinned baseline, the changeset the platform extracted from the implementation
 sandbox, the approved plan and the published repository profile. It never trusts the agent's
 report. It rebuilds a FRESH workspace from the baseline, applies the changeset, proves the
-rebuilt tree is exactly baseline + changes, runs the profile's validation commands in a new
-network-less container through the profile toolchain's adapter (validation/adapter.py), and
-decides PR eligibility. The fresh workspace is always destroyed.
+rebuilt tree is exactly baseline + changes and decides PR eligibility. For a Story with the "Add
+tests" task option it runs the profile's validation commands in a new network-less container
+through the profile toolchain's adapter (validation/adapter.py). Otherwise no test runs: no test
+file may have changed, the changed files must compile, and the report is NOT_VALIDATED at best.
+The fresh workspace is always destroyed.
 """
 
 import asyncio
@@ -93,16 +95,16 @@ class ValidationInput:
 
 @dataclass(frozen=True)
 class _Run:
-    """One fresh rebuild: its integrity check, the commands it ran (none when `executed` is
-    False), the baseline text of the modified .py files, the toolchain's coverage evidence and
-    the test-file option check."""
+    """One fresh rebuild: its integrity check, the commands it ran, the baseline text of the
+    modified .py files and the toolchain's coverage evidence. For a Story without "Add tests"
+    (no command runs): the test-file check, and the syntax check (None when that failed)."""
 
     rebuild: CheckRecord
     commands: list[CommandRecord]
     baseline_text: dict[str, bytes]
     coverage: object | None
-    options: CheckRecord | None = None
-    executed: bool = False
+    test_files: CheckRecord | None = None
+    syntax: CheckRecord | None = None
 
 
 def _changed(changes: tuple[FileChange, ...]) -> list[ChangedFile]:
@@ -129,25 +131,16 @@ def _skipped(reason: str, *kinds: CheckKind) -> list[CheckRecord]:
 _NOT_RUN = (CheckKind.REQUIRED_TESTS, CheckKind.COMMANDS, CheckKind.SOURCE_COVERAGE)
 
 
-def _options_check(data: ValidationInput, baseline_text: dict[str, bytes]) -> CheckRecord | None:
-    """The Story's test-file options on the real changeset (None: no such option). A changed file
-    that is not created existed at baseline; its content is needed only for "No new tests" (an
-    unreadable one counts as empty, so every test in it is new: fail closed)."""
-    options = data.task_options
-    if not options.forbids_new_tests:
-        return None
-    baseline = {
-        c.path: baseline_text.get(c.path, b"") for c in data.changes if c.op is not ChangeOp.CREATE
-    }
-    found = task_options_rules.changeset_violations(options, data.changes, baseline)
+def _test_files_check(data: ValidationInput) -> CheckRecord:
+    """Without "Add tests", the real changeset touches no test file."""
+    found = task_options_rules.changeset_violations(data.task_options, data.changes)
     if not found:
         return CheckRecord(kind=CheckKind.TASK_OPTIONS, status=CheckStatus.PASSED)
-    violated = ReasonCode.TASK_OPTION_VIOLATED.value
     return CheckRecord(
         kind=CheckKind.TASK_OPTIONS,
         status=CheckStatus.FAILED,
         detail="; ".join(v.line() for v in found),
-        reason_code=violated,
+        reason_code=ReasonCode.TASK_OPTION_VIOLATED.value,
     )
 
 
@@ -160,6 +153,19 @@ async def _unsupported(
         return []
     check = _coverage_record(await adapter.coverage(changes, None))
     return [check] if check.status is CheckStatus.BLOCKED else []
+
+
+def _syntax_record(check: CheckRecord) -> CheckRecord:
+    """The adapter's syntax record, or a mandatory BLOCKED one in its place when it is of another
+    kind or not mandatory (an adapter can never drop or rename the check)."""
+    if check.kind is CheckKind.SYNTAX and check.mandatory is True:
+        return check
+    return CheckRecord(
+        kind=CheckKind.SYNTAX,
+        status=CheckStatus.BLOCKED,
+        detail="the toolchain returned an invalid syntax record",
+        reason_code=ReasonCode.SYNTAX_CHECK_INCOMPLETE.value,
+    )
 
 
 def _coverage_record(check: CheckRecord) -> CheckRecord:
@@ -205,9 +211,14 @@ def _evidence_bound(
     )
 
 
+def _unasked(data: ValidationInput) -> tuple[CheckKind, ...]:
+    """The extra mandatory checks of a Story without "Add tests"."""
+    return () if data.task_options.add_tests else (CheckKind.TASK_OPTIONS, CheckKind.SYNTAX)
+
+
 def _no_adapter(data: ValidationInput) -> list[CheckRecord]:
-    """Validation is required but the profile does not name exactly one toolchain with a
-    registered adapter: nothing executes (no workspace either), never a pass."""
+    """The profile does not name exactly one toolchain with a registered adapter: nothing
+    executes (no workspace either), never a pass."""
     reason = ReasonCode.UNSUPPORTED_TOOLCHAIN.value
     kinds: tuple[CheckKind, ...] = (
         CheckKind.REBUILD_INTEGRITY,
@@ -215,8 +226,7 @@ def _no_adapter(data: ValidationInput) -> list[CheckRecord]:
         CheckKind.REQUIRED_TESTS,
         CheckKind.SOURCE_COVERAGE,
     )
-    if data.task_options.forbids_new_tests:
-        kinds = (CheckKind.TASK_OPTIONS, *kinds)
+    kinds = (*_unasked(data), *kinds)
     toolchains = ", ".join(data.profile.toolchains) or "none"
     blocked = CheckRecord(
         kind=CheckKind.COMMANDS,
@@ -266,41 +276,40 @@ class ValidationEngine:
         commands: list[CommandRecord] = []
         static_ok = all(c.status is CheckStatus.PASSED for c in checks)
         adapter = self._adapter(data.profile)
-        if static_ok and adapter is None and not data.task_options.skip_validation:
+        add_tests = data.task_options.add_tests
+        if static_ok and adapter is None:
             checks += _no_adapter(data)
         elif static_ok:
+            assert adapter is not None  # noqa: S101 - a missing adapter is blocked above
             run = await self._fresh_run(data, adapter)
             commands = run.commands
             checks.append(run.rebuild)
-            if run.options is not None:
-                checks.append(run.options)
+            if run.test_files is not None:
+                checks.append(run.test_files)
             checks.append(rules.test_evidence_tamper(changes, run.baseline_text))
             if run.rebuild.status is not CheckStatus.PASSED:
-                checks += await _unsupported(adapter, changes)
-            elif not run.executed:
-                # a test-file option the change violates is a static failure: nothing executes;
-                # else the Story opted out of validation: no command runs, never a pass
-                failed = run.options is not None and run.options.status is CheckStatus.FAILED
-                reason = (
-                    ReasonCode.STATIC_CHECKS_FAILED if failed else ReasonCode.VALIDATION_OPTED_OUT
-                )
-                checks += _skipped(reason.value, *_NOT_RUN)
-            else:
-                assert adapter is not None  # noqa: S101 - executed only through an adapter
+                if add_tests:
+                    checks += await _unsupported(adapter, changes)
+            elif add_tests:
                 tests = _evidence_bound(required_tests(commands), commands, data)
                 checks += [tests, commands_check(commands, data.validation_policy)]
                 # the source linkage is judged only on tests that passed (else not evaluated)
                 passed = tests.status is CheckStatus.PASSED
                 coverage = await adapter.coverage(changes, run.coverage if passed else None)
                 checks.append(_coverage_record(coverage))
+            elif run.syntax is None:  # a test file was changed: nothing executes
+                reason = ReasonCode.STATIC_CHECKS_FAILED.value
+                checks += _skipped(reason, CheckKind.SYNTAX, *_NOT_RUN)
+            else:  # the Story did not ask for tests: none ran, never a pass
+                checks.append(run.syntax)
+                checks += _skipped(ReasonCode.TESTS_NOT_REQUESTED.value, *_NOT_RUN)
         else:  # nothing is executed for a changeset that already fails a static rule
             kinds: tuple[CheckKind, ...] = (
+                *_unasked(data),
                 CheckKind.REBUILD_INTEGRITY,
                 CheckKind.TEST_EVIDENCE_INTEGRITY,
                 *_NOT_RUN,
             )
-            if data.task_options.forbids_new_tests:
-                kinds = (CheckKind.TASK_OPTIONS, *kinds)
             checks += _skipped(ReasonCode.STATIC_CHECKS_FAILED.value, *kinds)
         checks.append(self._acceptance(changes, data.plan, commands))
         decision, reasons = decide(checks)
@@ -337,11 +346,10 @@ class ValidationEngine:
                     continue
         return texts
 
-    async def _fresh_run(self, data: ValidationInput, adapter: ValidationToolchain | None) -> _Run:
-        """Rebuild baseline + changes in a fresh workspace and run the profile's commands through
-        the toolchain's adapter, unless a test-file option is violated (a static failure) or the
-        Story opted out of validation (then the rebuild is still proven, nothing executes and no
-        adapter is called)."""
+    async def _fresh_run(self, data: ValidationInput, adapter: ValidationToolchain) -> _Run:
+        """Rebuild baseline + changes in a fresh workspace. With "Add tests", run the profile's
+        commands through the toolchain's adapter; without it, run no test: only the syntax
+        check, and not even that when a test file was changed."""
         handle: WorkspaceHandle | None = None
         applying = False
         baseline_text: dict[str, bytes] = {}
@@ -357,13 +365,9 @@ class ValidationEngine:
             handle = await self._runtime.create(spec, await data.baseline())
             baseline: TreeManifest = await self._runtime.manifest(handle, "baseline")
             baseline_text = await self._baseline_text(handle, data)
-            options = await asyncio.to_thread(_options_check, data, baseline_text)
-            if data.task_options.skip_validation or (
-                options is not None and options.status is CheckStatus.FAILED
-            ):
-                return await self._rebuild_only(handle, data, baseline, baseline_text, options)
-            assert adapter is not None  # noqa: S101 - validate() blocks a missing adapter
             ctx = ChecksContext(self._runtime, handle, data, baseline, baseline_text, self._policy)
+            if not data.task_options.add_tests:
+                return await self._without_tests(ctx, adapter)
             try:
                 before = await adapter.before_change(ctx)
             except ChecksBlocked as exc:
@@ -377,22 +381,19 @@ class ValidationEngine:
                     [],
                     baseline_text,
                     None,
-                    options,
                 )
             applying = True
             await self._apply(handle, data)
             applying = False
             rebuilt, differs = await self._rebuilt(handle, data, baseline)
             if differs is not None:
-                return _Run(differs, [], baseline_text, None, options)
+                return _Run(differs, [], baseline_text, None)
             checked = await adapter.run_checks(ctx, rebuilt, before)
             return _Run(
                 CheckRecord(kind=CheckKind.REBUILD_INTEGRITY, status=CheckStatus.PASSED),
                 list(checked.commands),
                 baseline_text,
                 checked.evidence,
-                options,
-                executed=True,
             )
         except WorkspaceError as exc:
             return self._workspace_failure(exc, applying, baseline_text)
@@ -446,23 +447,24 @@ class ValidationEngine:
             reason_code=differs,
         )
 
-    async def _rebuild_only(
-        self,
-        handle: WorkspaceHandle,
-        data: ValidationInput,
-        baseline: TreeManifest,
-        baseline_text: dict[str, bytes],
-        options: CheckRecord | None,
-    ) -> _Run:
-        """The rebuild proof without executing anything (no baseline collection, no command)."""
+    async def _without_tests(self, ctx: ChecksContext, adapter: ValidationToolchain) -> _Run:
+        """The rebuild proof, the test-file check and the syntax check: no test runs."""
+        data = ctx.data
+        baseline_text = dict(ctx.baseline_text)
+        test_files = await asyncio.to_thread(_test_files_check, data)
         try:
-            await self._apply(handle, data)
+            await self._apply(ctx.handle, data)
         except WorkspaceError as exc:
             failed = self._workspace_failure(exc, True, baseline_text)
-            return replace(failed, options=options)
-        _, differs = await self._rebuilt(handle, data, baseline)
+            return replace(failed, test_files=test_files)
+        _, differs = await self._rebuilt(ctx.handle, data, ctx.baseline)
+        if differs is not None:
+            return _Run(differs, [], baseline_text, None, test_files)
+        syntax = None
+        if test_files.status is CheckStatus.PASSED:
+            syntax = _syntax_record(await adapter.syntax_check(ctx))
         passed = CheckRecord(kind=CheckKind.REBUILD_INTEGRITY, status=CheckStatus.PASSED)
-        return _Run(differs or passed, [], baseline_text, None, options)
+        return _Run(passed, [], baseline_text, None, test_files, syntax)
 
     @staticmethod
     def _acceptance(

@@ -24,7 +24,7 @@ from ai_code_change_agent.application.artifacts.hashing import load_verified, st
 from ai_code_change_agent.application.artifacts.models import ArtifactKind, ArtifactScope
 from ai_code_change_agent.application.changes.service import CodeChangeService
 from ai_code_change_agent.application.delivery.manifest import DeliveryManifest
-from ai_code_change_agent.application.delivery.pull_request import not_validated_line
+from ai_code_change_agent.application.delivery.pull_request import tests_not_run_line
 from ai_code_change_agent.application.errors import ArtifactIntegrityError
 from ai_code_change_agent.application.jira.comment_lines import (
     blocked_by_validation,
@@ -117,7 +117,7 @@ class UpstreamContract:
     role: str | None
     sha256: str
     text: str
-    # False when the upstream's run skipped validation on the Story's request (NOT VALIDATED)
+    # False when the upstream's run ran no test (its Story did not ask for tests)
     validated: bool = True
 
 
@@ -507,8 +507,8 @@ class Coordinator:
         except Exception as exc:  # the report is still posted, without the outcome
             _log.warning("child_outcome_unavailable", child_id=str(c.id), code=type(exc).__name__)
             return "not recorded (report unavailable)"
-        if report.opted_out:
-            return not_validated_line(issue_key)
+        if report.tests_not_run:
+            return tests_not_run_line(issue_key)
         return report.decision.value
 
     async def _child_detail(self, c: Child) -> list[str]:
@@ -690,10 +690,10 @@ class Coordinator:
                 str(up.attempt_id),
             ):
                 raise ArtifactIntegrityError("artifact_provenance_mismatch")
-            # an upstream that skipped validation completed only through the opt-out branch
-            skipped = TaskOptions.of_snapshot(upstream.task_options).skip_validation
+            # an upstream without "Add tests" completed without running any test
+            tested = TaskOptions.of_snapshot(upstream.task_options).add_tests
             contracts.append(
-                UpstreamContract(key, up.role, up.contract_sha256, doc.contract, not skipped)
+                UpstreamContract(key, up.role, up.contract_sha256, doc.contract, tested)
             )
         return ChildContext(
             repository_key=child.repository_key,
