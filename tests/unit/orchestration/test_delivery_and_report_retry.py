@@ -186,7 +186,7 @@ async def test_an_unsaved_failure_report_retries_the_job_and_is_reported_once(
 
 async def test_an_unreadable_failure_text_is_not_swallowed(tmp_path: Path) -> None:
     rig = await make_rig(tmp_path)
-    rig.changes.force(rig.attempt_id, status=S.FAILED, failure_code="agent_error")
+    rig.changes.force(rig.attempt_id, status=S.FAILED, failure_code="agent_run_timeout")
     steps = CodeChangeSteps(rig.deps)
     real = steps._failure_text
 
@@ -201,6 +201,26 @@ async def test_an_unreadable_failure_text_is_not_swallowed(tmp_path: Path) -> No
     await steps.cleanup(rig.attempt_id)
     ((_, text),) = rig.reporter.reports
     assert "Retryable: not automatically; an operator must investigate the temporary cause" in text
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "agent_error_anthropicauthenticationerror",
+        "agent_error_anthropicpermissiondeniederror",
+        "agent_error_anthropiccontextoverflowerror",
+    ],
+)
+async def test_a_permanent_agent_error_is_not_reported_as_temporary(
+    tmp_path: Path, code: str
+) -> None:
+    """Temporary provider errors are job retries and end as job_attempts_exhausted, so an
+    agent_error_* that reaches the comment needs a fix before anything is tried again."""
+    rig = await make_rig(tmp_path)
+    rig.changes.force(rig.attempt_id, status=S.FAILED, failure_code=code)
+    await CodeChangeSteps(rig.deps).cleanup(rig.attempt_id)
+    ((_, text),) = rig.reporter.reports
+    assert "Retryable: no, fix the cause first" in text and "temporary" not in text
 
 
 @pytest.mark.parametrize("cause", [None, ArtifactStorageError("s3_unavailable")])
