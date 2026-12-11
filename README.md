@@ -85,6 +85,7 @@ Last updated 2026-12-11.
 
 A ticked box means it was seen working.
 
+- [x] Full test suite: 6919 passed, coverage 94.43% (2026-12-11, local Floci and Docker)
 - [x] Issue to draft PR, end to end, on local Floci with the worker on a Floci EC2 instance and a real model (Claude Haiku): signed webhook (forwarded locally, because Jira cannot reach a laptop), API Gateway, Lambda, DynamoDB, SQS, EC2 worker, Docker sandbox, agent, validation (39 tests), draft PR, Jira comment. About 2 minutes and USD 0.014
 - [x] `make aws-local-test`: Terraform apply, smoke checks, destroy
 - [x] Default run without tests, single repository: verified live on 2026-12-11 on local Floci with the worker on a Floci EC2 instance (draft PR and Jira comment both say tests were not run; only source files changed)
@@ -96,7 +97,6 @@ A ticked box means it was seen working.
 - [ ] "Add tests" checkbox, live. Needs a Checkbox field with option "Add tests" added by hand to the Jira project (team-managed projects cannot get fields through the API), then `JIRA_OPTIONS_FIELD=customfield_<number>`
 - [ ] `/revise` comment, live. Needs a second Jira user as reporter or assignee (ACCA ignores comments from the account whose API token it uses)
 - [ ] `/revise` refused on a closed PR, live
-- [ ] Full test suite on main
 - [ ] Skipping dependencies without "Add tests", and the TESTS NOT RUN fallback when packages cannot be installed, live (automated tests only; no live run or real package index)
 - [ ] Jira attachments, live
 - [ ] Browser testing, live (the approved browser image is amd64; the local Floci instance is arm64)
