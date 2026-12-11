@@ -90,7 +90,7 @@ Last updated 2026-12-11. A ticked box means it was seen working.
 - [x] Custom branch names (`GIT_BRANCH_FORMAT`): verified live with `KAN-{key}` and `KAN-{key}-{id}`
 - [ ] Deployment to real AWS: Terraform written, tested on Floci only (IAM is not enforced there; Bedrock, real EC2 and the approved amd64 images are untested)
 - [ ] Real Jira webhook delivering directly: so far forwarded by hand
-- [ ] Several repositories per issue: built, not re-verified live in this round
+- [x] Several repositories per issue: verified live with two repositories (one draft PR each, one Jira comment)
 - [ ] Attachments: built, not re-verified live in this round
 - [ ] Browser testing: built, not re-verified live in this round
 - [ ] Node.js and Java repositories: not built (Python only)
