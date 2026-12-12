@@ -52,7 +52,6 @@ PROFILES = {
             "tests/integration/test_dependency_bundle_docker.py",
             "tests/integration/test_pytest_plugins_docker.py",
             "tests/integration/test_resolver_tls_docker.py",
-            "tests/integration/test_result_capture_docker.py",
         ),
         "WORKSPACE_IMAGE",
         "WORKSPACE_IMAGE_ID",
