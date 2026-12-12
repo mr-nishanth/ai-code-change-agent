@@ -126,7 +126,7 @@ def test_it_fails_when_a_container_or_network_of_either_runtime_is_left_behind()
     run = step["run"]
     assert "docker ps -aq --filter label=aica.managed=true" in run
     assert "docker network ls -q --filter label=aica.role=browser-net" in run
-    assert "label=aica.managed=true)$(docker network" not in run  # the kept resolver network
+    assert "docker network ls -q --filter label=aica.managed=true" not in run  # kept resolver net
     assert "exit 1" in run
     assert "if" not in step  # it runs only after every earlier step passed: a failure stops here
 
