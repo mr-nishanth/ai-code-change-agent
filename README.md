@@ -101,7 +101,7 @@ A ticked box means it was seen working.
 - [ ] Skipping dependencies without "Add tests", and the TESTS NOT RUN fallback when packages cannot be installed, live (automated tests only; no live run or real package index)
 - [ ] Jira attachments, live
 - [ ] Browser testing, live (the approved browser image is amd64; the local Floci instance is arm64)
-- [ ] Linux sandbox acceptance workflow on GitHub (manual)
+- [ ] Linux sandbox acceptance workflow on GitHub (manual). No run on the current `main`; Docker Desktop runs are local evidence only, never Linux acceptance (LLD 7.8.1)
 - [ ] Real AWS deployment and one end-to-end run (AWS account, region, network, Bedrock model access)
 - [ ] Real Jira webhook calling AWS directly
 

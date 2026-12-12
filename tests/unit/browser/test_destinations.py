@@ -32,6 +32,7 @@ def test_private_and_public_addresses_are_allowed(address: str) -> None:
         ("169.254.170.2", "metadata_address"),
         ("fd00:ec2::254", "metadata_address"),
         ("fe80::1", "metadata_address"),
+        ("fe80::1%eth0", "metadata_address"),  # a zone id does not change the address
         ("168.63.129.16", "metadata_address"),
         ("100.100.100.200", "metadata_address"),
         ("127.0.0.1", "loopback_address"),
