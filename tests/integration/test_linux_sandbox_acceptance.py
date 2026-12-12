@@ -265,6 +265,17 @@ async def test_the_kernel_stops_a_file_larger_than_the_limit(box: Box) -> None:
         await finish(box, h, sb)
 
 
+async def test_the_open_file_limit_is_applied_to_the_sandbox(box: Box) -> None:
+    h, sb = await started(box)
+    try:
+        limit = sb.execute(
+            "python -c 'import resource;print(resource.getrlimit(resource.RLIMIT_NOFILE))'"
+        )
+        assert "(1024, 1024)" in limit.output  # --ulimit nofile=1024:1024, soft and hard
+    finally:
+        await finish(box, h, sb)
+
+
 async def test_a_process_flood_is_bounded_by_the_pids_limit(box: Box) -> None:
     h, sb = await started(box)
     try:
