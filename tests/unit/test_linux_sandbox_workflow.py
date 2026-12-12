@@ -124,7 +124,9 @@ def test_the_boundary_step_records_junit_and_a_later_step_rejects_a_skip_or_an_e
 def test_it_fails_when_a_container_or_network_of_either_runtime_is_left_behind() -> None:
     step = next(s for s in STEPS if s.get("name", "").startswith("Nothing of either runtime"))
     run = step["run"]
-    assert "label=aica.managed=true" in run and "docker network ls" in run
+    assert "docker ps -aq --filter label=aica.managed=true" in run
+    assert "docker network ls -q --filter label=aica.role=browser-net" in run
+    assert "label=aica.managed=true)$(docker network" not in run  # the kept resolver network
     assert "exit 1" in run
     assert "if" not in step  # it runs only after every earlier step passed: a failure stops here
 

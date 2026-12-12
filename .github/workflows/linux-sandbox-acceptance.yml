@@ -115,10 +115,12 @@ jobs:
 
       - name: Nothing of either runtime is left running
         run: |
-          left="$(docker ps -aq --filter label=aica.managed=true)$(docker network ls -q --filter label=aica.managed=true)"
+          # the resolver's internal network is created once and kept by design; per-job browser
+          # networks and every container are not
+          left="$(docker ps -aq --filter label=aica.managed=true)$(docker network ls -q --filter label=aica.role=browser-net)"
           if [[ -n "$left" ]]; then
             docker ps -a --filter label=aica.managed=true
-            docker network ls --filter label=aica.managed=true
+            docker network ls --filter label=aica.role=browser-net
             echo "containers or networks left behind by the acceptance run" >&2
             exit 1
           fi
