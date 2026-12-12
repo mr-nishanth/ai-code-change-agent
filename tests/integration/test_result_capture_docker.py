@@ -36,7 +36,6 @@ from tests.unit.execution.fakes import ListBaseline
 
 pytestmark = pytest.mark.docker
 IMAGE = os.environ.get("WORKSPACE_IMAGE", "ai-code-change-agent/execution-python:0.3.0")
-OLD_IMAGE = "ai-code-change-agent/execution-python:0.2.0"
 B, F, P = CheckStatus.BLOCKED, CheckStatus.FAILED, CheckStatus.PASSED
 
 APP = b"def add(a, b):\n    return a + b\n"
@@ -349,15 +348,6 @@ async def test_concurrent_runs_each_verify_their_own_frame(tmp_path: Path) -> No
     assert all(e is not None and e.verified for e in evidence)
     assert len({e.binding.execution_id for e in evidence if e}) == 3
     assert len({e.frame_sha256 for e in evidence if e}) >= 1
-
-
-async def test_a_stale_image_without_the_launcher_fails_closed(tmp_path: Path) -> None:
-    if _docker("image", "inspect", OLD_IMAGE).returncode != 0:
-        pytest.skip(f"{OLD_IMAGE} is not present locally")
-    report = await validate(tmp_path, (TOUCH,), image=OLD_IMAGE)
-    rec = test_of(report)
-    assert (rec.status, rec.reason, rec.outcome) == ("ERROR", "execution_image_outdated", B)
-    assert report.decision is Decision.BLOCKED
 
 
 # ----- D. hostile repository and change, in real Docker ---------------------------------------

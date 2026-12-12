@@ -469,12 +469,11 @@ def test_an_unknown_profile_is_refused(tmp_path: Path) -> None:
         harness.main(["--profile", "node", "--evidence", str(tmp_path / "e.json")])
 
 
-def test_the_python_profile_selects_the_dependency_installer_and_plugin_docker_tests() -> None:
+def test_the_python_profile_selects_the_dependency_plugin_and_result_capture_docker_tests() -> None:
     selected = set(harness.PROFILES["python"].tests)
     assert {
         "tests/integration/test_dependency_bundle_docker.py",
         "tests/integration/test_pytest_plugins_docker.py",
         "tests/integration/test_resolver_tls_docker.py",
+        "tests/integration/test_result_capture_docker.py",
     } <= selected
-    # one test there needs the superseded 0.2.0 image, so it would always skip: it stays outside
-    assert "tests/integration/test_result_capture_docker.py" not in selected
