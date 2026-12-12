@@ -79,13 +79,14 @@ Tick **Add tests** when you create the issue. Only the checkbox counts: writing 
 
 ## Status
 
-Last updated 2026-12-11.
+Last updated 2026-12-12.
 
 ### Verified
 
 A ticked box means it was seen working.
 
-- [x] Full test suite: 6919 passed, coverage 94.43% (2026-12-11, local Floci and Docker)
+- [x] Full test suite: 6931 passed, coverage 94.42% (2026-12-12, local Floci and Docker)
+- [x] Linux runtime acceptance on a genuine Linux Docker Engine (GitHub Actions, Ubuntu 24.04, both approved images by digest), [run 48950123356](https://github.com/mr-nishanth/ai-code-change-agent/actions/runs/48950123356) on commit `e27a761`: Python sandbox 106 tests, browser runtime 47 tests, boundary between the two runtimes 4 tests, none skipped, nothing left running. Covers browser and Python failure cleanup, concurrent and repeated sessions, namespace sharing, UDP and the open-file limit (LLD 7.8.1)
 - [x] Documentation checked against the code (2026-12-11); live, AWS and external claims were not re-checked
 - [x] Issue to draft PR, end to end, on local Floci with the worker on a Floci EC2 instance and a real model (Claude Haiku): signed webhook (forwarded locally, because Jira cannot reach a laptop), API Gateway, Lambda, DynamoDB, SQS, EC2 worker, Docker sandbox, agent, validation (39 tests), draft PR, Jira comment. About 2 minutes and USD 0.014
 - [x] `make aws-local-test`: Terraform apply, smoke checks, destroy
@@ -101,7 +102,6 @@ A ticked box means it was seen working.
 - [ ] Skipping dependencies without "Add tests", and the TESTS NOT RUN fallback when packages cannot be installed, live (automated tests only; no live run or real package index)
 - [ ] Jira attachments, live
 - [ ] Browser testing, live (the approved browser image is amd64; the local Floci instance is arm64)
-- [ ] Linux sandbox acceptance workflow on GitHub (manual). No run on the current `main`; Docker Desktop runs are local evidence only, never Linux acceptance (LLD 7.8.1)
 - [ ] Real AWS deployment and one end-to-end run (AWS account, region, network, Bedrock model access)
 - [ ] Real Jira webhook calling AWS directly
 

@@ -265,7 +265,7 @@ and from inside the container; the renderer is sandboxed; failed start, cancella
 
 **Residual risks.** (1) The kernel and Chromium are the last line: the profile widens syscalls for the container. (2) The blackhole covers one address; the Docker network layer
 isolates the rest. (3) Host LAN services reachable from the Docker bridge are reachable through the proxy unless added to the deny list (not a setting yet).
-(4) Verified on one Docker Desktop host; rerun `scripts/check_browser_network.py` and the integration tests elsewhere. (5) Nothing drives this from the agent yet.
+(4) Verified on one Docker Desktop host and on a genuine Linux engine (GitHub run 48950123356, 2026-12-12); rerun `scripts/check_browser_network.py` and the integration tests elsewhere. (5) Nothing drives this from the agent yet.
 (6) Docker Desktop's VM, not the Mac, is the "host" the gateway denial protects on macOS.
 
 ## 15. Slice 3: agent tools, Story targets and worker wiring (implemented)
@@ -300,7 +300,7 @@ Two independent reviews of the final code plus three re-reviews of the fixes cha
 
 ## 18. AWS deployment notes (browser)
 
-Status: design review only (Slice 5); nothing was deployed or called on AWS. Linux Docker is not verified (see the Slice 5 report).
+Status: design review only (Slice 5); nothing was deployed or called on AWS. Linux Docker was verified later by the acceptance workflow (GitHub run 48950123356, 2026-12-12; LLD 7.8.1).
 
 - **Compute: EC2 with Docker only.** The worker runs as a host process on an EC2 instance (for example Amazon Linux 2023) and drives the local Docker daemon. Fargate and Lambda cannot run the sandbox or the browser (no privileged mode, no host container runtime). ECS on EC2 would need the Docker socket mounted into the worker, which the architecture forbids, and the runner, proxy and destinations files are bind-mounted by host path.
 - **Deny the VPC.** A Jira issue can name any internal host that is not hard-denied, so on AWS whoever can write an issue could point the browser at anything the worker's security group reaches. Set `BROWSER_DENY_CIDRS` to the ranges that must never be browsed (and `BROWSER_DENY_HOSTS` for internal names). The metadata, link-local (169.254.0.0/16, including IMDS and the VPC DNS) and fd00:ec2::/32 ranges are already hard-denied; the VPC "+2" resolver is not.
