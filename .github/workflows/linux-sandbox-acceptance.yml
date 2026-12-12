@@ -97,8 +97,33 @@ jobs:
         env:
           REQUIRE_DOCKER: "1"
         run: |
-          uv run --frozen pytest tests/integration/test_cross_runtime_docker.py -v --no-cov \
-            2>&1 | tee var/cross-runtime-output.log
+          uv run --frozen pytest tests/integration/test_cross_runtime_docker.py -v --no-cov -rs \
+            --junitxml=var/cross-runtime-junit.xml 2>&1 | tee var/cross-runtime-output.log
+
+      - name: The boundary step ran every test and skipped none
+        run: |
+          python3 - <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          suite = ET.parse("var/cross-runtime-junit.xml").getroot().find("testsuite")
+          counts = {k: int(suite.get(k, 0)) for k in ("tests", "skipped", "failures", "errors")}
+          print(counts)
+          if counts["tests"] == 0 or counts["skipped"] or counts["failures"] or counts["errors"]:
+              sys.exit("the cross-runtime step did not run every test to a pass")
+          PY
+
+      - name: Nothing of either runtime is left running
+        run: |
+          # the resolver's internal network is created once and kept by design; per-job browser
+          # networks and every container are not
+          left="$(docker ps -aq --filter label=aica.managed=true)$(docker network ls -q --filter label=aica.role=browser-net)"
+          if [[ -n "$left" ]]; then
+            docker ps -a --filter label=aica.managed=true
+            docker network ls --filter label=aica.role=browser-net
+            echo "containers or networks left behind by the acceptance run" >&2
+            exit 1
+          fi
 
       - name: Keep the evidence
         if: ${{ always() }}
@@ -111,5 +136,6 @@ jobs:
             var/linux-browser-evidence.json
             var/linux-browser-output.log
             var/cross-runtime-output.log
+            var/cross-runtime-junit.xml
           if-no-files-found: error
           retention-days: 90

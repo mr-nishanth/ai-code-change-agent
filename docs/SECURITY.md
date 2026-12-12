@@ -132,7 +132,7 @@ Docker); host-bound credentials with one narrow login, screenshots the model can
 - **Browser container:** non-root, read-only root, all capabilities dropped except SYS_CHROOT, no-new-privileges, Playwright's seccomp profile (pinned hash),
   Chromium's own sandbox on, memory/CPU/PID/shm limits, no published port, no Docker socket, downloads and service workers off, disposable per session and removed on
   every exit path. Details and the sandbox decision: architecture document, section 14.
-- **Verified** on one Docker Desktop host: unit tests with real local sockets, `scripts/check_browser_network.py` (proxy topology) and
+- **Verified** on a genuine Linux Docker Engine ([GitHub run 48950123356](https://github.com/mr-nishanth/ai-code-change-agent/actions/runs/48950123356), 2026-12-12: browser 47 tests, cross-runtime 4, none skipped) and on one Docker Desktop host: unit tests with real local sockets, `scripts/check_browser_network.py` (proxy topology) and
   `tests/integration/test_browser_runtime_docker.py` (the whole session: no direct route out, infrastructure refused, hardening read back from Docker, cleanup).
   Other addresses on the Docker host are isolated by Docker's network layer; that is verified for the addresses tested, not proven in general.
 

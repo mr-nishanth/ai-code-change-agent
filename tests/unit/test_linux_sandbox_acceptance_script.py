@@ -467,3 +467,13 @@ def test_a_browser_run_exits_zero_and_names_its_profile_in_the_evidence(
 def test_an_unknown_profile_is_refused(tmp_path: Path) -> None:
     with pytest.raises(SystemExit):
         harness.main(["--profile", "node", "--evidence", str(tmp_path / "e.json")])
+
+
+def test_the_python_profile_selects_the_dependency_plugin_and_result_capture_docker_tests() -> None:
+    selected = set(harness.PROFILES["python"].tests)
+    assert {
+        "tests/integration/test_dependency_bundle_docker.py",
+        "tests/integration/test_pytest_plugins_docker.py",
+        "tests/integration/test_resolver_tls_docker.py",
+        "tests/integration/test_result_capture_docker.py",
+    } <= selected

@@ -108,3 +108,29 @@ def test_it_touches_no_secret_deployment_or_repository_write_path(needle: str) -
 def test_the_harness_runs_from_the_locked_environment() -> None:
     for step in HARNESS:
         assert "uv run --frozen python scripts/linux_sandbox_acceptance.py" in step["run"]
+
+
+def test_the_boundary_step_records_junit_and_a_later_step_rejects_a_skip_or_an_empty_run() -> None:
+    names = [s.get("name", "") for s in STEPS]
+    boundary = names.index(next(n for n in names if n.startswith("Boundary between")))
+    cross = STEPS[boundary]["run"]
+    assert "--junitxml=var/cross-runtime-junit.xml" in cross and "-rs" in cross
+    check = STEPS[boundary + 1]["run"]
+    assert "cross-runtime-junit.xml" in check
+    assert 'counts["tests"] == 0' in check and 'counts["skipped"]' in check
+    assert "failures" in check and "errors" in check
+
+
+def test_it_fails_when_a_container_or_network_of_either_runtime_is_left_behind() -> None:
+    step = next(s for s in STEPS if s.get("name", "").startswith("Nothing of either runtime"))
+    run = step["run"]
+    assert "docker ps -aq --filter label=aica.managed=true" in run
+    assert "docker network ls -q --filter label=aica.role=browser-net" in run
+    assert "docker network ls -q --filter label=aica.managed=true" not in run  # kept resolver net
+    assert "exit 1" in run
+    assert "if" not in step  # it runs only after every earlier step passed: a failure stops here
+
+
+def test_the_junit_file_is_part_of_the_evidence() -> None:
+    upload = next(s for s in STEPS if "upload-artifact" in s.get("uses", ""))
+    assert "var/cross-runtime-junit.xml" in upload["with"]["path"]

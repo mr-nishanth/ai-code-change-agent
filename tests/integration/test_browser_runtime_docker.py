@@ -256,6 +256,27 @@ async def test_there_is_no_direct_route_out_of_the_browser_container() -> None:
             assert out == "BLOCKED", (host, port, out)
 
 
+async def test_no_udp_datagram_gets_an_answer_from_the_browser_container() -> None:
+    async with (
+        app() as app_ip,
+        BrowserSession.open(image=IMAGE, runner=RUNNER, targets=reach(app_ip)) as s,
+    ):
+        probe = (
+            "import socket,sys\n"
+            "c=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); c.settimeout(3)\n"
+            "try:\n"
+            "    c.sendto(b'\\x12\\x34\\x01\\x00\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00',"
+            "(sys.argv[1],53)); c.recv(512); print('ANSWERED')\n"
+            "except OSError: print('BLOCKED')\n"
+        )
+        for host in (
+            "1.1.1.1",
+            docker("network", "inspect", s.network, "-f", "{{(index .IPAM.Config 0).Gateway}}"),
+        ):
+            out = exec_in(s, "python3", "-c", probe, host).stdout.strip()
+            assert out == "BLOCKED", (host, out)
+
+
 async def test_container_hardening_is_actually_applied() -> None:
     async with (
         app() as app_ip,
